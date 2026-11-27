@@ -3,8 +3,10 @@
 __author__ = "Jonas Meisner"
 
 from contextlib import ExitStack
+from copy import copy
 from functools import partial
 from hashlib import sha256
+from os import sep
 from pathlib import Path
 from time import perf_counter
 
@@ -32,6 +34,8 @@ def checkArgs(args):
         != 1
     ):
         raise ValueError("Select exactly one of --size, --length, --windows, or --adaptive")
+    if args.windows is not None and not Path(args.windows).is_file():
+        raise ValueError(f"Window-start file does not exist: {args.windows}")
     if args.size is not None and args.size < 1:
         raise ValueError("--size must be positive")
     if args.length is not None and args.length < 1:
@@ -151,10 +155,69 @@ def fitBatch(batch, opt, medians, missing, minimum=None):
     return out
 
 
-### Cluster bounded batches and publish the complete output set
+### Validate paired inputs and run each file with the full thread budget
 def main(args):
-    checkArgs(args)
+    if not args.vcf:
+        raise ValueError("Provide an existing phased VCF/BCF with --bcf or --vcf")
+    n = len(args.vcf)
+    out = args.out
+    if out is None:
+        out = ["hapla.cluster"] if n == 1 else [Path(p).name for p in args.vcf]
+        for sfx in (".gz", ".bgz", ".bcf", ".vcf"):
+            out = [p.removesuffix(sfx) for p in out]
+    elif len(out) == 1 and n > 1:
+        if out[0].split(sep)[-1] in ("", ".", ".."):
+            raise ValueError("Output prefix must include a filename")
+        out = [f"{out[0]}.file{i}" for i in range(1, n + 1)]
+    if len(out) != n:
+        raise ValueError(
+            "--out requires one shared prefix or one per VCF/BCF input. Input and output counts differ"
+        )
+    if args.windows is not None and len(args.windows) != n:
+        raise ValueError(
+            "--windows requires one file per VCF/BCF input. Input and window counts differ"
+        )
+    if len({Path(p).resolve() for p in out}) != n:
+        raise ValueError("Output prefixes must be distinct")
+    jobs = []
+    for pth, pfx, win in zip(args.vcf, out, args.windows or [None] * n):
+        cur = copy(args)
+        cur.vcf, cur.out, cur.windows = pth, pfx, win
+        checkArgs(cur)
+        jobs.append(cur)
     nt, nio = threadPlan(args.threads, args.io_threads)
+    from hapla.formats import outputSuffixes
+
+    if args.map is not None:
+        from hapla.maps import readMap
+
+        data = readMap(args.map)
+    else:
+        data = None
+
+    # Check every output against all inputs before publishing the first chromosome
+    inputs = [*args.vcf, *(args.windows or []), args.map]
+    if n > 1:
+        sfxs = outputSuffixes(args.medians, args.plink)
+        with ExitStack() as stack:
+            for cur in jobs:
+                stageOutputs(stack, cur.out, sfxs, inputs)
+    printHeader("cluster", jobs[0])
+    stats = []
+    for i, cur in enumerate(jobs, 1):
+        if n > 1:
+            print(("\n" if i > 1 else "") + f"File {i}/{n}: {cur.vcf}", flush=True)
+        try:
+            stats.append(clusterFile(cur, nt, nio, data, inputs))
+        except (ValueError, OSError, RuntimeError) as err:
+            if n == 1:
+                raise
+            raise type(err)(f"{cur.vcf}: {err}") from err
+    return stats[0] if n == 1 else stats
+
+
+### Cluster bounded batches and publish one complete output set
+def clusterFile(args, nt, nio, data, inputs):
     from hapla.formats import openOutputs, outputSuffixes, writeWindow
     from hapla.identity import fileHash, writeIdentity
     from hapla.windows import (
@@ -170,12 +233,6 @@ def main(args):
     start = perf_counter()
     mem = args.buffer_mb * 1024**2
     idx = readStarts(args.windows) if args.windows is not None else None
-    if args.map is not None:
-        from hapla.maps import readMap
-
-        data = readMap(args.map)
-    else:
-        data = None
     opt = dict(
         alpha=args.lmbda,
         min_freq=args.min_freq,
@@ -184,6 +241,7 @@ def main(args):
         n_iter=args.max_iterations,
     )
     stats = dict(
+        input=args.vcf,
         windows=0,
         clusters=0,
         missing_assignments=0,
@@ -193,16 +251,10 @@ def main(args):
     )
     if args.adaptive:
         stats.update(candidate_fits=0, smallest_window=args.max_size, largest_window=0)
-    printHeader("cluster", args)
     with ExitStack() as stack:
         src, stats["diagnostics"] = openReader(stack, args.vcf, nio)
         print(f"Samples: {len(src.samples):,}\nClustering windows.", flush=True)
-        out = stageOutputs(
-            stack,
-            args.out,
-            outputSuffixes(args.medians, args.plink),
-            inputs=(args.vcf, args.windows, args.map),
-        )
+        out = stageOutputs(stack, args.out, outputSuffixes(args.medians, args.plink), inputs=inputs)
         buf = createBuffer(src.readInto, src.samples, src.contigs, mem // 4)
 
         # Select window boundaries and leave room for all workers

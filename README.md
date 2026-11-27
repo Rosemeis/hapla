@@ -91,6 +91,22 @@ at least five haplotypes and 0.1% frequency by default, with at most 255 cluster
 per window. Adjust these with `--min-mac`, `--min-freq`, and `--max-clusters`.
 Add `--plink` for PLINK output.
 
+Process chromosome files in order, using all threads for each file:
+
+```bash
+hapla cluster --bcf data.chr{1..22}.bcf --out chr{1..22} \
+    --size 32 --medians --threads 8
+```
+
+Use paired `--out` prefixes, or one shared prefix: `--out hapla` produces
+`hapla.file1`, `hapla.file2`, ... in input order. Without `--out`, multiple inputs
+use filenames without VCF/BCF or compression suffixes, in the current directory.
+A single input defaults to `hapla.cluster` and uses an explicit prefix unchanged.
+Each file has its own outputs, log, and timing. With `--windows`, provide one
+boundary file per input in the same order, such as `--windows bounds.chr{1..22}.txt`.
+A shared `--map` can cover all chromosomes. A failure stops the run and preserves
+completed outputs.
+
 Prediction requires a reference made with `--medians`. Chromosome, position,
 REF, ALT, and variant order must match the reference exactly. Samples may differ.
 Saved medians and their companion files must stay together.

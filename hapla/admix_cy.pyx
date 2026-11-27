@@ -179,49 +179,49 @@ cdef inline void _project(f32* p, Py_ssize_t n, Py_ssize_t stride) noexcept nogi
 
 ### Select K=2..16 at compile time without allocating the tag types
 ctypedef struct k2:
-    f64 values[2]
+    f64[2] values
 
 ctypedef struct k3:
-    f64 values[3]
+    f64[3] values
 
 ctypedef struct k4:
-    f64 values[4]
+    f64[4] values
 
 ctypedef struct k5:
-    f64 values[5]
+    f64[5] values
 
 ctypedef struct k6:
-    f64 values[6]
+    f64[6] values
 
 ctypedef struct k7:
-    f64 values[7]
+    f64[7] values
 
 ctypedef struct k8:
-    f64 values[8]
+    f64[8] values
 
 ctypedef struct k9:
-    f64 values[9]
+    f64[9] values
 
 ctypedef struct k10:
-    f64 values[10]
+    f64[10] values
 
 ctypedef struct k11:
-    f64 values[11]
+    f64[11] values
 
 ctypedef struct k12:
-    f64 values[12]
+    f64[12] values
 
 ctypedef struct k13:
-    f64 values[13]
+    f64[13] values
 
 ctypedef struct k14:
-    f64 values[14]
+    f64[14] values
 
 ctypedef struct k15:
-    f64 values[15]
+    f64[15] values
 
 ctypedef struct k16:
-    f64 values[16]
+    f64[16] values
 
 ctypedef fused width:
     k2

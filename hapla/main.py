@@ -29,9 +29,10 @@ def main():
         sub.add_argument(
             "-o",
             "--out",
-            default="hapla.pca" if name == "struct" else f"hapla.{name}",
+            nargs="+" if sub is clu else None,
+            default=None if sub is clu else "hapla.pca" if name == "struct" else f"hapla.{name}",
             metavar="OUTPUT",
-            help="Output prefix",
+            help="Output prefix, or one per input" if sub is clu else "Output prefix",
         )
     for sub in (pca, adm, lai, dec, eva):
         sub.add_argument(
@@ -52,8 +53,11 @@ def main():
             "-g",
             "--vcf",
             "--bcf",
+            nargs="+" if sub is clu else None,
             metavar="FILE",
-            help="Input phased genotype file in VCF/BCF format",
+            help="Input phased VCF/BCF files, in order"
+            if sub is clu
+            else "Input phased genotype file in VCF/BCF format",
         )
         sub.add_argument("--plink", action="store_true", help="Generate binary PLINK output")
         sub.add_argument(
@@ -120,7 +124,11 @@ def main():
         "-l", "--length", type=int, metavar="INT", help="Use length-based windows (in BP)"
     )
     clu.add_argument(
-        "-w", "--windows", metavar="FILE", help="Use provided start indices for windows"
+        "-w",
+        "--windows",
+        nargs="+",
+        metavar="FILE",
+        help="One window-start file per genotype input, in the same order",
     )
     clu.add_argument(
         "--adaptive", action="store_true", help="Select variable windows by compression cost"

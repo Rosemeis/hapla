@@ -240,6 +240,7 @@ def refine(data, P, Q, alpha, args, dist=None):
         for f, ((Z, c, use, regions, size), p, base) in enumerate(zip(data, P, baseP)):
             d = dist[f] if dist is not None else None
             table = cy.emissionTable(p, c, K)
+            cache = None if args.loo else cy.scaleTable(table, c, Q)
             if p is not base:
                 prior += cy.penalty(base, p, tp, table)
             countP = None if finish else np.zeros_like(p)
@@ -254,7 +255,13 @@ def refine(data, P, Q, alpha, args, dist=None):
                     step = d[beg:end] if d is not None else None
                     E = cy.emissions(z, table, c, use, K, beg, end)
                     G, C, L = cy.posterior(
-                        E, q, alpha, resets=not finish and not args.loo, score=finish, dist=step
+                        E,
+                        q,
+                        alpha,
+                        resets=not finish and not args.loo,
+                        score=finish,
+                        dist=step,
+                        cache=None if cache is None else (cache, z, c, use, beg),
                     )
                     llf[i:j] += L.mean(axis=1)
                     if not finish:
@@ -276,6 +283,7 @@ def refine(data, P, Q, alpha, args, dist=None):
                 if args.loo and not one:
                     countQ += looQ(Z, c, use, regions, size, table, base, countP, Q, alpha, tp, d)
                 nextP.append(cy.refineP(base, countP, c, K, tp))
+            del table, cache
         obj = ll + prior
         gain = obj - history[-1]["objective"] if history else None
         if not isfinite(obj) or (
@@ -356,6 +364,7 @@ def decode(Z, table, Q, c, use, regions, size, alpha, args, path, prob, dist=Non
     from hapla import local_cy as cy
 
     K, n_fix = Q.shape[1], 0
+    cache = None if args.viterbi or args.simple or args.block != 1 else cy.scaleTable(table, c, Q)
     ll = None if args.viterbi else np.zeros(Z.shape[1])
     with ExitStack() as stack:
         dst = stack.enter_context(Path(path).open("w", buffering=1024**2))
@@ -372,7 +381,13 @@ def decode(Z, table, Q, c, use, regions, size, alpha, args, path, prob, dist=Non
                     p = None
                 else:
                     d, p, L = cy.posteriorDecode(
-                        E, q, alpha, args.simple, conf is not None, dist=step
+                        E,
+                        q,
+                        alpha,
+                        args.simple,
+                        conf is not None,
+                        dist=step,
+                        cache=None if cache is None else (cache, z, c, use, beg),
                     )
                     if conf is None:
                         p = None

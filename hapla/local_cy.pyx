@@ -163,6 +163,34 @@ def emissionTable(const f64[::1] P, const i64[::1] c, Py_ssize_t K, const f32[::
     return np.asarray(table)
 
 
+### Cache scaled rows with at least two eligible haplotypes per cluster on average
+def scaleTable(const f64[::1] table, const i64[::1] c, Q):
+    cdef Py_ssize_t K = Q.shape[1], W = c.shape[0] - 1, n
+    if not 1 <= K <= 255 or W < 1 or c[0] != 0 or table.shape[0] != c[W] * K:
+        raise ValueError("Invalid scaled emission table dimensions")
+    n = np.count_nonzero(np.all(Q > 0, axis=1))
+    if not table.shape[0] or table.shape[0] >= W * K * n:
+        return None
+    cdef:
+        Py_ssize_t M = table.shape[0] // K, a, k
+        f64 m, lo, value
+        bint bad
+        f64[:, ::1] out = np.empty((M, K + 2))
+    for a in prange(M, nogil=True, schedule="static"):
+        m, lo, bad = -INFINITY, INFINITY, False
+        for k in range(K):
+            value = table[a * K + k]
+            bad = bad or value != value or value == INFINITY
+            m = max(m, value)
+            if value != -INFINITY:
+                lo = min(lo, value)
+        out[a, K] = INFINITY if bad else m
+        out[a, K + 1] = m - lo
+        for k in range(K):
+            out[a, k] = exp(table[a * K + k] - m) if not bad and m != -INFINITY else 0
+    return np.asarray(out)
+
+
 ### Gather window emissions and leave missing or excluded assignments neutral
 def emissions(
     const u8[:, ::1] Z,
@@ -273,6 +301,38 @@ cdef int _prepare(
         span = max(span, m - lo)
         for k in range(K):
             S[w * K + k] = exp(E[w * K + k] - m) if q[k] > 0 else 0
+    return log(qm) + log(-expm1(-amin)) - span < -300
+
+
+### Gather the same scaled values for haplotypes with positive priors
+cdef int _cached(
+    const f64* E, f64* S, f64* shift, const f64* q,
+    const u8* z, const f64* table, const i64* c, const u8* use,
+    Py_ssize_t beg, Py_ssize_t W, Py_ssize_t K, f64 amin,
+) noexcept nogil:
+    cdef:
+        Py_ssize_t w, k, a
+        f64 qm = 1, span = 0, m
+        const f64* row
+    for k in range(K):
+        if q[k] == 0:
+            return _prepare(E, S, shift, q, W, K, amin)
+        qm = min(qm, q[k])
+    for w in range(W):
+        a = beg + w
+        if use[a] and z[a] != 255:
+            row = table + (c[a] + z[a]) * (K + 2)
+            m = row[K]
+            if not isfinite(m):
+                return -1
+            shift[w] = m
+            span = max(span, row[K + 1])
+            for k in range(K):
+                S[w * K + k] = row[k]
+        else:
+            shift[w] = 0
+            for k in range(K):
+                S[w * K + k] = 1
     return log(qm) + log(-expm1(-amin)) - span < -300
 
 
@@ -482,6 +542,7 @@ cdef _posterior(
     bint decode,
     bint confidence,
     dist,
+    cache,
 ):
     if score and resets:
         raise ValueError("Reset counts require posterior decoding")
@@ -496,6 +557,19 @@ cdef _posterior(
         int mode, bad = 0
         f64[:, ::1] step = _steps(dist, alpha, W, simple)
         const f64* steps = &step[0, 0] if step is not None else NULL
+        const f64[:, ::1] table = None
+        const u8[:, ::1] Z = None
+        const i64[::1] c = None
+        const u8[::1] use = None
+        Py_ssize_t beg = 0
+    if cache is not None:
+        table, Z, c, use, beg = cache
+        if (
+            simple or Z.shape[0] != N or beg < 0 or Z.shape[1] < beg + W
+            or c.shape[0] != Z.shape[1] + 1 or use.shape[0] != Z.shape[1]
+            or table.shape[1] != K + 2 or table.shape[0] != c[c.shape[0] - 1]
+        ):
+            raise ValueError("Invalid scaled emission cache dimensions")
     positive = np.asarray(step)[1:, 0] if step is not None else alpha
     positive = positive[positive > 0]
     cdef:
@@ -521,6 +595,11 @@ cdef _posterior(
         t = threadid()
         if simple:
             mode = _support(&E[i, 0, 0], &q[i, 0], W, K)
+        elif cache is not None:
+            mode = _cached(
+                &E[i, 0, 0], &S[t, 0], &shift[t, 0], &q[i, 0], &Z[i, 0],
+                &table[0, 0], &c[0], &use[0], beg, W, K, amin,
+            )
         else:
             mode = _prepare(&E[i, 0, 0], &S[t, 0], &shift[t, 0], &q[i, 0], W, K, amin)
         if mode < 0:
@@ -611,8 +690,9 @@ def posterior(
     bint resets = False,
     bint score = False,
     dist=None,
+    cache=None,
 ):
-    return _posterior(E, Q, alpha, simple, resets, score, False, False, dist)
+    return _posterior(E, Q, alpha, simple, resets, score, False, False, dist, cache)
 
 
 ### Decode the mean posterior from bounded per-thread scratch
@@ -623,8 +703,9 @@ def posteriorDecode(
     bint simple = False,
     bint confidence = False,
     dist=None,
+    cache=None,
 ):
-    return _posterior(E, Q, alpha, simple, False, False, True, confidence, dist)
+    return _posterior(E, Q, alpha, simple, False, False, True, confidence, dist, cache)
 
 
 ##### Viterbi decoding

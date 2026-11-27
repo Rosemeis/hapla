@@ -112,6 +112,48 @@ class HMMCorrectness(unittest.TestCase):
             self.assertAlmostEqual(L[i, 0], ll, places=12)
         self.assertTrue(np.all(cy.viterbi(E, Q, 0.1) < 255))
 
+    def test_scaled_emission_cache_preserves_posteriors_counts_and_scores(self):
+        rng = np.random.default_rng(833)
+        H, W = 7, 19
+        n = rng.integers(1, 8, W)
+        n[0] = 0
+        c = np.r_[0, n.cumsum()]
+        Z = np.array([rng.integers(0, max(1, C), H) for C in n], np.uint8).T.copy()
+        Z[:, 0], Z[1, 3] = 255, 255
+        use = np.ones(W, np.uint8)
+        use[5] = 0
+        for K in (1, 5, 6, 255):
+            P = rng.uniform(0.001, 1, (c[-1], K))
+            for a, b in zip(c[:-1], c[1:]):
+                P[a:b] /= P[a:b].sum(axis=0)
+            Q = rng.dirichlet(np.ones(K), H)
+            Q[0] = np.eye(K)[0]
+            table = cy.emissionTable(P.ravel(), c, K)
+            self.assertIsNone(cy.scaleTable(table, c, Q[:1]))
+            self.assertIsNone(cy.scaleTable(table, c, Q[1:2]))
+            for extreme in (False, True):
+                logs = table.copy()
+                if extreme:
+                    logs.reshape(-1, K)[:, 1:] -= 400
+                scaled = cy.scaleTable(logs, c, Q)
+                for beg, end in ((0, W), (7, W - 2)):
+                    E = cy.emissions(Z, logs, c, use, K, beg, end)
+                    cache = scaled, Z, c, use, beg
+                    dist = np.r_[0, rng.uniform(0, 0.01, end - beg - 1)]
+                    for alpha, step in (([1e-7, 0.03, 1.0], None), ([100.0], dist)):
+                        for score, resets in ((False, False), (False, True), (True, False)):
+                            opts = dict(score=score, resets=resets, dist=step)
+                            ref = cy.posterior(E, Q, alpha, **opts)
+                            out = cy.posterior(E, Q, alpha, cache=cache, **opts)
+                            for a, b in zip(ref, out):
+                                np.testing.assert_array_equal(a.view(np.uint64), b.view(np.uint64))
+                        ref = cy.posteriorDecode(E, Q, alpha, confidence=True, dist=step)
+                        out = cy.posteriorDecode(
+                            E, Q, alpha, confidence=True, dist=step, cache=cache
+                        )
+                        for a, b in zip(ref, out):
+                            np.testing.assert_array_equal(a, b)
+
     def test_score_matches_posterior_with_mapped_and_log_recursions(self):
         rng = np.random.default_rng(903)
         for K in (5, 6):
