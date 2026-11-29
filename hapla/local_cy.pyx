@@ -2003,6 +2003,7 @@ cdef extern from *:
         int64_t next_resc = n_resc - 1;                                                     \
         int64_t next_rw = next_resc >= 0 ? resc_w[next_resc] : -1;                          \
         if (D_out != NULL) {                                                                \
+            double row_val[K];                                                              \
             for (int64_t w = W - 1; w >= 1; w--) {                                          \
                 const double *HAPLA_RESTRICT fw = F + w * K * B;                            \
                 const double *HAPLA_RESTRICT sw = S + w * K;                                \
@@ -2011,8 +2012,6 @@ cdef extern from *:
                 const double *HAPLA_RESTRICT sv = (VAR) ? (s_arr + w * step_stride) : sv0;  \
                 double total[B];                                                            \
                 for (int j = 0; j < B; j++) total[j] = 0.0;                                 \
-                double best = -1.0;                                                         \
-                int dst = 0;                                                                \
                 for (int k = 0; k < K; k++) {                                               \
                     double gsum = 0.0;                                                      \
                     double swk = sw[k];                                                     \
@@ -2024,8 +2023,12 @@ cdef extern from *:
                         v[k][j] = vkj;                                                      \
                         total[j] += qk * vkj;                                               \
                     }                                                                       \
-                    double val = first ? (weight * gsum) : (gi[k] + weight * gsum);         \
-                    if (k == 0 || val > best) { best = val; dst = k; }                      \
+                    row_val[k] = first ? (weight * gsum) : (gi[k] + weight * gsum);         \
+                }                                                                           \
+                double best = row_val[0];                                                   \
+                int dst = 0;                                                                \
+                for (int k = 1; k < K; k++) {                                               \
+                    if (row_val[k] > best) { best = row_val[k]; dst = k; }                  \
                 }                                                                           \
                 D_out[w] = act != NULL ? act[dst] : (uint8_t)dst;                           \
                 if (P_out != NULL) P_out[w] = best;                                         \
@@ -2054,13 +2057,15 @@ cdef extern from *:
                     }                                                                       \
                 }                                                                           \
             }                                                                               \
-            double best = -1.0;                                                             \
-            int dst = 0;                                                                    \
             for (int k = 0; k < K; k++) {                                                   \
                 double gsum = 0.0;                                                          \
                 for (int j = 0; j < B; j++) gsum += F[k * B + j] * b[k][j];                 \
-                double val = first ? (weight * gsum) : (G_in[k] + weight * gsum);           \
-                if (k == 0 || val > best) { best = val; dst = k; }                          \
+                row_val[k] = first ? (weight * gsum) : (G_in[k] + weight * gsum);           \
+            }                                                                               \
+            double best = row_val[0];                                                       \
+            int dst = 0;                                                                    \
+            for (int k = 1; k < K; k++) {                                                   \
+                if (row_val[k] > best) { best = row_val[k]; dst = k; }                      \
             }                                                                               \
             D_out[0] = act != NULL ? act[dst] : (uint8_t)dst;                               \
             if (P_out != NULL) P_out[0] = best;                                             \
@@ -2430,13 +2435,15 @@ cdef extern from *:
                     }                                                                       \
                 }                                                                           \
             }                                                                               \
-            double best = -1.0;                                                             \
-            int64_t dst = 0;                                                                \
             for (int64_t k = 0; k < K; k++) {                                               \
                 double gsum = 0.0;                                                          \
                 for (int j = 0; j < B; j++) gsum += F[k * B + j] * b[k][j];                 \
-                double val = first ? (weight * gsum) : (G_in[k] + weight * gsum);           \
-                if (k == 0 || val > best) { best = val; dst = k; }                          \
+                row_val[k] = first ? (weight * gsum) : (G_in[k] + weight * gsum);           \
+            }                                                                               \
+            double best = row_val[0];                                                       \
+            int64_t dst = 0;                                                                \
+            for (int64_t k = 1; k < K; k++) {                                               \
+                if (row_val[k] > best) { best = row_val[k]; dst = k; }                      \
             }                                                                               \
             D_out[0] = act != NULL ? act[dst] : (uint8_t)dst;                               \
             if (P_out != NULL) P_out[0] = best;                                             \

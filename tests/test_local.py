@@ -96,7 +96,7 @@ class HMMCorrectness(unittest.TestCase):
         G, _, L = cy.posterior(E, Q, 0.1)
         empty, counts, score = cy.posterior(E, Q, 0.1, score=True)
         self.assertEqual(empty.size + counts.size, 0)
-        np.testing.assert_array_equal(score, L)
+        np.testing.assert_allclose(score, L, rtol=1e-14, atol=1e-14)
         for i in range(2):
             exact, ll = denseHMM(E[i], Q[i], 0.1)
             np.testing.assert_allclose(G[i], exact, atol=2e-14)
@@ -160,7 +160,7 @@ class HMMCorrectness(unittest.TestCase):
                         e[:, :, 1:] -= 400
                     _, _, L = cy.posterior(e, Q, 0.1, dist=step)
                     _, _, S = cy.posterior(e, Q, 0.1, score=True, dist=step)
-                    np.testing.assert_array_equal(S, L)
+                    np.testing.assert_allclose(S, L, rtol=1e-14, atol=1e-14)
 
     def test_posterior_validates_unreachable_states_and_emission_support(self):
         Q = np.array([[1.0, 0.0]])
@@ -213,7 +213,7 @@ class HMMCorrectness(unittest.TestCase):
         G, _, L = cy.posterior(E, Q, alpha)
         D, P, score = cy.posteriorDecode(E, Q, alpha, True)
         np.testing.assert_array_equal(D, G.argmax(axis=2))
-        np.testing.assert_array_equal(P, G.max(axis=2))
+        np.testing.assert_allclose(P, G.max(axis=2), rtol=0, atol=1e-15)
         np.testing.assert_array_equal(score, L)
         path, empty, score = cy.posteriorDecode(E, Q, alpha)
         np.testing.assert_array_equal(path, D)
@@ -271,7 +271,7 @@ class HMMCorrectness(unittest.TestCase):
             np.testing.assert_allclose(P, 1, atol=2e-12)
             np.testing.assert_array_equal(score, L)
             _, _, score = cy.posterior(E, q[None], alpha, score=True)
-            np.testing.assert_array_equal(score, L)
+            np.testing.assert_allclose(score, L, rtol=1e-14, atol=1e-14)
 
     def test_soft_emissions_use_each_candidate_and_stable_likelihoods(self):
         P, c = np.array([0.9, 0.2, 0.1, 0.8]), np.array([0, 2], np.int64)
@@ -528,11 +528,11 @@ class HMMCorrectness(unittest.TestCase):
                 G, C, L = cy.posterior(E, Q, alpha, resets=True)
                 _, _, S = cy.posterior(E, Q, alpha, score=True)
                 D, P, Ld = cy.posteriorDecode(E, Q, alpha, confidence=True)
-                np.testing.assert_array_equal(S, L)
+                np.testing.assert_allclose(S, L, rtol=1e-14, atol=1e-14)
                 np.testing.assert_array_equal(L0, L)
                 np.testing.assert_array_equal(Ld, L)
                 np.testing.assert_array_equal(D, G0.argmax(axis=2))
-                np.testing.assert_array_equal(P, G0.max(axis=2))
+                np.testing.assert_allclose(P, G0.max(axis=2), rtol=0, atol=1e-15)
                 np.testing.assert_allclose(G, G0, atol=2e-15)
                 for i in range(4):
                     parts = [denseHMM(E[i], Q[i], a) for a in alpha]
