@@ -209,11 +209,6 @@ class DirectProducts(unittest.TestCase):
             E[c[w] : c[w + 1]] -= 2 * q[:, None]
         Z[:, :2] = 255
         E[:, 0] = 0
-        rows = np.r_[0, np.cumsum(np.maximum(k - 1, 0), dtype=np.int64)]
-        X = np.empty((rows[-1], N), dtype=np.float32)
-        cy.contrastBlock(Z, c, p, rows, X)
-        X = X.astype(np.float64)
-        np.testing.assert_allclose(X.T @ X, E.T @ E, atol=4e-6)
         expected = (E.T @ E)[np.tril_indices(N)]
         G = np.zeros(len(expected))
         cy.gram(Z, c, p, G)
@@ -226,7 +221,7 @@ class DirectProducts(unittest.TestCase):
         cy.gram(Z, np.array([0, 2], np.int64), np.array([1.0, 0.0]), G)
         np.testing.assert_array_equal(G, (E.T @ E)[np.tril_indices(3)])
 
-    def test_active_contrasts_drop_unobserved_categories_and_fixed_windows(self):
+    def test_unobserved_categories_and_fixed_windows_match_dense_gram(self):
         rng = np.random.default_rng(809)
         Z = rng.choice([0, 71, 254], (4, 100)).astype(np.uint8)
         Z[rng.random(Z.shape) < 0.3] = 255
@@ -235,10 +230,8 @@ class DirectProducts(unittest.TestCase):
         c = np.arange(0, 5 * 255, 255, dtype=np.int64)
         p, levels = np.empty(c[-1]), np.empty(len(Z), np.uint8)
         cy.frequencies(Z, c, p, np.empty(len(Z), np.int64), levels)
-        rows = np.r_[0, np.cumsum(np.maximum(levels.astype(np.int64) - 1, 0))]
-        X = np.empty((rows[-1], Z.shape[1] // 2), np.float32)
-        cy.contrastBlock(Z, c, p, rows, X, True)
-        E = np.zeros((len(p), X.shape[1]))
+        np.testing.assert_array_equal(levels[:2], [0, 1])
+        E = np.zeros((len(p), Z.shape[1] // 2))
         for w, row in enumerate(Z):
             for h, label in enumerate(row):
                 if label == 255:
@@ -246,8 +239,6 @@ class DirectProducts(unittest.TestCase):
                 else:
                     E[c[w] + label, h // 2] += 1
         E -= 2 * p[:, None]
-        X = X.astype(np.float64)
-        np.testing.assert_allclose(X.T @ X, E.T @ E, atol=1e-6)
         G = np.zeros(Z.shape[1] // 2 * (Z.shape[1] // 2 + 1) // 2)
         cy.gram(Z, c, p, G)
         np.testing.assert_allclose(
@@ -446,3 +437,134 @@ class StructurePipeline(TemporaryTests):
         self.assertIn("positive eigenvalues", res.stderr)
         self.assertEqual(Path(f"{out}.grm.bin").read_bytes(), b"previous")
         self.assertFalse(list(self.root.glob(".hapla-*")))
+
+    def test_format_and_parse_matrix_edge_cases_and_2d_freq_rejection(self):
+        rng = np.random.default_rng(912)
+        vals = np.array(
+            [
+                [0.0, -0.0, 0.05, 0.0005, 1e-4, 1e-5],
+                [9.999999999e-5, 1e9, 1e10, 1e-100, 1e100, -1.2345678901234567],
+                *rng.standard_normal((16, 6)).tolist(),
+            ],
+            dtype=np.float64,
+        )
+        raw = cy.formatMatrix(vals)
+        parsed = cy.parseMatrix(np.frombuffer(raw, dtype=np.uint8), 2)
+        for row_s, row_v in zip(raw.decode().splitlines(), vals):
+            self.assertEqual(row_s, " ".join(f"{v:.10g}" for v in row_v))
+        np.testing.assert_allclose(parsed, vals, rtol=1e-9, atol=0)
+        commented = b"# header\n\n  0.05\t-0.0005 # inline\r\n1e-05 0.000000000000000000000000\n"
+        np.testing.assert_array_equal(
+            cy.parseMatrix(np.frombuffer(commented, dtype=np.uint8), 2),
+            np.array([[0.05, -0.0005], [1e-5, 0.0]]),
+        )
+        for bad in (b"1.0 2.0\n3.0\n", b"1.0 nope\n", b"1.0e\n"):
+            with self.assertRaises(ValueError):
+                cy.parseMatrix(np.frombuffer(bad, dtype=np.uint8), 2)
+        Z, c, p, _, _ = structureFixture()
+        with self.assertRaisesRegex(ValueError, "dimensions"):
+            struct.project(
+                [(Z, c, None)], np.column_stack([p, p]), np.ones((len(p), 1)), np.ones(1), 8
+            )
+
+    def test_gram_edge_shapes_missingness_and_validation(self):
+        rng = np.random.default_rng(517)
+        for N in (1, 2, 3, 5, 17, 33):
+            for W in (1, 15, 16, 17, 33):
+                k = rng.integers(1, 6, size=W, dtype=np.int64)
+                c = np.r_[0, np.cumsum(k)]
+                Z = np.array([rng.integers(K, size=2 * N) for K in k], dtype=np.uint8)
+                if N > 1 and W > 1:
+                    Z[0, 0] = 255
+                p = np.empty(c[-1], dtype=np.float64)
+                obs = np.empty(W, dtype=np.int64)
+                cy.frequencies(Z, c, p, obs)
+                E = np.zeros((c[-1], N), dtype=np.float64)
+                for w in range(W):
+                    for h, z in enumerate(Z[w]):
+                        if z == 255:
+                            E[c[w] : c[w + 1], h // 2] += p[c[w] : c[w + 1]]
+                        else:
+                            E[c[w] + int(z), h // 2] += 1.0
+                E -= 2.0 * p[:, None]
+                expected = (E.T @ E)[np.tril_indices(N)]
+                G1 = np.zeros(len(expected), dtype=np.float64)
+                G4 = np.zeros(len(expected), dtype=np.float64)
+                cy.gram(Z, c, p, G1, 1, obs)
+                cy.gram(Z, c, p, G4, 4, obs)
+                np.testing.assert_array_equal(G1, G4)
+                np.testing.assert_allclose(G1, expected, rtol=0, atol=1e-12)
+        with self.assertRaises(ValueError):
+            cy.gram(np.zeros((1, 4), np.uint8), np.array([0, 1], np.int64), np.ones(1), np.zeros(2))
+        with self.assertRaises(ValueError):
+            cy.normalizeGram(np.ones(3), 0.0, 2, True)
+
+    def test_parallel_matrix_error_reporting_and_empty_kernel_guards(self):
+        # Parallel parseMatrix (>=8192 cells) must never swallow a bad token on row 0
+        good_row = b"1.0 2.0 3.0 4.0 5.0 6.0\n"
+        bad_first = b"1.0 bad 3.0 4.0 5.0 6.0\n" + good_row * 1999
+        with self.assertRaises(ValueError):
+            cy.parseMatrix(np.frombuffer(bad_first, dtype=np.uint8), 4)
+        bad_mid = good_row * 500 + b"1.0 2.0 3.0\n" + good_row * 1499
+        with self.assertRaises(ValueError):
+            cy.parseMatrix(np.frombuffer(bad_mid, dtype=np.uint8), 4)
+
+        # Parallel formatMatrix (>=8192 cells) formats special values consistently with %.10g
+        M = np.ones((2048, 6), dtype=np.float64)
+        M[0, 0] = np.nan
+        raw = cy.formatMatrix(M)
+        self.assertTrue(raw.startswith(b"nan 1 1 1 1 1\n"))
+
+        # Exponent saturation and long >=127-byte float tokens must fall back cleanly to strtod
+        huge_exp = b"0." + b"0" * 10000 + b"1e+100000\n"
+        self.assertTrue(np.isinf(cy.parseMatrix(np.frombuffer(huge_exp, dtype=np.uint8), 1)[0]))
+        long_one = b"1." + b"0" * 140 + b"\n"
+        self.assertEqual(cy.parseMatrix(np.frombuffer(long_one, dtype=np.uint8), 1)[0], 1.0)
+
+        # Empty memoryviews must return cleanly without dereferencing &arr[0, 0]
+        Z0 = np.empty((0, 0), dtype=np.uint8)
+        c0 = np.zeros(1, dtype=np.int64)
+        p0 = np.empty(0, dtype=np.float64)
+        Q0 = np.empty((0, 2), dtype=np.float64)
+        A0 = np.empty((0, 2), dtype=np.float64)
+        cy.leftProduct(Z0, c0, p0, p0, Q0, np.zeros(2), A0)
+        with self.assertRaisesRegex(ValueError, "shift buffer"):
+            cy.leftProduct(Z0, c0, p0, p0, Q0, np.zeros(2), A0, None, True, None)
+        cy.rightProduct(Z0, c0, A0, Q0, p0)
+        cy.gram(Z0, c0, p0, np.empty(0, dtype=np.float64))
+
+        # Direct shape validation on leftProduct/rightProduct and sharing compact/combine nt cap
+        with self.assertRaises(ValueError):
+            cy.leftProduct(
+                np.zeros((1, 2), np.uint8),
+                np.array([0, 1], np.int64),
+                np.ones(1),
+                np.ones(1),
+                np.ones((2, 1)),
+                np.ones(1),
+                np.ones((1, 1)),
+            )
+        with self.assertRaises(ValueError):
+            cy.rightProduct(
+                np.zeros((2, 2), np.uint8),
+                np.array([0, 2, 1], np.int64),
+                np.ones((2, 1)),
+                np.ones((1, 1)),
+                np.ones(2),
+            )
+
+        # Empty --map "" must be rejected with and without --hsm
+        ref = writeClusters(self.root, "emptymap", np.zeros((2, 6), np.uint8), np.array([0, 1, 2]))
+        for mode in (("--pca", 1), ("--hsm",)):
+            res = command(
+                "struct",
+                "--clusters",
+                ref,
+                *mode,
+                "--map",
+                "",
+                "--out",
+                self.root / "badmap",
+                success=False,
+            )
+            self.assertIn("error:", res.stderr)

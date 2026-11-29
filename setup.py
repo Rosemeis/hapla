@@ -13,26 +13,56 @@ from Cython.Build import cythonize
 from setuptools import Extension, setup
 
 
-### Locate HTSlib through its prefix, pkg-config, or standard paths
+### Locate HTSlib through its prefix, Conda/Python env, pkg-config, or standard paths
 def htsFlags():
-    paths = [os.environ.get("HTSLIB_PREFIX")]
-    if not paths[0]:
+    system = {"/usr/lib", "/usr/lib64", "/lib", "/lib64"}
+
+    def fromPrefix(prefix):
+        if not prefix:
+            return None
+        root = Path(os.path.abspath(prefix))
+        if not (root / "include/htslib/vcf.h").is_file():
+            return None
+        if root == Path("/usr"):
+            return [], ["-lhts"]
+        lib = root / "lib"
+        lib64 = root / "lib64"
+        if not any(lib.glob("libhts*")) and any(lib64.glob("libhts*")):
+            lib = lib64
+        ld = [f"-L{lib}"]
+        if str(lib) not in system:
+            ld.append(f"-Wl,-rpath,{lib}")
+        ld.append("-lhts")
+        return [f"-I{root}/include"], ld
+
+    explicit = os.environ.get("HTSLIB_PREFIX")
+    if explicit:
+        found = fromPrefix(explicit)
+        if found is not None:
+            return found
+    else:
+        for prefix in (os.environ.get("CONDA_PREFIX"), sys.prefix):
+            found = fromPrefix(prefix)
+            if found is not None:
+                return found
         try:
-            flags = subprocess.check_output(
-                ["pkg-config", "--cflags", "--libs", "htslib"], text=True
-            )
+            cflags = subprocess.check_output(["pkg-config", "--cflags", "htslib"], text=True)
+            libs = subprocess.check_output(["pkg-config", "--libs", "htslib"], text=True)
         except (FileNotFoundError, subprocess.CalledProcessError):
             pass
         else:
-            flags = shlex.split(flags)
-            return [v for v in flags if v.startswith(("-I", "-D"))], [
-                v for v in flags if not v.startswith(("-I", "-D"))
+            cc = shlex.split(cflags)
+            ld = shlex.split(libs)
+            rpaths = [
+                f"-Wl,-rpath,{os.path.abspath(v[2:])}"
+                for v in ld
+                if v.startswith("-L") and v[2:] and os.path.abspath(v[2:]) not in system
             ]
-        paths += [os.environ.get("CONDA_PREFIX"), sys.prefix, "/opt/homebrew", "/usr/local", "/usr"]
-    for prefix in paths:
-        if prefix and (Path(prefix) / "include/htslib/vcf.h").is_file():
-            lib = Path(prefix) / "lib"
-            return [f"-I{prefix}/include"], [f"-L{lib}", f"-Wl,-rpath,{lib}", "-lhts"]
+            return cc, ld + rpaths
+        for prefix in ("/opt/homebrew", "/usr/local", "/usr"):
+            found = fromPrefix(prefix)
+            if found is not None:
+                return found
     raise RuntimeError(
         "HTSlib headers and library are required. Install htslib (Conda/Homebrew) or "
         "libhts-dev (Linux), or set HTSLIB_PREFIX to its installation prefix."
@@ -48,18 +78,28 @@ def extensions():
     if os.environ.get("HAPLA_NATIVE") == "1":
         cc.append("-march=native")
     if sys.platform == "darwin":
-        omp_cc, omp_ld = ["-Xpreprocessor", "-fopenmp"], ["-lomp"]
-        for prefix in (
-            os.environ.get("LIBOMP_PREFIX"),
-            os.environ.get("CONDA_PREFIX"),
-            sys.prefix,
-            "/opt/homebrew/opt/libomp",
-            "/usr/local/opt/libomp",
-        ):
-            if prefix and (Path(prefix) / "include/omp.h").is_file():
-                omp_cc.append(f"-I{prefix}/include")
-                omp_ld += [f"-L{prefix}/lib", f"-Wl,-rpath,{prefix}/lib"]
-                break
+        omp_cc, omp_ld = ["-Xpreprocessor", "-fopenmp"], []
+        explicit_omp = os.environ.get("LIBOMP_PREFIX")
+        if explicit_omp:
+            root = Path(os.path.abspath(explicit_omp))
+            if not (root / "include/omp.h").is_file():
+                raise RuntimeError(f"LIBOMP_PREFIX does not contain include/omp.h: {explicit_omp}")
+            omp_cc.append(f"-I{root}/include")
+            omp_ld += [f"-L{root}/lib", f"-Wl,-rpath,{root}/lib", "-lomp"]
+        else:
+            for prefix in (
+                os.environ.get("CONDA_PREFIX"),
+                sys.prefix,
+                "/opt/homebrew/opt/libomp",
+                "/usr/local/opt/libomp",
+            ):
+                if prefix:
+                    root = Path(os.path.abspath(prefix))
+                    if (root / "include/omp.h").is_file():
+                        omp_cc.append(f"-I{root}/include")
+                        omp_ld += [f"-L{root}/lib", f"-Wl,-rpath,{root}/lib"]
+                        break
+            omp_ld.append("-lomp")
     else:
         omp_cc, omp_ld = ["-fopenmp"], ["-fopenmp"]
     hts_cc, hts_ld = htsFlags()

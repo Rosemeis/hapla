@@ -2,7 +2,9 @@
 
 __author__ = "Jonas Meisner"
 
+import io
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -227,6 +229,421 @@ class DeconvolutionTests(TemporaryTests):
                 vcf_cy.expandDeconv(labels[beg:end], path, selected, out[beg:end], beg, original)
             np.testing.assert_array_equal(out, expected)
         self.assertEqual(len(set(deconv.suffixes(["a.2", "b.2", "c.2_2"]))), 3)
+
+    def test_native_path_and_support_parsers_handle_edge_cases(self):
+        # Comments, CRLF, tabs, multi-space, leading zeros, +0/-0, 1/2/3-digit labels
+        path_txt = self.root / "edge.path"
+        path_txt.write_bytes(
+            b"# header comment\r\n"
+            b"   \t # indented comment\r\n"
+            b"0  -1\t+0 -0 12 254 # inline comment\r\n"
+            b"\r\n"
+            b"001 10 99 100 0 254\n"
+            b"# trailing comment\n"
+        )
+        arr = vcf_cy.readPathFile(path_txt, 2, 6, 255)
+        expected = np.array([[0, -1, 0, 0, 12, 254], [1, 10, 99, 100, 0, 254]], np.int16)
+        np.testing.assert_array_equal(arr, expected)
+
+        # Round-trip through writePathFile matches byte-exact formatting
+        out_path = self.root / "roundtrip.path"
+        vcf_cy.writePathFile(out_path, arr)
+        np.testing.assert_array_equal(np.loadtxt(out_path, dtype=np.int16), expected)
+        np.testing.assert_array_equal(vcf_cy.readPathFile(out_path, 2, 6, 255), expected)
+
+        # Reject invalid path tokens and dimension mismatches
+        for bad in (
+            b"0 1.0\n0 0\n",
+            b"0 1a\n0 0\n",
+            b"0 -\n0 0\n",
+            b"0 99999999999999999999999\n0 0\n",
+            b"0 -99999999999999999999999\n0 0\n",
+            b"0 2\n0 0\n",
+            b"0\n0 0\n",
+            b"0 0 0\n0 0\n",
+            b"",
+            b"# only comment\n",
+        ):
+            path_txt.write_bytes(bad)
+            with self.assertRaises(ValueError):
+                vcf_cy.readPathFile(path_txt, 2, 2, 2)
+
+        # Support parser: scientific notation, boundaries, exact threshold, comments, CRLF
+        supp_txt = self.root / "edge.prob"
+        supp_txt.write_bytes(
+            b"# prob header\r\n"
+            b"0.95 0.949999999999999 0.950000000000001 1. 0. 1e-3 # end\r\n"
+            b"+0.95 -0.0 .96 9.5e-1 0.949999 1.000000000000000\n"
+        )
+        got = np.ones((2, 6), np.int16)
+        vcf_cy.applySupportFile(supp_txt, got, 0.95)
+        ref_prob = np.loadtxt(supp_txt, dtype=np.float64)
+        exp = np.where(ref_prob < 0.95, -1, 1).astype(np.int16)
+        np.testing.assert_array_equal(got, exp)
+
+        # Boundary thresholds 0.0 and 1.0
+        for thr in (0.0, 1.0):
+            got = np.ones((2, 6), np.int16)
+            vcf_cy.applySupportFile(supp_txt, got, thr)
+            np.testing.assert_array_equal(got, np.where(ref_prob < thr, -1, 1).astype(np.int16))
+
+        # Reject invalid support values including NaN, Inf, >1, <0, C99 hex floats, bad dims
+        for bad in (
+            b"0.5 1.000001\n0.5 0.5\n",
+            b"0.5 -0.001\n0.5 0.5\n",
+            b"0.5 nan\n0.5 0.5\n",
+            b"0.5 inf\n0.5 0.5\n",
+            b"0.5 0x1p-1\n0.5 0.5\n",
+            b"0.5 abc\n0.5 0.5\n",
+            b"0.5\n0.5 0.5\n",
+            b"0.5 0.5 0.5\n0.5 0.5\n",
+        ):
+            supp_txt.write_bytes(bad)
+            with self.assertRaises(ValueError):
+                vcf_cy.applySupportFile(supp_txt, np.zeros((2, 2), np.int16), 0.5)
+
+    def test_native_filters_expansion_and_bcf_edge_cases(self):
+        # Homozygous filter rejects odd rows and masks heterozygous or missing pairs
+        with self.assertRaises(ValueError):
+            vcf_cy.filterHomozygous(np.zeros((3, 4), np.int16))
+        hom = np.array([[0, 0, -1, 1], [0, 1, -1, 1]], np.int16)
+        vcf_cy.filterHomozygous(hom)
+        np.testing.assert_array_equal(hom, [[0, -1, -1, 1], [0, -1, -1, 1]])
+
+        # Tract filter respects unsorted/duplicate segment breaks
+        tr = np.array([[0, 0, 0, 0, 1, 1, 1], [2, 2, 2, 2, 2, 2, 2]], np.int16)
+        vcf_cy.filterTracts(tr, 3, breaks=[4, 2, 2])
+        np.testing.assert_array_equal(tr, [[-1, -1, -1, -1, 1, 1, 1], [-1, -1, -1, -1, 2, 2, 2]])
+
+        # Multi-tile (>64 windows) expandDeconv + duplicate selected + S=0 + deconvWeights
+        rng = np.random.default_rng(77)
+        N, W, K = 5, 130, 4
+        labels = rng.integers(8, size=(W, 2 * N), dtype=np.uint8)
+        path = np.repeat(rng.integers(-1, K, size=(2 * N, 13), dtype=np.int16), 10, axis=1)
+        widths = rng.integers(1, 20, size=W, dtype=np.int64)
+        counts = np.zeros((N, K), np.int64)
+        vcf_cy.deconvWeights(path, widths, counts)
+        expected_w = np.column_stack(
+            [((path[::2] == k).astype(np.int64) + (path[1::2] == k)) @ widths for k in range(K)]
+        )
+        np.testing.assert_array_equal(counts, expected_w)
+
+        # Duplicate (i, k) triggers safe fallback path
+        dup_sel = np.array([[0, 0], [0, 0], [3, 2]], np.int32)
+        out = np.empty((W, 2 * (N + len(dup_sel))), np.uint8)
+        vcf_cy.expandDeconv(labels, path, dup_sel, out, 0, True)
+        np.testing.assert_array_equal(out[:, : 2 * N], labels)
+        np.testing.assert_array_equal(out[:, 2 * N : 2 * N + 2], out[:, 2 * N + 2 : 2 * N + 4])
+
+        # S=0 with include_original=True copies original labels cleanly
+        empty_sel = np.empty((0, 2), np.int32)
+        out0 = np.empty((W, 2 * N), np.uint8)
+        vcf_cy.expandDeconv(labels, path, empty_sel, out0, 0, True)
+        np.testing.assert_array_equal(out0, labels)
+
+        # Real compressed BCF (INT8 GT fast path), >64 windows, unphased hom/missing, BcfThreadPool
+        bcf_in = self.root / "long.bcf"
+        vcf_in = self.root / "long.vcf"
+        gts = ("0|1", "0/0", "1/1", "./.", "1|0")
+        writeVcf(vcf_in, [("1", w + 1, gts) for w in range(W)], samples=[f"s{i}" for i in range(N)])
+        toBcf(vcf_in, bcf_in, mode=b"wb")
+        sel = np.array([(i, k) for i in range(N) for k in range(2)], np.int32)
+        cids = [f"s{i}_{k}" for i, k in sel]
+        bcf_t1 = self.root / "long_t1.bcf"
+        bcf_tp = self.root / "long_tp.bcf"
+        vcf_cy.writeDeconvBcf(bcf_in, bcf_t1, path, sel, np.ones(W, np.int64), cids, True, 0)
+        with vcf_cy.BcfThreadPool(2) as pool:
+            vcf_cy.writeDeconvBcf(
+                bcf_in, bcf_tp, path, sel, np.ones(W, np.int64), cids, True, 0, pool=pool
+            )
+        self.assertEqual(bcf_t1.read_bytes(), bcf_tp.read_bytes())
+        with self.assertRaises(ValueError):
+            vcf_cy.writeDeconvBcf(
+                bcf_in, bcf_tp, path, sel, np.ones(W, np.int64), cids, True, 0, pool=pool
+            )
+
+        # Missing FORMAT/GT in header is rejected cleanly
+        nogt = self.root / "nogt.vcf"
+        nogt.write_text(
+            "##fileformat=VCFv4.2\n"
+            "##contig=<ID=1>\n"
+            '##FORMAT=<ID=DP,Number=1,Type=Integer,Description="Depth">\n'
+            "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\ts0\n"
+            "1\t1\t.\tA\tG\t.\tPASS\t.\tDP\t10\n"
+        )
+        with self.assertRaisesRegex(ValueError, "FORMAT/GT"):
+            vcf_cy.writeDeconvBcf(
+                nogt,
+                self.root / "nogt.bcf",
+                np.zeros((2, 1), np.int16),
+                np.array([[0, 0]], np.int32),
+                np.ones(1, np.int64),
+                ["s0_0"],
+            )
+
+    def test_multichrom_parallel_and_spilled_paths_match_single_thread(self):
+        # Build 3 chromosomes with distinct window counts, real BCF inputs, support, and save-paths
+        pfxs, pfiles, sfiles, bfiles = [], [], [], []
+        rng = np.random.default_rng(123)
+        for c, Wc in enumerate((5, 7, 6), 1):
+            Zc = rng.integers(3, size=(Wc, 2 * self.N), dtype=np.uint8)
+            pfx = writeClusters(self.root, f"multi.chr{c}", Zc, np.arange(Wc + 1) * 3)
+            pfxs.append(str(pfx))
+            p = self.root / f"p{c}.path"
+            np.savetxt(p, rng.integers(0, self.K, size=(2 * self.N, Wc)), fmt="%d")
+            pfiles.append(str(p))
+            s = self.root / f"s{c}.prob"
+            np.savetxt(s, rng.uniform(0.4, 1.0, size=(2 * self.N, Wc)), fmt="%.6f")
+            sfiles.append(str(s))
+            v = self.root / f"v{c}.vcf"
+            writeVcf(
+                v,
+                [("1", w + 1, ("0|1", "1|0", "0|0")) for w in range(Wc)],
+                samples=("s0", "s1", "s2"),
+            )
+            b = self.root / f"v{c}.bcf"
+            toBcf(v, b, mode=b"wb")
+            bfiles.append(str(b))
+        fl = self.root / "m.fl"
+        pl = self.root / "m.pl"
+        sl = self.root / "m.sl"
+        bl = self.root / "m.bl"
+        fl.write_text("\n".join(pfxs) + "\n")
+        pl.write_text("\n".join(pfiles) + "\n")
+        sl.write_text("\n".join(sfiles) + "\n")
+        bl.write_text("\n".join(bfiles) + "\n")
+
+        for tag, thr in (("t1", "1"), ("t2", "2")):
+            command(
+                "deconv",
+                "--filelist",
+                fl,
+                "--path-filelist",
+                pl,
+                "--support-filelist",
+                sl,
+                "--bcf-filelist",
+                bl,
+                "--K",
+                self.K,
+                "--format",
+                "both",
+                "--min-call-support",
+                "0.6",
+                "--min-tract-windows",
+                "2",
+                "--min-fraction",
+                "0",
+                "--include-original",
+                "--save-filtered-paths",
+                "--threads",
+                thr,
+                "--out",
+                self.root / f"multi_{tag}",
+            )
+
+        # Also run in-process with forced disk spill (_PATH_MEM_LIMIT = 1)
+        old_limit = deconv._PATH_MEM_LIMIT
+        try:
+            deconv._PATH_MEM_LIMIT = 1
+            with redirect_stdout(io.StringIO()):
+                deconv.main(
+                    SimpleNamespace(
+                        clusters=None,
+                        filelist=str(fl),
+                        path_filelist=str(pl),
+                        support_filelist=str(sl),
+                        bcf_filelist=str(bl),
+                        K=self.K,
+                        format="both",
+                        min_call_support=0.6,
+                        min_tract_windows=2,
+                        homozygous_only=False,
+                        min_fraction=0.0,
+                        include_original=True,
+                        save_filtered_paths=True,
+                        threads=2,
+                        out=str(self.root / "multi_spill"),
+                    )
+                )
+        finally:
+            deconv._PATH_MEM_LIMIT = old_limit
+
+        for tag in ("chr1", "chr2", "chr3"):
+            for ext in (".bca", ".ids", ".win", ".ref", ".bcf", ".path"):
+                b1 = (self.root / f"multi_t1.{tag}{ext}").read_bytes()
+                b2 = (self.root / f"multi_t2.{tag}{ext}").read_bytes()
+                bs = (self.root / f"multi_spill.{tag}{ext}").read_bytes()
+                self.assertEqual(b1, b2, f"t1 vs t2 mismatch on {tag}{ext}")
+                self.assertEqual(b1, bs, f"t1 vs spill mismatch on {tag}{ext}")
+
+    def test_unphased_homozygotes_roundtrip_phased_and_cli_alias_and_trailing_slash(self):
+        # Unphased 0/0 and 1/1 masked on one haplotype must emit valid phased GT readable by Reader
+        vcf_in = self.root / "unph.vcf"
+        bcf_in = self.root / "unph.bcf"
+        bcf_out = self.root / "unph_out.bcf"
+        writeVcf(
+            vcf_in, [("1", 10, ("0/0", "1/1")), ("1", 20, ("1/1", "0/0"))], samples=("s0", "s1")
+        )
+        toBcf(vcf_in, bcf_in, mode=b"wb")
+        path = np.array([[0, 1], [1, 0], [1, 0], [0, 1]], dtype=np.int16)
+        sel = np.array([[0, 0], [1, 1]], dtype=np.int32)
+        vcf_cy.writeDeconvBcf(bcf_in, bcf_out, path, sel, np.ones(2, np.int64), ["s0_0", "s1_1"])
+        with vcf_cy.Reader(bcf_out) as reader:
+            G = np.empty((2, 4), dtype=np.uint8)
+            pos = np.empty(2, dtype=np.int64)
+            contigs = np.empty(2, dtype=np.int32)
+            miss = np.empty(2, dtype=np.uint8)
+            n = reader.readInto(G, pos, contigs, miss)
+        self.assertEqual(n, 2)
+        np.testing.assert_array_equal(G, [[0, 255, 1, 255], [255, 1, 255, 0]])
+
+        # -k alias works and trailing slash --out is rejected cleanly
+        command(
+            "deconv",
+            "--clusters",
+            self.pfx,
+            "--path-filelist",
+            self.paths,
+            "-k",
+            self.K,
+            "--min-fraction",
+            0,
+            "--out",
+            self.root / "alias_ok",
+        )
+        self.assertTrue((self.root / "alias_ok.chr1.bca").is_file())
+        res = command(
+            "deconv",
+            "--clusters",
+            self.pfx,
+            "--path-filelist",
+            self.paths,
+            "-k",
+            self.K,
+            "--out",
+            f"{self.root}/",
+            success=False,
+        )
+        self.assertIn("filename", res.stderr)
+
+        # Failed deconv must not prematurely create a nonexistent parent directory
+        new_dir = self.root / "never_created"
+        res_fail = command(
+            "deconv",
+            "--clusters",
+            self.pfx,
+            "--path-filelist",
+            self.paths,
+            "-k",
+            self.K,
+            "--min-tract-windows",
+            99,
+            "--min-fraction",
+            0.1,
+            "--out",
+            new_dir / "out",
+            success=False,
+        )
+        self.assertIn("No ancestry copies", res_fail.stderr)
+        self.assertFalse(new_dir.exists())
+
+        # Rerunning to the same --out with different format/save options removes stale per-tag files
+        out_s = self.root / "stale_test"
+        command(
+            "deconv",
+            "--clusters",
+            self.pfx,
+            "--path-filelist",
+            self.paths,
+            "--bcf-filelist",
+            self.bcfs,
+            "-k",
+            self.K,
+            "--format",
+            "both",
+            "--save-filtered-paths",
+            "--min-fraction",
+            0,
+            "--out",
+            out_s,
+        )
+        for s in (".chr1.bca", ".chr1.bcf", ".chr1.path", ".filelist", ".bcfs", ".paths"):
+            self.assertTrue(Path(f"{out_s}{s}").is_file())
+        command(
+            "deconv",
+            "--clusters",
+            self.pfx,
+            "--path-filelist",
+            self.paths,
+            "-k",
+            self.K,
+            "--format",
+            "clusters",
+            "--min-fraction",
+            0,
+            "--out",
+            out_s,
+        )
+        self.assertTrue(Path(f"{out_s}.chr1.bca").is_file())
+        for s in (".chr1.bcf", ".chr1.path", ".bcfs", ".paths"):
+            self.assertFalse(Path(f"{out_s}{s}").exists())
+        command(
+            "deconv",
+            "--clusters",
+            self.pfx,
+            "--path-filelist",
+            self.paths,
+            "--bcf-filelist",
+            self.bcfs,
+            "-k",
+            self.K,
+            "--format",
+            "bcf",
+            "--min-fraction",
+            0,
+            "--out",
+            out_s,
+        )
+        self.assertTrue(Path(f"{out_s}.chr1.bcf").is_file())
+        for s in (".chr1.bca", ".chr1.ids", ".chr1.win", ".chr1.ref", ".filelist"):
+            self.assertFalse(Path(f"{out_s}{s}").exists())
+
+        # Output prefix with ".." writes normalized existing paths in manifests
+        trav = self.root / "no_dir" / ".." / "dec_norm"
+        command(
+            "deconv",
+            "--clusters",
+            self.pfx,
+            "--path-filelist",
+            self.paths,
+            "-k",
+            self.K,
+            "--min-fraction",
+            0,
+            "--out",
+            trav,
+        )
+        self.assertFalse((self.root / "no_dir").exists())
+        fl = (self.root / "dec_norm.filelist").read_text().splitlines()
+        self.assertEqual(len(fl), 1)
+        self.assertNotIn("no_dir", fl[0])
+        self.assertTrue(Path(f"{fl[0]}.bca").is_file())
+
+        # Truncated BGZF BCF must be rejected by writeDeconvBcf
+        full_bcf = self.root / "full.bcf"
+        toBcf(self.vcf, full_bcf, mode=b"wb")
+        trunc_bcf = self.root / "trunc.bcf"
+        trunc_bcf.write_bytes(full_bcf.read_bytes()[:-28])
+        with self.assertRaisesRegex(ValueError, "Truncated BGZF/BCF"):
+            vcf_cy.writeDeconvBcf(
+                trunc_bcf,
+                self.root / "trunc_out.bcf",
+                np.zeros((6, self.W), np.int16),
+                np.array([[0, 0]], np.int32),
+                np.ones(self.W, np.int64),
+                ["s0_0"],
+            )
 
 
 if __name__ == "__main__":

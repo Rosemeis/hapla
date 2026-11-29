@@ -2,16 +2,28 @@
 
 __author__ = "Thomas Bøggild"
 
+import os
 import shutil
 import tempfile
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import ExitStack
+from hashlib import sha256
 from pathlib import Path
 from time import perf_counter
 
 import numpy as np
 
-from hapla.runtime import commitOutputs, printDone, printHeader, printTiming, stageOutputs, writeLog
+from hapla.runtime import (
+    commitOutputs,
+    printDone,
+    printHeader,
+    printTiming,
+    resolveOutput,
+    stageOutputs,
+    writeLog,
+)
+
+_PATH_MEM_LIMIT = 256 * 1024**2
 
 
 ### Check paired input lists and filtering choices
@@ -45,49 +57,39 @@ def checkArgs(args):
         raise ValueError("BCF output requires --bcf-filelist")
     if bcf is not None and len(paths) != len(bcf):
         raise ValueError("Cluster and genotype file lists must have the same number of rows")
-    if not args.out or Path(args.out).name in ("", ".", ".."):
+    if not args.out or os.fspath(args.out).split(os.sep)[-1] in ("", ".", ".."):
         raise ValueError("Output prefix must include a filename")
     return paths, lai, support, bcf
 
 
-### Read exact matrix dimensions through bounded text blocks
-def readRows(path, H, W, dtype):
-    step = max(1, 8 * 1024**2 // (8 * W))
-    with open(path) as src:
-        for beg in range(0, H, step):
-            end = min(H, beg + step)
-            block = np.loadtxt(src, dtype=dtype, ndmin=2, max_rows=end - beg)
-            if block.shape != (end - beg, W):
-                raise ValueError(f"Invalid matrix dimensions: {path}")
-            yield slice(beg, end), block
-        if any(line.strip() and not line.lstrip().startswith("#") for line in src):
-            raise ValueError(f"Invalid matrix dimensions: {path}")
+### Run independent chromosome tasks serially or in a bounded thread pool
+def _runJobs(fn, items, workers):
+    if workers <= 1:
+        for item in items:
+            yield fn(item)
+        return
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futs = [pool.submit(fn, item) for item in items]
+        try:
+            for fut in as_completed(futs):
+                yield fut.result()
+        except BaseException:
+            for fut in futs:
+                fut.cancel()
+            raise
 
 
 ### Mask unsupported calls and short tracts within each chromosome
 def filterPath(path, support, N, W, args, breaks=()):
-    arr = np.empty((2 * N, W), np.int16)
-    for rows, block in readRows(path, 2 * N, W, np.int64):
-        if np.any((block < -1) | (block >= args.K)):
-            raise ValueError(f"Invalid ancestry path labels: {path}")
-        arr[rows] = block
+    from hapla.vcf_cy import applySupportFile, filterHomozygous, filterTracts, readPathFile
+
+    arr = readPathFile(path, 2 * N, W, args.K)
     if support is not None:
-        for rows, prob in readRows(support, 2 * N, W, float):
-            if not np.all(np.isfinite(prob)) or np.any((prob < 0) | (prob > 1)):
-                raise ValueError(f"Invalid call-support matrix: {support}")
-            arr[rows][prob < args.min_call_support] = -1
+        applySupportFile(support, arr, args.min_call_support)
     if args.homozygous_only:
-        left, right = arr[::2], arr[1::2]
-        keep = (left == right) & (left >= 0)
-        left[~keep] = right[~keep] = -1
+        filterHomozygous(arr)
     if args.min_tract_windows is not None:
-        for row in arr:
-            ends = np.unique(np.r_[np.flatnonzero(np.diff(row)) + 1, breaks, W]).astype(np.intp)
-            beg = 0
-            for end in ends:
-                if end - beg < args.min_tract_windows:
-                    row[beg:end] = -1
-                beg = end
+        filterTracts(arr, args.min_tract_windows, breaks)
     return arr
 
 
@@ -105,9 +107,9 @@ def suffixes(paths):
     return out
 
 
-### Stream expanded assignments through one bounded window buffer
+### Stream expanded assignments through one bounded window buffer and hash on write
 def writeClusters(prefix, source, labels, path, selected, ids, rows, include_original):
-    from hapla.formats import MAGIC
+    from hapla.formats import MAGIC, HashingWriter
     from hapla.identity import readIdentity, writeIdentity
     from hapla.vcf_cy import expandDeconv
 
@@ -116,16 +118,20 @@ def writeClusters(prefix, source, labels, path, selected, ids, rows, include_ori
     ref = readIdentity(source, (".bca", ".ids", ".win"))
     chunk = min(W, max(1, 8 * 1024**2 // (2 * len(ids))))
     buf = np.empty((chunk, 2 * len(ids)), np.uint8)
-    with files[".bca"].open("wb") as dst:
+    with files[".bca"].open("wb", buffering=1024**2) as raw_dst:
+        dst = HashingWriter(raw_dst)
         dst.write(MAGIC)
         for beg in range(0, W, chunk):
             end = min(W, beg + chunk)
             out = buf[: end - beg]
             expandDeconv(labels[beg:end], path, selected, out, beg, include_original)
-            dst.write(memoryview(out))
-    files[".ids"].write_text("".join(f"{s}\n" for s in ids))
+            dst.write(memoryview(out).cast("B"))
+        bca_hash = dst.hexdigest()
+    ids_bytes = "".join(f"{s}\n" for s in ids).encode("utf-8")
+    files[".ids"].write_bytes(ids_bytes)
     shutil.copyfile(f"{source}.win", files[".win"])
-    writeIdentity(files, ref["reference"], W, int(sum(row[5] for row in rows)))
+    hashes = {".bca": bca_hash, ".ids": sha256(ids_bytes).hexdigest(), ".win": ref[".win"]}
+    writeIdentity(files, ref["reference"], W, int(sum(row[5] for row in rows)), hashes=hashes)
 
 
 ### Time one native BCF writer within the shared worker pool
@@ -137,41 +143,58 @@ def writeBcf(*args):
     return perf_counter() - start
 
 
+### Load a filtered ancestry matrix from memory or spilled temporary storage
+def _loadPath(item):
+    return item if isinstance(item, np.ndarray) else np.load(item, mmap_mode="r")
+
+
 ### Select ancestry copies globally and publish all chromosome outputs together
 def main(args):
-    from hapla.formats import mapLabels, readMetadata, writeMatrix
-    from hapla.vcf_cy import deconvWeights
+    from hapla.formats import mapLabels, readMetadata
+    from hapla.vcf_cy import BcfThreadPool, deconvWeights, writePathFile
 
     paths, lai, support, bcf = checkArgs(args)
     start = perf_counter()
     printHeader("deconv", args)
-    meta, filtered = [], []
+    meta = []
     paths, ids, _, _ = readMetadata(paths, meta=meta)
     N = len(ids)
     weight = np.zeros((N, args.K), np.int64)
     total = 0
-    base = Path(args.out).absolute()
-    base.parent.mkdir(parents=True, exist_ok=True)
+    base = resolveOutput(args.out)
     with ExitStack() as stack:
-        tmp = Path(
-            stack.enter_context(
-                tempfile.TemporaryDirectory(prefix=".hapla-deconv-", dir=base.parent)
-            )
-        )
-        for j, (rows, path_file) in enumerate(zip(meta, lai)):
+        tmp = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="hapla-deconv-")))
+        widths_list = [np.asarray([row[4] for row in rows], np.int64) for rows in meta]
+        total_path_bytes = sum(2 * N * len(rows) * 2 for rows in meta)
+        spill = total_path_bytes > _PATH_MEM_LIMIT
+
+        def prepareChrom(j):
+            rows = meta[j]
             W = len(rows)
             breaks = [w for w in range(1, W) if rows[w][0] != rows[w - 1][0]]
             current = filterPath(
-                path_file, None if support is None else support[j], N, W, args, breaks
+                lai[j], None if support is None else support[j], N, W, args, breaks
             )
-            widths = np.asarray([row[4] for row in rows], np.int64)
-            total += 2 * widths.sum()
-            deconvWeights(current, widths, weight)
-            saved = tmp / f"path{j}.npy"
-            np.save(saved, current)
-            filtered.append(saved)
+            w_loc = np.zeros((N, args.K), np.int64)
+            deconvWeights(current, widths_list[j], w_loc)
+            if spill:
+                saved = tmp / f"path{j}.npy"
+                np.save(saved, current)
+                return j, saved, w_loc
+            return j, current, w_loc
+
+        filtered = [None] * len(paths)
+        max_chrom_bytes = max(2 * N * len(rows) * 2 for rows in meta)
+        p_workers = min(len(paths), args.threads)
+        if spill:
+            p_workers = max(1, min(p_workers, _PATH_MEM_LIMIT // max(1, max_chrom_bytes)))
+        for j, item, w_loc in _runJobs(prepareChrom, range(len(paths)), p_workers):
+            filtered[j] = item
+            weight += w_loc
+
+        total = sum(int(2 * w.sum()) for w in widths_list)
         selected = np.column_stack(np.nonzero(weight / total >= args.min_fraction)).astype(np.int32)
-        del weight, current
+        del weight
         if not len(selected):
             raise ValueError("No ancestry copies satisfy --min-fraction")
         copy_ids = [f"{ids[i]}_{k}" for i, k in selected]
@@ -181,7 +204,10 @@ def main(args):
             raise ValueError("Ancestry copy IDs conflict with original sample IDs")
         print(f"Original samples: {N:,}\nAncestry copies retained: {len(selected):,}", flush=True)
         tags = suffixes(paths)
-        sfxs, stale = [".log"], (".filelist", ".bcfs", ".paths")
+        sfxs = [".log"]
+        stale = (".filelist", ".bcfs", ".paths") + tuple(
+            f".{tag}{s}" for tag in tags for s in (".bca", ".ids", ".win", ".ref", ".bcf", ".path")
+        )
         if args.format in ("clusters", "both"):
             sfxs += [".filelist"] + [
                 f".{tag}{s}" for tag in tags for s in (".bca", ".ids", ".win", ".ref")
@@ -203,47 +229,68 @@ def main(args):
         out = stageOutputs(stack, base, sfxs, inputs, stale=stale)
         if args.format in ("clusters", "both"):
             out_ids = [*ids, *copy_ids] if args.include_original else copy_ids
-            for j, (prefix, rows, tag) in enumerate(zip(paths, meta, tags)):
+
+            def writeClu(j):
+                prefix, rows, tag = paths[j], meta[j], tags[j]
                 writeClusters(
                     out[f".{tag}.bca"].with_suffix(""),
                     prefix,
                     mapLabels(prefix, len(rows), N),
-                    np.load(filtered[j], mmap_mode="r"),
+                    _loadPath(filtered[j]),
                     selected,
                     out_ids,
                     rows,
                     args.include_original,
                 )
+
+            for _ in _runJobs(writeClu, range(len(paths)), min(len(paths), args.threads)):
+                pass
             del out_ids
-            out[".filelist"].write_text("".join(f"{base}.{tag}\n" for tag in tags))
+            out[".filelist"].write_text(
+                "".join(f"{base}.{tag}\n" for tag in tags), encoding="utf-8"
+            )
         if args.format in ("bcf", "both"):
             workers = min(4, len(bcf), args.threads)
-            nio = max(0, (args.threads // workers - 3) // 2)
             print(f"Writing {len(bcf):,} BCF outputs with {workers} workers.", flush=True)
-            with ThreadPoolExecutor(max_workers=workers) as pool:
-                jobs = {
-                    pool.submit(
-                        writeBcf,
+            with ExitStack() as bcf_stack:
+                tpool = (
+                    bcf_stack.enter_context(BcfThreadPool(args.threads))
+                    if args.threads > 1
+                    else None
+                )
+
+                def runBcf(j):
+                    tag = tags[j]
+                    dt = writeBcf(
                         bcf[j],
                         out[f".{tag}.bcf"],
-                        np.load(filtered[j], mmap_mode="r"),
+                        _loadPath(filtered[j]),
                         selected,
-                        np.asarray([row[4] for row in meta[j]], np.int64),
+                        widths_list[j],
                         copy_ids,
                         args.include_original,
-                        nio,
+                        0,
                         ids,
                         meta[j],
-                    ): tag
-                    for j, tag in enumerate(tags)
-                }
-                for future in as_completed(jobs):
-                    printTiming(f"BCF chromosome {jobs[future]}", future.result())
-            out[".bcfs"].write_text("".join(f"{base}.{tag}.bcf\n" for tag in tags))
+                        tpool,
+                    )
+                    return tag, dt
+
+                for tag, dt in _runJobs(runBcf, range(len(tags)), workers):
+                    printTiming(f"BCF chromosome {tag}", dt)
+            out[".bcfs"].write_text(
+                "".join(f"{base}.{tag}.bcf\n" for tag in tags), encoding="utf-8"
+            )
         if args.save_filtered_paths:
-            for j, tag in enumerate(tags):
-                writeMatrix(out[f".{tag}.path"], np.load(filtered[j], mmap_mode="r"), fmt="%d")
-            out[".paths"].write_text("".join(f"{base}.{tag}.path\n" for tag in tags))
+
+            def savePath(j):
+                writePathFile(out[f".{tags[j]}.path"], _loadPath(filtered[j]))
+
+            for _ in _runJobs(savePath, range(len(tags)), min(len(paths), args.threads)):
+                pass
+            out[".paths"].write_text(
+                "".join(f"{base}.{tag}.path\n" for tag in tags), encoding="utf-8"
+            )
         stats = dict(
             inputs=len(paths),
             samples=N,

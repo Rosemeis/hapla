@@ -13,7 +13,7 @@ from hapla import __version__
 def main():
     parser = argparse.ArgumentParser(prog="hapla")
     parser.add_argument("--version", action="version", version=f"v{__version__}")
-    subs = parser.add_subparsers(title="hapla commands")
+    subs = parser.add_subparsers(title="hapla commands", dest="_command")
 
     # Shared options
     cmds = {
@@ -108,10 +108,6 @@ def main():
     for sub in (lai, eva):
         sub.add_argument(
             "-q", "--qfile", metavar="FILE", help="Path to file with ancestry proportions"
-        )
-    for sub in (adm, lai):
-        sub.add_argument(
-            "--loo", action="store_true", help="Exclude each individual's P counts when updating Q"
         )
     for sub in (clu, pca, lai):
         sub.add_argument(
@@ -270,14 +266,7 @@ def main():
         type=float,
         default=1e-9,
         metavar="FLOAT",
-        help="Normalized likelihood/objective tolerance, or parameter RMSE with --loo (1e-9)",
-    )
-    adm.add_argument(
-        "--p-prior",
-        type=float,
-        default=0.0,
-        metavar="FLOAT",
-        help="P pseudocount mass per window and ancestry, 0 disables shrinkage (0)",
+        help="Normalized log-likelihood tolerance (1e-9)",
     )
     adm.add_argument(
         "--batches", type=int, default=16, metavar="INT", help="Number of initial mini-batches (16)"
@@ -326,13 +315,11 @@ def main():
         "--prefix",
         default="chr",
         metavar="OUTPUT",
-        help="Prefix for multiple haplotype cluster frequency files",
+        help="Prefix for multiple haplotype cluster frequency files (chr)",
     )
 
     # hapla local
-    lai.description = (
-        "Local ancestry inference with regularized Baum-Welch fitting of supplied P/Q by default."
-    )
+    lai.description = "Local ancestry inference with Baum-Welch fitting of supplied P/Q by default."
     lai.add_argument(
         "-e",
         "--pfilelist",
@@ -352,13 +339,6 @@ def main():
         default=256,
         metavar="INT",
         help="HMM workspace budget in MiB (256)",
-    )
-    lai.add_argument(
-        "--block",
-        type=int,
-        metavar="INT",
-        default=1,
-        help="Number of genomic windows in block to increase smoothness (1)",
     )
     lai.add_argument(
         "--min-length",
@@ -382,7 +362,12 @@ def main():
         "--alpha",
         type=float,
         metavar="FLOAT",
-        help="Single transition rate per HMM block (not a genetic distance)",
+        help="Single constant transition rate per window (not distance-scaled)",
+    )
+    lai.add_argument(
+        "--alpha-ensemble",
+        action="store_true",
+        help="Use a constant per-window multi-alpha ensemble instead of distance-scaled rates",
     )
     lai.add_argument(
         "--medians", action="store_true", help="Utilize haplotype cluster probabilities"
@@ -393,7 +378,7 @@ def main():
     lai.add_argument(
         "--save-posteriors",
         action="store_true",
-        help="Save posterior probabilities from posterior decoding",
+        help="Save decoded-call support values from posterior decoding",
     )
     lai.add_argument(
         "--phase-correct",
@@ -404,21 +389,51 @@ def main():
         help="Correct reciprocal phase switches within a window distance (0)",
     )
     lai.add_argument(
-        "--prefix", default="chr", metavar="OUTPUT", help="Prefix for multiple path files"
+        "--prefix",
+        default="chr",
+        metavar="OUTPUT",
+        help="Prefix for multiple output path, P, and support files (chr)",
     )
     date = lai.add_mutually_exclusive_group()
     date.add_argument(
         "--dating", action="store_true", help="Fit one admixture time with supplied P/Q and --map"
     )
     date.add_argument(
-        "--time", type=float, metavar="FLOAT", help="Fixed admixture time in generations with --map"
+        "--time",
+        type=float,
+        metavar="FLOAT",
+        help="Fixed transition rate per Morgan (with --map or 1 cM/Mb physical proxy)",
+    )
+    lai.add_argument(
+        "--time-min",
+        type=float,
+        metavar="FLOAT",
+        help="Minimum rate per Morgan in the distance-scaled ensemble (0.01)",
+    )
+    lai.add_argument(
+        "--time-max",
+        type=float,
+        metavar="FLOAT",
+        help="Maximum rate per Morgan in the distance-scaled ensemble (100)",
+    )
+    lai.add_argument(
+        "--time-num",
+        type=int,
+        metavar="INT",
+        help="Number of log-spaced rates in the distance-scaled ensemble (5)",
     )
     lai.add_argument(
         "--date-samples", metavar="FILE", help="Sample IDs for dating, one per line (all)"
     )
-    lai.add_argument("--date-min", type=float, default=1, help="Minimum date in generations (1)")
     lai.add_argument(
-        "--date-max", type=float, default=500, help="Maximum date in generations (500)"
+        "--date-min", type=float, default=1, metavar="FLOAT", help="Minimum date in generations (1)"
+    )
+    lai.add_argument(
+        "--date-max",
+        type=float,
+        default=500,
+        metavar="FLOAT",
+        help="Maximum date in generations (500)",
     )
     lai.add_argument(
         "--date-jackknife",
@@ -426,40 +441,55 @@ def main():
         help="Estimate date uncertainty by leaving out each chromosome",
     )
     fit = lai.add_mutually_exclusive_group()
-    fit.add_argument("--baum-welch", action="store_true", help="Fit P/Q without regularization")
+    fit.add_argument(
+        "--regularized",
+        action="store_true",
+        help="Regularize P/Q updates toward input estimates using --p-prior and --q-prior",
+    )
     fit.add_argument(
         "--fixed-model", action="store_true", help="Decode supplied P/Q without fitting"
     )
-    lai.add_argument("--iter", type=int, default=10, help="Maximum HMM fitting iterations (10)")
+    lai.add_argument(
+        "--iter", type=int, default=10, metavar="INT", help="Maximum HMM fitting iterations (10)"
+    )
     lai.add_argument(
         "--tole",
         type=float,
         default=1e-5,
-        help="Objective tolerance per observation, or parameter RMSE with --loo (1e-5)",
+        metavar="FLOAT",
+        help="Objective tolerance per observation (1e-5)",
     )
     lai.add_argument(
-        "--p-prior", type=float, default=10, help="P pseudocount mass per window and ancestry (10)"
+        "--p-prior",
+        type=float,
+        default=10,
+        metavar="FLOAT",
+        help="P pseudocount mass per window and ancestry with --regularized (10)",
     )
     lai.add_argument(
-        "--q-prior", type=float, default=10, help="Q pseudocount mass per individual (10)"
+        "--q-prior",
+        type=float,
+        default=10,
+        metavar="FLOAT",
+        help="Q pseudocount mass per individual with --regularized (10)",
     )
     lai.add_argument(
         "--alpha-min",
         type=int,
-        default=4,
-        help="Lowest negative-log10 alpha exponent in the ensemble (4)",
+        metavar="INT",
+        help="Lowest negative-log10 alpha exponent in the constant-alpha ensemble (4)",
     )
     lai.add_argument(
         "--alpha-max",
         type=int,
-        default=9,
-        help="Highest negative-log10 alpha exponent in the ensemble (9)",
+        metavar="INT",
+        help="Highest negative-log10 alpha exponent in the constant-alpha ensemble (9)",
     )
     lai.add_argument(
-        "--alpha-num", type=int, default=5, help="Number of alpha values to evaluate (5)"
-    )
-    lai.add_argument(
-        "--simple", action="store_true", help="Use column-normalized simplified HMM transitions"
+        "--alpha-num",
+        type=int,
+        metavar="INT",
+        help="Number of alpha values in the constant-alpha ensemble (5)",
     )
 
     # hapla deconv
@@ -473,7 +503,7 @@ def main():
         metavar="FILE",
         help="One call-support file per cluster input, in input order",
     )
-    dec.add_argument("--K", type=int, metavar="INT", help="Number of ancestry labels")
+    dec.add_argument("-k", "--K", type=int, metavar="INT", help="Number of ancestry labels")
     dec.add_argument(
         "--format",
         choices=("clusters", "bcf", "both"),
@@ -528,20 +558,19 @@ def main():
     )
 
     # Parse once and dispatch through the matching command parser
-    if sys.argv[1:2] == ["fatash"]:  # legacy name of hapla local
-        sys.argv[1] = "local"
-        print("hapla fatash is a legacy alias of hapla local", file=sys.stderr)
-    args = parser.parse_args()
-    if len(sys.argv) < 2:
+    argv = list(sys.argv[1:])
+    args = parser.parse_args(argv)
+    cmd = args._command
+    if cmd is None:
         parser.print_help()
         return
-    cmd = sys.argv[1]
+    del args._command
     sub = cmds[cmd]
-    if len(sys.argv) < 3:
+    if not argv[argv.index(cmd) + 1 :]:
         sub.print_help()
         return
     run = import_module(f"hapla.{cmd}").main
-    args._cmd = ["hapla", *sys.argv[1:]]
+    args._cmd = ["hapla", *argv]
     try:
         run(args)
     except (ValueError, OSError, RuntimeError) as err:

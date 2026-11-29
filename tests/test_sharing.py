@@ -492,3 +492,88 @@ class SharingTests(TemporaryTests):
         data = [(Z[:3], np.arange(4) * 2, None), (Z[4:], np.arange(4) * 2, None)]
         parts = sharing.chromosomes([a, b], data, np.full(6, 2, np.uint8))
         self.assertEqual([part[0] for part in parts], ["1", "2"])
+
+    def test_single_window_high_category_and_large_cap_matches(self):
+        rng = np.random.default_rng(603)
+        Z = rng.integers(0, 255, (1, 40), dtype=np.uint8)
+        Z[0, :6] = 254
+        Z[0, 6:8] = 255
+        cut, info = np.ones(1, np.uint8), np.ones(1, np.uint8)
+        rank = rng.permutation(40).astype(np.int64)
+        for cap in (1, 3, 2**40):
+            path = self.root / f"single_{cap}"
+            count, total, _ = cy.matches(Z, cut, info, rank, cap, bytes(path))
+            actual = np.fromfile(path, np.uint32).reshape(-1, 4)
+            expected = exactMatches(Z, cut, info, rank, cap)
+            self.assertEqual(sorted(map(tuple, actual)), sorted(map(tuple, expected)))
+            self.assertEqual(total, len(expected))
+            np.testing.assert_array_equal(count, np.bincount(expected[:, 0], minlength=40))
+
+    def test_single_snp_boundary_windows_retain_positive_cell_weight(self):
+        # Adjacent 1-SNP windows (start == end) at chromosome edges must have positive cell width
+        rows = [("1", 100, 100), ("1", 101, 101), ("1", 200, 200)]
+        x, left, right, _ = sharing.geometry(rows, np.ones(len(rows), bool), 1000)
+        self.assertTrue(np.all(right > left))
+        self.assertTrue(np.all((x > left) & (x < right)))
+        x_lo, left_lo, right_lo, _ = sharing.geometry(
+            [("1", 1, 1), ("1", 2, 2)], np.ones(2, bool), 1000
+        )
+        self.assertTrue(np.all(right_lo > left_lo))
+        self.assertTrue(np.all((x_lo > left_lo) & (x_lo < right_lo)))
+
+        # variable() validates haplotype width and info mask dimensions safely
+        self.assertFalse(cy.variable(np.empty((0, 4), np.uint8), np.empty(0, np.uint8)))
+        with self.assertRaises(ValueError):
+            cy.variable(np.zeros((2, 3), np.uint8))
+        with self.assertRaises(ValueError):
+            cy.variable(np.zeros((2, 4), np.uint8), np.empty(0, np.uint8))
+
+        # compact() and combine() must take the serial path cleanly when scratch limits nt == 1
+        M, N_s = 16, 32
+        ptr = np.arange(0, 2 * M + 1, dtype=np.int64) * 256
+        seg = np.zeros((int(ptr[-1]), 3), dtype=np.uint32)
+        seg[:, 0] = (np.arange(int(ptr[-1]), dtype=np.uint32) % N_s) * 2
+        val = np.full(int(ptr[-1]), 0.25, dtype=np.float64)
+        rows = np.empty(M + 1, dtype=np.int64)
+        col = np.empty(int(ptr[-1]), dtype=np.uint32)
+        out = np.empty(int(ptr[-1]), dtype=np.float64)
+        sums = np.zeros(N_s, dtype=np.float64)
+        seen = np.full(N_s, -1, dtype=np.int64)
+        hit = np.empty(N_s, dtype=np.int64)
+        sc1 = [
+            np.empty((1, N_s)),
+            np.full((1, N_s), -1, np.int64),
+            np.empty((1, N_s), np.int64),
+            np.empty(0, np.uint32),
+            np.empty(0),
+            np.empty(0, np.int64),
+        ]
+        used = cy.compact(seg, ptr, val, rows, col, out, sums, seen, hit, 0, sc1)
+        self.assertEqual(used, M * N_s)
+        self.assertEqual(len(sc1[3]), 0)
+        c_rows = np.empty(M + 1, dtype=np.int64)
+        c_dst = np.empty(used, dtype=np.uint32)
+        c_out = np.empty(used, dtype=np.float64)
+        c_sums = np.zeros(N_s, dtype=np.float64)
+        c_hit = np.empty(N_s, dtype=np.uint32)
+        sc2 = [
+            np.zeros((1, N_s)),
+            np.empty((1, N_s), np.uint32),
+            np.empty(0, np.uint32),
+            np.empty(0),
+            np.empty(0, np.int64),
+        ]
+        used2 = cy.combine(
+            [(rows, col[:used], out[:used])],
+            np.ones(M),
+            0,
+            c_rows,
+            c_dst,
+            c_out,
+            c_sums,
+            c_hit,
+            False,
+            sc2,
+        )
+        self.assertEqual(used2, used)
+        self.assertEqual(len(sc2[2]), 0)

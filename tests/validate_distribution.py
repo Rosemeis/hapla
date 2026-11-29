@@ -58,11 +58,6 @@ def validate(path, bundled=False):
         allowed = PACKAGE | native | libs | {n for n in files if n.startswith(info + "/")}
         required = PACKAGE | {metadata, f"{info}/entry_points.txt", f"{info}/licenses/LICENSE"}
         required |= {f"{info}/licenses/{n}" for n in LICENSES}
-        if (
-            files[f"{info}/entry_points.txt"].decode().strip()
-            != "[console_scripts]\nhapla = hapla.main:main"
-        ):
-            raise ValueError("Unexpected command entry point")
     elif path.name.endswith(".tar.gz"):
         with tarfile.open(path, "r|gz") as src:
             files = {m.name: src.extractfile(m).read() for m in src if m.isfile()}
@@ -79,7 +74,20 @@ def validate(path, bundled=False):
     missing, extra = required - files.keys(), files.keys() - allowed
     if missing or extra:
         raise ValueError(f"Missing files: {sorted(missing)}. Unexpected files: {sorted(extra)}")
-    version = ast.literal_eval(ast.parse(files["hapla/__init__.py"]).body[0].value)
+    if wheel and (
+        files[f"{info}/entry_points.txt"].decode().strip()
+        != "[console_scripts]\nhapla = hapla.main:main"
+    ):
+        raise ValueError("Unexpected command entry point")
+    version = None
+    for node in ast.parse(files["hapla/__init__.py"]).body:
+        if isinstance(node, ast.Assign) and any(
+            isinstance(t, ast.Name) and t.id == "__version__" for t in node.targets
+        ):
+            version = ast.literal_eval(node.value)
+            break
+    if version is None:
+        raise ValueError("Package version not found in hapla/__init__.py")
     meta = Parser().parsestr(files[metadata].decode())
     if meta["Name"] != "hapla" or meta["Version"] != version:
         raise ValueError("Distribution name/version does not match the package")

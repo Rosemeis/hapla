@@ -5,7 +5,14 @@ __author__ = "Jonas Meisner"
 import unittest
 
 import numpy as np
-from hapla.packed_cy import fitWindow, likelihoods, packWindow, plinkWindow, predictHaplotypes
+from hapla.packed_cy import fitWindow, likelihoods, packWindow, plinkWindow, predictWindow
+
+
+### Predict window labels via predictWindow
+def predict(G, R):
+    out = np.empty(G.shape[1], dtype=np.uint8)
+    predictWindow(G, R, out)
+    return out
 
 
 ### Fit weighted medians using a full distance matrix
@@ -93,7 +100,7 @@ class PackedClusteringTests(unittest.TestCase):
         result = fitWindow(G, **options)
         for value, key in zip(expected, ("labels", "medians", "counts")):
             np.testing.assert_array_equal(value, result[key])
-        np.testing.assert_array_equal(predictHaplotypes(G, result["medians"]), result["labels"])
+        np.testing.assert_array_equal(predict(G, result["medians"]), result["labels"])
         self.assertEqual(int(result["sizes"].sum()), np.count_nonzero(np.all(G != 255, axis=0)))
         return result
 
@@ -137,8 +144,8 @@ class PackedClusteringTests(unittest.TestCase):
             likelihoods(A["medians"], A["counts"], A["sizes"]),
             likelihoods(B["medians"], B["counts"], B["sizes"]),
         )
-        np.testing.assert_array_equal(predictHaplotypes(G, A["medians"]), A["labels"])
-        np.testing.assert_array_equal(predictHaplotypes(X, B["medians"]), B["labels"])
+        np.testing.assert_array_equal(predict(G, A["medians"]), A["labels"])
+        np.testing.assert_array_equal(predict(X, B["medians"]), B["labels"])
 
     def test_byte_histogram_with_missingness_and_balanced_alleles(self):
         rng = np.random.default_rng(128)
@@ -295,6 +302,33 @@ class PackedClusteringTests(unittest.TestCase):
         )
         labels = np.array([0, 0, 0, 1, 1, 1, 255, 0], np.uint8)
         np.testing.assert_array_equal(plinkWindow(labels, 2), [[120], [75]])
+
+    def test_wide_windows_above_16_words_and_reused_scratch(self):
+        from hapla.packed_cy import ClusterScratch
+
+        rng = np.random.default_rng(1701)
+        sc = ClusterScratch()
+        for B in (10, 11, 64, 65, 1024, 1025, 1150):
+            base = rng.integers(0, 2, (12, B), dtype=np.uint8)
+            G = np.repeat(base, rng.integers(1, 8, len(base)), axis=0).T.copy()
+            G = G[:, rng.permutation(G.shape[1])].copy()
+            G[0, 0] = 255
+            expected = reference(G, alpha=0.05, min_mac=3, K_max=10)
+            result = fitWindow(G, alpha=0.05, min_mac=3, K_max=10, scratch=sc)
+            for value, key in zip(expected, ("labels", "medians", "counts")):
+                np.testing.assert_array_equal(value, result[key])
+            self.checkFlip(
+                G, rng.integers(0, 2, B, dtype=np.uint8), alpha=0.05, min_mac=3, K_max=10
+            )
+
+        # Reusing scratch after an error must not leak corrupt state
+        with self.assertRaises(ValueError):
+            fitWindow(np.full((4, 6), 2, np.uint8), scratch=sc)
+        G_small = rng.integers(0, 2, (8, 30), dtype=np.uint8)
+        np.testing.assert_array_equal(
+            fitWindow(G_small, min_mac=2, scratch=sc)["labels"],
+            fitWindow(G_small, min_mac=2)["labels"],
+        )
 
 
 if __name__ == "__main__":

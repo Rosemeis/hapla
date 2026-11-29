@@ -2,8 +2,7 @@
 
 __author__ = "Jonas Meisner"
 
-from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack, nullcontext
+from contextlib import ExitStack
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import perf_counter
@@ -19,8 +18,6 @@ from hapla.runtime import (
     stageOutputs,
     writeLog,
 )
-
-##### Inputs and products
 
 
 ### Give constant cluster alleles zero standardization weight
@@ -118,10 +115,10 @@ def product(data, p, a, L, chunk, *, Q=None, rng=None):
         A = buf[: c[-1]]
         if Q is None:
             A[:] = rng.standard_normal(A.shape, dtype=np.float32)
+            A *= a[s, None]
+            shift += 2.0 * (p[s] @ A)
         else:
-            cy.leftProduct(Z, c, p[s], a[s], Q, sums, A, obs)
-        A *= a[s, None]
-        shift += 2.0 * (p[s] @ A)
+            cy.leftProduct(Z, c, p[s], a[s], Q, sums, A, obs, True, shift)
         cy.rightProduct(Z, c, A, H, p[s], obs)
     H -= shift
     return H
@@ -141,9 +138,6 @@ def subspace(data, p, a, L, chunk, power, rng):
         if low > shift:
             shift = 0.5 * (low + shift)
     return np.ascontiguousarray(Q)
-
-
-##### Components and matrices
 
 
 ### Solve the small final PCA problem within the estimated subspace
@@ -192,8 +186,10 @@ def project(data, p, U, vals, chunk):
 
     from hapla import struct_cy as cy
 
+    if U.ndim != 2:
+        raise ValueError("Reference frequency, loading, and eigenvalue dimensions differ")
     M, K = U.shape
-    if M != len(p) or vals.shape != (K,) or K < 1:
+    if p.shape != (M,) or vals.shape != (K,) or K < 1:
         raise ValueError("Reference frequency, loading, and eigenvalue dimensions differ")
     if not np.all(np.isfinite(U)) or not np.all(np.isfinite(vals)) or np.any(vals <= 0):
         raise ValueError("Reference loadings and positive eigenvalues must be finite")
@@ -214,7 +210,7 @@ def project(data, p, U, vals, chunk):
     return V
 
 
-### Accumulate the GRM using only observed categorical contrasts
+### Accumulate the exact categorical GRM via SIMD byte-IBS
 def grm(data, p, chunk, center=True, tile=None, info=None, threads=1):
     import numpy as np
 
@@ -225,44 +221,11 @@ def grm(data, p, chunk, center=True, tile=None, info=None, threads=1):
     if den <= 0:
         raise ValueError("GRM estimation requires variable cluster alleles")
     G = np.zeros(N * (N + 1) // 2)
-
-    # Choose by observed categories so every thread count uses the same arithmetic
-    if np.count_nonzero(p) > 32 * sum(len(Z) for Z, _, _ in data):
-        off = 0
-        for Z, c, _ in data:
-            end = off + c[-1]
-            cy.gram(Z, c, p[off:end], G, threads)
-            off = end
-    else:
-        if tile is None:
-            tile = min(32, max(1, 16 * 1024**2 // (4 * N)))
-        tile = min(N, tile)
-        nt = min(threads, (N + tile - 1) // tile, max(1, 16 * 1024**2 // (4 * tile * N)))
-        jobs = range(0, N, tile) if nt <= 1 else range((N - 1) // tile * tile, -1, -tile)
-        buf = np.empty((min(len(p), max(chunk, 255)), N), dtype=np.float32)
-
-        def gram(beg):
-            end = min(N, beg + tile)
-            tmp = X[:, beg:end].T @ X[:, :end]
-            cy.addGram(tmp, G, beg)
-
-        with ThreadPoolExecutor(max_workers=nt) if nt > 1 else nullcontext() as pool:
-            run = map if pool is None else pool.map
-            for Z, c, s, obs in blocks(data, chunk):
-                seen = p[s] > 0
-                active = not np.all(seen)
-                if active:
-                    seen = np.r_[0, np.cumsum(seen, dtype=np.int64)]
-                    k = np.diff(seen[c])
-                else:
-                    k = np.diff(c)
-                rows = np.r_[0, np.cumsum(np.maximum(k - 1, 0))]
-                M = int(rows[-1])
-                if M == 0:
-                    continue
-                X = buf[:M]
-                cy.contrastBlock(Z, c, p[s], rows, X, active)
-                list(run(gram, jobs))
+    off = 0
+    for Z, c, obs in data:
+        end = off + c[-1]
+        cy.gram(Z, c, p[off:end], G, threads, obs)
+        off = end
     scale = cy.normalizeGram(G, den, N, center)
     if info is not None:
         info.update(
@@ -274,39 +237,40 @@ def grm(data, p, chunk, center=True, tile=None, info=None, threads=1):
     return G, den
 
 
-##### Output and analysis
-
-
 ### Stream optional loadings from the final sample vectors
 def writeLoadings(pth, data, p, a, V, S, chunk):
     import numpy as np
 
     from hapla import struct_cy as cy
-    from hapla.formats import writeMatrix
 
     sums = V.sum(axis=0)
     buf = np.empty((min(len(p), max(chunk, 255)), V.shape[1]))
-    with Path(pth).open("w", buffering=1024**2) as dst:
+    with Path(pth).open("wb", buffering=1024**2) as dst:
         for Z, c, s, obs in blocks(data, chunk):
             A = buf[: c[-1]]
             cy.leftProduct(Z, c, p[s], a[s], V, sums, A, obs)
             A /= S
-            writeMatrix(dst, A)
+            dst.write(cy.formatMatrix(A))
 
 
 ### Write numeric PC columns directly, with optional sample identifiers
 def writeVectors(pth, V, ids, raw, dup, label="PC"):
+    import numpy as np
+
+    from hapla import struct_cy as cy
     from hapla.formats import writeMatrix
 
     if raw:
         writeMatrix(pth, V)
         return
-    with Path(pth).open("w", buffering=1024**2) as dst:
-        dst.write("#FID\tIID\t" + "\t".join(f"{label}{k + 1}" for k in range(V.shape[1])) + "\n")
-        for name, row in zip(ids, V):
-            dst.write(
-                f"{name if dup else '0'}\t{name}\t" + "\t".join(f"{v:.10g}" for v in row) + "\n"
-            )
+    V = np.ascontiguousarray(V, dtype=np.float64)
+    formatted = cy.formatMatrix(V, b"\t").splitlines()
+    header = "#FID\tIID\t" + "\t".join(f"{label}{k + 1}" for k in range(V.shape[1])) + "\n"
+    with Path(pth).open("wb", buffering=1024**2) as dst:
+        dst.write(header.encode())
+        for name, line in zip(ids, formatted):
+            fid = name if dup else "0"
+            dst.write(f"{fid}\t{name}\t".encode() + line + b"\n")
 
 
 ### Run requested analyses with one mapped, validated input set
@@ -328,7 +292,9 @@ def main(args):
             or args.hsm_gap < 1
         ):
             raise ValueError("Sharing components, groups, matches, and gap must be positive")
-    elif args.map or args.hsm_sqrt or args.hsm_matches != 32 or args.hsm_gap != 1000000:
+        if args.map == "":
+            raise ValueError("Genetic map path must not be empty")
+    elif args.map is not None or args.hsm_sqrt or args.hsm_matches != 32 or args.hsm_gap != 1000000:
         raise ValueError("Sharing options require --hsm, --hsm-svd, or --hsm-groups")
     if args.threads < 1 or args.chunk < 1 or args.power < 1 or args.seed < 0:
         raise ValueError(
@@ -414,7 +380,7 @@ def main(args):
             from hapla import sharing
             from hapla.maps import readMap
 
-            gmap = readMap(args.map) if args.map else None
+            gmap = readMap(args.map) if args.map is not None else None
             print("\nComputing HSM.", flush=True)
             print(
                 "Distance: Morgans (genetic map)"
@@ -424,71 +390,81 @@ def main(args):
             )
             print(f"Transform: {'sqrt' if args.hsm_sqrt else 'linear'}", flush=True)
             with TemporaryDirectory(prefix="hapla-hsm-") as tmp:
-                cache, cov, info = sharing.build(
-                    paths,
-                    data,
-                    levels,
-                    ids,
-                    tmp,
-                    args.hsm_matches,
-                    args.hsm_gap,
-                    args.threads,
-                    args.seed,
-                    root=args.hsm_sqrt,
-                    transpose=args.hsm_svd is not None or (args.hsm_groups or 0) > 1,
-                    gmap=gmap,
-                    meta=meta,
-                )
-                step = perf_counter()
-                mean, ss = sharing.moments(cache)
-                scale = (len(ids) - 1) / ss
-                info["normalization_seconds"] = perf_counter() - step
-                scores = None
-                if args.hsm:
-                    step = perf_counter()
-                    sharing.grm(out[".hsm.grm.bin"], cache, mean, ss, threads=args.threads)
-                    with out[".hsm.grm.id"].open("w") as dst:
-                        dst.writelines(f"{s if args.duplicate_fid else '0'}\t{s}\n" for s in ids)
-                    info["matrix_seconds"] = perf_counter() - step
-                    printTiming("HSM matrix complete.", info["matrix_seconds"])
-                if args.hsm_svd is not None:
-                    step = perf_counter()
-                    K, extra = args.hsm_svd, 0
-                    if (args.hsm_groups or 0) > 1:
-                        # Reuse the decomposition only when both sketches are identical
-                        r = min(max(args.hsm_groups, 10), 20, len(ids) - 1)
-                        if min(max(K + 10, 20), len(ids) - 1) == min(r + 10, len(ids) - 1):
-                            extra = r
-                    cur = sharing.pca(cache, K, args.power, args.seed, extra=extra)
-                    V, S = cur[:2]
-                    scores = cur[2] if extra else None
-                    writeVectors(out[".hsm.vec"], V, ids, args.raw, args.duplicate_fid, "HC")
-                    writeMatrix(out[".hsm.val"], S * S * scale)
-                    info["svd_seconds"] = perf_counter() - step
-                    printTiming("HSM components complete.", info["svd_seconds"])
-                if args.hsm_groups is not None:
-                    from hapla import grouping
-
-                    step = perf_counter()
-                    labels, gap, groups = grouping.fit(
-                        cache, args.hsm_groups, args.power, args.seed, scores=scores, mom=(mean, ss)
+                cache = None
+                try:
+                    cache, cov, info = sharing.build(
+                        paths,
+                        data,
+                        levels,
+                        ids,
+                        tmp,
+                        args.hsm_matches,
+                        args.hsm_gap,
+                        args.threads,
+                        args.seed,
+                        root=args.hsm_sqrt,
+                        transpose=args.hsm_svd is not None or (args.hsm_groups or 0) > 1,
+                        gmap=gmap,
+                        meta=meta,
                     )
-                    with out[".hsm.grp"].open("w") as dst:
-                        dst.write("#FID\tIID\tGROUP\tMARGIN\n")
-                        for name, label, val in zip(ids, labels, gap):
-                            dst.write(
-                                f"{name if args.duplicate_fid else '0'}\t{name}\t"
-                                f"{label + 1}\t{val:.10g}\n"
+                    step = perf_counter()
+                    mean, ss = sharing.moments(cache)
+                    scale = (len(ids) - 1) / ss
+                    info["normalization_seconds"] = perf_counter() - step
+                    scores = None
+                    if args.hsm:
+                        step = perf_counter()
+                        sharing.grm(out[".hsm.grm.bin"], cache, mean, ss, threads=args.threads)
+                        with out[".hsm.grm.id"].open("w", encoding="utf-8") as dst:
+                            dst.writelines(
+                                f"{s if args.duplicate_fid else '0'}\t{s}\n" for s in ids
                             )
-                    groups["seconds"] = perf_counter() - step
-                    info["groups"] = groups
-                    printTiming(
-                        f"Grouping complete ({args.hsm_groups:,} groups).", groups["seconds"]
-                    )
-                    if not groups["converged"]:
-                        print("Grouping iteration limit reached.", flush=True)
-                del cache
-            with out[".hsm.cov"].open("w") as dst:
+                        info["matrix_seconds"] = perf_counter() - step
+                        printTiming("HSM matrix complete.", info["matrix_seconds"])
+                    if args.hsm_svd is not None:
+                        step = perf_counter()
+                        K, extra = args.hsm_svd, 0
+                        if (args.hsm_groups or 0) > 1:
+                            # Reuse the decomposition only when both sketches are identical
+                            r = min(max(args.hsm_groups, 10), 20, len(ids) - 1)
+                            if min(max(K + 10, 20), len(ids) - 1) == min(r + 10, len(ids) - 1):
+                                extra = r
+                        cur = sharing.pca(cache, K, args.power, args.seed, extra=extra)
+                        V, S = cur[:2]
+                        scores = cur[2] if extra else None
+                        writeVectors(out[".hsm.vec"], V, ids, args.raw, args.duplicate_fid, "HC")
+                        writeMatrix(out[".hsm.val"], S * S * scale)
+                        info["svd_seconds"] = perf_counter() - step
+                        printTiming("HSM components complete.", info["svd_seconds"])
+                    if args.hsm_groups is not None:
+                        from hapla import grouping
+
+                        step = perf_counter()
+                        labels, gap, groups = grouping.fit(
+                            cache,
+                            args.hsm_groups,
+                            args.power,
+                            args.seed,
+                            scores=scores,
+                            mom=(mean, ss),
+                        )
+                        with out[".hsm.grp"].open("w", encoding="utf-8") as dst:
+                            dst.write("#FID\tIID\tGROUP\tMARGIN\n")
+                            for name, label, val in zip(ids, labels, gap):
+                                dst.write(
+                                    f"{name if args.duplicate_fid else '0'}\t{name}\t"
+                                    f"{label + 1}\t{val:.10g}\n"
+                                )
+                        groups["seconds"] = perf_counter() - step
+                        info["groups"] = groups
+                        printTiming(
+                            f"Grouping complete ({args.hsm_groups:,} groups).", groups["seconds"]
+                        )
+                        if not groups["converged"]:
+                            print("Grouping iteration limit reached.", flush=True)
+                finally:
+                    cache = None
+            with out[".hsm.cov"].open("w", encoding="utf-8") as dst:
                 dst.write("#IID\tLENGTH\tFRACTION\n")
                 for name, val in zip(ids, cov):
                     dst.write(f"{name}\t{val:.10g}\t{val / info['available_length']:.10g}\n")
@@ -525,12 +501,13 @@ def main(args):
             G, den = grm(
                 data, p, args.chunk, not args.grm_no_center, info=info, threads=args.threads
             )
+            fill = np.full(min(262144, len(G)), count, dtype="<f4")
             with out[".grm.bin"].open("wb") as dst, out[".grm.N.bin"].open("wb") as cnt:
                 for beg in range(0, len(G), 262144):
                     n = min(262144, len(G) - beg)
-                    dst.write(G[beg : beg + n].astype(np.float32))
-                    cnt.write(np.full(n, count, dtype=np.float32))
-            with out[".grm.id"].open("w") as dst:
+                    dst.write(G[beg : beg + n].astype("<f4"))
+                    cnt.write(fill[:n])
+            with out[".grm.id"].open("w", encoding="utf-8") as dst:
                 dst.writelines(f"{s if args.duplicate_fid else '0'}\t{s}\n" for s in ids)
             stats["grm"] = info
             stats["grm_seconds"] = perf_counter() - tick
@@ -550,11 +527,13 @@ def main(args):
             printTiming("PCA complete.", stats["pca_seconds"])
             del V, S, a
         if args.projection is not None:
+            from hapla import struct_cy as cy
+
             tick = perf_counter()
             print("\nProjecting samples.", flush=True)
-            vals = np.loadtxt(f"{args.projection}.val", ndmin=1)
-            U = np.loadtxt(f"{args.projection}.load", ndmin=2)
-            freq = np.loadtxt(f"{args.projection}.freq", ndmin=1)
+            vals = cy.parseMatrix(np.fromfile(f"{args.projection}.val", dtype=np.uint8), 1)
+            U = cy.parseMatrix(np.fromfile(f"{args.projection}.load", dtype=np.uint8), 2)
+            freq = cy.parseMatrix(np.fromfile(f"{args.projection}.freq", dtype=np.uint8), 1)
             if len(freq) != M:
                 raise ValueError("Number of clusters does not match the reference")
             V = project(data, freq, U, vals, args.chunk)

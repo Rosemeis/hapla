@@ -19,6 +19,13 @@ def labels(prefix, samples=3):
     )
 
 
+### Predict window labels using the public predictWindow kernel
+def predict(G, R, missing=True, scratch=None):
+    out = np.empty(G.shape[1], dtype=np.uint8)
+    packed_cy.predictWindow(G, R, out, missing=missing, scratch=scratch)
+    return out
+
+
 ### Compare packed predictions with scalar references
 class PackedPredictionTests(unittest.TestCase):
     def test_exact_matches_and_distance_ties_choose_last_median(self):
@@ -27,10 +34,10 @@ class PackedPredictionTests(unittest.TestCase):
             R[1::2, 0] = 1
             G = np.repeat(R.T, 128, axis=1).copy()
             expected = np.repeat(np.tile(np.array([6, 7], np.uint8), 4), 128)
-            np.testing.assert_array_equal(packed_cy.predictHaplotypes(G, R), expected)
+            np.testing.assert_array_equal(predict(G, R), expected)
             if B > 1:
                 G[-1] = 1
-                np.testing.assert_array_equal(packed_cy.predictHaplotypes(G, R), expected)
+                np.testing.assert_array_equal(predict(G, R), expected)
 
     def test_word_lookup_collisions_and_bounded_capacity(self):
         rng = np.random.default_rng(873)
@@ -49,7 +56,7 @@ class PackedPredictionTests(unittest.TestCase):
             D = np.stack([np.count_nonzero(G != r[:, None], axis=0) for r in R])
             expected = (K - 1 - np.argmin(D[::-1], axis=0)).astype(np.uint8)
             expected[7] = 255
-            np.testing.assert_array_equal(packed_cy.predictHaplotypes(G, R), expected)
+            np.testing.assert_array_equal(predict(G, R), expected)
 
     def test_short_window_lookup_matches_reference_with_duplicates_and_missingness(self):
         rng = np.random.default_rng(904)
@@ -64,7 +71,7 @@ class PackedPredictionTests(unittest.TestCase):
             D = np.stack([np.count_nonzero(G != r[:, None], axis=0) for r in R])
             expected = (K - 1 - np.argmin(D[::-1], axis=0)).astype(np.uint8)
             expected[np.any(G == 255, axis=0)] = 255
-            np.testing.assert_array_equal(packed_cy.predictHaplotypes(G, R), expected)
+            np.testing.assert_array_equal(predict(G, R), expected)
 
     def test_exact_distances_missingness_and_word_boundaries(self):
         rng = np.random.default_rng(620)
@@ -78,9 +85,90 @@ class PackedPredictionTests(unittest.TestCase):
                     D = np.stack([np.sum(G != r[:, None], axis=0) for r in R])
                     expected = (K - 1 - np.argmin(D[::-1], axis=0)).astype(np.uint8)
                     expected[4] = 255
-                np.testing.assert_array_equal(packed_cy.predictHaplotypes(G, R), expected)
+                np.testing.assert_array_equal(predict(G, R), expected)
         with self.assertRaisesRegex(ValueError, "binary"):
-            packed_cy.predictHaplotypes(np.zeros((1, 2), np.uint8), np.full((1, 1), 2, np.uint8))
+            predict(np.zeros((1, 2), np.uint8), np.full((1, 1), 2, np.uint8))
+
+    def test_reused_scratch_wide_windows_and_validation(self):
+        rng = np.random.default_rng(1207)
+        sc = packed_cy.PredictScratch()
+        for B, H, K in (
+            (1, 80, 2),
+            (8, 128, 12),
+            (16, 128, 25),
+            (17, 128, 3),
+            (32, 160, 16),
+            (64, 160, 20),
+            (65, 160, 16),
+            (128, 160, 24),
+            (129, 160, 16),
+            (1025, 80, 8),
+            (1025, 32, 3),
+            (16, 16, 4),
+            (32, 128, 0),
+            (32, 128, 1),
+        ):
+            R = rng.integers(0, 2, (K, B), dtype=np.uint8)
+            if K >= 4:
+                R[K - 1] = R[1]
+            G = rng.integers(0, 2, (B, H), dtype=np.uint8)
+            if K > 0:
+                G[:, : min(K, H)] = R[: min(K, H)].T
+            out = np.empty(H, dtype=np.uint8)
+            n_miss = packed_cy.predictWindow(G, R, out, missing=False, scratch=sc)
+            self.assertEqual(n_miss, H if K == 0 else 0)
+            if K:
+                D = np.stack([np.count_nonzero(G != r[:, None], axis=0) for r in R])
+                expected = (K - 1 - np.argmin(D[::-1], axis=0)).astype(np.uint8)
+            else:
+                expected = np.full(H, 255, dtype=np.uint8)
+            np.testing.assert_array_equal(out, expected)
+
+            # Inject missingness and verify exact counts and missing=False rejection
+            G_miss = G.copy()
+            G_miss[0, 0] = 255
+            G_miss[B - 1, H - 1] = 255
+            n_miss_m = packed_cy.predictWindow(G_miss, R, out, missing=True, scratch=sc)
+            exp_m = expected.copy()
+            exp_m[0] = exp_m[H - 1] = 255
+            self.assertEqual(n_miss_m, int(np.count_nonzero(exp_m == 255)))
+            np.testing.assert_array_equal(out, exp_m)
+            with self.assertRaisesRegex(ValueError, "binary"):
+                packed_cy.predictWindow(G_miss, R, out, missing=False, scratch=sc)
+
+        # Invalid genotype or median values must fail and leave scratch usable
+        bad_G = np.zeros((16, 64), dtype=np.uint8)
+        bad_G[9, 13] = 2
+        good_R = np.zeros((4, 16), dtype=np.uint8)
+        with self.assertRaisesRegex(ValueError, "binary"):
+            predict(bad_G, good_R, missing=True, scratch=sc)
+        with self.assertRaisesRegex(ValueError, "binary"):
+            predict(bad_G, np.empty((0, 16), np.uint8), missing=True, scratch=sc)
+        np.testing.assert_array_equal(
+            predict(np.zeros((16, 64), np.uint8), good_R, scratch=sc),
+            np.full(64, 3, dtype=np.uint8),
+        )
+
+    def test_plink_window_into_matches_plink_window_across_sample_remainders(self):
+        rng = np.random.default_rng(1411)
+        for N in (1, 2, 3, 4, 5, 6, 7, 8, 17):
+            for K in (0, 1, 5, 19):
+                if K == 0:
+                    z = np.full(2 * N, 255, dtype=np.uint8)
+                else:
+                    z = rng.integers(0, K, 2 * N, dtype=np.uint8)
+                ref = packed_cy.plinkWindow(z, K)
+                buf = np.zeros_like(ref)
+                packed_cy.plinkWindowInto(z, K, buf, missing=(K == 0))
+                np.testing.assert_array_equal(buf, ref)
+                if K > 0:
+                    z[0] = 255
+                    if 2 * N > 3:
+                        z[-1] = 255
+                    ref_m = packed_cy.plinkWindow(z, K)
+                    buf_m = np.zeros_like(ref_m)
+                    packed_cy.plinkWindowInto(z, K, buf_m, missing=True)
+                    np.testing.assert_array_equal(buf_m, ref_m)
 
 
 ### Check phased input, reference alignment, and output
@@ -271,6 +359,85 @@ class NativePredictionTests(TemporaryTests):
         command("predict", "--vcf", vcf, "--ref", reference, "--out", out, "--plink")
         self.assertTrue(np.all(labels(out) == 255))
         self.assertEqual(Path(f"{out}.bed").read_bytes(), bytes((108, 27, 1)))
+
+    def test_adaptive_reference_and_duplicate_fid_match_cluster(self):
+        rng = np.random.default_rng(912)
+        G = np.repeat(rng.integers(0, 2, (96, 12), dtype=np.uint8), 8, axis=1)
+        G[5, 0] = G[40, 3] = 255
+        rows = [
+            ("1", j + 1, tuple(f"{a}|{b}".replace("255", ".") for a, b in row.reshape(-1, 2)))
+            for j, row in enumerate(G)
+        ]
+        vcf = self.root / "adapt.vcf"
+        bcf = self.root / "adapt.bcf"
+        writeVcf(vcf, rows, samples=tuple(f"s{i}" for i in range(G.shape[1] // 2)))
+        toBcf(vcf, bcf)
+        ref = self.root / "adapt_ref"
+        command(
+            "cluster",
+            "--bcf",
+            bcf,
+            "--adaptive",
+            "--medians",
+            "--plink",
+            "--duplicate-fid",
+            "--threads",
+            4,
+            "--out",
+            ref,
+        )
+        for threads in (1, 4):
+            out = self.root / f"adapt_pred_{threads}"
+            command(
+                "predict",
+                "--bcf",
+                bcf,
+                "--ref",
+                ref,
+                "--plink",
+                "--duplicate-fid",
+                "--threads",
+                threads,
+                "--io-threads",
+                0,
+                "--out",
+                out,
+            )
+            for suffix in (".bca", ".win", ".ids", ".bed", ".bim", ".fam"):
+                self.assertEqual(
+                    Path(f"{ref}{suffix}").read_bytes(),
+                    Path(f"{out}{suffix}").read_bytes(),
+                    (threads, suffix),
+                )
+
+    def test_reference_without_medians_and_output_conflict_fail_cleanly(self):
+        rows = [("1", i * 10, ("0|0", "0|1", "1|1")) for i in range(1, 17)]
+        vcf = self.root / "no_med.vcf"
+        writeVcf(vcf, rows)
+        no_med = self.root / "cluster_only"
+        command("cluster", "--vcf", vcf, "--size", 8, "--min-mac", 1, "--out", no_med)
+        out = self.root / "pred_out"
+        res = command("predict", "--vcf", vcf, "--ref", no_med, "--out", out, success=False)
+        self.assertIn("--medians", res.stderr)
+        self.assertFalse(Path(f"{out}.bca").exists())
+
+        _, ref, _ = self.reference(rows)
+        res2 = command("predict", "--vcf", vcf, "--ref", ref, "--out", ref, success=False)
+        self.assertIn("conflicts with input", res2.stderr)
+        self.assertTrue(Path(f"{ref}.bcm").is_file())
+
+    def test_single_sample_query_with_plink_and_missingness(self):
+        _, ref, rows = self.reference()
+        query = self.root / "one_sample.vcf"
+        one_rows = [(c, p, (".|0" if i == 2 else "0|1",)) for i, (c, p, _) in enumerate(rows)]
+        writeVcf(query, one_rows, samples=("solo",))
+        out = self.root / "solo_out"
+        command("predict", "--vcf", query, "--ref", ref, "--plink", "--out", out)
+        arr = labels(out, samples=1)
+        self.assertEqual(arr[0, 0], 255)
+        self.assertNotEqual(arr[0, 1], 255)
+        self.assertNotEqual(arr[1, 0], 255)
+        self.assertEqual(Path(f"{out}.fam").read_text(), "0\tsolo\t0\t0\t0\t-9\n")
 
 
 if __name__ == "__main__":

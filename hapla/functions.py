@@ -6,8 +6,6 @@ import numpy as np
 
 from hapla import admix_cy
 
-##### Admixture updates
-
 
 ### Target 8 MiB of Q scratch, with at least one sample per partition
 def emWorkspace(N, K, k):
@@ -17,13 +15,13 @@ def emWorkspace(N, K, k):
 
 
 ### One EM update, sharing scratch across full, batch, and projection modes
-def emStep(P, Q, Pn, Qn, ctx, rows=None, qo=None, pool=None, prior=0.0, scratch=None):
+def emStep(P, Q, Pn, Qn, ctx, rows=None, qo=None, scratch=None):
     Z, k, c, T, pt, qt, wo, y, *tail = ctx
     weights = tail[0] if tail else None
     dst = scratch if Pn is P and qt.shape[1] < len(Q) and scratch is not None else Pn
     if dst is not Pn and rows is not None:
         dst[:] = Pn
-    admix_cy.em(Z, P, dst, Q, T, k, c, pt, qt, rows, wo, pool, prior, weights)
+    admix_cy.em(Z, P, dst, Q, T, k, c, pt, qt, rows, wo, weights)
     if dst is not Pn:
         Pn[:] = dst
     if weights is None:
@@ -34,27 +32,176 @@ def emStep(P, Q, Pn, Qn, ctx, rows=None, qo=None, pool=None, prior=0.0, scratch=
         admix_cy.superQ(Qn, y)
 
 
-### Two EM updates followed by quasi-Newton extrapolation
-def emQuasi(P, Q, P1, P2, Q1, Q2, ctx, rows=None, qo=None, pool=None, prior=0.0, scratch=None):
-    emStep(P, Q, P1, Q1, ctx, rows, qo, pool, prior, scratch)
-    emStep(P if P1 is None else P1, Q1, P2, Q2, ctx, rows, qo, pool, prior, scratch)
-    if P1 is not None:
-        admix_cy.jumpP(P, P1, P2, ctx[1], ctx[2], Q.shape[1], rows)
-    admix_cy.jumpQ(Q, Q1, Q2)
-    if ctx[7] is not None:
-        admix_cy.superQ(Q, ctx[7])
+### Allocate reusable SQP scratch and depth-3 float32 ZAL secant buffers
+def sqpWorkspace(N, K, k, fixed=False, depth=3):
+    if depth < 1 or depth > 3:
+        raise ValueError("ZAL depth must be between 1 and 3")
+    M = int(np.sum(k, dtype=np.uint64)) * K
+    return {
+        "buf": admix_cy.sqpWorkspace(N, K, k),
+        "like": np.empty(len(k), dtype=np.float64),
+        "up": None if fixed else np.empty((depth, M), dtype=np.float32),
+        "vp": None if fixed else np.empty((depth, M), dtype=np.float32),
+        "uq": np.empty((depth, N * K), dtype=np.float32),
+        "vq": np.empty((depth, N * K), dtype=np.float32),
+        "A": np.empty((depth, depth), dtype=np.float64),
+        "b": np.empty(depth, dtype=np.float64),
+        "depth": depth,
+        "count": 0,
+        "slot": 0,
+    }
 
 
-### One full-data Q correction, leaving the shared P update unchanged
-def looStep(P, Q, Pn, Qn, ctx, pool, prior, qo):
-    Z, k, c, T, pt, qt, wo, y, *_ = ctx
-    admix_cy.loo(Z, P, Pn, Q, T, k, c, pt, qt, pool, wo, prior)
-    admix_cy.accelQ(Q, Qn, T, len(Z), qo)
-    if y is not None:
-        admix_cy.superQ(Qn, y)
+### Reset the ZAL secant ring buffer after a fallback or phase transition
+def zalReset(ws):
+    ws["count"] = 0
+    ws["slot"] = 0
 
 
-##### Initialization
+### One block-relaxation SQP update for P (given Q) then Q (given updated P)
+def sqpStep(P, Q, Pn, Qn, ctx, ws, rows=None, score=False, norm=1.0):
+    Z, k, c, _, _, _, wo, y, *tail = ctx
+    weights = tail[0] if tail else None
+    (
+        q_out,
+        p_out,
+        q_out_f,
+        p_out_f,
+        h_f,
+        hq_blk,
+        gq,
+        hq,
+        p_wd,
+        p_wi,
+        p_wu,
+        q_wd,
+        q_wi,
+        q_wu,
+        s_ll,
+    ) = ws["buf"]
+    like = ws["like"] if score else None
+    if Pn is not None:
+        ll = admix_cy.sqpP(
+            Z, P, Pn, Q, k, c, q_out, p_wd, p_wi, p_wu, like, rows, wo, weights, norm, q_out_f, h_f
+        )
+    ll_q = admix_cy.sqpQ(
+        Z,
+        P if Pn is None else Pn,
+        Q,
+        Qn,
+        k,
+        c,
+        p_out,
+        gq,
+        hq,
+        q_wd,
+        q_wi,
+        q_wu,
+        s_ll,
+        rows,
+        wo,
+        y,
+        weights,
+        score and Pn is None,
+        norm if Pn is None else 0.0,
+        p_out_f,
+        hq_blk,
+    )
+    if not score:
+        return None
+    return ll_q if Pn is None else ll
+
+
+### Solve the tiny ZAL secant linear system A c = b with bounded coefficients
+def _zalSolve(A, b, n):
+    As = A[:n, :n].copy()
+    bs = b[:n]
+    scale = max(float(np.trace(As)) / n, 1e-18)
+    for i in range(n):
+        As[i, i] += 1e-12 * scale
+    try:
+        coeff = np.linalg.solve(As, bs)
+    except np.linalg.LinAlgError:
+        return None
+    if not np.all(np.isfinite(coeff)) or float(np.max(np.abs(coeff))) > 100.0:
+        return None
+    return np.ascontiguousarray(coeff, dtype=np.float64)
+
+
+### Two SQP maps followed by depth-3 damped ZAL acceleration with safeguarded fallback
+def sqpQuasi(
+    P, Q, P1, P2, Pz, Q1, Q2, Qz, ctx, ws, ll_cur, norm, qo=None, tol=0.0, damp=2, damp_factor=0.5
+):
+    Z, k, c, _, _, _, wo, y, *tail = ctx
+    weights = tail[0] if tail else None
+    K = Q.shape[1]
+    fixed = P1 is None
+    like = ws["like"]
+
+    def score(p, q):
+        return admix_cy.likelihood(Z, p, q, c, like, wo, weights, norm)
+
+    def commit(p, q):
+        if not fixed:
+            P[:] = p
+        Q[:] = q
+
+    # Two consecutive SQP maps: (P1, Q1) = F(P, Q), (P2, Q2) = F(P1, Q1)
+    sqpStep(P, Q, P1, Q1, ctx, ws)
+    ll1 = sqpStep(P if fixed else P1, Q1, P2, Q2, ctx, ws, score=True, norm=norm)
+
+    # Update depth-3 ZAL ring buffer and form Gram matrix in fixed reduction order
+    slot = ws["slot"]
+    count = min(ws["count"] + 1, ws["depth"])
+    admix_cy.zalInsert(P, P1, P2, Q, Q1, Q2, ws["up"], ws["vp"], ws["uq"], ws["vq"], slot)
+    ws["count"] = count
+    ws["slot"] = (slot + 1) % ws["depth"]
+    admix_cy.zalGram(ws["up"], ws["vp"], ws["uq"], ws["vq"], count, slot, ws["A"], ws["b"])
+
+    # Accept damped ZAL when it strictly improves over both current state and F(x);
+    # defer scoring F(F(x)) unless ZAL is rejected or near the stopping tolerance
+    thresh = ll1 if np.isfinite(ll1) and ll1 > ll_cur else ll_cur
+    coeff = _zalSolve(ws["A"], ws["b"], count)
+    if coeff is not None:
+        q_obs = None if weights is not None else qo
+        q_obs_w = qo if weights is not None else None
+        scale = 1.0
+        for _ in range(damp + 1):
+            c_try = coeff if scale == 1.0 else np.ascontiguousarray(coeff * scale, dtype=np.float64)
+            if not fixed:
+                admix_cy.zalApplyP(P1, Pz, ws["vp"], c_try, k, c, K)
+            admix_cy.zalApplyQ(Q1, Qz, ws["vq"], c_try, y, q_obs, q_obs_w)
+            ll_z = score(P if fixed else Pz, Qz)
+            if np.isfinite(ll_z) and ll_z > thresh:
+                if ll_z - ll_cur <= tol:
+                    ll2 = score(P if fixed else P2, Q2)
+                    if np.isfinite(ll2) and ll2 > ll_z:
+                        commit(P2, Q2)
+                        return ll2, False, False
+                commit(Pz, Qz)
+                return ll_z, False, False
+            scale *= damp_factor
+
+    # Score the second SQP map and accept the best non-decreasing base step
+    ll2 = score(P if fixed else P2, Q2)
+    if np.isfinite(ll2) and (not np.isfinite(ll1) or ll2 >= ll1):
+        best_p, best_q, best_ll = P2, Q2, ll2
+    else:
+        best_p, best_q, best_ll = P1, Q1, ll1
+    if np.isfinite(best_ll) and best_ll >= ll_cur:
+        if best_q is Q1:
+            zalReset(ws)
+        commit(best_p, best_q)
+        return best_ll, False, False
+
+    # Safeguard: reset ZAL and rescue from the current checkpoint with one EM step
+    zalReset(ws)
+    emStep(P, Q, P1, Q1, ctx, qo=qo, scratch=P2)
+    ll_e = score(P if fixed else P1, Q1)
+    if np.isfinite(ll_e) and ll_e >= ll_cur:
+        commit(P1, Q1)
+        return ll_e, True, False
+    return ll_cur, True, True
 
 
 ### Centered label products for SVD/ALS initialization, without dosage expansion
@@ -92,15 +239,14 @@ def centerSVD(Z, p_vec, c_vec, W, K, chunk, power, rng, obs=None, weights=None):
 ### Update Q from P, or both parameters after initialization
 def alsStep(Y, V, p_vec, k_vec, c_vec, Q, P=None, weights=None):
     if Q is not None:
-        H = np.dot(Q, np.linalg.pinv(np.dot(Q.T, Q)))
-        P = np.dot(Y, np.dot(V.T, H), out=P)
-        admix_cy.projectP(P, k_vec, c_vec, p_vec, np.sum(H, axis=0))
-    H = P if weights is None else P * weights.astype(P.dtype, copy=False)[:, None]
-    H = np.dot(H, np.linalg.pinv(np.dot(P.T, H)))
-    Q = np.dot(V, np.dot(Y.T, H))
+        pinv_q = np.linalg.pinv(np.dot(Q.T, Q))
+        P = np.dot(Y, np.dot(np.dot(V.T, Q), pinv_q), out=P)
+        admix_cy.projectP(P, k_vec, c_vec, p_vec, np.dot(np.sum(Q, axis=0), pinv_q))
+    W_P = P if weights is None else P * weights.astype(P.dtype, copy=False)[:, None]
+    pinv_p = np.linalg.pinv(np.dot(P.T, W_P))
+    Q = np.dot(V, np.dot(np.dot(Y.T, W_P), pinv_p))
     Q *= 0.5
-    H *= p_vec[:, None]
-    Q += H.sum(axis=0)
+    Q += np.dot(np.dot(p_vec.astype(W_P.dtype, copy=False), W_P), pinv_p)
     admix_cy.projectQ(Q)
     return P, Q
 

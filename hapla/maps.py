@@ -23,15 +23,19 @@ def readMap(path):
         {"cm", "genetic", "genetic_map(cm)", "map(cm)"},
     )
     op = gzip.open if str(path).endswith(".gz") else open
-    with op(path, "rt") as src:
+    with op(path, "rt", encoding="utf-8") as src:
         for n, line in enumerate(src, 1):
             row = line.split()
             if not row:
                 continue
             if not data:
-                keys = [s.lower().lstrip("#") for s in row]
+                hdr = row[1:] if row[0] == "#" else row
+                keys = [s.lower().lstrip("#") if i == 0 else s.lower() for i, s in enumerate(hdr)]
                 idx = [[i for i, s in enumerate(keys) if s in group] for group in names]
-                if all(len(i) == 1 for i in idx):
+                if all(len(i) == 1 for i in idx) and (
+                    not row[0].startswith("#")
+                    or (len(hdr) <= 5 and not any(s.endswith(":") for s in hdr))
+                ):
                     cols = tuple(i[0] for i in idx)
                     continue
             if row[0].startswith("#"):
@@ -92,6 +96,17 @@ def coordinates(rows, data):
 ### Reset the first transition of each chromosome chain
 def distances(rows, regions, data):
     x = coordinates(rows, data)[:, 1]
+    d = np.zeros(len(x))
+    for beg, end in regions:
+        d[beg + 1 : end] = np.diff(x[beg:end])
+    if np.any(d < 0):
+        raise ValueError("Window midpoints must be ordered within each chromosome")
+    return d
+
+
+### Convert physical window midpoints into proxy Morgans at a uniform rate
+def physicalDistances(rows, regions, rate=1e-8):
+    x = np.array([(r[1] + r[2]) / 2 for r in rows], dtype=np.float64) * rate
     d = np.zeros(len(x))
     for beg, end in regions:
         d[beg + 1 : end] = np.diff(x[beg:end])

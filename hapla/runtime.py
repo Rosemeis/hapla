@@ -55,7 +55,6 @@ def blasThreads(n):
         if fn is not None:
             fn.argtypes, fn.restype = [c_int], None
             fn(n)
-            break
 
 
 ### Divide the CPU budget between input, decompression, and window workers
@@ -77,12 +76,17 @@ def threadPlan(threads, nio=None):
     return workers, nio
 
 
-### Stage all requested files beside their final destinations
-def stageOutputs(stack, pfx, sfxs, inputs=(), *, stale=_OPTIONAL):
+### Normalize an output prefix to match atomic staging and commit destinations
+def resolveOutput(pfx):
     if os.fspath(pfx).split(os.sep)[-1] in ("", ".", ".."):
         raise ValueError("Output prefix must include a filename")
-    pfx = Path(pfx).absolute()
-    pfx.parent.mkdir(parents=True, exist_ok=True)
+    raw = Path(pfx)
+    return raw.parent.resolve() / raw.name
+
+
+### Stage all requested files beside their final destinations
+def stageOutputs(stack, pfx, sfxs, inputs=(), *, stale=_OPTIONAL):
+    pfx = resolveOutput(pfx)
     sources = dict.fromkeys(Path(p).resolve() for p in inputs if p is not None)
     for sfx in dict.fromkeys((*sfxs, *stale)):
         dst = Path(f"{pfx}{sfx}")
@@ -92,19 +96,26 @@ def stageOutputs(stack, pfx, sfxs, inputs=(), *, stale=_OPTIONAL):
             dst.exists() and any(src.exists() and os.path.samefile(dst, src) for src in sources)
         ):
             raise ValueError(f"Output conflicts with input: {dst}")
+    pfx.parent.mkdir(parents=True, exist_ok=True)
     tmp = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix=".hapla-", dir=pfx.parent)))
     return {sfx: tmp / f"output{sfx}" for sfx in sfxs}
 
 
 ### Publish outputs and remove stale optional files with rollback on failure
 def commitOutputs(pfx, out, *, stale=_OPTIONAL):
-    pfx = Path(pfx).absolute()
+    if not out:
+        return
+    pfx = resolveOutput(pfx)
     tmp = next(iter(out.values())).parent
     moved, saved = [], []
     try:
         for sfx, pth in out.items():
             if not pth.is_file():
                 raise RuntimeError(f"Incomplete output set: {sfx}")
+        for sfx in dict.fromkeys((*out, *stale)):
+            dst = Path(f"{pfx}{sfx}")
+            if dst.is_symlink() or (dst.exists() and not dst.is_file()):
+                raise ValueError(f"Output must be a regular file: {dst}")
         for sfx in dict.fromkeys((*out, *stale)):
             dst = Path(f"{pfx}{sfx}")
             if dst.exists():
@@ -117,13 +128,16 @@ def commitOutputs(pfx, out, *, stale=_OPTIONAL):
             moved.append(dst)
     except BaseException:
         for dst in reversed(moved):
-            dst.unlink()
+            try:
+                dst.unlink(missing_ok=True)
+            except OSError:
+                pass
         for old, dst in reversed(saved):
-            os.replace(old, dst)
+            try:
+                os.replace(old, dst)
+            except OSError:
+                pass
         raise
-
-
-##### Console and log output
 
 
 ### Use the same compact header in the console and log
@@ -171,7 +185,9 @@ def outputRows(pfx, out, sec):
     return [
         f"\nTime elapsed: {sec:,.1f}s",
         f"Output prefix: {pfx}",
-        textwrap.fill(f"Files: {files}", width=100, subsequent_indent="       "),
+        textwrap.fill(
+            f"Files: {files}", width=100, subsequent_indent="       ", break_on_hyphens=False
+        ),
     ]
 
 
@@ -182,7 +198,7 @@ def printDone(pfx, out, sec):
 
 ### Format plain log values without JSON punctuation or excessive precision
 def logValue(val):
-    if hasattr(val, "item"):
+    if hasattr(val, "item") and getattr(val, "size", 1) == 1:
         val = val.item()
     if isinstance(val, bool):
         return "yes" if val else "no"
@@ -213,6 +229,7 @@ def logRows(data, pad="  "):
         "io": "I/O",
         "mib": "MiB",
         "em": "EM",
+        "sqp": "SQP",
         "svd": "SVD",
         "snp": "SNP",
         "p": "P",
@@ -221,7 +238,6 @@ def logRows(data, pad="  "):
         "grm": "GRM",
         "hsm": "HSM",
         "loglike": "log-like",
-        "loo": "LOO",
     }
     for key, val in data.items():
         if val is None or (isinstance(val, list) and not val):
@@ -249,7 +265,6 @@ def logRows(data, pad="  "):
                 "objective": "Objective",
                 "improvement": "Gain/obs",
                 "batches": "Batches",
-                "rmse": "RMSE",
             }
             rows = [[labels[k] for k in cols]] + [
                 ["-" if r[k] is None else logValue(r[k]) for k in cols] for r in val
@@ -291,7 +306,7 @@ def writeLog(out, cmd, args, stats, pfx=None):
         logRows({k: v for k, v in stats.items() if k not in ("threads", "elapsed_seconds")})
     )
     rows.extend(outputRows(args.out if pfx is None else pfx, out, stats["elapsed_seconds"]))
-    Path(out[".log"]).write_text("\n".join(rows) + "\n")
+    Path(out[".log"]).write_text("\n".join(rows) + "\n", encoding="utf-8")
 
 
 ### Consolidate only the two known PP notices while preserving other diagnostics
@@ -332,9 +347,6 @@ def openReader(stack, path, threads):
     return src, notes
 
 
-##### Bounded scheduling
-
-
 ### Collect a bounded number of windows per task
 def batches(items, count):
     batch = []
@@ -361,13 +373,16 @@ def runBatches(batches, fit, write, *, workers, par, b_buf, size_of):
         return
     pending = deque()
     queued = 0
+    limit = 4 * workers
     with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="hapla") as pool:
         try:
             for batch in batches:
                 size = size_of(batch)
                 if size > b_buf:
                     raise ValueError("A task exceeds the input budget. Increase --buffer-mb")
-                while pending and (len(pending) >= 2 * workers or queued + size > b_buf):
+                while pending and (
+                    pending[0][0].done() or len(pending) >= limit or queued + size > b_buf
+                ):
                     future, used = pending.popleft()
                     for result in future.result():
                         write(result)

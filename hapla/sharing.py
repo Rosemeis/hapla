@@ -13,9 +13,7 @@ import numpy as np
 
 from hapla import sharing_cy as cy
 from hapla.formats import readWindows
-from hapla.runtime import printTiming
-
-##### Inputs
+from hapla.runtime import blasThreads, printTiming
 
 
 ### Join chromosome runs across input files
@@ -66,10 +64,8 @@ def geometry(rows, info, gap, gmap=None):
     left, right = g[:, 0].copy(), g[:, 1].copy()
     left[1:] = np.where(cut[1:], left[1:], mid)
     right[:-1] = np.where(cut[1:], right[:-1], mid)
+    x = np.where((x <= left) | (x >= right), 0.5 * (left + right), x)
     return x, left, right, cut.astype(np.uint8)
-
-
-##### Sharing profiles
 
 
 ### Map scratch arrays, including empty buffers
@@ -90,11 +86,29 @@ def paint(path, count, x, left, right, bins=1):
     edge = np.minimum(np.arange(bins + 1) * chunk, N)
     n = int(np.diff(ptr[2 * edge]).max())
 
-    # Use RAM for segment buffers up to 64 MiB
+    # Use RAM for segment buffers up to 64 MiB and reuse batch work arrays
     seg = (
         np.empty((n, 3), np.uint32)
         if 12 * n <= 64 * 1024**2
         else cache(path / "segments", np.uint32, (n, 3))
+    )
+    row = np.empty(129, np.int64)
+    val_buf = np.empty(0, np.float64)
+    col_buf = np.empty(0, np.uint32)
+    out_buf = np.empty(0, np.float64)
+    work_buf = np.empty((max(1, min(256, cy.maxThreads())), len(x)), np.float64)
+    nt_c = min(cy.maxThreads(), 128, max(1, (32 * 1024**2) // (24 * max(N, 1))))
+    c_scratch = (
+        [
+            np.empty((nt_c, N), np.float64),
+            np.full((nt_c, N), -1, np.int64),
+            np.empty((nt_c, N), np.int64),
+            np.empty(0, np.uint32),
+            np.empty(0, np.float64),
+            np.empty(128, np.int64),
+        ]
+        if nt_c > 1
+        else None
     )
     with (path / "columns").open("wb") as cols, (path / "values").open("wb") as vals:
         for slot in range(bins):
@@ -118,17 +132,33 @@ def paint(path, count, x, left, right, bins=1):
                     rows[beg + 1 : end + 1] = rows[beg]
                     continue
                 sub = ptr[2 * beg : 2 * end + 1] - ptr[2 * beg]
-                val = np.empty(e - b)
-                cov[beg:end] = cy.paint(seg[b:e], sub, x, left, right, val)
-                row = np.empty(end - beg + 1, np.int64)
-                size = min(e - b, (end - beg) * N)
-                col, out = np.empty(size, np.uint32), np.empty(size)
-                n = cy.compact(seg[b:e], sub, val, row, col, out, sums, seen, hit, beg)
-                col[:n].tofile(cols)
-                out[:n].tofile(vals)
-                rows[beg + 1 : end + 1] = rows[beg] + row[1:]
-                del val, col, out
-    del seg
+                span = e - b
+                if len(val_buf) < span:
+                    val_buf = np.empty(span, np.float64)
+                val = val_buf[:span]
+                cov[beg:end] = cy.paint(seg[b:e], sub, x, left, right, val, work_buf)
+                need = min(span, (end - beg) * N)
+                if len(col_buf) < need:
+                    col_buf = np.empty(need, np.uint32)
+                    out_buf = np.empty(need, np.float64)
+                rsub = row[: end - beg + 1]
+                n = cy.compact(
+                    seg[b:e],
+                    sub,
+                    val,
+                    rsub,
+                    col_buf[:need],
+                    out_buf[:need],
+                    sums,
+                    seen,
+                    hit,
+                    beg,
+                    c_scratch,
+                )
+                col_buf[:n].tofile(cols)
+                out_buf[:n].tofile(vals)
+                rows[beg + 1 : end + 1] = rows[beg] + rsub[1:]
+    del seg, val_buf, col_buf, out_buf, work_buf, c_scratch
     (path / "segments").unlink(missing_ok=True)
     n = int(rows[-1])
     if n == 0:
@@ -147,13 +177,28 @@ def profiles(data, cov, path, *, root=False, transpose=True):
     row, rows = np.empty(chunk + 1, np.int64), np.zeros(N + 1, np.int64)
     col, val = np.empty(n, np.uint32), np.empty(n)
     sums, hit = np.zeros(N), np.empty(N, np.uint32)
+    nt_m = min(cy.maxThreads(), chunk, max(1, (32 * 1024**2) // (12 * max(N, 1))))
+    m_scratch = (
+        [
+            np.zeros((nt_m, N), np.float64),
+            np.empty((nt_m, N), np.uint32),
+            np.empty(0, np.uint32),
+            np.empty(0, np.float64),
+            np.empty(chunk, np.int64),
+        ]
+        if len(data) > 1 and nt_m > 1 and chunk >= 4
+        else None
+    )
     with (path / "columns").open("wb") as cols, (path / "values").open("wb") as vals:
         for beg in range(0, N, chunk):
             end = min(beg + chunk, N)
-            n = cy.combine(data, cov, beg, row[: end - beg + 1], col, val, sums, hit, root)
+            n = cy.combine(
+                data, cov, beg, row[: end - beg + 1], col, val, sums, hit, root, m_scratch
+            )
             col[:n].tofile(cols)
             val[:n].tofile(vals)
             rows[beg + 1 : end + 1] = rows[beg] + row[1 : end - beg + 1]
+    del m_scratch
     n = int(rows[-1])
     col = np.memmap(path / "columns", mode="r", dtype=np.uint32, shape=(n,))
     val = np.memmap(path / "values", mode="r", dtype=np.float64, shape=(n,))
@@ -209,10 +254,14 @@ def build(
             for part in parts:
                 Z[off : off + len(part)] = part
                 off += len(part)
-        if not cy.variable(Z):
+        info_u8 = info.astype(np.uint8)
+        if not cy.variable(Z, info_u8):
+            if len(parts) > 1:
+                del Z
+                (path / "labels").unlink(missing_ok=True)
             continue
         span += length
-        jobs.append((path, Z, info.astype(np.uint8), cut, x, left, right))
+        jobs.append((path, Z, info_u8, cut, x, left, right))
 
     if span <= 0:
         raise ValueError("No usable haplotype sharing: no variable windows with positive length")
@@ -239,21 +288,28 @@ def build(
     printTiming("Matching complete.", info["index_seconds"])
     tick = perf_counter()
     data, cov = [], np.zeros(len(ids))
+    chrom_paths = []
     for job, (count, total, _) in zip(jobs, runs):
         path, _, _, _, x, left, right = job
+        (path / "labels").unlink(missing_ok=True)
         if not total:
             continue
         cur, v = paint(path, count, x, left, right, bins)
         if cur is not None:
             data.append(cur)
+            chrom_paths.append(path)
         cov += v
+    jobs.clear()
     if not np.all(cov > 0):
-        absent = ids[cov <= 0]
+        absent = np.asarray(ids)[cov <= 0]
         raise ValueError(
             f"No usable haplotype sharing for {len(absent)} samples: "
             + ", ".join(map(str, absent[:5]))
         )
     data = profiles(data, cov, Path(tmp) / "profiles", root=root, transpose=transpose)
+    for path in chrom_paths:
+        (path / "columns").unlink(missing_ok=True)
+        (path / "values").unlink(missing_ok=True)
     info.update(
         links=len(data[0][1]),
         cache_bytes=sum(a.nbytes for side in data for a in side),
@@ -263,9 +319,6 @@ def build(
     )
     printTiming("Sharing profiles complete.", info["painting_seconds"])
     return data, cov, info
-
-
-##### Kernel and components
 
 
 ### Measure column means and total centered variation
@@ -278,35 +331,69 @@ def moments(data):
 
 ### Stream the full lower triangle using bounded BLAS tiles
 def grm(path, data, mean, ss, tile=None, threads=1):
+    from collections import deque
+
     N = len(data[0][0]) - 1
-    if tile is None:
+    auto_tile = tile is None
+    if auto_tile:
         tile = max(1, min(128, 8 * 1024**2 // (8 * N)))
     tile = min(N, tile)
-    nt = min(threads, (N + tile - 1) // tile, max(1, 64 * 1024**2 // (20 * tile * N)))
     scale = (N - 1) / ss
+    neg = np.ascontiguousarray(0.0 - mean, dtype=np.float64)
 
-    def gram(beg):
-        end = min(beg + tile, N)
-        A, Y = np.empty((end - beg, N)), np.empty((tile, N))
-        T = np.empty((len(A), end), dtype="<f4")
-        cy.rows(*data[0], beg, mean, A)
-        for b in range(0, beg, tile):
-            cy.rows(*data[0], b, mean, Y)
-            T[:, b : b + tile] = (A @ Y.T) * scale
-        T[:, beg:end] = (A @ A.T) * scale
-        n = cy.pack(T, beg)
-        return T.reshape(-1)[:n]
+    # Expand the centered matrix once when it fits comfortably in 128 MiB
+    if 8 * N * N <= 128 * 1024**2:
+        jobs = list(range(0, N, tile))
+        X = np.empty((N, N), dtype=np.float64)
+        cy.rows(*data[0], 0, mean, X, neg)
+        nt = min(threads, len(jobs))
 
+        def gram(beg):
+            end = min(beg + tile, N)
+            T = ((X[beg:end] @ X[:end].T) * scale).astype("<f4")
+            n = cy.pack(T, beg)
+            return T.reshape(-1)[:n]
+    else:
+        if auto_tile and threads > 1:
+            tile = max(1, min(tile, 128 * 1024**2 // (20 * threads * N)))
+        jobs = list(range(0, N, tile))
+        nt = min(threads, len(jobs), max(1, 128 * 1024**2 // (20 * tile * N)))
+        use_par = nt == 1
+
+        def gram(beg):
+            end = min(beg + tile, N)
+            A = np.empty((end - beg, N))
+            Y = np.empty((tile, N)) if beg > 0 else None
+            T = np.empty((len(A), end), dtype="<f4")
+            cy.rows(*data[0], beg, mean, A, neg, use_par)
+            for b in range(0, beg, tile):
+                cy.rows(*data[0], b, mean, Y, neg, use_par)
+                T[:, b : b + tile] = (A @ Y.T) * scale
+            T[:, beg:end] = (A @ A.T) * scale
+            n = cy.pack(T, beg)
+            return T.reshape(-1)[:n]
+
+    if nt > 1:
+        blasThreads(1)
     with (
         ThreadPoolExecutor(max_workers=nt) if nt > 1 else nullcontext() as pool,
         Path(path).open("wb") as dst,
     ):
-        for beg in range(0, N, tile * nt):
-            jobs = range(beg, min(N, beg + tile * nt), tile)
-            runs = map(gram, jobs) if pool is None else pool.map(gram, jobs)
-            for T in runs:
+        if pool is None:
+            for beg in jobs:
+                gram(beg).tofile(dst)
+        else:
+            pending = deque()
+            it = iter(jobs)
+            for _ in range(min(nt, len(jobs))):
+                pending.append(pool.submit(gram, next(it)))
+            while pending:
+                T = pending.popleft().result()
+                nxt = next(it, None)
+                if nxt is not None:
+                    pending.append(pool.submit(gram, nxt))
                 T.tofile(dst)
-            del T
+                del T
 
 
 ### Apply centered sharing or its transpose

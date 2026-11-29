@@ -3,6 +3,7 @@
 __author__ = "Jonas Meisner"
 
 from contextlib import nullcontext
+from hashlib import sha256
 from pathlib import Path
 
 import numpy as np
@@ -16,7 +17,7 @@ def readPaths(pth=None, values=None):
     if (pth is None) == (values is None):
         raise ValueError("Provide exactly one path list or filelist")
     if values is None:
-        paths = [s.strip() for s in Path(pth).read_text().splitlines() if s.strip()]
+        paths = [s.strip() for s in Path(pth).read_text(encoding="utf-8").splitlines() if s.strip()]
     else:
         paths = [values] if isinstance(values, (str, Path)) else list(values)
     if not paths or any(not str(p).strip() for p in paths):
@@ -26,8 +27,9 @@ def readPaths(pth=None, values=None):
 
 ### Read one sample ID per line, preserving order
 def readIds(pth):
-    ids = Path(pth).read_text().splitlines()
-    if not ids or any(not s or any(c.isspace() for c in s) for s in ids):
+    text = Path(pth).read_text(encoding="utf-8")
+    ids = text.splitlines()
+    if not ids or text.split() != ids:
         raise ValueError("Sample file must contain one nonempty ID per line, without whitespace")
     return np.asarray(ids, dtype=np.str_)
 
@@ -58,6 +60,15 @@ def writeMatrix(path, X, fmt="%.10g"):
         X = X[:, None]
     if X.ndim != 2 or np.iscomplexobj(X):
         raise ValueError("Numeric output requires a real vector or matrix")
+    if fmt == "%.10g" and np.issubdtype(X.dtype, np.floating) and not hasattr(path, "write"):
+        from hapla import struct_cy as cy
+
+        chunk = max(1, 65536 // max(1, X.shape[1]))
+        with open(path, "wb", buffering=1024**2) as dst:
+            for beg in range(0, len(X), chunk):
+                block = np.ascontiguousarray(X[beg : beg + chunk], dtype=np.float64)
+                dst.write(cy.formatMatrix(block))
+        return
     row = " ".join([fmt] * X.shape[1]) + "\n"
     chunk = max(1, 8192 // max(1, X.shape[1]))
     with nullcontext(path) if hasattr(path, "write") else open(path, "w") as dst:
@@ -80,7 +91,7 @@ def checkQIds(pth, ids):
 ### Read six exact window fields before passing counts to native kernels
 def readWindows(pfx):
     rows = []
-    with open(f"{pfx}.win") as src:
+    with open(f"{pfx}.win", encoding="utf-8") as src:
         for line in src:
             if not line.strip() or line.startswith("#"):
                 continue
@@ -102,7 +113,7 @@ def readWindows(pfx):
 def sampleIndices(ids, pth, *, ordered=False):
     keep = readIds(pth)
     index = {s: i for i, s in enumerate(ids)}
-    if len(np.unique(keep)) != len(keep):
+    if len(set(keep.tolist())) != len(keep):
         raise ValueError("Sample list contains duplicate IDs")
     if any(s not in index for s in keep):
         raise ValueError("Sample list contains IDs absent from the input")
@@ -113,18 +124,23 @@ def sampleIndices(ids, pth, *, ordered=False):
 ### Collect chromosome metadata without repeatedly growing NumPy arrays
 def readMetadata(pfx, files=None, *, likes=False, meta=None):
     paths = readPaths(files, pfx)
-    ids, counts = None, []
+    ids, ids_bytes, counts = None, None, []
     for pth in paths:
         for sfx in (".bca", ".ids", ".win") + ((".blk",) if likes else ()):
             if not Path(f"{pth}{sfx}").is_file():
                 raise ValueError(f"{sfx[1:]} file doesn't exist: {pth}{sfx}")
-        cur = readIds(f"{pth}.ids")
-        if len(np.unique(cur)) != len(cur):
-            raise ValueError("Sample IDs must be nonempty and unique")
+        raw_ids = Path(f"{pth}.ids").read_bytes()
         if ids is None:
-            ids = cur
-        elif not np.array_equal(ids, cur):
-            raise ValueError("Samples do not match across files!")
+            ids = readIds(f"{pth}.ids")
+            if len(set(ids.tolist())) != len(ids):
+                raise ValueError("Sample IDs must be nonempty and unique")
+            ids_bytes = raw_ids
+        elif raw_ids != ids_bytes:
+            cur = readIds(f"{pth}.ids")
+            if len(set(cur.tolist())) != len(cur):
+                raise ValueError("Sample IDs must be nonempty and unique")
+            if not np.array_equal(ids, cur):
+                raise ValueError("Samples do not match across files!")
         rows = readWindows(pth)
         counts.append(np.array([r[5] for r in rows], dtype=np.uint32))
         if meta is not None:
@@ -143,7 +159,7 @@ def readHeader(handle):
 
 ### Map assignments after checking their header and exact payload dimensions
 def mapLabels(pfx, W, N):
-    W = int(W)
+    W, N = int(W), int(N)
     pth = Path(f"{pfx}.bca")
     with pth.open("rb") as src:
         readHeader(src)
@@ -183,22 +199,54 @@ def outputSuffixes(medians, plink):
     return out
 
 
+### Accumulate SHA-256 digests on write without rereading outputs from disk
+class HashingWriter:
+    ### Wrap an open binary stream with a running SHA-256 digest
+    def __init__(self, handle):
+        self._handle = handle
+        self._hash = sha256()
+
+    ### Hash and forward one byte or UTF-8 chunk to the underlying handle
+    def write(self, data):
+        if isinstance(data, str):
+            data = data.encode("utf-8")
+        self._hash.update(data)
+        return self._handle.write(data)
+
+    ### Return the raw SHA-256 digest of all written bytes
+    def digest(self):
+        return self._hash.digest()
+
+    ### Return the hexadecimal SHA-256 digest of all written bytes
+    def hexdigest(self):
+        return self._hash.hexdigest()
+
+
 ### Open buffered outputs and write shared sample metadata and headers
-def openOutputs(stack, out, ids, dup=False):
-    out[".ids"].write_text("".join(f"{s}\n" for s in ids))
+def openOutputs(stack, out, ids, dup=False, *, hashes=None):
+    ids_bytes = "".join(f"{s}\n" for s in ids).encode("utf-8")
+    out[".ids"].write_bytes(ids_bytes)
+    if hashes is not None:
+        hashes[".ids"] = sha256(ids_bytes).hexdigest()
     if ".fam" in out:
-        with out[".fam"].open("w") as fam:
-            for s in ids:
-                fam.write(f"{s if dup else '0'}\t{s}\t0\t0\t0\t-9\n")
-    files = {
-        s: stack.enter_context(
-            p.open(
-                "wb" if s in (".bca", ".bcm", ".blk", ".bed", ".sites") else "w", buffering=1024**2
-            )
+        out[".fam"].write_text(
+            "".join(f"{s if dup else '0'}\t{s}\t0\t0\t0\t-9\n" for s in ids), encoding="utf-8"
         )
-        for s, p in out.items()
-        if s not in (".ids", ".fam", ".log", ".ref")
-    }
+    hashed = {".bca", ".win", ".bcm", ".wix", ".sites"} if hashes is not None else ()
+    files = {}
+    for s, p in out.items():
+        if s in (".ids", ".fam", ".log", ".ref"):
+            continue
+        binary = s in (".bca", ".bcm", ".blk", ".bed", ".sites") or s in hashed
+        handle = stack.enter_context(
+            p.open("wb", buffering=1024**2)
+            if binary
+            else p.open("w", buffering=1024**2, encoding="utf-8")
+        )
+        if s in hashed:
+            handle = HashingWriter(handle)
+            hashes[s] = handle
+        files[s] = handle
     for s in (".bca", ".bcm", ".blk", ".sites"):
         if s in files:
             files[s].write(MAGIC)
@@ -209,14 +257,17 @@ def openOutputs(stack, out, ids, dup=False):
 
 
 ### Write one window and optional PLINK cluster dosages
-def writeWindow(files, meta, z, K, w):
+def writeWindow(files, meta, z, K, w, bed=None):
     _, chrom, beg, end, B = meta
     files[".bca"].write(z)
     files[".win"].write(f"{chrom}\t{beg}\t{end}\t{end - beg}\t{B}\t{K}\n")
     if ".bed" in files:
-        from hapla import packed_cy
+        if bed is None:
+            from hapla import packed_cy
 
-        files[".bed"].write(packed_cy.plinkWindow(z, K))
-        for k in range(K):
-            label = f"{chrom}_W{w}_K{k + 1}_B{B}"
-            files[".bim"].write(f"{chrom}\t{label}\t0\t{beg}\tK\t0\n")
+            bed = packed_cy.plinkWindow(z, K)
+        files[".bed"].write(bed)
+        if K:
+            pre = f"{chrom}\t{chrom}_W{w}_K"
+            suf = f"_B{B}\t0\t{beg}\tK\t0\n"
+            files[".bim"].write("".join([f"{pre}{k}{suf}" for k in range(1, K + 1)]))

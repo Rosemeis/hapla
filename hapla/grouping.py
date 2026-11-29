@@ -6,8 +6,6 @@ import numpy as np
 
 from hapla import sharing
 
-##### Centroids
-
 
 ### Apply the complete kernel to normalized group indicators
 def state(data, Z, K, mean=None):
@@ -64,9 +62,6 @@ def assign(D, Z, K, X):
     return out
 
 
-##### Initialization
-
-
 ### Seed PCA scores with k-means++ and retain duplicate seed identities
 def initial(X, K, rng):
     N = len(X)
@@ -102,9 +97,6 @@ def initial(X, K, rng):
             break
         Z = out
     return float(np.sum((X - A[Z]) ** 2)), Z
-
-
-##### Kernel grouping
 
 
 ### Refine a flat partition against all sharing features

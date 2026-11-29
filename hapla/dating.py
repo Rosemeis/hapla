@@ -59,69 +59,93 @@ def fit(data, P, Q, chroms, ids, dist, args, tmp):
     q = np.repeat(Q[pick], 2, axis=0)
     K = Q.shape[1]
     h = (2 * pick[:, None] + [0, 1]).ravel()
-    parts, index = [], {}
-    for (Z, c, use, regions, size), p, names, d in zip(data, P, chroms, dist):
-        for (beg, end), name in zip(regions, names):
-            z = np.memmap(
-                Path(tmp) / str(len(parts)), mode="w+", dtype=np.uint8, shape=(len(h), end - beg)
-            )
-            for i in range(0, len(h), size):
-                z[i : i + size] = Z[beg:end, h[i : i + size]].T
-            j = index.setdefault(chromosome(name), len(index))
-            a, b = c[beg], c[end]
-            f, k = p[a * K : b * K], c[beg : end + 1] - a
-            parts.append((z, f, k, use[beg:end], d[beg:end], j))
-    C = len(index)
-    if args.date_jackknife and C < 3:
-        raise ValueError("Date jackknife requires at least three chromosomes")
-    cache = {}
-
-    def scores(x):
-        if x not in cache:
-            ll = np.zeros(C)
-            t = np.exp(x)
-            for z, p, c, use, d, j in parts:
-                ll[j] += cy.mapScore(z, p, c, use, q, d, t).sum()
-            cache[x] = ll
-        return cache[x]
-
-    t, ll, status = maximize(lambda x: scores(x).sum(), args.date_min, args.date_max)
-    if t is None:
-        raise ValueError("Admixture time is not identifiable from the selected samples and windows")
-    info = dict(
-        generations=t,
-        status=status,
-        log_likelihood=ll,
-        samples=len(pick),
-        chromosomes=C,
-        min_generations=args.date_min,
-        max_generations=args.date_max,
+    n_h = len(h)
+    total_w = sum(end - beg for _, _, _, regions, _ in data for beg, end in regions)
+    raw = (
+        np.memmap(Path(tmp) / "labels", mode="w+", dtype=np.uint8, shape=(n_h * total_w,))
+        if total_w
+        else np.empty(0, np.uint8)
     )
-    printTiming(f"Date: {t:,.3f} generations ({status.replace('_', ' ')}).", perf_counter() - tick)
-    if args.date_jackknife:
-        lap = perf_counter()
-        dates, valid = [], status == "converged"
-        for j in range(C):
-            keep = np.arange(C) != j
-            tj, _, stop = maximize(lambda x: scores(x)[keep].sum(), args.date_min, args.date_max)
-            dates.append(float("nan") if tj is None else tj)
-            valid &= stop == "converged"
-        info["jackknife_dates"] = dates
-        info["jackknife_status"] = "complete" if valid else "unresolved"
-        if valid:
-            x = np.log(dates)
-            se = np.sqrt((C - 1) / C * np.sum((x - x.mean()) ** 2))
-            info.update(
-                log_time_se=float(se),
-                lower=float(t * np.exp(-1.96 * se)),
-                upper=float(t * np.exp(1.96 * se)),
+    parts, index = [], {}
+    try:
+        off = 0
+        for (Z, c, use, regions, size), p, names, d in zip(data, P, chroms, dist):
+            for (beg, end), name in zip(regions, names):
+                w = end - beg
+                z = raw[off : off + n_h * w].reshape(n_h, w)
+                off += n_h * w
+                if args.date_samples:
+                    for i in range(0, n_h, size):
+                        z[i : i + size] = Z[beg:end, h[i : i + size]].T
+                else:
+                    src = Z[beg:end]
+                    for i in range(0, n_h, size):
+                        end_i = min(n_h, i + size)
+                        cy.transposeBatch(src, i, end_i, z[i:end_i])
+                j = index.setdefault(chromosome(name), len(index))
+                a, b = c[beg], c[end]
+                f, k = p[a * K : b * K], c[beg : end + 1] - a
+                parts.append((z, f, k, use[beg:end], d[beg:end], j))
+        C = len(index)
+        if args.date_jackknife and C < 3:
+            raise ValueError("Date jackknife requires at least three chromosomes")
+        cache = {}
+
+        def scores(x):
+            if x not in cache:
+                ll = np.zeros(C)
+                t = np.exp(x)
+                for z, p, c, use, d, j in parts:
+                    ll[j] += cy.mapScore(z, p, c, use, q, d, t).sum()
+                cache[x] = ll
+            return cache[x]
+
+        t, ll, status = maximize(lambda x: scores(x).sum(), args.date_min, args.date_max)
+        if t is None:
+            raise ValueError(
+                "Admixture time is not identifiable from the selected samples and windows"
             )
-        printTiming(
-            "Chromosome jackknife complete." if valid else "Chromosome jackknife unresolved.",
-            perf_counter() - lap,
+        info = dict(
+            generations=t,
+            status=status,
+            log_likelihood=ll,
+            samples=len(pick),
+            chromosomes=C,
+            min_generations=args.date_min,
+            max_generations=args.date_max,
         )
-    info.update(evaluations=len(cache), seconds=perf_counter() - tick)
-    return info
+        printTiming(
+            f"Date: {t:,.3f} generations ({status.replace('_', ' ')}).", perf_counter() - tick
+        )
+        if args.date_jackknife:
+            lap = perf_counter()
+            dates, valid = [], status == "converged"
+            for j in range(C):
+                keep = np.arange(C) != j
+                tj, _, stop = maximize(
+                    lambda x: scores(x)[keep].sum(), args.date_min, args.date_max
+                )
+                dates.append(float("nan") if tj is None else tj)
+                valid &= stop == "converged"
+            info["jackknife_dates"] = dates
+            info["jackknife_status"] = "complete" if valid else "unresolved"
+            if valid:
+                x = np.log(dates)
+                se = np.sqrt((C - 1) / C * np.sum((x - x.mean()) ** 2))
+                info.update(
+                    log_time_se=float(se),
+                    lower=float(t * np.exp(-1.96 * se)),
+                    upper=float(t * np.exp(1.96 * se)),
+                )
+            printTiming(
+                "Chromosome jackknife complete." if valid else "Chromosome jackknife unresolved.",
+                perf_counter() - lap,
+            )
+        info.update(evaluations=len(cache), seconds=perf_counter() - tick)
+        return info
+    finally:
+        parts.clear()
+        raw = None
 
 
 ### Write the fitted time and optional chromosome uncertainty in one row
@@ -142,4 +166,4 @@ def writeDate(path, info):
         else str(info.get(k, "NA"))
         for k in keys
     ]
-    Path(path).write_text("\t".join(keys) + "\n" + "\t".join(row) + "\n")
+    Path(path).write_text("\t".join(keys) + "\n" + "\t".join(row) + "\n", encoding="utf-8")

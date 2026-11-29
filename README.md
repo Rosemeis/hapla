@@ -4,20 +4,37 @@
 [![PyPI](https://img.shields.io/pypi/v/hapla.svg)](https://pypi.org/project/hapla/)
 [![License](https://img.shields.io/badge/license-GPL--3.0-blue)](https://github.com/Rosemeis/hapla/blob/main/LICENSE)
 
-**hapla** groups phased haplotypes into local clusters. Use the assignments for
-PCA, genomic relationship matrices, admixture, local ancestry, and haplotype
-sharing. Clustering and prediction read VCF/BCF. All commands run on CPU.
+**hapla** groups phased haplotypes into local clusters and uses those assignments
+for population structure, haplotype sharing, global and local ancestry,
+ancestry-specific deconvolution, and model evaluation. All commands run on CPU
+with native C/Cython kernels and OpenMP parallelism.
+
+| Command | Purpose |
+| --- | --- |
+| `cluster` | Cluster phased VCF/BCF haplotypes across fixed, physical, custom, or adaptive windows |
+| `predict` | Assign new phased VCF/BCF samples to saved cluster medians |
+| `struct` | Run matrix-free PCA, projection, GRM, or haplotype sharing (HSM) analyses |
+| `admix` | Estimate global ancestry proportions `Q` and cluster frequencies `P` |
+| `local` | Infer local ancestry paths and optionally date admixture with a haploid HMM |
+| `deconv` | Extract ancestry-specific cluster bundles or masked BCFs from local ancestry paths |
+| `eval` | Evaluate `Q` fit via empirical, expected, and corrected residual correlations |
 
 This README describes **1.x**. Files from earlier versions are incompatible
 and must be rebuilt from the original genotypes.
 
 ## Installation
 
-Use Linux with Python 3.11 or newer. NumPy is the only Python runtime dependency.
-Source builds also need a C compiler with OpenMP and HTSlib 1.20+ headers and
-libraries.
+Pre-built wheels target Linux (glibc 2.28+, x86-64 and ARM64) with Python 3.11+.
+NumPy is the only Python runtime dependency. Source builds also require a C
+compiler with OpenMP and HTSlib 1.20+ headers and libraries.
 
-Install the current GitHub version:
+Install a released 1.x version from PyPI:
+
+```bash
+python -m pip install "hapla>=1.0.0"
+```
+
+Install the current GitHub version from source:
 
 ```bash
 git clone https://github.com/Rosemeis/hapla.git
@@ -34,34 +51,22 @@ conda activate hapla
 HTSLIB_PREFIX="$CONDA_PREFIX" python -m pip install --no-build-isolation .
 ```
 
-Install a released 1.x version from PyPI with:
-
-```bash
-python -m pip install "hapla>=1.0.0"
-```
-
-The [release workflow](https://github.com/Rosemeis/hapla/blob/main/.github/workflows/release.yml) builds wheels for Linux
-(glibc 2.28+) on x86-64 and ARM64. Wheels bundle HTSlib, libdeflate, and OpenMP.
-No compiler or separate HTSlib/OpenMP installation is needed. Pip installs NumPy.
-The system supplies glibc and zlib, as on RHEL/Rocky/AlmaLinux 8+ and Ubuntu 20.04+.
-Source installations need the build dependencies above. Older systems need a source
-build or a newer container. PyPI may lag behind the GitHub version.
-
-Builds are portable by default. To tune a source build to the current CPU, use
-`HAPLA_NATIVE=1 python -m pip install .` when build and compute CPUs match.
-`HTSLIB_PREFIX` selects a custom HTSlib installation.
-Check the installation with `hapla --version`.
+The [release workflow](https://github.com/Rosemeis/hapla/blob/main/.github/workflows/release.yml) bundles HTSlib, libdeflate, and OpenMP
+in Linux wheels, requiring only system glibc and zlib (e.g. RHEL/Rocky/AlmaLinux 8+
+or Ubuntu 20.04+). Source builds are portable by default; set `HAPLA_NATIVE=1`
+when build and compute CPUs match. Use `HTSLIB_PREFIX` (and `LIBOMP_PREFIX` on
+macOS) to point to custom installations. Verify with `hapla --version`.
 
 ## Quick start
 
-Cluster a phased chromosome and save medians for assigning new samples:
+Cluster phased chromosomes with medians saved for out-of-sample prediction:
 
 ```bash
-hapla cluster --bcf data.chr1.bcf --size 16 --medians --threads 8 --out chr1
+hapla cluster --bcf data.chr{1..22}.bcf --size 16 --medians --threads 8 --out chr{1..22}
 hapla predict --bcf query.chr1.bcf --ref chr1 --threads 8 --out query.chr1
 ```
 
-After clustering each chromosome, fit ancestry proportions and local ancestry:
+Fit global ancestry proportions and infer local ancestry across all chromosomes:
 
 ```bash
 hapla admix --clusters chr{1..22} --K 5 --threads 8 --out fit
@@ -70,145 +75,215 @@ hapla local --clusters chr{1..22} \
     --threads 8 --out lai
 ```
 
-Bash and Zsh expand `chr{1..22}` in chromosome order. Explicit prefixes or
-`--filelist prefixes.txt` also work. Cluster files must have identical sample
-IDs in the same order. P-file lists must follow cluster order, and Q rows must
-follow sample order.
+**Conventions shared across commands:**
 
-Keep the `.bca`, `.ids`, `.win`, and `.ref` files together. Every command writes
-a `.log` with its settings, results, and timings. Use separate input and output
-prefixes. Run `hapla COMMAND --help` for all options and defaults.
+- Pass multiple cluster prefixes via shell expansion (`--clusters chr{1..22}`) or
+  `--filelist prefixes.txt` in genomic order. Sample IDs and order must match
+  across files; `P` lists must follow cluster order and `Q` rows must follow sample order.
+- Keep `.bca`, `.ids`, `.win`, and `.ref` together (plus `.bcm`, `.blk`, `.sites`
+  when `--medians` is used).
+- Outputs are staged atomically so failed runs preserve previous files. Every
+  command writes a `.log` with parameters, diagnostics, and timings.
+- Run `hapla COMMAND --help` for the complete option list and defaults.
 
-## Clustering and prediction
+## `hapla cluster` and `hapla predict`
 
-Input must be sorted, diploid, and biallelic, with phased heterozygous calls.
-A missing allele excludes its haplotype from that window. Windows do not cross
-chromosome boundaries.
+Genotype inputs (`--vcf` / `--bcf`) must be sorted, diploid, and biallelic with
+phased heterozygous calls. Missing alleles exclude the affected haplotype from
+that window by default (`--missing window`), or fail immediately with
+`--missing error`. Windows never cross chromosome boundaries.
 
-Choose `--size` for variant counts, `--length` for physical spans, `--windows`
-for explicit boundaries, or `--adaptive` for variable windows. Clusters require
-at least five haplotypes and 0.1% frequency by default, with at most 255 clusters
-per window. Adjust these with `--min-mac`, `--min-freq`, and `--max-clusters`.
-Add `--plink` for PLINK output.
+### Windowing modes (`cluster`)
 
-Process chromosome files in order, using all threads for each file:
+Choose one windowing scheme:
 
-```bash
-hapla cluster --bcf data.chr{1..22}.bcf --out chr{1..22} \
-    --size 32 --medians --threads 8
-```
+- `--size INT`: fixed variant count per window; add `--step INT` for overlapping
+  sliding windows and `--tail include|drop` (default `include`) for trailing
+  incomplete windows.
+- `--length INT`: fixed physical span in bp.
+- `--windows FILE [FILE ...]`: custom window-start files, one per input in matching order.
+- `--adaptive`: selects variable-size windows by compression cost; tuned with
+  `--min-size` (8), `--max-size` (64), `--max-length` (100000 bp), and optional
+  genetic span caps via `--map FILE --max-cm FLOAT` (0.1 cM).
 
-Use paired `--out` prefixes, or one shared prefix: `--out hapla` produces
-`hapla.file1`, `hapla.file2`, ... in input order. Without `--out`, multiple inputs
-use filenames without VCF/BCF or compression suffixes, in the current directory.
-A single input defaults to `hapla.cluster` and uses an explicit prefix unchanged.
-Each file has its own outputs, log, and timing. With `--windows`, provide one
-boundary file per input in the same order, such as `--windows bounds.chr{1..22}.txt`.
-A shared `--map` can cover all chromosomes. A failure stops the run and preserves
-completed outputs.
+### Clustering options and outputs
 
-Prediction requires a reference made with `--medians`. Chromosome, position,
-REF, ALT, and variant order must match the reference exactly. Samples may differ.
-Saved medians and their companion files must stay together.
+- **Granularity**: `--lmbda` sets the Hamming-distance growth fraction (0 allows
+  any mismatch); `--min-freq` (0.001) and `--min-mac` (5) prune rare clusters;
+  `--max-clusters` caps clusters per window in `1..255` (255; byte 255 encodes
+  missing); `--max-iterations` (1000) bounds growth/pruning rounds.
+- **Extras & I/O**: `--medians` writes `.bcm`, `.blk`, and `.sites` for `predict`
+  and `local --medians`; `--plink` exports binary PLINK (`.bed`/`.bim`/`.fam`,
+  with optional `--duplicate-fid`); `--buffer-mb` (256), `--io-threads`, and
+  `--batch-windows` (32) tune streaming memory and worker granularity.
+- **Multi-file batching**: pass multiple inputs to process chromosomes sequentially
+  using all `--threads`. Supply paired `--out` prefixes, one shared `--out`
+  (producing `<out>.file1`, `<out>.file2`, ...), or omit `--out` to name outputs
+  after each input stem in the current directory (single input defaults to `hapla.cluster`).
+  A shared `--map` may cover all chromosomes; a failure stops the run while
+  preserving completed files.
 
-## Population structure
+### Out-of-sample assignment (`predict`)
+
+`hapla predict --bcf FILE --ref PREFIX` assigns new phased samples to cluster
+medians saved by `cluster --medians`. Chromosome, position, REF, ALT, and variant
+order must match the reference `.sites` exactly; samples may differ. Supports
+`--plink`, `--duplicate-fid`, `--buffer-mb`, `--io-threads`, and `--batch-windows`.
+
+## `hapla struct`
+
+`struct` runs either **PCA / projection / GRM** or **haplotype sharing (HSM)**
+analyses (the two families are separate runs).
+
+### PCA, projection, and GRM
 
 ```bash
 hapla struct --clusters chr{1..22} --pca 20 --loadings --threads 8 --out pca
-hapla struct --clusters chr{1..22} --grm --threads 8 --out grm
 hapla struct --clusters query.chr{1..22} --projection pca --threads 8 --out query
+hapla struct --clusters chr{1..22} --grm --threads 8 --out grm
 ```
 
-PCA writes `.vec` and `.val`. `--loadings` also saves the files needed for
-projection. Query samples may differ, but cluster references and their order
-must match the fitted model. GRM output uses GCTA format, with counts of window
-contrasts. PCA and GRM mean-impute missing haplotypes.
+- `--pca INT`: matrix-free randomized SVD (`--power` 11, `--chunk` 4096, `--seed` 42)
+  writing `.vec` and `.val`. Add `--raw` to omit FID/IID columns or `--duplicate-fid`
+  to copy IID into FID.
+- `--loadings` (with `--pca`): saves reference frequencies, loadings, and model
+  metadata required by `--projection PREFIX`. Projected queries may have different
+  samples, but cluster references and file order must match the fitted model.
+- `--grm`: computes a GCTA lower-triangle GRM (`.grm.bin`, `.grm.N.bin`, `.grm.id`)
+  with counts of categorical window contrasts. Add `--grm-no-center` to disable
+  centering and Gower trace scaling. Can be combined with `--pca`.
+- Missing haplotypes are mean-imputed from observed frequencies.
 
-For phased sharing across ordered, nonoverlapping windows:
+### Haplotype sharing (HSM)
+
+Set-maximal phased cluster sharing across ordered, nonoverlapping windows:
 
 ```bash
-hapla struct --clusters chr{1..22} --hsm-svd 20 --threads 8 --out sharing
-hapla struct --clusters chr{1..22} --hsm-groups 5 --threads 8 --out groups
+hapla struct --clusters chr{1..22} --hsm-svd 20 --hsm-groups 5 --threads 8 --out sharing
 ```
 
-HSM components and grouping use sparse sharing profiles. Add `--hsm` to export
-the full kernel, `--hsm-sqrt` for square-root profiles, or `--map FILE` for genetic
-weights. Full GRM and HSM output requires quadratic storage.
-HSM eigenvectors have unit norm. Multiply them by the square roots of their
-eigenvalues for kernel PCA scores. Groups need not represent discrete
-populations. Sharing matches are not verified IBD.
+- `--hsm-svd INT`: extracts unit-norm eigenvectors (`.hsm.vec`, `.hsm.val`) from
+  sparse sharing profiles without materializing the full kernel. Multiply
+  eigenvectors by the square roots of eigenvalues for kernel PCA scores.
+- `--hsm-groups INT`: clusters samples in sharing-kernel space (`.hsm.grp`).
+  Groups summarize sharing structure and need not represent discrete populations.
+- `--hsm`: exports the full centered sharing kernel in GCTA format
+  (`.hsm.grm.bin`, `.hsm.grm.N.bin`, `.hsm.grm.id`; quadratic storage).
+- **Sharing weights & options**: `--hsm-sqrt` applies a square-root transform to
+  sharing profiles before centering; `--map FILE` weights runs in genetic Morgans
+  instead of Mb physical distance; `--hsm-matches` (32) caps tied maximal matches;
+  `--hsm-gap` (1000000 bp) breaks runs across large genomic gaps. Every HSM run
+  writes per-sample sharing coverage to `.hsm.cov`. Matches are not verified IBD.
 
-## Global and local ancestry
+## `hapla admix`
 
-`admix` estimates ancestry proportions Q and cluster frequencies P. The default
-initializer uses SVD/ALS. Compare several seeds for each K and check convergence
-in the log. Component labels can permute between fits.
+Estimates global ancestry proportions `Q` and cluster allele frequencies `P` using
+categorical SQP with ZAL acceleration and randomized SVD/ALS initialization:
 
-- `--supervised FILE` fixes known Q rows using labels 1..K, with 0 for unknowns.
-- `--projection FILE` fits Q at fixed P, using a P matrix or P-file list.
-- `--bcf FILE` adds per-window weighted SNPs to a hybrid cluster/SNP fit.
-  Windows must not overlap. Hybrid projection needs the same SNP input and the
-  reference `.snp.P` file.
-- `--loo` uses a leave-one-individual-out Q correction. It is a current-count
-  correction, not an independent model refit for each individual.
+```bash
+hapla admix --clusters chr{1..22} --K 5 --threads 8 --out fit
+```
 
-Fitted files use `<out>.K<K>.s<seed>`, or `<out>.proj.K<K>.s<seed>` for projection.
-They include `.Q`, `.ids`, `.log`, and fitted P files. Multiple inputs also write
-`.plist`. The default seed is 42.
+- **Modes**:
+  - Default: unsupervised joint estimation of `P` and `Q`.
+  - `--supervised FILE`: fixes known sample rows in `Q` using labels `1..K` (`0` for unknowns).
+  - `--projection FILE`: estimates `Q` at fixed `P` (single `P` file or `.plist`).
+  - `--snp-vcf` / `--bcf FILE`: hybrid cluster + per-window weighted SNP fit
+    (requires nonoverlapping windows; saves `.snp.P`). Hybrid projection requires
+    the same SNP input and the companion `.snp.P` file.
+- **Initialization & convergence**: initialized via subsampled SVD/ALS
+  (`--subsampling` 4, `--als-iter` 1000, `--als-tole` 1e-4, `--power` 11,
+  `--chunk` 4096) followed by mini-batch warmup (`--batches` 16), or `--random-init`.
+  Control main optimization with `--iter` (1000), `--tole` (1e-9), `--check` (5),
+  and `--seed` (42). Compare multiple seeds per `K`; component order can permute.
+- **Subsetting & outputs**: `--keep FILE` restricts analysis to listed sample IDs;
+  `--no-freqs` skips writing `P`; `--prefix` (`chr`) names per-file `P` outputs.
+  Files are named `<out>.K<K>.s<seed>` (or `<out>.proj.K<K>.s<seed>` for projection)
+  with `.Q`, `.ids`, `.log`, and fitted `P` files (plus `.plist` for multiple inputs).
 
-`local` uses matching P/Q files for local ancestry. Its default is regularized
-Baum–Welch refinement. Add `--fixed-model` to decode without refinement,
-`--save-posteriors` for decoded-call support, or `--viterbi` for Viterbi paths.
-Use `--map FILE --time GENERATIONS` for genetic transitions, or
-`--map FILE --dating` to estimate a date. Maps contain chromosome, position in
-bp, and cumulative cM, and must cover all windows. Decoded-call support is a
-diagnostic, not a calibrated ancestry probability.
+## `hapla local`
 
-## Ancestry-specific data and residuals
+Infers haplotype-level local ancestry using a linear-time exact haploid HMM from
+cluster assignments and matching `P`/`Q` estimates (`--pfile` or `--pfilelist`,
+and `--qfile`):
 
-Create ancestry-specific copies from local ancestry paths:
+```bash
+hapla local --clusters chr{1..22} \
+    --pfilelist fit.K5.s42.plist --qfile fit.K5.s42.Q \
+    --save-posteriors --threads 8 --out lai
+```
+
+### Transition parameterizations
+
+- **Distance-scaled ensemble (default)**: averages posteriors (or takes Viterbi
+  plurality) across log-spaced transition rates per Morgan using physical window
+  midpoints (1 cM/Mb proxy Morgans), or genetic Morgans when `--map FILE` is given.
+  Defaults to 5 rates in `[0.01, 100]` per Morgan (`--time-min`, `--time-max`,
+  `--time-num`).
+- **Fixed rate (`--time FLOAT`)**: single transition rate per Morgan (with `--map`
+  or the 1 cM/Mb physical proxy).
+- **Admixture dating (`--map FILE --dating`)**: fits one admixture time in
+  generations with supplied `P`/`Q` and writes `.date` (with optional
+  `--date-samples FILE`, `--date-min` 1, `--date-max` 500, and
+  `--date-jackknife` for leave-one-chromosome-out uncertainty).
+- **Constant per-window rates**: `--alpha-ensemble` uses a constant per-window
+  multi-alpha grid (`--alpha-min` 4, `--alpha-max` 9, `--alpha-num` 5 for
+  `10^-9..10^-4`); `--alpha FLOAT` sets a single per-window rate.
+
+Genetic maps provide chromosome, position in bp, and cumulative cM, and must cover
+all cluster windows.
+
+### Model fitting, decoding, and filtering
+
+- **Model updates**: default runs Baum–Welch P/Q refinement (`--iter` 10,
+  `--tole` 1e-5); `--regularized` adds Dirichlet priors toward input `P`/`Q`
+  (`--p-prior` 10, `--q-prior` 10); `--fixed-model` decodes supplied `P`/`Q`
+  without refinement (required when using `--medians` soft cluster likelihoods
+  from `.blk`).
+- **Decoding & post-processing**: posterior decoding is the default; add
+  `--save-posteriors` to write `.prob` decoded-call support (a diagnostic, not a
+  calibrated probability) or `--viterbi` for Viterbi paths. `--phase-correct [INT]`
+  corrects reciprocal phase switches within a window distance (default `0`).
+- **Window filtering & memory**: filter windows by physical length with
+  `--min-length`, `--max-length`, or `--quantile`; `--buffer-mb` (256) caps HMM
+  workspace memory; `--prefix` (`chr`) names multi-file outputs (`.path`, `.P`,
+  optional `.prob`, plus `.plist`, `.Q`, `.ids`, `.log`, and optional `.date`).
+
+## `hapla deconv`
+
+Expands local ancestry paths into ancestry-specific pseudo-diploid copies
+(`<id>_<k>`) for downstream ancestry-specific PCA, sharing, or association analyses:
 
 ```bash
 printf '%s\n' lai.chr{1..22}.path > paths.txt
-hapla deconv --clusters chr{1..22} --path-filelist paths.txt --K 5 --out deconv/lai
+hapla deconv --clusters chr{1..22} --path-filelist paths.txt --K 5 --threads 8 --out deconv/lai
 ```
 
-This writes ancestry-specific cluster bundles and a `.filelist`. Use
-`--format bcf` or `--format both` with `--bcf-filelist FILE` for masked BCF output.
-Genotype sample order and coordinates must match the cluster input.
+- **Output formats**: `--format clusters` (default) writes per-file ancestry-expanded
+  cluster bundles (`.bca`, `.ids`, `.win`, `.ref`) and a `.filelist`; `--format bcf`
+  writes masked BCFs and `.bcfs` (requires `--bcf-filelist FILE` matching cluster
+  order, sample order, and coordinates); `--format both` writes both.
+- **Filtering**: `--min-call-support FLOAT` masks calls below threshold (requires
+  `--support-filelist FILE` from `local --save-posteriors`); `--min-tract-windows INT`
+  masks shorter ancestry tracts; `--homozygous-only` retains a window only when both
+  haplotypes share the same ancestry; `--min-fraction` (0.05) drops copies with less
+  retained data.
+- **Extras**: `--include-original` prepends unmasked original samples before
+  ancestry copies; `--save-filtered-paths` writes filtered `.path` files and `.paths`.
 
-Evaluate Q through empirical, expected, and corrected residual correlations:
+## `hapla eval`
+
+Evaluates admixture model fit for a `Q` matrix using empirical, expected, and
+bias-corrected residual correlations:
 
 ```bash
 hapla eval --clusters chr{1..22} --qfile fit.K5.s42.Q --threads 8 --out residuals
 ```
 
-Outputs are `.bhat`, `.chat`, and `.corres`. Missing haplotypes use observed-count
-fitted means. Evaluation memory and output scale quadratically with sample count.
-
-## Development and releases
-
-After installing the package:
-
-```bash
-python tests/run.py --installed
-python tests/run.py --installed --threads 2
-ruff check .
-ruff format --check .
-```
-
-[CI](https://github.com/Rosemeis/hapla/actions/workflows/ci.yml) checks Python style, Cython warnings, distributions,
-and the installed regression suite. Tests use `unittest`, fixed seeds, and small
-fixtures. Helpers use camelCase names, `###` headings, and a blank line before
-comments unless they start an indented block.
-
-Release-related pull requests and manual runs of the
-[publish workflow](https://github.com/Rosemeis/hapla/actions/workflows/release.yml)
-build and test release artifacts. Publishing a GitHub release named `v<version>` uploads
-them to PyPI after validation. The tag must match `hapla/__init__.py`.
-Configure a [PyPI Trusted Publisher](https://docs.pypi.org/trusted-publishers/adding-a-publisher/)
-for owner `Rosemeis`, repository `hapla`, workflow `release.yml`, and environment
-`pypi` before the first automated publication.
+- Use `--keep FILE` to evaluate a sample subset (IDs listed in `Q` row order).
+- Writes `.bhat` (empirical), `.chat` (expected), `.corres` (corrected residual
+  correlations), `.ids`, and `.log`. Missing haplotypes use observed-count fitted
+  means. Memory and output size scale quadratically with sample count.
 
 ## Citation and support
 

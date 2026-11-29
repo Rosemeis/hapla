@@ -2,6 +2,7 @@
 
 __author__ = "Jonas Meisner"
 
+from ctypes import memmove
 from time import perf_counter
 
 import numpy as np
@@ -41,9 +42,14 @@ def fillBuffer(buf, n):
     if left >= n or buf["eof"]:
         return left
     keys = ("G", "pos", "rid", "miss")
-    if beg:
+    if beg and left:
         for key in keys:
-            buf[key][:left] = buf[key][beg:end]
+            arr = buf[key]
+            if left > beg:
+                step = arr.strides[0]
+                memmove(arr.ctypes.data, arr.ctypes.data + beg * step, left * step)
+            else:
+                arr[:left] = arr[beg:end]
     stop = min(len(buf["pos"]), left + max(n - left, buf["chunk"]))
     start = perf_counter()
     m = buf["read"](*(buf[k][left:stop] for k in keys))
@@ -179,6 +185,8 @@ def predefinedWindows(buf, idx):
                 raise ValueError("Window boundary exceeds the genotype record count")
         else:
             while not buf["eof"]:
+                if chromosomeEnd(buf) < buf["end"] - buf["beg"]:
+                    raise ValueError("A predefined window crosses a chromosome boundary")
                 fillBuffer(buf, buf["end"] - buf["beg"] + 1)
             n = buf["end"] - buf["beg"]
         if chromosomeEnd(buf) < n:

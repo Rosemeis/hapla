@@ -161,3 +161,101 @@ class ClusterInputTests(TemporaryTests):
         self.assertTrue(src.is_file())
         self.assertFalse(Path(f"{outs[1]}.bca").exists())
         self.assertFalse(list(self.root.glob(".hapla-*")))
+
+    def test_sparse_contig_idx_header_and_tail_drop_validation(self):
+        from hapla import vcf_cy
+
+        # Valid VCF/BCF with sparse IDX= contig numbers must not crash Reader
+        vcf = self.root / "sparse.vcf"
+        vcf.write_text(
+            "##fileformat=VCFv4.2\n"
+            "##contig=<ID=chr1,IDX=5>\n"
+            '##FORMAT=<ID=GT,Number=1,Type=String,Description="Genotype">\n'
+            "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\ts0\ts1\n"
+            "chr1\t100\t.\tA\tG\t.\tPASS\t.\tGT\t0|1\t1|0\n"
+            "chr1\t200\t.\tC\tT\t.\tPASS\t.\tGT\t1|1\t0|0\n"
+        )
+        bcf = self.root / "sparse.bcf"
+        toBcf(vcf, bcf, mode=b"wb")
+        for path in (vcf, bcf):
+            with vcf_cy.Reader(path) as reader:
+                G = np.empty((4, 4), dtype=np.uint8)
+                pos = np.empty(4, dtype=np.int64)
+                contigs = np.empty(4, dtype=np.int32)
+                miss = np.empty(4, dtype=np.uint8)
+                n = reader.readInto(G, pos, contigs, miss)
+                chrom = reader.contigs[contigs[0]]
+            self.assertEqual(n, 2)
+            self.assertEqual(chrom, "chr1")
+            np.testing.assert_array_equal(pos[:2], [100, 200])
+            np.testing.assert_array_equal(G[:2], [[0, 1, 1, 0], [1, 1, 0, 0]])
+
+        # --tail drop must be rejected whenever --size is omitted (including --windows)
+        paths, starts = self.fixture()
+        res = command(
+            "cluster",
+            "--bcf",
+            paths[0],
+            "--windows",
+            starts[0],
+            "--tail",
+            "drop",
+            "--out",
+            self.root / "tailbad",
+            success=False,
+        )
+        self.assertIn("--tail drop requires --size", res.stderr)
+
+        # BGZF block-truncated BCF (missing 28-byte EOF marker) must be rejected
+        trunc = self.root / "trunc.bcf"
+        raw_bcf = Path(paths[0]).read_bytes()
+        trunc.write_bytes(raw_bcf[:-28])
+        with self.assertRaisesRegex(ValueError, "Truncated BGZF/BCF"):
+            vcf_cy.Reader(trunc)
+        res_t = command(
+            "cluster", "--bcf", trunc, "--size", 2, "--out", self.root / "trunc_out", success=False
+        )
+        self.assertIn("Truncated BGZF/BCF", res_t.stderr)
+
+        # INFO/GT without FORMAT/GT must be rejected at header validation
+        info_gt = self.root / "info_gt.vcf"
+        info_gt.write_text(
+            "##fileformat=VCFv4.2\n"
+            "##contig=<ID=1>\n"
+            '##INFO=<ID=GT,Number=1,Type=String,Description="Not format">\n'
+            "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\ts0\n"
+        )
+        with self.assertRaisesRegex(ValueError, "FORMAT/GT"):
+            vcf_cy.Reader(info_gt)
+
+        # --max-iterations > INT32_MAX and empty --map "" must raise ValueError cleanly
+        from hapla import packed_cy
+
+        G0 = np.zeros((2, 4), dtype=np.uint8)
+        with self.assertRaisesRegex(ValueError, "32-bit"):
+            packed_cy.fitWindow(G0, n_iter=3_000_000_000)
+        res_it = command(
+            "cluster",
+            "--bcf",
+            paths[0],
+            "--size",
+            2,
+            "--max-iterations",
+            3_000_000_000,
+            "--out",
+            self.root / "bad_iter",
+            success=False,
+        )
+        self.assertIn("--max-iterations", res_it.stderr)
+        res_map = command(
+            "cluster",
+            "--bcf",
+            paths[0],
+            "--adaptive",
+            "--map",
+            "",
+            "--out",
+            self.root / "bad_map",
+            success=False,
+        )
+        self.assertIn("must not be empty", res_map.stderr)

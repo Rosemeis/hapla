@@ -99,6 +99,75 @@ class CovarianceTests(unittest.TestCase):
             for A, B in zip(got, dense(Z, c, Q)):
                 np.testing.assert_allclose(A, B, atol=2e-12)
 
+    def test_tile_boundaries_large_k_buckets_and_multifile_missingness(self):
+        rng = np.random.default_rng(2027)
+
+        # 70 windows sharing K=5 (exceeds 63-window uint8 flush boundary) plus mixed K
+        k_vec = np.array([5] * 70 + [1, 2, 17, 64, 0, 255], dtype=np.int64)
+        c = np.r_[0, np.cumsum(k_vec)].astype(np.int64)
+        for N in (1, 7, 16, 63, 64, 65, 129):
+            Z = np.zeros((len(k_vec), 2 * N), dtype=np.uint8)
+            for w, K in enumerate(k_vec):
+                if K:
+                    Z[w] = rng.integers(0, K, size=2 * N, dtype=np.uint8)
+                else:
+                    Z[w] = 255
+            Q = rng.dirichlet(np.ones(4), size=N)
+
+            # Test complete (excluding K=0 row)
+            Z_c = Z[k_vec > 0]
+            c_c = np.r_[0, np.cumsum(k_vec[k_vec > 0])].astype(np.int64)
+            C_ref, E_ref = dense(Z_c, c_c, Q)
+            C_got, E_got = covariance([(Z_c, c_c, None)], Q)
+            np.testing.assert_allclose(C_got, C_ref, atol=2e-11)
+            np.testing.assert_allclose(E_got, E_ref, atol=2e-11)
+            np.testing.assert_array_equal(C_got, C_got.T)
+            np.testing.assert_array_equal(E_got, E_got.T)
+
+            # Inject shared, half-missing, and sporadic missingness across 2 files
+            Z_m = Z.copy()
+            Z_m[0::10, 0] = 255
+            if N > 2:
+                Z_m[1::15, 2:5] = 255
+                Z_m[2, 1] = 255
+            obs = (Z_m != 255).sum(axis=1)
+            split = 35
+            d2 = [
+                (Z_m[:split], c[: split + 1], obs[:split]),
+                (Z_m[split:], c[split:] - c[split], obs[split:]),
+            ]
+            C_ref_m, E_ref_m = dense(Z_m, c, Q)
+            C_got_m, E_got_m = covariance(d2, Q)
+            np.testing.assert_allclose(C_got_m, C_ref_m, atol=2e-11)
+            np.testing.assert_allclose(E_got_m, E_ref_m, atol=2e-11)
+            np.testing.assert_array_equal(C_got_m, C_got_m.T)
+            np.testing.assert_array_equal(E_got_m, E_got_m.T)
+
+    def test_wide_q_and_validation_guards(self):
+        from hapla import eval_cy as cy
+
+        rng = np.random.default_rng(314)
+
+        # Wide Q (KQ > N) with rank < N
+        N = 4
+        Q = np.zeros((N, 6), dtype=np.float64)
+        Q[:, 0] = 0.5
+        Q[:, 1] = 0.5
+        Z = rng.integers(0, 3, size=(5, 2 * N), dtype=np.uint8)
+        c = np.arange(0, 18, 3, dtype=np.int64)
+        C_ref, E_ref = dense(Z, c, Q)
+        C_got, E_got = covariance([(Z, c, None)], Q)
+        np.testing.assert_allclose(C_got, C_ref, atol=2e-12)
+        np.testing.assert_allclose(E_got, E_ref, atol=2e-12)
+
+        # subsetLabels rejects out-of-range labels and sample indices
+        bad_Z = Z.copy()
+        bad_Z[0, 0] = 3
+        with self.assertRaises(ValueError):
+            cy.subsetLabels(bad_Z, c, np.array([0, 1], dtype=np.uint32))
+        with self.assertRaises(ValueError):
+            cy.subsetLabels(Z, c, np.array([N], dtype=np.uint32))
+
 
 ### Check residual output, sample order, and failed writes
 class EvaluationPipeline(TemporaryTests):
@@ -214,3 +283,33 @@ class EvaluationPipeline(TemporaryTests):
         self.assertIn("absent", result.stderr)
         result = command("eval", "--clusters", ref, "--qfile", qfile, "--out", ref, success=False)
         self.assertIn("conflicts", result.stderr)
+
+    def test_zero_residual_correlation_suppresses_roundoff_noise(self):
+        # Pure discrete ancestries (X exactly in col(Q)) must yield exact zero correlations
+        N, W = 12, 50
+        anc = np.repeat(np.arange(3), N // 3)
+        Q = np.eye(3)[anc]
+        Z = np.tile(np.repeat(anc, 2), (W, 1)).astype(np.uint8)
+        c = np.arange(0, 3 * (W + 1), 3, dtype=np.int64)
+        C, E, (s_scale, v_scale) = covariance([(Z, c, None)], Q, return_scale=True)
+        np.testing.assert_array_equal(correlation(C, s_scale), np.zeros((N, N)))
+        np.testing.assert_array_equal(correlation(E, v_scale), np.zeros((N, N)))
+
+        # Missing-data flushes before gramAccum must still compute true pre-projection s_scale
+        N_m, W_m = 20, 16
+        Q_m = np.zeros((N_m, 4), dtype=np.float64)
+        Q_m[:4, 0] = 1.0
+        Q_m[4:8, 1] = 1.0
+        w_mix = np.linspace(0.15, 0.85, N_m - 8)
+        Q_m[8:, 2] = w_mix
+        Q_m[8:, 3] = 1.0 - w_mix
+        anc_m = np.r_[np.zeros(4, int), np.ones(4, int), np.full(N_m - 8, 2, int)]
+        Z_m = np.tile(np.repeat(anc_m, 2), (W_m, 1)).astype(np.uint8)
+        for w in range(W_m):
+            Z_m[w, 2 * ((w + 1) % N_m)] = 255
+        c_m = np.arange(0, 3 * (W_m + 1), 3, dtype=np.int64)
+        obs_m = (Z_m != 255).sum(axis=1)
+        C_m, E_m, (s_m, v_m) = covariance([(Z_m, c_m, obs_m)], Q_m, chunk=16, return_scale=True)
+        self.assertGreater(s_m, 1.0)
+        np.testing.assert_array_equal(correlation(C_m, s_m), np.zeros((N_m, N_m)))
+        np.testing.assert_array_equal(correlation(E_m, v_m), np.zeros((N_m, N_m)))

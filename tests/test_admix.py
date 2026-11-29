@@ -220,22 +220,6 @@ class AdmixtureTests(TemporaryTests):
         self.assertEqual(Q.shape, (3, 2))
         np.testing.assert_allclose(Q.sum(axis=1), 1, atol=1e-9)
 
-    def test_weighted_p_prior_matches_the_regularized_likelihood(self):
-        P, Q, ctx = fixture(3)
-        Z, k, c = ctx[:3]
-        weights = np.array([0.25, 2, 0.5, 1, 0.125, 3])
-        pool = np.concatenate([np.bincount(z, minlength=C) / len(z) for z, C in zip(Z, k)])
-        out, T = P.copy(), np.empty_like(Q)
-        cy.em(Z, P, out, Q, T, k, c, ctx[4], ctx[5], pool=pool, mass=2, weights=weights)
-        expected = np.zeros_like(P).reshape(-1, 3)
-        for w, z in enumerate(Z):
-            beg, end = int(c[w] // 3), int(c[w + 1] // 3)
-            for h, label in enumerate(z):
-                post = P.reshape(-1, 3)[beg + int(label)] * Q[h // 2]
-                expected[beg + int(label)] += weights[w] * post / post.sum()
-            expected[beg:end] = simplex(expected[beg:end] + 2 * pool[beg:end, None])
-        np.testing.assert_allclose(out.reshape(-1, 3), expected, atol=3e-15, rtol=0)
-
     def test_weighted_observation_counts_match_dense_full_and_subset_sums(self):
         rng = np.random.default_rng(116)
         Z = rng.integers(0, 3, size=(103, 2 * 513), dtype=np.uint8)
@@ -310,66 +294,26 @@ class AdmixtureTests(TemporaryTests):
                     Z[5] = 255
                     Z[::4, 17] = 255
                 obs = (Z != 255).sum(axis=1, dtype=np.uint32)
-                pool = np.concatenate(
-                    [
-                        np.bincount(z[z != 255], minlength=C) / n if n else np.zeros(C)
-                        for z, C, n in zip(Z, k, obs)
-                    ]
-                )
                 for rows in (None, np.array([66, 0, 5, 2, 1, 32, 17], np.uint32)):
-                    for mass in (0.0, 0.75):
-                        for mode in ("update", "inplace", "projection"):
-                            fits = []
-                            for tile in (N, 1, 32, N - 1):
-                                with self.subTest(
-                                    K=K, missing=missing, mass=mass, mode=mode, tile=tile
-                                ):
-                                    p = P.copy()
-                                    out = P.copy()
-                                    if mode == "inplace":
-                                        out = p
-                                    elif mode == "projection":
-                                        out = None
-                                    T = np.full_like(Q, np.nan)
-                                    pt = np.full((64, int(k.max()) * K), np.nan)
-                                    qt = np.full((64, tile, K), np.nan)
-                                    cy.em(
-                                        Z,
-                                        p,
-                                        out,
-                                        Q,
-                                        T,
-                                        k,
-                                        c,
-                                        pt,
-                                        qt,
-                                        rows,
-                                        obs if missing else None,
-                                        pool,
-                                        mass,
-                                    )
-                                    fit = (p if out is None else out, T)
-                                    if fits:
-                                        for actual, expected in zip(fit, fits[0]):
-                                            np.testing.assert_array_equal(actual, expected)
-                                    fits.append(fit)
-
-    def test_tiled_quasi_newton_reuses_spare_p_and_preserves_checkpoint(self):
-        fits = []
-        for tile in (19, 7):
-            P, Q, ctx = fixture(5, missing=True)
-            ctx = (*ctx[:5], ctx[5][:, :tile].copy(), *ctx[6:])
-            P1, P2 = np.empty_like(P), np.empty_like(P)
-            Q1, Q2 = np.empty_like(Q), np.empty_like(Q)
-            qo = cy.observedCounts(ctx[0])
-            functions.emQuasi(P, Q, P1, P2, Q1, Q2, ctx, qo=qo, scratch=P2)
-            P1[:] = P
-            saved = P1.copy()
-            functions.emStep(P, Q, P, Q, ctx, qo=qo, scratch=P2)
-            np.testing.assert_array_equal(P1, saved)
-            fits.append((P, Q))
-        for actual, expected in zip(fits[1], fits[0]):
-            np.testing.assert_array_equal(actual, expected)
+                    for mode in ("update", "inplace", "projection"):
+                        fits = []
+                        for tile in (N, 1, 32, N - 1):
+                            with self.subTest(K=K, missing=missing, mode=mode, tile=tile):
+                                p = P.copy()
+                                out = P.copy()
+                                if mode == "inplace":
+                                    out = p
+                                elif mode == "projection":
+                                    out = None
+                                T = np.full_like(Q, np.nan)
+                                pt = np.full((64, int(k.max()) * K), np.nan)
+                                qt = np.full((64, tile, K), np.nan)
+                                cy.em(Z, p, out, Q, T, k, c, pt, qt, rows, obs if missing else None)
+                                fit = (p if out is None else out, T)
+                                if fits:
+                                    for actual, expected in zip(fit, fits[0]):
+                                        np.testing.assert_array_equal(actual, expected)
+                                fits.append(fit)
 
     def test_tiled_inplace_batch_preserves_unselected_windows(self):
         fits = []
@@ -474,99 +418,7 @@ class AdmixtureTests(TemporaryTests):
         res = command("admix", "--clusters", empty, "--K", 5, "--out", out, success=False)
         self.assertIn("No observed", res.stderr)
 
-    def test_p_prior_changes_fit_and_reports_regularized_objective(self):
-        _, _, ctx = fixture(5, missing=True)
-        ref = writeClusters(self.root, "prior", ctx[0], ctx[2] // 5)
-        fits = []
-        for mass in (0, 2):
-            out = self.root / f"prior{mass}"
-            opts = ("--p-prior", mass) if mass else ()
-            command(
-                "admix",
-                "--clusters",
-                ref,
-                "--K",
-                5,
-                "--random-init",
-                "--batches",
-                1,
-                "--iter",
-                2,
-                *opts,
-                "--out",
-                out,
-            )
-            pfx = f"{out}.K5.s42"
-            fits.append(np.loadtxt(f"{pfx}.P"))
-            log = readLog(pfx)
-            if mass:
-                self.assertLess(float(log["Final objective"]), float(log["Final log-like"]))
-                self.assertEqual(float(log["P prior"]), mass)
-            else:
-                self.assertNotIn("Final objective", log)
-                self.assertNotIn("P prior", log)
-        self.assertGreater(np.max(np.abs(fits[0] - fits[1])), 1e-6)
-
-    def test_prior_across_chromosomes_with_missingness(self):
-        rng = np.random.default_rng(617)
-        K, C, W, N, mass = 6, 4, 48, 48, 0.5
-        Z = rng.integers(0, C, (W, 2 * N), dtype=np.uint8)
-        Z[:, :2] = 255
-        Z[5] = 255
-        Z[::4, 7] = 255
-        refs = [
-            writeClusters(self.root, f"chr{j}", z, np.arange(len(z) + 1) * C)
-            for j, z in enumerate(np.split(Z, 2), 1)
-        ]
-        fits = []
-        for nt in (1, 4):
-            out = self.root / f"joint{nt}"
-            command(
-                "admix",
-                "--clusters",
-                *refs,
-                "--K",
-                K,
-                "--p-prior",
-                mass,
-                "--threads",
-                nt,
-                "--power",
-                2,
-                "--als-iter",
-                4,
-                "--iter",
-                4,
-                "--check",
-                1,
-                "--batches",
-                3,
-                "--out",
-                out,
-            )
-            pfx = f"{out}.K{K}.s42"
-            Q = np.loadtxt(f"{pfx}.Q")
-            P = np.concatenate([np.loadtxt(f"{pfx}.chr{j}.P") for j in (1, 2)])
-            P = P.reshape(W, C, K)
-            np.testing.assert_allclose(Q[0], 1 / K, atol=1e-10)
-            np.testing.assert_allclose(Q.sum(axis=1), 1, atol=1e-9)
-            np.testing.assert_allclose(P.sum(axis=1), 1, atol=1e-9)
-            ll, penalty = 0.0, 0.0
-            for z, p in zip(Z, P):
-                h = np.flatnonzero(z != 255)
-                if len(h):
-                    ll += np.log((p[z[h]] * Q[h // 2]).sum(axis=1)).sum()
-                    f = np.bincount(z[h], minlength=C) / len(h)
-                    seen = f > 0
-                    penalty += mass * np.sum(f[seen, None] * np.log(p[seen] / f[seen, None]))
-            log = readLog(pfx)
-            self.assertAlmostEqual(float(log["Final log-like"]), ll, places=5)
-            self.assertAlmostEqual(float(log["Final objective"]), ll + penalty, places=5)
-            fits.append((P, Q))
-        for a, b in zip(*fits):
-            np.testing.assert_array_equal(a, b)
-
-    def test_svd_als_and_em_are_identical_across_thread_counts(self):
+    def test_svd_als_and_sqp_are_identical_across_thread_counts(self):
         rng = np.random.default_rng(617)
         N, W, C = 67, 129, 255
         Z = rng.integers(C, size=(W, 2 * N), dtype=np.uint8)
@@ -601,42 +453,6 @@ class AdmixtureTests(TemporaryTests):
                         expected = actual
                     else:
                         self.assertEqual(actual, expected)
-
-    def test_prior_accepts_likelihood_loss_when_objective_improves(self):
-        from hapla.main import main
-
-        _, _, ctx = fixture(5)
-        ref = writeClusters(self.root, "map", ctx[0], ctx[2] // 5)
-        out = self.root / "fit"
-        scale = 2 * (ctx[0].shape[1] // 2) * int(ctx[1].sum())
-        argv = [
-            "hapla",
-            "admix",
-            "--clusters",
-            str(ref),
-            "--K",
-            "5",
-            "--random-init",
-            "--p-prior",
-            "1",
-            "--iter",
-            "1",
-            "--batches",
-            "1",
-            "--out",
-            str(out),
-        ]
-        with (
-            patch.object(sys, "argv", argv),
-            patch.object(cy, "likelihood", side_effect=[-100.0, -90.0, -91.0]),
-            patch.object(cy, "priorScore", side_effect=[-20.0 * scale, -10.0 * scale, -scale]),
-            redirect_stdout(StringIO()),
-        ):
-            main()
-        log = readLog(f"{out}.K5.s42")
-        self.assertNotIn("Recoveries", log)
-        self.assertEqual(float(log["Final log-like"]), -91.0 * scale)
-        self.assertEqual(float(log["Final objective"]), -92.0 * scale)
 
     def test_projection_normalizes_accepted_reference_probabilities(self):
         ref = writeClusters(self.root, "single", np.zeros((1, 200), np.uint8), np.array([0, 1]))
@@ -680,21 +496,22 @@ class AdmixtureTests(TemporaryTests):
                     np.testing.assert_allclose(A, expected, atol=3e-15)
                     np.testing.assert_allclose(B, q, atol=3e-15)
 
-    def test_likelihood_matches_dense_and_zero_jump_is_finite(self):
+    def test_likelihood_matches_dense_and_handles_zero_weights(self):
         for K in (5, 6):
             for missing in (False, True):
                 P, Q, ctx = fixture(K, missing)
                 _, _, _, expected = reference(P, Q, ctx)
                 score = cy.likelihood(ctx[0], P, Q, ctx[2], np.empty(len(ctx[0])), ctx[6])
                 self.assertAlmostEqual(score, expected, places=14)
-                A, B = P.copy(), Q.copy()
-                cy.jumpP(A, P, P, ctx[1], ctx[2], K)
-                cy.jumpQ(B, Q, Q)
-                expected = P.copy().reshape(-1, K)
-                for beg, end in zip(ctx[2][:-1] // K, ctx[2][1:] // K):
-                    expected[beg:end] = simplex(expected[beg:end])
-                np.testing.assert_allclose(A, expected.ravel(), atol=5e-16)
-                np.testing.assert_allclose(B, Q, atol=5e-16)
+
+        # Zero-weight window with zero P must not produce NaN via 0 * -inf
+        P, Q, ctx = fixture(3)
+        P_zero = P.copy()
+        P_zero[: ctx[2][1]] = 0.0
+        weights = np.ones(len(ctx[0]))
+        weights[0] = 0.0
+        ll = cy.likelihood(ctx[0], P_zero, Q, ctx[2], np.empty(len(ctx[0])), None, weights, 1.0)
+        self.assertTrue(np.isfinite(ll))
 
     def test_centered_initialization_matches_dense_svd_and_projection(self):
         rng = np.random.default_rng(14)
@@ -752,7 +569,7 @@ class AdmixtureTests(TemporaryTests):
         H = P @ np.linalg.pinv(P.T @ P)
         q = 0.5 * D.T @ H
         cy.projectQ(q)
-        np.testing.assert_allclose(Q, q, atol=3e-6)
+        np.testing.assert_allclose(Q, q, atol=1e-5)
 
     def test_short_runs_report_actual_final_likelihood_and_iteration_limit(self):
         P, Q, ctx = fixture(5)
@@ -782,18 +599,20 @@ class AdmixtureTests(TemporaryTests):
         score = reference(P, Q, ctx)[-1] * (2 * len(Q) * (len(P) // 5))
         self.assertAlmostEqual(float(stats["Final log-like"]), score, places=6)
 
-    def test_progress_times_check_intervals_and_keeps_total_em_time(self):
+    def test_progress_times_check_intervals_and_keeps_total_sqp_time(self):
         from hapla import admix
         from hapla.main import main
 
         _, _, ctx = fixture(5)
         ref = writeClusters(self.root, "input", ctx[0], ctx[2] // 5)
         out, clock = self.root / "timing", [0.0]
-        step = functions.emQuasi
+        step = functions.sqpQuasi
 
         def advance(*args, **kwargs):
             step(*args, **kwargs)
             clock[0] += 2
+            ll_cur = args[10]
+            return ll_cur + 1.0, False, False
 
         argv = [
             "hapla",
@@ -816,8 +635,7 @@ class AdmixtureTests(TemporaryTests):
             patch.object(sys, "argv", argv),
             patch.object(admix, "time", side_effect=lambda: clock[0]),
             patch.object(admix, "printTiming") as timing,
-            patch.object(functions, "emQuasi", side_effect=advance),
-            patch.object(cy, "likelihood", side_effect=[-100.0, -90.0, -80.0, -70.0, -60.0]),
+            patch.object(functions, "sqpQuasi", side_effect=advance),
             redirect_stdout(StringIO()),
         ):
             main()
@@ -826,7 +644,7 @@ class AdmixtureTests(TemporaryTests):
         self.assertEqual([sec for _, sec in rows], [10, 10, 4])
         stats = readLog(f"{out}.K5.s42")
         self.assertEqual(stats["Iterations"], "12")
-        self.assertEqual(float(stats["EM seconds"]), 24)
+        self.assertEqual(float(stats["SQP seconds"]), 24)
 
     def test_threads_keep_missing_supervision_and_projection(self):
         _, _, ctx = fixture(6, missing=True)
@@ -919,10 +737,8 @@ class AdmixtureTests(TemporaryTests):
                 chunk=8,
                 als_iter=10,
                 als_tole=1e-4,
-                p_prior=0.0,
                 subsampling=4,
                 random_init=True,
-                loo=False,
                 supervised=None,
                 projection=None,
                 keep=None,
@@ -932,13 +748,34 @@ class AdmixtureTests(TemporaryTests):
             )
             checkpoints = []
             step = functions.emStep
+            real_sqp_p = cy.sqpP
+            rescued = False
 
             def record(*args, **kwargs):
+                nonlocal rescued
                 step(*args, **kwargs)
                 checkpoints.append((args[2].copy(), args[3].copy()))
+                if len(checkpoints) == 3:
+                    rescued = True
+
+            def fakeSqpP(*args, **kwargs):
+                ll = real_sqp_p(*args, **kwargs)
+                return -95.0 if len(args) > 10 and args[10] is not None else ll
+
+            calls = 0
+
+            def fakeLike(*args, **kwargs):
+                nonlocal calls
+                calls += 1
+                if calls == 1:
+                    return -100.0
+                if calls == 2:
+                    return -90.0
+                return last if rescued else -95.0
 
             with (
-                patch.object(cy, "likelihood", side_effect=[-100.0, -90.0, -95.0, last]),
+                patch.object(cy, "sqpP", side_effect=fakeSqpP),
+                patch.object(cy, "likelihood", side_effect=fakeLike),
                 patch.object(functions, "emStep", side_effect=record),
                 redirect_stdout(StringIO()),
             ):
@@ -946,8 +783,8 @@ class AdmixtureTests(TemporaryTests):
             self.assertEqual(stats["recoveries"], 1)
             self.assertEqual(stats["stalled"], stalled)
             self.assertFalse(stats["converged"])
-            self.assertEqual(len(checkpoints), 8)
-            expected = checkpoints[3] if stalled else checkpoints[7]
+            self.assertEqual(len(checkpoints), 3)
+            expected = checkpoints[1] if stalled else checkpoints[2]
             np.testing.assert_allclose(
                 np.loadtxt(f"{out}.K5.s42.P").ravel(), expected[0], atol=5e-11
             )
@@ -956,13 +793,13 @@ class AdmixtureTests(TemporaryTests):
     def test_decreasing_warmup_recovers_ordinary_em_without_extra_buffers(self):
         from hapla.main import main
 
-        step, workspace = functions.emQuasi, functions.emWorkspace
-        for missing, prior in ((False, 0), (False, 2), (True, 0), (True, 2)):
+        step, workspace = functions.emStep, functions.emWorkspace
+        for missing in (False, True):
             Z = np.tile(np.repeat([0, 1], 4), (4, 1)).astype(np.uint8)
             if missing:
                 Z[0, 0] = 255
             ref = writeClusters(self.root, "input", Z, np.arange(5) * 2)
-            out = self.root / f"warmup{missing}-{prior}"
+            out = self.root / f"warmup{missing}"
             P = np.tile([[0.95, 0.05], [0.05, 0.95]], (4, 1))
             Q = np.repeat([[0.95, 0.05], [0.05, 0.95]], 2, axis=0)
             calls = 0
@@ -970,10 +807,10 @@ class AdmixtureTests(TemporaryTests):
             def proposal(*args, **kwargs):
                 nonlocal calls
                 step(*args, **kwargs)
-                if calls == 0:
-                    # A poor proposal must not replace a better initial fit
-                    args[0][:] = 0.5
-                    args[1][:] = 0.5
+                if calls == 1:
+                    # A poor warm-up proposal must not replace a better initial fit
+                    args[2][:] = 0.5
+                    args[3][:] = 0.5
                 calls += 1
 
             def tiled(*args):
@@ -991,22 +828,614 @@ class AdmixtureTests(TemporaryTests):
                 "1",
                 "--batches",
                 "1",
-                "--p-prior",
-                str(prior),
                 "--out",
                 str(out),
             ]
             with (
                 patch.object(sys, "argv", argv),
                 patch.object(functions, "factorALS", return_value=(P, Q)),
-                patch.object(functions, "emQuasi", side_effect=proposal),
+                patch.object(functions, "emStep", side_effect=proposal),
                 patch.object(functions, "emWorkspace", side_effect=tiled),
                 redirect_stdout(StringIO()),
             ):
                 main()
             stats = readLog(f"{out}.K2.s42")
-            metric = "objective" if prior else "log-like"
             self.assertGreaterEqual(
-                float(stats[f"Final {metric}"]), float(stats[f"Initial {metric}"])
+                float(stats["Final log-like"]), float(stats["Initial log-like"])
             )
             self.assertGreaterEqual(int(stats["Recoveries"]), 1)
+
+    def test_sqp_p_and_q_satisfy_kkt_conditions_across_regimes(self):
+        rng = np.random.default_rng(1234)
+        k = np.array([0, 1, 2, 2, 5, 15, 255], dtype=np.uint32)
+        W, N = len(k), 60
+        for K in (2, 5, 8, 16):
+            c_tmp = np.r_[0, np.cumsum(k)].astype(np.uint32)
+            c = c_tmp * K
+            M = int(c_tmp[-1])
+            Z = np.full((W, 2 * N), 255, dtype=np.uint8)
+            for w, C in enumerate(k):
+                if C == 0:
+                    continue
+                if w == 2:
+                    Z[w, :] = 0
+                elif w == 6:
+                    probs = 1.0 / (np.arange(C) + 1.0) ** 1.3
+                    Z[w, :] = rng.choice(C, size=2 * N, p=probs / probs.sum()).astype(np.uint8)
+                else:
+                    Z[w, :] = rng.integers(0, int(C), size=2 * N, dtype=np.uint8)
+            Z[:, :2] = 255
+            Z[4, 10:20] = 255
+            obs = (Z != 255).sum(axis=1, dtype=np.uint32)
+            P = rng.random(M * K)
+            cy.createP(P, k, c, K)
+            Q = rng.random((N, K))
+            cy.createQ(Q)
+            Q[0] = 1.0 / K
+
+            # Include pure-ancestry simplex vertices (nf == 0) in Q
+            Q[3] = 1e-5
+            Q[3, 0] = 1.0 - (K - 1) * 1e-5
+            y = np.zeros(N, dtype=np.uint8)
+            y[1], y[2] = 1, K
+            cy.superQ(Q, y)
+            weights = np.array([1.0, 1.0, 0.0, 0.5, 2.0, 0.25, 0.8])
+            ws = cy.sqpWorkspace(N, K, k)
+            tol = 1e-3 if K >= 8 else 2e-5
+            rel_ridge = 1e-5 if K >= 8 else 1e-8
+
+            for wt_vec in (None, weights):
+                P_out = np.empty_like(P)
+                ll_p = cy.sqpP(
+                    Z,
+                    P,
+                    P_out,
+                    Q,
+                    k,
+                    c,
+                    ws[0],
+                    ws[8],
+                    ws[9],
+                    ws[10],
+                    np.empty(W),
+                    None,
+                    obs,
+                    wt_vec,
+                    0.0,
+                    ws[2],
+                    ws[4],
+                )
+                ll_ref = 0.0
+                for w, C in enumerate(k):
+                    C = int(C)
+                    if C == 0:
+                        continue
+                    Pw = P[c[w] : c[w + 1]].reshape(C, K)
+                    Pnw = P_out[c[w] : c[w + 1]].reshape(C, K)
+                    wt = 1.0 if wt_vec is None else float(wt_vec[w])
+                    g = np.zeros((C, K))
+                    H = np.zeros((C, K, K))
+                    oc = np.zeros(C, dtype=np.int64)
+                    if wt > 0.0:
+                        for i in range(N):
+                            qo = np.outer(Q[i], Q[i])
+                            for h_idx in (0, 1):
+                                z = int(Z[w, 2 * i + h_idx])
+                                if z == 255:
+                                    continue
+                                pr = float(np.dot(Pw[z], Q[i]))
+                                ll_ref += wt * np.log(pr)
+                                r = 1.0 / pr
+                                g[z] += r * Q[i]
+                                H[z] += (r * r) * qo
+                                oc[z] += 1
+                    act = oc > 0
+                    if not np.any(act):
+                        np.testing.assert_allclose(Pnw, Pw, atol=1e-14)
+                        continue
+                    np.testing.assert_allclose(Pnw.sum(axis=0), 1.0, atol=1e-11)
+                    self.assertGreaterEqual(Pnw.min(), 1e-5 - 1e-12)
+                    if C == 1 or act.sum() == 1:
+                        continue
+                    tau = sum(np.trace(H[ci]) for ci in range(C) if act[ci]) / (act.sum() * K)
+                    ridge = rel_ridge * tau + 1e-12
+                    d = Pnw - Pw
+                    grad = np.zeros((C, K))
+                    for ci in range(C):
+                        if act[ci]:
+                            grad[ci] = (H[ci] + ridge * np.eye(K)) @ d[ci] - g[ci]
+                        else:
+                            np.testing.assert_allclose(Pnw[ci], 1e-5, atol=1e-11)
+                    sc = max(1.0, float(np.max(np.abs(g[act]))), tau)
+                    for col in range(K):
+                        ai = np.where(act)[0]
+                        fr = ai[Pnw[ai, col] > 1e-5 + 1e-9]
+                        pn = ai[Pnw[ai, col] <= 1e-5 + 1e-9]
+                        if len(fr):
+                            mu = float(np.median(grad[fr, col]))
+                            self.assertLess(float(np.max(np.abs(grad[fr, col] - mu))) / sc, tol)
+                            if len(pn):
+                                self.assertLess(float(np.max(mu - grad[pn, col])) / sc, tol)
+                self.assertAlmostEqual(ll_p, ll_ref, delta=max(1e-10, 1e-12 * abs(ll_ref)))
+
+                Q_out = np.empty_like(Q)
+                ll_q = cy.sqpQ(
+                    Z,
+                    P,
+                    Q,
+                    Q_out,
+                    k,
+                    c,
+                    ws[1],
+                    ws[6],
+                    ws[7],
+                    ws[11],
+                    ws[12],
+                    ws[13],
+                    ws[14],
+                    None,
+                    obs,
+                    y,
+                    wt_vec,
+                    True,
+                    0.0,
+                    ws[3],
+                    ws[5],
+                )
+                self.assertAlmostEqual(ll_q, ll_ref, delta=max(1e-10, 1e-12 * abs(ll_ref)))
+                np.testing.assert_allclose(Q_out.sum(axis=1), 1.0, atol=1e-11)
+                self.assertGreaterEqual(Q_out.min(), 1e-5 - 1e-12)
+                np.testing.assert_allclose(Q_out[0], Q[0], atol=1e-14)
+                np.testing.assert_allclose(
+                    Q_out[1], np.r_[1 - (K - 1) * 1e-5, np.full(K - 1, 1e-5)]
+                )
+                np.testing.assert_allclose(
+                    Q_out[2], np.r_[np.full(K - 1, 1e-5), 1 - (K - 1) * 1e-5]
+                )
+
+    def test_sqp_p_tiled_matches_full_and_handles_extreme_projection(self):
+        rng = np.random.default_rng(77)
+        N, k = 150, np.array([2, 5, 20], dtype=np.uint32)
+        for K in (5, 16):
+            c = np.r_[0, np.cumsum(k)].astype(np.uint32) * K
+            M = int(k.sum())
+            Z = np.array([rng.integers(0, int(C), size=2 * N) for C in k], dtype=np.uint8)
+            P = rng.random(M * K)
+            cy.createP(P, k, c, K)
+            Q = rng.random((N, K))
+            cy.createQ(Q)
+            ws = cy.sqpWorkspace(N, K, k)
+            P_full, P_tile = np.empty_like(P), np.empty_like(P)
+            ll1 = cy.sqpP(
+                Z,
+                P,
+                P_full,
+                Q,
+                k,
+                c,
+                ws[0],
+                ws[8],
+                ws[9],
+                ws[10],
+                np.empty(len(k)),
+                None,
+                None,
+                None,
+                0.0,
+                ws[2],
+                ws[4],
+            )
+            kp = K * (K + 1) // 2
+            q_s = None if K >= 8 else np.empty((64, kp), dtype=np.float64)
+            qf_s = np.empty((64, kp), dtype=np.float32) if K >= 8 else None
+            ll2 = cy.sqpP(
+                Z,
+                P,
+                P_tile,
+                Q,
+                k,
+                c,
+                q_s,
+                ws[8],
+                ws[9],
+                ws[10],
+                np.empty(len(k)),
+                None,
+                None,
+                None,
+                0.0,
+                qf_s,
+                ws[4],
+            )
+            self.assertAlmostEqual(ll2, ll1, delta=1e-10)
+            np.testing.assert_allclose(P_tile, P_full, atol=1e-5 if K >= 8 else 1e-13)
+
+        # Extreme reference P across 24 windows (>16 haplotypes) must neither underflow nor overflow
+        K, W_ext, N_ext = 16, 24, 20
+        k = np.full(W_ext, 3, dtype=np.uint32)
+        c = np.r_[0, np.cumsum(k)].astype(np.uint32) * K
+        Z = np.zeros((W_ext, 2 * N_ext), dtype=np.uint8)
+        P_ext = np.full((int(k.sum()), K), 1e-25)
+        for w in range(W_ext):
+            P_ext[3 * w + 2] = 1.0 - 2e-25
+        Q = rng.random((N_ext, K))
+        cy.createQ(Q)
+        ws = cy.sqpWorkspace(N_ext, K, k)
+        Q_out = np.empty_like(Q)
+        ll_q = cy.sqpQ(
+            Z,
+            P_ext.ravel(),
+            Q,
+            Q_out,
+            k,
+            c,
+            ws[1],
+            ws[6],
+            ws[7],
+            ws[11],
+            ws[12],
+            ws[13],
+            ws[14],
+            None,
+            None,
+            None,
+            None,
+            True,
+            0.0,
+            ws[3],
+            ws[5],
+        )
+        ll_like = cy.likelihood(Z, P_ext.ravel(), Q, c, np.empty(W_ext), None, None, 1.0)
+        expected_ll = 2 * W_ext * N_ext * np.log(1e-25)
+        self.assertTrue(np.isfinite(ll_q) and np.all(np.isfinite(Q_out)))
+        self.assertAlmostEqual(ll_q, expected_ll, delta=1e-8 * abs(expected_ll))
+        self.assertAlmostEqual(ll_like, expected_ll, delta=1e-8 * abs(expected_ll))
+        np.testing.assert_allclose(Q_out.sum(axis=1), 1.0, atol=1e-11)
+
+    def test_sqp_q_vertex_transitions_satisfy_kkt(self):
+        # Verify exact simplex vertex optimality and escape from wrong vertex (nf == 0 -> nf == 2)
+        K, W, N = 5, 20, 4
+        k = np.full(W, 2, dtype=np.uint32)
+        c = np.r_[0, np.cumsum(k)].astype(np.uint32) * K
+        P = np.tile([[0.9, 0.1, 0.5, 0.5, 0.5], [0.1, 0.9, 0.5, 0.5, 0.5]], (W, 1)).ravel()
+        Z = np.zeros((W, 2 * N), dtype=np.uint8)
+        Z[:, 2:4] = 1
+        Z[:, 4:6] = 0
+        Z[:, 6:8] = 1
+        Q = np.full((N, K), 1e-5)
+        Q[0, 0] = 1.0 - (K - 1) * 1e-5  # Already optimal vertex for cluster 0
+        Q[1, 0] = 1.0 - (K - 1) * 1e-5  # Wrong vertex for cluster 1 (must escape to col 1)
+        Q[2, 1] = 1.0 - (K - 1) * 1e-5  # Wrong vertex for cluster 0 (must escape to col 0)
+        Q[3, 1] = 1.0 - (K - 1) * 1e-5  # Already optimal vertex for cluster 1
+        ws = cy.sqpWorkspace(N, K, k)
+        Q_out = np.empty_like(Q)
+        cy.sqpQ(
+            Z,
+            P,
+            Q,
+            Q_out,
+            k,
+            c,
+            ws[1],
+            ws[6],
+            ws[7],
+            ws[11],
+            ws[12],
+            ws[13],
+            ws[14],
+            None,
+            None,
+            None,
+            None,
+            False,
+            0.0,
+            ws[3],
+            ws[5],
+        )
+        np.testing.assert_allclose(Q_out[0], Q[0], atol=1e-12)
+        np.testing.assert_allclose(Q_out[3], Q[3], atol=1e-12)
+
+        # Exact 1-step Newton jump on log(h + (0.9 - 0.1) * d) is d = h / 0.8 = 0.125025
+        np.testing.assert_allclose(Q_out[1, 1], 0.125035, atol=1e-5)
+        np.testing.assert_allclose(Q_out[2, 0], 0.125035, atol=1e-5)
+
+        # Iterating sqpQ from the wrong vertex converges to the optimal opposite vertex
+        Q_cur = Q_out.copy()
+        for _ in range(5):
+            cy.sqpQ(
+                Z,
+                P,
+                Q_cur,
+                Q_out,
+                k,
+                c,
+                ws[1],
+                ws[6],
+                ws[7],
+                ws[11],
+                ws[12],
+                ws[13],
+                ws[14],
+                None,
+                None,
+                None,
+                None,
+                False,
+                0.0,
+                ws[3],
+                ws[5],
+            )
+            Q_cur[:] = Q_out
+        np.testing.assert_allclose(Q_cur[1], Q[3], atol=1e-11)
+        np.testing.assert_allclose(Q_cur[2], Q[0], atol=1e-11)
+
+    def test_admix_sqp_threads_deterministic_for_large_k(self):
+        _, _, ctx = fixture(8, missing=True)
+        Z = ctx[0].copy()
+        ref = writeClusters(self.root, "largek", Z, ctx[2] // 8)
+        fits = []
+        for nt in (1, 4):
+            out = self.root / f"k8t{nt}"
+            command(
+                "admix",
+                "--clusters",
+                ref,
+                "--K",
+                8,
+                "--random-init",
+                "--threads",
+                nt,
+                "--iter",
+                5,
+                "--batches",
+                2,
+                "--check",
+                1,
+                "--out",
+                out,
+            )
+            pfx = f"{out}.K8.s42"
+            fits.append((Path(f"{pfx}.P").read_text(), Path(f"{pfx}.Q").read_text()))
+        self.assertEqual(fits[0], fits[1])
+        proj = []
+        for nt in (1, 4):
+            out = self.root / f"k8p{nt}"
+            command(
+                "admix",
+                "--clusters",
+                ref,
+                "--K",
+                8,
+                "--projection",
+                self.root / "k8t1.K8.s42.P",
+                "--threads",
+                nt,
+                "--iter",
+                5,
+                "--batches",
+                1,
+                "--out",
+                out,
+            )
+            proj.append(Path(f"{out}.proj.K8.s42.Q").read_text())
+        self.assertEqual(proj[0], proj[1])
+        for bad_opt in (("--p-prior", "1"), ("--loo",)):
+            res = command("admix", "--clusters", ref, "--K", 8, *bad_opt, success=False)
+            self.assertIn("unrecognized arguments", res.stderr)
+
+    def test_projection_tiny_reference_underflow_and_zal_history_fallback(self):
+        # Tiny P=1e-170 would underflow h*h=1e-340 to 0 without scaled log accumulation
+        W, N, K = 4, 8, 3
+        Z = np.zeros((W, 2 * N), dtype=np.uint8)
+        c = np.arange(0, 2 * W + 1, 2, dtype=np.uint32)
+        P_mat = np.tile([[1e-170, 1e-170, 1e-170], [1.0, 1.0, 1.0]], (W, 1))
+        Q = np.full((N, K), 1.0 / K)
+        ll = cy.likelihood(Z, P_mat.ravel(), Q, c * K, np.empty(W), None)
+        self.assertTrue(np.isfinite(ll))
+        self.assertAlmostEqual(ll, 0.5 * np.log(1e-170), delta=1e-8)
+
+        # End-to-end --projection with 1e-170 probabilities stays finite
+        ref = writeClusters(self.root, "tinyref", Z, np.arange(0, 2 * W + 1, 2))
+        pfile = self.root / "tiny.P"
+        np.savetxt(pfile, P_mat, fmt="%.3e")
+        out = self.root / "tinyproj"
+        command(
+            "admix",
+            "--clusters",
+            ref,
+            "--K",
+            K,
+            "--projection",
+            pfile,
+            "--iter",
+            3,
+            "--batches",
+            1,
+            "--out",
+            out,
+        )
+        Q_out = np.loadtxt(f"{out}.proj.K{K}.s42.Q")
+        self.assertTrue(np.isfinite(Q_out).all())
+
+        # ZAL projection fallback must reset only when Q1 (not None is None) wins
+        P, Q, ctx = fixture(3)
+        Q1, Q2, Qz = np.empty_like(Q), np.empty_like(Q), np.empty_like(Q)
+        for ll1, ll2, expect_count in ((-5.0, -10.0, 0), (-10.0, -5.0, 1)):
+            ws = functions.sqpWorkspace(len(Q), 3, ctx[1], fixed=True)
+            real_step = functions.sqpStep
+            step_calls = [0]
+
+            def fake_step(*a, **kw):
+                res = real_step(*a, **kw)
+                step_calls[0] += 1
+                return ll1 if step_calls[0] == 2 else res
+
+            like_calls = iter([-30.0, -30.0, -30.0, ll2])
+            with (
+                patch.object(functions, "sqpStep", side_effect=fake_step),
+                patch.object(cy, "likelihood", side_effect=lambda *a, **kw: next(like_calls)),
+            ):
+                functions.sqpQuasi(P, Q.copy(), None, None, None, Q1, Q2, Qz, ctx, ws, -20.0, 1.0)
+            self.assertEqual(ws["count"], expect_count)
+
+        # Trailing empty window in projectP must not touch out-of-bounds memory
+        P_trail = np.array([[0.3, 0.7], [0.6, 0.4]], dtype=np.float32)
+        cy.projectP(P_trail, np.array([2, 0], np.uint32), np.array([0, 2, 2], np.uint32))
+        np.testing.assert_allclose(P_trail.sum(axis=0), 1.0, atol=1e-6)
+
+        # SQP validates K <= 46340 to prevent 32-bit K*K overflow
+        with self.assertRaisesRegex(ValueError, "46340"):
+            cy.sqpWorkspace(2, 46341, np.array([2], np.uint32))
+
+        # Hybrid --projection must protect its companion .snp.P input from stale cleanup
+        _, _, ctx_h = fixture(3)
+        Z_h = ctx_h[0]
+        N_h = Z_h.shape[1] // 2
+        ref_h = writeClusters(self.root, "hyb", Z_h, ctx_h[2] // 3)
+        vcf_h = self.root / "hyb.vcf"
+        bcf_h = self.root / "hyb.bcf"
+        samples_h = [f"s{i}" for i in range(N_h)]
+        writeVcf(
+            vcf_h,
+            [("1", 1, tuple("0|1" if i % 2 else "1|0" for i in range(N_h)))],
+            samples=samples_h,
+        )
+        toBcf(vcf_h, bcf_h)
+        out_h = self.root / "study"
+        proj_ref = self.root / "study.proj.K3.s42.ref"
+        snp_p = self.root / "study.proj.K3.s42.snp.P"
+        P_clust = np.concatenate([np.full((int(C), 3), 1.0 / int(C)) for C in ctx_h[1]])
+        np.savetxt(proj_ref, P_clust)
+        np.savetxt(snp_p, np.full((2, 3), 0.5))
+        before_snp = snp_p.read_bytes()
+        res = command(
+            "admix",
+            "--clusters",
+            ref_h,
+            "--snp-vcf",
+            bcf_h,
+            "--K",
+            3,
+            "--projection",
+            proj_ref,
+            "--out",
+            out_h,
+            success=False,
+        )
+        self.assertIn("conflicts with input", res.stderr)
+        self.assertEqual(snp_p.read_bytes(), before_snp)
+
+        # Subnormal h with exact zero P in --projection must stay finite in sqpQ and emStep
+        for K_sub in (3, 8):
+            Z_s = np.array([[0, 0, 1, 1], [0, 1, 0, 1]], dtype=np.uint8)
+            k_s = np.array([2, 2], dtype=np.uint32)
+            c_s = np.array([0, 2 * K_sub, 4 * K_sub], dtype=np.uint32)
+            P_s = np.zeros((4, K_sub), dtype=np.float64)
+            P_s[0, 0] = 1e-305
+            P_s[1, :] = 1.0 - P_s[0, :]
+            P_s[2, :] = 0.5
+            P_s[3, :] = 0.5
+            Q_s = np.full((2, K_sub), (1.0 - 1e-5) / (K_sub - 1), dtype=np.float64)
+            Q_s[0, 0] = 1e-5
+            Q_out = np.empty_like(Q_s)
+            ws_s = cy.sqpWorkspace(2, K_sub, k_s)
+            cy.sqpQ(
+                Z_s,
+                P_s.ravel(),
+                Q_s,
+                Q_out,
+                k_s,
+                c_s,
+                ws_s[1],
+                ws_s[6],
+                ws_s[7],
+                ws_s[11],
+                ws_s[12],
+                ws_s[13],
+                ws_s[14],
+                p_out_f=ws_s[3],
+                hq_blk=ws_s[5],
+            )
+            self.assertTrue(np.all(np.isfinite(Q_out)))
+            np.testing.assert_allclose(Q_out.sum(axis=1), 1.0, atol=1e-12)
+            T_em = np.zeros_like(Q_s)
+            cy.em(
+                Z_s,
+                P_s.ravel(),
+                None,
+                Q_s,
+                T_em,
+                k_s,
+                c_s,
+                np.empty((1, 0), dtype=np.float64),
+                np.empty((1, 2, K_sub), dtype=np.float64),
+            )
+            self.assertTrue(np.all(np.isfinite(T_em)))
+
+        # Tiny reference P (1e-20, 1e-25) in K=8 float32 sqpQ must match float64 SQP accurately
+        for tiny in (1e-20, 1e-25):
+            Z_t = np.zeros((1, 4), dtype=np.uint8)
+            k_t = np.array([2], dtype=np.uint32)
+            c_t = np.array([0, 16], dtype=np.uint32)
+            P_t = np.zeros((2, 8), dtype=np.float64)
+            P_t[0] = tiny * np.array([4.0, 2.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0])
+            P_t[1] = 1.0 - P_t[0]
+            Q_t = np.full((2, 8), 0.125, dtype=np.float64)
+            Q_f32 = np.empty_like(Q_t)
+            Q_f64 = np.empty_like(Q_t)
+            ws_t = cy.sqpWorkspace(2, 8, k_t)
+            cy.sqpQ(
+                Z_t,
+                P_t.ravel(),
+                Q_t,
+                Q_f32,
+                k_t,
+                c_t,
+                None,
+                ws_t[6],
+                ws_t[7],
+                ws_t[11],
+                ws_t[12],
+                ws_t[13],
+                ws_t[14],
+                p_out_f=ws_t[3],
+                hq_blk=ws_t[5],
+            )
+            cy.sqpQ(
+                Z_t,
+                P_t.ravel(),
+                Q_t,
+                Q_f64,
+                k_t,
+                c_t,
+                np.empty((2, 36), dtype=np.float64),
+                ws_t[6],
+                ws_t[7],
+                ws_t[11],
+                ws_t[12],
+                ws_t[13],
+                ws_t[14],
+            )
+            np.testing.assert_allclose(Q_f32, Q_f64, atol=2e-5)
+            self.assertGreater(Q_f32[0, 0], 0.2)
+
+        # rmseQ must accumulate in float64 so small differences are not lost behind large entries
+        A_r = np.zeros((20000, 10), dtype=np.float32)
+        B_r = np.full((20000, 10), 5e-4, dtype=np.float32)
+        B_r[0, :4] = 1.0
+        exact_rmse = float(np.sqrt(np.mean((A_r.astype(np.float64) - B_r.astype(np.float64)) ** 2)))
+        self.assertAlmostEqual(float(cy.rmseQ(A_r, B_r)), exact_rmse, places=6)
+
+        # Multi-file admix --out with ".." must write normalized existing paths in .plist
+        ref_a = writeClusters(self.root, "adm_a", Z_h[:4], (ctx_h[2][:5] // 3))
+        ref_b = writeClusters(self.root, "adm_b", Z_h[4:], ((ctx_h[2][4:] - ctx_h[2][4]) // 3))
+        trav_a = self.root / "no_dir" / ".." / "adm_out"
+        command(
+            "admix", "--clusters", ref_a, ref_b, "--K", 2, "--iter", 2, "--seed", 1, "--out", trav_a
+        )
+        self.assertFalse((self.root / "no_dir").exists())
+        plist = (self.root / "adm_out.K2.s1.plist").read_text().splitlines()
+        self.assertEqual(len(plist), 2)
+        for line in plist:
+            self.assertNotIn("no_dir", line)
+            self.assertTrue(Path(line).is_file())

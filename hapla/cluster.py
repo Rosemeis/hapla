@@ -8,6 +8,7 @@ from functools import partial
 from hashlib import sha256
 from os import sep
 from pathlib import Path
+from threading import local
 from time import perf_counter
 
 from hapla.runtime import (
@@ -23,6 +24,18 @@ from hapla.runtime import (
     threadPlan,
     writeLog,
 )
+
+_WORKER = local()
+
+
+### Reuse one native clustering workspace per worker thread
+def workerScratch():
+    sc = getattr(_WORKER, "scratch", None)
+    if sc is None:
+        from hapla import packed_cy
+
+        sc = _WORKER.scratch = packed_cy.ClusterScratch()
+    return sc
 
 
 ### Validate clustering and input limits before allocating buffers
@@ -52,10 +65,12 @@ def checkArgs(args):
         raise ValueError(
             "--max-clusters must be between 1 and 255. Byte 255 is reserved for missing"
         )
-    if args.max_iterations < 1:
-        raise ValueError("--max-iterations must be positive")
+    if not 1 <= args.max_iterations <= 2**31 - 1:
+        raise ValueError("--max-iterations must be between 1 and 2147483647")
     if args.buffer_mb < 1 or args.batch_windows < 1:
         raise ValueError("--buffer-mb and --batch-windows must be positive")
+    if args.tail != "include" and args.size is None:
+        raise ValueError("--tail drop requires --size")
     if args.adaptive:
         args.min_size = 8 if args.min_size is None else args.min_size
         args.max_size = 64 if args.max_size is None else args.max_size
@@ -64,9 +79,9 @@ def checkArgs(args):
             raise ValueError(
                 "Adaptive bounds require 1 <= --min-size <= --max-size and positive --max-length"
             )
-        if args.tail != "include":
-            raise ValueError("--adaptive includes all variants and cannot use --tail drop")
         if args.map is not None:
+            if args.map == "":
+                raise ValueError("Genetic map path must not be empty")
             args.max_cm = 0.1 if args.max_cm is None else args.max_cm
             from math import isfinite
 
@@ -82,8 +97,22 @@ def checkArgs(args):
 
 
 ### Choose fitted medians or smaller pieces by complete-data coding cost
-def adaptiveFit(meta, G, missing, opt, minimum, pos):
+def adaptiveFit(meta, G, missing, opt, minimum, pos, scratch=None):
     from hapla import packed_cy
+
+    if scratch is None:
+        scratch = workerScratch()
+    native = ("cython_function_or_method", "builtin_function_or_method")
+    if all(
+        type(fn).__name__ in native
+        for fn in (
+            packed_cy.windowCost,
+            packed_cy.fitWindow,
+            packed_cy.packWindow,
+            packed_cy.observedWindow,
+        )
+    ):
+        return packed_cy.adaptiveCluster(meta, G, missing, pos, minimum, scratch=scratch, **opt)
 
     fits = 0
     packed = packed_cy.packWindow(G, missing)
@@ -96,7 +125,9 @@ def adaptiveFit(meta, G, missing, opt, minimum, pos):
         res = None
         cost = lost = float("inf")
         if not 0 < obs < opt["min_mac"]:
-            res = packed_cy.fitWindow(x, missing=obs < x.shape[1], packed=packed, offset=beg, **opt)
+            res = packed_cy.fitWindow(
+                x, missing=obs < x.shape[1], packed=packed, offset=beg, scratch=scratch, **opt
+            )
             fits += 1
             cost, lost = packed_cy.windowCost(
                 x, res["labels"], res["medians"], res["counts"], res["sizes"]
@@ -121,9 +152,10 @@ def adaptiveFit(meta, G, missing, opt, minimum, pos):
 
 
 ### Fit independent windows and discard scratch arrays before returning results
-def fitBatch(batch, opt, medians, missing, minimum=None):
+def fitBatch(batch, opt, medians, missing, minimum=None, plink=False):
     from hapla import packed_cy
 
+    sc = workerScratch()
     out = []
     for job in batch:
         meta, G, miss = job[:3]
@@ -131,14 +163,15 @@ def fitBatch(batch, opt, medians, missing, minimum=None):
             if miss and missing == "error":
                 raise ValueError("Missing GT encountered with --missing error")
             if minimum is None:
-                results = [packed_cy.fitWindow(G, missing=miss, **opt)]
+                results = [packed_cy.fitWindow(G, missing=miss, scratch=sc, **opt)]
                 results[0]["window"] = meta
             else:
-                _, _, results, fits = adaptiveFit(meta, G, miss, opt, minimum, job[3])
+                _, _, results, fits = adaptiveFit(meta, G, miss, opt, minimum, job[3], scratch=sc)
                 results[0]["candidate_fits"] = fits
         except (ValueError, RuntimeError) as err:
             _, chrom, beg, end, _ = meta
-            raise type(err)(f"{chrom}:{beg}-{end}: {err}") from err
+            cls = RuntimeError if isinstance(err, RuntimeError) else ValueError
+            raise cls(f"{chrom}:{beg}-{end}: {err}") from err
         for res in results:
             h = sha256(res["medians"])
             h.update(res["counts"].astype("<u8", copy=False))
@@ -150,6 +183,10 @@ def fitBatch(batch, opt, medians, missing, minimum=None):
                 )
             else:
                 del res["medians"]
+            if plink:
+                res["plink"] = packed_cy.plinkWindow(
+                    res["labels"], res["stats"]["K"], missing=res["stats"]["missing"] > 0
+                )
             del res["counts"], res["sizes"]
             out.append(res)
     return out
@@ -171,7 +208,8 @@ def main(args):
         out = [f"{out[0]}.file{i}" for i in range(1, n + 1)]
     if len(out) != n:
         raise ValueError(
-            "--out requires one shared prefix or one per VCF/BCF input. Input and output counts differ"
+            "--out requires one shared prefix or one per VCF/BCF input. "
+            "Input and output counts differ"
         )
     if args.windows is not None and len(args.windows) != n:
         raise ValueError(
@@ -212,14 +250,21 @@ def main(args):
         except (ValueError, OSError, RuntimeError) as err:
             if n == 1:
                 raise
-            raise type(err)(f"{cur.vcf}: {err}") from err
+            cls = (
+                OSError
+                if isinstance(err, OSError)
+                else RuntimeError
+                if isinstance(err, RuntimeError)
+                else ValueError
+            )
+            raise cls(f"{cur.vcf}: {err}") from err
     return stats[0] if n == 1 else stats
 
 
 ### Cluster bounded batches and publish one complete output set
 def clusterFile(args, nt, nio, data, inputs):
     from hapla.formats import openOutputs, outputSuffixes, writeWindow
-    from hapla.identity import fileHash, writeIdentity
+    from hapla.identity import writeIdentity
     from hapla.windows import (
         adaptiveWindows,
         createBuffer,
@@ -276,8 +321,9 @@ def clusterFile(args, nt, nio, data, inputs):
             windows, n = physicalWindows(buf, args.length), 1
         else:
             windows, n = predefinedWindows(buf, idx), 1
+        digests = {}
         with ExitStack() as io:
-            files = openOutputs(io, out, src.samples, args.duplicate_fid)
+            files = openOutputs(io, out, src.samples, args.duplicate_fid, hashes=digests)
             site_id, fit_key = sha256(), sha256()
 
             def sites(_):
@@ -304,33 +350,38 @@ def clusterFile(args, nt, nio, data, inputs):
                     stats["candidate_fits"] += res.get("candidate_fits", 0)
                     stats["smallest_window"] = min(stats["smallest_window"], meta[4])
                     stats["largest_window"] = max(stats["largest_window"], meta[4])
-                writeWindow(files, meta, res["labels"], K, stats["windows"])
+                writeWindow(files, meta, res["labels"], K, stats["windows"], bed=res.get("plink"))
                 if args.medians:
                     files[".bcm"].write(res["medians"])
                     files[".blk"].write(res["likelihoods"])
                     files[".wix"].write(f"{meta[0]}\n")
 
-            runBatches(
-                batches(windows, n),
-                partial(
-                    fitBatch,
-                    opt=opt,
-                    medians=args.medians,
-                    missing=args.missing,
-                    minimum=args.min_size if args.adaptive else None,
-                ),
-                write,
-                workers=nt,
-                par=args.threads > 1,
-                b_buf=mem // 2,
-                size_of=lambda batch: sum(
-                    job[1].nbytes + (job[3].nbytes if args.adaptive else 0) for job in batch
-                ),
-            )
+            try:
+                runBatches(
+                    batches(windows, n),
+                    partial(
+                        fitBatch,
+                        opt=opt,
+                        medians=args.medians,
+                        missing=args.missing,
+                        minimum=args.min_size if args.adaptive else None,
+                        plink=args.plink,
+                    ),
+                    write,
+                    workers=nt,
+                    par=args.threads > 1,
+                    b_buf=mem // 2,
+                    size_of=lambda batch: sum(
+                        job[1].nbytes + (job[3].nbytes if args.adaptive else 0) for job in batch
+                    ),
+                )
+            finally:
+                if args.threads == 1:
+                    _WORKER.scratch = None
         if not stats["windows"]:
             raise ValueError("No windows were produced. Check the input and window/tail settings")
-        key = sha256(site_id.digest() + fit_key.digest() + bytes.fromhex(fileHash(out[".win"])))
-        writeIdentity(out, key.hexdigest(), stats["windows"], stats["clusters"])
+        key = sha256(site_id.digest() + fit_key.digest() + digests[".win"].digest())
+        writeIdentity(out, key.hexdigest(), stats["windows"], stats["clusters"], hashes=digests)
 
         # Flush staged files before replacing previous outputs
         stats.update(

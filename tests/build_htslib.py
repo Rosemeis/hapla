@@ -3,21 +3,33 @@
 __author__ = "Jonas Meisner"
 
 import os
+import shutil
 import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 from hashlib import sha256
+from http.client import HTTPException
 from pathlib import Path
-from urllib.request import urlretrieve
+from urllib.error import URLError
+from urllib.request import urlopen
 
 
 ### Verify upstream archives before extracting or building them
 def unpack(tmp, url, digest):
     path = tmp / url.rsplit("/", 1)[-1]
-    urlretrieve(url, path)
-    if sha256(path.read_bytes()).hexdigest() != digest:
-        raise ValueError(f"Source checksum differs: {path.name}")
+    for attempt in range(3):
+        try:
+            with urlopen(url, timeout=60) as src, path.open("wb") as dst:
+                shutil.copyfileobj(src, dst)
+            if sha256(path.read_bytes()).hexdigest() != digest:
+                raise ValueError(f"Source checksum differs: {path.name}")
+            break
+        except (OSError, URLError, HTTPException, ValueError):
+            if attempt == 2:
+                raise
+            time.sleep(2 * (attempt + 1))
     with tarfile.open(path) as src:
         src.extractall(tmp, filter="data")
     return tmp / path.name.removesuffix(".tar.bz2").removesuffix(".tar.gz")
@@ -59,11 +71,13 @@ def main():
         )
         subprocess.run(["cmake", "--build", str(build), "--parallel", "2"], check=True)
         subprocess.run(["cmake", "--install", str(build)], check=True)
-        env = dict(
-            os.environ,
-            CPPFLAGS=f"-I{prefix}/include",
-            LDFLAGS=f"-L{prefix}/lib -Wl,-rpath,{prefix}/lib",
-        )
+        cppflags = f"-I{prefix}/include"
+        ldflags = f"-L{prefix}/lib -Wl,-rpath,{prefix}/lib"
+        if os.environ.get("CPPFLAGS"):
+            cppflags = f"{cppflags} {os.environ['CPPFLAGS']}"
+        if os.environ.get("LDFLAGS"):
+            ldflags = f"{ldflags} {os.environ['LDFLAGS']}"
+        env = dict(os.environ, CPPFLAGS=cppflags, LDFLAGS=ldflags)
         subprocess.run(
             [
                 "./configure",

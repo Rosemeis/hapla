@@ -70,6 +70,65 @@ class OutputTests(TemporaryTests):
                 self.assertIn(res.stderr.strip(), log)
         self.assertEqual(*payloads)
 
+    def test_cli_double_dash_prefix_and_commit_rollback_resilience(self):
+        from hapla.runtime import commitOutputs, stageOutputs
+
+        # Leading "--" before a subcommand must work, and removed fatash alias must fail
+        res = command("--", "local", "--version")
+        self.assertIn(f"v{hapla.__version__}", res.stdout)
+        res_f = command("fatash", "--version", success=False)
+        self.assertIn("invalid choice", res_f.stderr)
+
+        # Path traversal through a nonexistent parent must not bypass conflict or regular checks
+        inp = self.root / "input.vcf"
+        inp.write_text("source\n")
+        hard = self.root / "trav.bca"
+        os.link(inp, hard)
+        trav = self.root / "nonexistent" / ".." / "trav"
+        with ExitStack() as stack:
+            with self.assertRaisesRegex(ValueError, "conflicts with input"):
+                stageOutputs(stack, trav, [".bca"], [inp])
+        self.assertFalse((self.root / "nonexistent").exists())
+        sym = self.root / "sym.bca"
+        sym.symlink_to(inp)
+        with ExitStack() as stack:
+            with self.assertRaisesRegex(ValueError, "regular file"):
+                stageOutputs(stack, self.root / "nonexistent" / ".." / "sym", [".bca"], [])
+        self.assertFalse((self.root / "nonexistent").exists())
+
+        # Rollback must still restore prior backups even if cleanup of a staged target fails
+        pfx = self.root / "out"
+        a, b = Path(f"{pfx}.a"), Path(f"{pfx}.b")
+        a.write_text("old-a")
+        b.write_text("old-b")
+        real_replace = os.replace
+        real_unlink = Path.unlink
+        calls = [0]
+
+        def fail_second_replace(src, dst):
+            calls[0] += 1
+            if calls[0] == 4 and Path(dst).resolve() == b.resolve():
+                raise OSError("simulated replace failure")
+            return real_replace(src, dst)
+
+        def fail_target_unlink(self_path, missing_ok=False):
+            if self_path.resolve() == a.resolve():
+                raise OSError("simulated unlink failure")
+            return real_unlink(self_path, missing_ok=missing_ok)
+
+        with ExitStack() as stack:
+            staged = stageOutputs(stack, pfx, [".a", ".b"], [])
+            staged[".a"].write_text("new-a")
+            staged[".b"].write_text("new-b")
+            with (
+                patch("hapla.runtime.os.replace", side_effect=fail_second_replace),
+                patch.object(Path, "unlink", fail_target_unlink),
+                self.assertRaisesRegex(OSError, "simulated replace failure"),
+            ):
+                commitOutputs(pfx, staged)
+        self.assertEqual(a.read_text(), "old-a")
+        self.assertEqual(b.read_text(), "old-b")
+
 
 ### Check thread budgets and bounded scheduling
 class SchedulingTests(unittest.TestCase):

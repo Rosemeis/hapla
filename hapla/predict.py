@@ -2,12 +2,13 @@
 
 __author__ = "Jonas Meisner"
 
+import threading
 from contextlib import ExitStack
+from functools import partial
 from pathlib import Path
 from time import perf_counter
 
 from hapla.runtime import (
-    batches,
     batchSize,
     commitOutputs,
     openReader,
@@ -19,6 +20,19 @@ from hapla.runtime import (
     threadPlan,
     writeLog,
 )
+
+_WORKER = threading.local()
+
+
+### Return reusable per-worker scratch for packed prediction
+def workerScratch():
+    sc = getattr(_WORKER, "scratch", None)
+    if sc is None:
+        from hapla import packed_cy
+
+        sc = packed_cy.PredictScratch()
+        _WORKER.scratch = sc
+    return sc
 
 
 ### Read reference tuples: (window metadata, cluster count, median offset)
@@ -42,40 +56,126 @@ def readReference(pfx):
     return ref, R
 
 
-### Align input windows and retain views into the mapped reference medians
-def predictionJobs(buf, ref, R):
-    from hapla.windows import advanceBuffer, chromosomeEnd, fillBuffer, takeWindow
+### Pack contiguous reference windows into one shared slice per batch
+def predictionBatches(buf, ref, count, *, copy_block=True):
+    from hapla.windows import advanceBuffer, chromosomeEnd, fillBuffer
 
-    for meta, K, off in ref:
-        idx, _, _, _, B = meta
+    chroms = buf["chroms"]
+    pos_arr = buf["pos"]
+    rid_arr = buf["rid"]
+    miss_arr = buf["miss"]
+    G_arr = buf["G"]
+    p, total = 0, len(ref)
+
+    while p < total:
+        w_start = p + 1
+        meta, K, off = ref[p]
+        idx, chrom, beg_pos, end_pos, B = meta
         while buf["idx"] < idx:
             if not fillBuffer(buf, 1):
                 raise ValueError("Input ends before a reference window")
             advanceBuffer(buf, min(buf["end"] - buf["beg"], idx - buf["idx"]))
         if fillBuffer(buf, B) < B or chromosomeEnd(buf) < B:
             raise ValueError("Reference window exceeds input or crosses chromosomes")
-        cur, G, _ = takeWindow(buf, B)
-        if cur != meta:
+        b0 = buf["beg"]
+        r0 = int(rid_arr[b0])
+        if (
+            chroms[r0] != chrom
+            or int(pos_arr[b0]) != beg_pos
+            or int(pos_arr[b0 + B - 1]) != end_pos
+        ):
             raise ValueError("Input window coordinates differ from the reference")
-        yield meta, G, R[off : off + K * B].reshape(K, B)
+
+        buf_idx = buf["idx"]
+        buf_end = buf["end"]
+        b1 = b0 + B
+        specs = [(meta, 0, B, K, off)]
+        p += 1
+
+        # Append further reference windows already resident in the input buffer
+        while len(specs) < count and p < total:
+            n_meta, n_K, n_off = ref[p]
+            n_idx, n_chrom, n_beg, n_end, n_B = n_meta
+            shift = n_idx - buf_idx
+            nb0 = b0 + shift
+            nb1 = nb0 + n_B
+            if nb0 > b1 or nb1 > buf_end:
+                break
+            nr0 = int(rid_arr[nb0])
+            if nr0 != int(rid_arr[nb1 - 1]):
+                raise ValueError("Reference window exceeds input or crosses chromosomes")
+            if (
+                chroms[nr0] != n_chrom
+                or int(pos_arr[nb0]) != n_beg
+                or int(pos_arr[nb1 - 1]) != n_end
+            ):
+                raise ValueError("Input window coordinates differ from the reference")
+            if nb1 > b1:
+                b1 = nb1
+            specs.append((n_meta, shift, shift + n_B, n_K, n_off))
+            p += 1
+
+        block = G_arr[b0:b1].copy() if copy_block else G_arr[b0:b1]
+        miss_block = miss_arr[b0:b1]
+        if bool(miss_block.any()):
+            miss_flags = [bool(miss_block[s0:s1].any()) for _, s0, s1, _, _ in specs]
+        else:
+            miss_flags = None
+        yield block.nbytes, w_start, block, specs, miss_flags
+        if p < total:
+            next_shift = min(buf["end"] - buf["beg"], ref[p][0][0] - buf["idx"])
+            if next_shift > 0:
+                advanceBuffer(buf, next_shift)
 
     # Check the entire site set, including variants omitted by --tail drop
     while fillBuffer(buf, 1):
         advanceBuffer(buf, buf["end"] - buf["beg"])
 
 
-### Assign each observed haplotype to its nearest reference median
-def predictBatch(batch):
+### Predict a contiguous batch into pooled output buffers and formatted text chunks
+def predictBatch(item, *, R_arr, plink=False):
     import numpy as np
 
     from hapla import packed_cy
 
-    out = []
-    for meta, G, R in batch:
-        K = len(R)
-        z = packed_cy.predictHaplotypes(G, R) if K else np.full(G.shape[1], 255, np.uint8)
-        out.append((meta, K, z))
-    return out
+    _, w_start, block, specs, miss_flags = item
+    W_b = len(specs)
+    H = block.shape[1]
+    sc = workerScratch()
+    z_buf = np.empty((W_b, H), dtype=np.uint8)
+    win_parts = []
+    n_miss = 0
+    if plink:
+        N = H >> 1
+        row_bytes = (N + 3) >> 2
+        total_K = sum(sp[3] for sp in specs)
+        bed_buf = np.empty((total_K, row_bytes), dtype=np.uint8)
+        bim_parts = []
+        k_off = 0
+    else:
+        bed_buf = None
+        bim_parts = None
+
+    for i, (meta, s0, s1, K, off) in enumerate(specs):
+        _, chrom, beg, end, B = meta
+        miss = False if miss_flags is None else miss_flags[i]
+        Rm = R_arr[off : off + K * B].reshape(K, B)
+        win_miss = packed_cy.predictWindow(block[s0:s1], Rm, z_buf[i], missing=miss, scratch=sc)
+        n_miss += win_miss
+        win_parts.append(f"{chrom}\t{beg}\t{end}\t{end - beg}\t{B}\t{K}\n")
+        if plink and K:
+            packed_cy.plinkWindowInto(
+                z_buf[i], K, bed_buf[k_off : k_off + K], missing=(win_miss > 0)
+            )
+            k_off += K
+            w = w_start + i
+            pre = f"{chrom}\t{chrom}_W{w}_K"
+            suf = f"_B{B}\t0\t{beg}\tK\t0\n"
+            bim_parts.append("".join([f"{pre}{k}{suf}" for k in range(1, K + 1)]))
+
+    win_bytes = "".join(win_parts).encode("utf-8")
+    bim_str = "".join(bim_parts) if plink and bim_parts else None
+    return ((W_b, n_miss, z_buf, win_bytes, bed_buf, bim_str),)
 
 
 ### Predict bounded batches and publish the complete output set
@@ -92,7 +192,7 @@ def main(args):
     if io is None:
         io = min(3, max(0, (args.threads - 2) // 2))
     nt, nio = threadPlan(args.threads, io)
-    from hapla.formats import openOutputs, outputSuffixes, readHeader, writeWindow
+    from hapla.formats import openOutputs, outputSuffixes, readHeader
     from hapla.identity import readIdentity, writeIdentity
     from hapla.windows import createBuffer
 
@@ -102,6 +202,9 @@ def main(args):
     ref, R = readReference(args.ref)
     if ident["windows"] != len(ref) or ident["clusters"] != sum(k for _, k, _ in ref):
         raise ValueError("Reference identity dimensions do not match the medians")
+    import numpy as np
+
+    R_arr = R.view(np.ndarray) if isinstance(R, np.memmap) else R
     mem = args.buffer_mb * 1024**2
     inputs = [args.vcf]
     inputs += [f"{args.ref}{s}" for s in (".bcm", ".win", ".wix", ".sites", ".ref")]
@@ -135,27 +238,39 @@ def main(args):
             mem // 2,
             nt,
         )
-        with ExitStack() as io:
-            files = openOutputs(io, out, ids, args.duplicate_fid)
+        digests = {}
+        with ExitStack() as io_stack:
+            files = openOutputs(io_stack, out, ids, args.duplicate_fid, hashes=digests)
 
-            # Publish each result in reference order
+            # Publish each batch in reference order
             def write(res):
-                meta, K, z = res
-                stats["windows"] += 1
-                stats["missing_assignments"] += int((z == 255).sum())
-                writeWindow(files, meta, z, K, stats["windows"])
+                n_win, n_miss, z_buf, win_bytes, bed_buf, bim_str = res
+                stats["windows"] += n_win
+                stats["missing_assignments"] += n_miss
+                files[".bca"].write(memoryview(z_buf).cast("B"))
+                files[".win"].write(win_bytes)
+                if bed_buf is not None:
+                    if bed_buf.size:
+                        files[".bed"].write(memoryview(bed_buf).cast("B"))
+                    if bim_str:
+                        files[".bim"].write(bim_str)
 
-            runBatches(
-                batches(predictionJobs(buf, ref, R), n),
-                predictBatch,
-                write,
-                workers=nt,
-                par=args.threads > 1,
-                b_buf=mem // 2,
-                size_of=lambda batch: sum(G.nbytes for _, G, _ in batch),
-            )
+            par = args.threads > 1
+            try:
+                runBatches(
+                    predictionBatches(buf, ref, n, copy_block=par),
+                    partial(predictBatch, R_arr=R_arr, plink=args.plink),
+                    write,
+                    workers=nt,
+                    par=par,
+                    b_buf=mem // 2,
+                    size_of=lambda item: item[0],
+                )
+            finally:
+                if not par:
+                    _WORKER.scratch = None
 
-        writeIdentity(out, ident["reference"], ident["windows"], ident["clusters"])
+        writeIdentity(out, ident["reference"], ident["windows"], ident["clusters"], hashes=digests)
 
         # Flush staged files before replacing previous outputs
         stats.update(

@@ -15,9 +15,54 @@ from hapla.runtime import (
     printHeader,
     printMissing,
     printTiming,
+    resolveOutput,
     stageOutputs,
     writeLog,
 )
+
+
+### Resolve distance-scaled vs constant-alpha transition mode and validate options
+def transitionArgs(args):
+    has_alpha_grid = any(v is not None for v in (args.alpha_min, args.alpha_max, args.alpha_num))
+    has_time_grid = any(v is not None for v in (args.time_min, args.time_max, args.time_num))
+    if args.map == "":
+        raise ValueError("Genetic map path must not be empty")
+    want_alpha = args.alpha is not None or args.alpha_ensemble or has_alpha_grid
+    want_dist = args.map is not None or args.time is not None or args.dating or has_time_grid
+    if want_alpha and want_dist:
+        raise ValueError(
+            "Cannot combine distance-scaled options (--map/--time/--dating) "
+            "with constant-alpha options (--alpha/--alpha-ensemble)"
+        )
+    if args.alpha is not None and (args.alpha_ensemble or has_alpha_grid):
+        raise ValueError("Choose either --alpha or --alpha-ensemble")
+    if args.dating and args.map is None:
+        raise ValueError("--dating requires --map")
+    if args.dating and args.time is not None:
+        raise ValueError("Cannot combine --dating with --time")
+    if (args.time is not None or args.dating) and has_time_grid:
+        raise ValueError("Cannot combine --time or --dating with --time-min/--time-max/--time-num")
+    if args.alpha is not None and (not isfinite(args.alpha) or args.alpha <= 0):
+        raise ValueError("Alpha must be finite and positive")
+    if args.time is not None and (not isfinite(args.time) or args.time <= 0):
+        raise ValueError("Time must be finite and positive")
+    if want_alpha:
+        a_min = 4 if args.alpha_min is None else args.alpha_min
+        a_max = 9 if args.alpha_max is None else args.alpha_max
+        a_num = 5 if args.alpha_num is None else args.alpha_num
+        if a_min >= a_max or not 1 <= a_num <= 100000:
+            raise ValueError("Use increasing alpha exponents and 1..100000 alpha values")
+        return True, (a_min, a_max, a_num)
+    t_min = 0.01 if args.time_min is None else args.time_min
+    t_max = 100.0 if args.time_max is None else args.time_max
+    t_num = 5 if args.time_num is None else args.time_num
+    if (
+        not all(isfinite(v) and v > 0 for v in (t_min, t_max))
+        or t_min >= t_max
+        or not 1 <= t_num <= 100000
+    ):
+        raise ValueError("Use finite, positive, increasing time bounds and 1..100000 values")
+    return False, (t_min, t_max, t_num)
 
 
 ### Reject invalid combinations before reading data or opening outputs
@@ -26,32 +71,16 @@ def checkArgs(args):
         raise ValueError("Provide exactly one of --clusters or --filelist")
     if (args.pfile is None) == (args.pfilelist is None) or args.qfile is None:
         raise ValueError("Provide --qfile and exactly one of --pfile or --pfilelist")
-    if args.threads < 1 or args.block < 1 or args.buffer_mb < 1:
-        raise ValueError("Threads, block size, and buffer size must be positive")
+    if args.threads < 1 or args.buffer_mb < 1:
+        raise ValueError("Threads and buffer size must be positive")
     if args.phase_correct is not None and args.phase_correct < 0:
         raise ValueError("Phase correction distance must be nonnegative")
-    if args.alpha is not None and (not isfinite(args.alpha) or args.alpha <= 0):
-        raise ValueError("Alpha must be finite and positive")
-    if args.alpha_min >= args.alpha_max or not 1 <= args.alpha_num <= 100000:
-        raise ValueError("Use increasing alpha exponents and 1..100000 alpha values")
     if args.viterbi and args.save_posteriors:
         raise ValueError("--save-posteriors requires posterior decoding")
-    if bool(args.map) != (args.dating or args.time is not None):
-        raise ValueError("Use --map with either --dating or --time")
-    if args.time is not None and (not isfinite(args.time) or args.time <= 0):
-        raise ValueError("Time must be finite and positive")
-    if args.map and (
-        args.alpha is not None
-        or args.simple
-        or args.block != 1
-        or (args.alpha_min, args.alpha_max, args.alpha_num) != (4, 9, 5)
-    ):
+    transitionArgs(args)
+    if args.dating and (args.regularized or args.medians):
         raise ValueError(
-            "Genetic transitions require --block 1 without alpha or simplified transitions"
-        )
-    if args.dating and (args.baum_welch or args.loo or args.medians):
-        raise ValueError(
-            "Dating uses supplied P/Q and hard cluster emissions without Baum-Welch or LOO"
+            "Dating uses supplied P/Q and hard cluster emissions without regularization"
         )
     if (
         not all(isfinite(v) and v > 0 for v in (args.date_min, args.date_max))
@@ -62,16 +91,15 @@ def checkArgs(args):
         args.date_samples or args.date_jackknife or args.date_min != 1 or args.date_max != 500
     ):
         raise ValueError("Date options require --dating")
-    if args.loo and args.fixed_model:
-        raise ValueError("--loo requires P/Q refinement, not --fixed-model")
+    if args.regularized and args.fixed_model:
+        raise ValueError("--regularized requires P/Q refinement, not --fixed-model")
     if args.iter < 1 or not all(
         isfinite(v) and v >= 0 for v in (args.tole, args.p_prior, args.q_prior)
     ):
         raise ValueError("Use positive HMM iterations and finite nonnegative tolerance and priors")
-    if not (args.fixed_model or args.dating) and (args.medians or args.block != 1 or args.simple):
+    if not (args.fixed_model or args.dating) and args.medians:
         raise ValueError(
-            "HMM fitting requires hard cluster emissions, --block 1, and standard transitions. "
-            "Use --fixed-model for --medians, --block, or --simple"
+            "HMM fitting requires hard cluster emissions. Use --fixed-model for --medians"
         )
     for value in (args.min_length, args.max_length):
         if value is not None and value < 1:
@@ -90,7 +118,7 @@ def checkArgs(args):
         raise ValueError("Output chromosome prefix must be a filename component")
 
 
-### Keep HMM chains and smoothing blocks inside chromosomes
+### Keep HMM chains inside chromosomes
 def readWindows(rows, counts, args):
     import numpy as np
 
@@ -132,7 +160,7 @@ def readP(pth, c, K):
     import numpy as np
 
     if c[-1] == 0:
-        if Path(pth).read_text().strip():
+        if Path(pth).read_text(encoding="utf-8").strip():
             raise ValueError("A file with no cluster alleles requires an empty P file")
         return np.empty(0)
     P = np.loadtxt(pth, ndmin=2)
@@ -146,25 +174,37 @@ def readP(pth, c, K):
 
 ### Budget emissions, per-thread scratch, and paired output rows
 def batchSize(N, W, regions, K, A, args, decode=False):
-    B = max((end - beg + args.block - 1) // args.block for beg, end in regions)
+    Bs = [end - beg for beg, end in regions]
+    B = max(Bs)
     viterbi = args.viterbi and (decode or args.fixed_model)
     stream = decode and not viterbi
-    row = W * (2 + 8 * args.save_posteriors) + B * K * (8 if viterbi or stream else 16)
+    row = W * (2 + 8 * args.save_posteriors) if decode else W + B * 8 * K
     row += 8 * (3 * K + A)
 
-    # Include decoder output and expansion of blocked paths/confidence
-    if viterbi:
-        row += B
-        state = 5 if A > 1 else 1
-    elif stream:
-        row += B * (1 + 8 * args.save_posteriors)
-        state = 16 if args.simple else 24
-    else:
-        row += B * 9
-        state = 16
-    if args.block > 1:
-        row += W * (1 + 8 * args.save_posteriors) * 2
-    scratch = B * K * state + B * (8 if viterbi or args.simple else 16) + K * 40
+    # Account for per-region lockstep scratch (smaller regions can widen b_max)
+    scratch = 0
+    for Br in Bs:
+        if Br * K > 262144:
+            b_max = 1
+        elif A == 5:
+            b_max = 5
+        elif A >= 4:
+            b_max = 4
+        elif A >= 2:
+            b_max = 2
+        else:
+            b_max = 1
+        if viterbi:
+            votes = 0 if A == 1 or b_max == A else (1 if A <= 255 else 4)
+            state = b_max + votes
+            win_scratch = 1
+        elif stream:
+            state = 8 * (b_max + 2)
+            win_scratch = 8 * (b_max + 3)
+        else:
+            state = 8 * (b_max + 2)
+            win_scratch = 8 * (2 * b_max + 3)
+        scratch = max(scratch, Br * K * state + Br * win_scratch + K * 40)
     budget = args.buffer_mb * 1024**2
     nt = min(N, args.threads)
     n = (budget - nt * scratch) // row
@@ -180,35 +220,21 @@ def batchSize(N, W, regions, K, A, args, decode=False):
 
 
 ### Transpose bounded batches while keeping each sample's haplotypes together
-def haplotypes(Z, size):
-    import numpy as np
-
-    for beg in range(0, Z.shape[1], size):
-        end = min(Z.shape[1], beg + size)
-        yield beg, end, np.ascontiguousarray(Z[:, beg:end].T)
-
-
-### Recompute bounded posterior batches to remove each individual's P counts
-def looQ(Z, c, use, regions, size, table, base, counts, Q, alpha, mass, dist=None):
+def haplotypes(Z, size, buf=None):
     import numpy as np
 
     from hapla import local_cy as cy
 
-    K = Q.shape[1]
-    total = cy.looTotals(counts, c, K)
-    out = np.zeros_like(Q)
-    for i, j, z in haplotypes(Z, size):
-        q = np.repeat(Q[i // 2 : j // 2], 2, axis=0)
-        for beg, end in regions:
-            step = dist[beg:end] if dist is not None else None
-            E = cy.emissions(z, table, c, use, K, beg, end)
-            G, C, L = cy.posterior(E, q, alpha, dist=step)
-            cy.looEmissions(z, G, E, q, base, counts, total, c, use, beg, end, mass)
-            del G, C, L
-            G, C, L = cy.posterior(E, q, alpha, resets=True, dist=step)
-            out[i // 2 : j // 2] += C.reshape(-1, 2, K).sum(axis=1)
-            del E, G, C, L
-    return out
+    n_cols, W = Z.shape[1], Z.shape[0]
+    if n_cols == 0:
+        return
+    if buf is None:
+        buf = np.empty((min(size, n_cols), W), np.uint8)
+    for beg in range(0, n_cols, size):
+        end = min(n_cols, beg + size)
+        z = buf[: end - beg]
+        cy.transposeBatch(Z, beg, end, z)
+        yield beg, end, z
 
 
 ### Fit window frequencies and one individual Q across all chromosome chains
@@ -217,78 +243,70 @@ def refine(data, P, Q, alpha, args, dist=None):
 
     from hapla import local_cy as cy
 
-    if args.loo:
-        from hapla.admix_cy import damp
-
     tick = perf_counter()
     K = Q.shape[1]
-    tp, tq = (0.0, 0.0) if args.baum_welch else (args.p_prior, args.q_prior)
+    tp, tq = (args.p_prior, args.q_prior) if args.regularized else (0.0, 0.0)
     baseP, baseQ = P, Q
     obs = np.zeros(len(Q), np.int64)
     for Z, _, use, _, _ in data:
         obs += cy.observations(Z, use)
     n = int(obs.sum())
-    history, prev, change = [], None, None
+    history, prev = [], None
     lap = tick
-    label = "Log-like" if args.baum_welch else "Objective"
+    label = "Objective" if args.regularized else "Log-like"
     stop = "no_observations" if n == 0 else "iteration_limit"
+    z_pool = np.empty(0, np.uint8)
+    work = {}
     for it in range(args.iter + 1 if n else 0):
-        finish = it == args.iter or (args.loo and change is not None and change <= args.tole)
+        finish = it == args.iter
         nextP = []
         countQ = None if finish else np.zeros_like(Q)
         ll, prior = 0.0, 0.0 if Q is baseQ else cy.penalty(baseQ.ravel(), Q.ravel(), tq)
         for f, ((Z, c, use, regions, size), p, base) in enumerate(zip(data, P, baseP)):
             d = dist[f] if dist is not None else None
             table = cy.emissionTable(p, c, K)
-            cache = None if args.loo else cy.scaleTable(table, c, Q)
+            cache = cy.scaleTable(table, c, Q)
             if p is not base:
                 prior += cy.penalty(base, p, tp, table)
             countP = None if finish else np.zeros_like(p)
-            one = args.loo and size >= Z.shape[1]
-
-            # Keep the per-file Q sum used by bounded LOO batches
-            cq = np.zeros_like(Q) if one and len(regions) > 1 and not finish else countQ
             llf = np.zeros(Z.shape[1])
-            for i, j, z in haplotypes(Z, size):
-                q = np.repeat(Q[i // 2 : j // 2], 2, axis=0)
+            batch_rows = min(size, Z.shape[1])
+            need = batch_rows * Z.shape[0]
+            if z_pool.size < need:
+                z_pool = np.empty(need, np.uint8)
+            z_buf = z_pool[:need].reshape(batch_rows, Z.shape[0])
+            for i, j, z in haplotypes(Z, size, z_buf):
+                q_sub = Q[i // 2 : j // 2]
+                cq_sub = None if finish else countQ[i // 2 : j // 2]
+                ll_sub = llf[i:j]
                 for beg, end in regions:
                     step = d[beg:end] if d is not None else None
-                    E = cy.emissions(z, table, c, use, K, beg, end)
-                    G, C, L = cy.posterior(
-                        E,
-                        q,
+                    cy.refineRegion(
+                        z,
+                        table,
+                        cache,
+                        q_sub,
+                        c,
+                        use,
+                        beg,
+                        end,
                         alpha,
-                        resets=not finish and not args.loo,
-                        score=finish,
-                        dist=step,
-                        cache=None if cache is None else (cache, z, c, use, beg),
+                        step,
+                        finish,
+                        countP,
+                        cq_sub,
+                        ll_sub,
+                        work,
                     )
-                    llf[i:j] += L.mean(axis=1)
-                    if not finish:
-                        cy.accumulate(z, G, use, c, beg, end, countP)
-                        if one:
-                            total = cy.looTotals(countP, c, K, beg, end)
-                            cy.looEmissions(z, G, E, q, base, countP, total, c, use, beg, end, tp)
-                            del G, C, L, total
-                            G, C, L = cy.posterior(E, q, alpha, resets=True, dist=step)
-                        if not args.loo or one:
-                            cq[i // 2 : j // 2] += C.reshape(-1, 2, K).sum(axis=1)
-                    del E, G, C, L
 
             # Reduce haplotypes once per file, independent of batch and thread budgets
             ll += float(llf.sum())
             if not finish:
-                if cq is not countQ:
-                    countQ += cq
-                if args.loo and not one:
-                    countQ += looQ(Z, c, use, regions, size, table, base, countP, Q, alpha, tp, d)
                 nextP.append(cy.refineP(base, countP, c, K, tp))
             del table, cache
         obj = ll + prior
         gain = obj - history[-1]["objective"] if history else None
-        if not isfinite(obj) or (
-            not args.loo and gain is not None and gain < -1e-10 * max(1.0, abs(obj))
-        ):
+        if not isfinite(obj) or (gain is not None and gain < -1e-10 * max(1.0, abs(obj))):
             if prev is None:
                 raise ValueError("Initial HMM objective is not finite")
             P, Q = prev
@@ -299,11 +317,9 @@ def refine(data, P, Q, alpha, args, dist=None):
                 iteration=it,
                 log_likelihood=ll,
                 objective=obj,
-                improvement=None if gain is None or args.loo else gain / n,
+                improvement=None if gain is None else gain / n,
             )
         )
-        if args.loo:
-            history[-1]["rmse"] = change
         if it == 0:
             print(f"Initial {label.lower()}: {obj:,.1f}", flush=True)
             lap = perf_counter()
@@ -311,9 +327,7 @@ def refine(data, P, Q, alpha, args, dist=None):
             now = perf_counter()
             printTiming(f"({it:,})  {label}: {obj:,.1f}", now - lap)
             lap = now
-        if (args.loo and change is not None and change <= args.tole) or (
-            not args.loo and gain is not None and gain / n <= args.tole
-        ):
+        if gain is not None and gain / n <= args.tole:
             stop = "converged"
             break
         if finish:
@@ -325,17 +339,13 @@ def refine(data, P, Q, alpha, args, dist=None):
         Q = baseQ.copy()
         np.divide(countQ, total, out=Q, where=total > 0)
         Q[obs == 0] = baseQ[obs == 0]
-        if args.loo:
-            change = max(
-                damp(prev[1].ravel(), Q.ravel()), *(damp(a, b) for a, b in zip(prev[0], P))
-            )
 
     # Report a final partial block using only accepted updates, including after rollback
     it = max(0, len(history) - 1)
     if it % 5:
         printTiming(f"({it:,})  {label}: {history[-1]['objective']:,.1f}", perf_counter() - lap)
     info = dict(
-        mode="baum-welch" if args.baum_welch else "regularized",
+        mode="regularized" if args.regularized else "baum-welch",
         p_prior=tp,
         q_prior=tq,
         iterations=it,
@@ -345,8 +355,6 @@ def refine(data, P, Q, alpha, args, dist=None):
         history=history,
         seconds=perf_counter() - tick,
     )
-    if args.loo:
-        info.update(loo=True, convergence="parameter RMSE")
     status = {
         "converged": "Converged.",
         "iteration_limit": "Iteration limit reached.",
@@ -363,55 +371,47 @@ def decode(Z, table, Q, c, use, regions, size, alpha, args, path, prob, dist=Non
 
     from hapla import local_cy as cy
 
-    K, n_fix = Q.shape[1], 0
-    cache = None if args.viterbi or args.simple or args.block != 1 else cy.scaleTable(table, c, Q)
+    n_fix = 0
+    cache = None if args.viterbi else cy.scaleTable(table, c, Q)
     ll = None if args.viterbi else np.zeros(Z.shape[1])
+    batch_rows = min(size, Z.shape[1])
+    z_buf = np.empty((batch_rows, Z.shape[0]), np.uint8)
+    D_buf = np.empty((batch_rows, Z.shape[0]), np.uint8)
+    P_buf = np.empty((batch_rows, Z.shape[0])) if prob else None
+    work = {}
     with ExitStack() as stack:
         dst = stack.enter_context(Path(path).open("w", buffering=1024**2))
         conf = stack.enter_context(Path(prob).open("w", buffering=1024**2)) if prob else None
-        for i, j, z in haplotypes(Z, size):
-            q = np.repeat(Q[i // 2 : j // 2], 2, axis=0)
-            D = np.empty_like(z)
-            probs = np.empty(z.shape) if conf else None
+        for i, j, z in haplotypes(Z, size, z_buf):
+            D = D_buf[: j - i]
+            probs = P_buf[: j - i] if conf else None
+            q_sub = Q[i // 2 : j // 2]
+            ll_sub = None if args.viterbi else ll[i:j]
             for beg, end in regions:
                 step = dist[beg:end] if dist is not None else None
-                E = cy.emissions(z, table, c, use, K, beg, end, args.block)
-                if args.viterbi:
-                    d = cy.viterbi(E, q, alpha, args.simple, dist=step)
-                    p = None
-                else:
-                    d, p, L = cy.posteriorDecode(
-                        E,
-                        q,
-                        alpha,
-                        args.simple,
-                        conf is not None,
-                        dist=step,
-                        cache=None if cache is None else (cache, z, c, use, beg),
-                    )
-                    if conf is None:
-                        p = None
-                    ll[i:j] += L.mean(axis=1)
-                    del L
-                del E
-                if args.block > 1:
-                    repeat = np.full(d.shape[1], args.block, dtype=np.intp)
-                    repeat[-1] = end - beg - (d.shape[1] - 1) * args.block
-                    d = np.repeat(d, repeat, axis=1)
-                    if p is not None:
-                        p = np.repeat(p, repeat, axis=1)
-                    del repeat
+                cy.decodeRegion(
+                    z,
+                    table,
+                    cache,
+                    q_sub,
+                    c,
+                    use,
+                    beg,
+                    end,
+                    alpha,
+                    step,
+                    args.viterbi,
+                    D,
+                    probs,
+                    ll_sub,
+                    work,
+                )
                 if args.phase_correct is not None:
-                    n_fix += cy.phaseCorrect(d, args.phase_correct, p)
-                D[:, beg:end] = d
-                if conf:
-                    probs[:, beg:end] = p
-                del d, p
+                    n_fix += cy.phaseCorrect(D, args.phase_correct, probs, beg, end)
             cy.writeRows(dst.fileno(), D=D)
             if conf:
                 cy.writeRows(conf.fileno(), P=probs)
-            del D, probs, z
-    key = "log_likelihood" if dist is not None else "mean_alpha_log_likelihood"
+    key = "log_likelihood" if len(alpha) == 1 else "mean_log_likelihood"
     return dict(phase_corrections=n_fix, **{key: None if args.viterbi else float(ll.sum())})
 
 
@@ -446,15 +446,20 @@ def main(args):
     q_ids = checkQIds(args.qfile, ids)
     Q = readQ(args.qfile, len(ids))
     K, N = Q.shape[1], 2 * len(Q)
-    if args.map:
+    use_alpha, grid = transitionArgs(args)
+    if use_alpha:
+        if args.alpha is not None:
+            alpha = np.array([args.alpha])
+        else:
+            with np.errstate(over="ignore", under="ignore"):
+                alpha = np.logspace(-grid[1], -grid[0], grid[2])
+    elif args.time is not None or args.dating:
         alpha = np.array([args.time if args.time is not None else 1.0])
-    elif args.alpha is not None:
-        alpha = np.array([args.alpha])
     else:
         with np.errstate(over="ignore", under="ignore"):
-            alpha = np.logspace(-args.alpha_max, -args.alpha_min, args.alpha_num)
+            alpha = np.geomspace(grid[0], grid[1], grid[2])
     if not np.all(np.isfinite(alpha)) or np.any(alpha <= 0):
-        raise ValueError("Alpha exponents produce nonfinite or zero rates")
+        raise ValueError("Transition rates must be finite and positive")
     stems = [f".{args.prefix}{i + 1}" if len(paths) > 1 else "" for i in range(len(paths))]
     sfxs = [".log", ".Q", ".ids"] + [f"{s}{x}" for s in stems for x in (".path", ".P")]
     if len(paths) > 1:
@@ -485,23 +490,30 @@ def main(args):
         windows=len(counts),
         ancestries=K,
         threads=args.threads,
-        alpha=alpha.tolist(),
         decoding="Viterbi" if args.viterbi else "posterior",
         ensemble=("Viterbi plurality" if args.viterbi else "mean posterior")
         if len(alpha) > 1
         else None,
-        files=[],
     )
     print(f"Data size: {len(ids):,} samples, {len(counts):,} windows, {K:,} ancestries", flush=True)
     offset, data, P, chroms = 0, [], [], []
     dist, gmap = None, None
-    if args.map:
+    if use_alpha:
+        stats["alpha"] = alpha.tolist()
+        print("Transitions: constant per window", flush=True)
+    elif args.map is not None:
         from hapla.maps import distances, readMap
 
         gmap, dist = readMap(args.map), []
-        stats.pop("alpha")
         stats.update(map=str(args.map), distance_unit="Morgans")
         print("Distance: Morgans (genetic map)", flush=True)
+    else:
+        from hapla.maps import physicalDistances
+
+        dist = []
+        stats["distance_unit"] = "Morgans (1 cM/Mb)"
+        print("Distance: Morgans (1 cM/Mb physical)", flush=True)
+    stats["files"] = []
     with ExitStack() as stack:
         out = stageOutputs(stack, args.out, sfxs, inputs, stale=stale)
         for pfx, pfile, W, rows in zip(paths, pfiles, sizes, meta):
@@ -514,7 +526,11 @@ def main(args):
             if args.dating:
                 chroms.append([rows[beg][0] for beg, _ in regions])
             if dist is not None:
-                dist.append(distances(rows, regions, gmap))
+                dist.append(
+                    distances(rows, regions, gmap)
+                    if gmap is not None
+                    else physicalDistances(rows, regions)
+                )
             size = batchSize(
                 N, W, regions, K, len(alpha), args, decode=args.fixed_model or args.dating
             )
@@ -540,21 +556,20 @@ def main(args):
                 stats["dating"] = fit(data, P, Q, chroms, ids, dist, args, tmp)
             alpha = np.array([stats["dating"]["generations"]])
             writeDate(out[".date"], stats["dating"])
-        if args.map:
-            stats["generations"] = float(alpha[0])
+        if not use_alpha:
+            stats["generations"] = float(alpha[0]) if len(alpha) == 1 else alpha.tolist()
         if args.fixed_model or args.dating:
             stats["fit"] = dict(mode="fixed", iterations=0, stop="fixed_model")
             print("\nFixed model.", flush=True)
         else:
-            mode = "Baum-Welch" if args.baum_welch else "Regularized Baum-Welch"
-            if args.loo:
-                mode = "LOO refinement" if args.baum_welch else "Regularized LOO refinement"
+            mode = "Regularized Baum-Welch" if args.regularized else "Baum-Welch"
             print(f"\n{mode}:", flush=True)
             P, Q, stats["fit"] = refine(data, P, Q, alpha, args, dist)
         writeMatrix(out[".Q"], Q)
-        np.savetxt(out[".ids"], ids, fmt="%s")
+        out[".ids"].write_text("".join(f"{x}\n" for x in ids), encoding="utf-8")
         if len(paths) > 1:
-            out[".plist"].write_text("".join(f"{Path(args.out).absolute()}{s}.P\n" for s in stems))
+            pfx = resolveOutput(args.out)
+            out[".plist"].write_text("".join(f"{pfx}{s}.P\n" for s in stems), encoding="utf-8")
         mode = "Viterbi" if args.viterbi else ("Mean posterior" if len(alpha) > 1 else "Posterior")
         print(f"\n{mode} decoding:", flush=True)
         for index, (pfx, stem, (Z, c, use, regions, size), p) in enumerate(

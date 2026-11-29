@@ -239,6 +239,41 @@ class AdaptiveFitTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             adaptive(G, min_mac=3)
 
+    def test_adaptive_bounds_large_min_mac_and_monkeypatch_fallback(self):
+        G = np.zeros((16, 10), np.uint8)
+        pos = np.arange(1, 17, dtype=np.int64) * 10
+        meta = (0, "1", 10, 160, 16)
+        opt = dict(alpha=0, min_freq=0, min_mac=1, K_max=255, n_iter=1000)
+
+        # Large min_mac values above uint32 must raise ValueError, not OverflowError
+        for big in (2**32, 2**65):
+            with self.assertRaises(ValueError):
+                adaptive(G, min_mac=big)
+
+        # All-missing windows with huge min_mac still return a single K=0 window
+        _, _, res, _ = adaptive(np.full((16, 10), 255, np.uint8), min_mac=2**65)
+        self.assertEqual(res[0]["stats"]["K"], 0)
+
+        # Invalid minimum or mismatched position length must raise ValueError
+        with self.assertRaises(ValueError):
+            packed_cy.adaptiveCluster(meta, G, False, pos[:4], 8, **opt)
+        with self.assertRaises(ValueError):
+            packed_cy.adaptiveCluster(meta, G, False, pos, 0, **opt)
+
+        # Generic Python sequence positions and patched fitWindow fallback must work
+        _, _, res_list, _ = adaptiveFit(meta, G, False, opt, 8, list(pos))
+        self.assertEqual(res_list[0]["window"], (0, "1", 10, 160, 16))
+        calls = []
+        real_fit = packed_cy.fitWindow
+
+        def spy(*args, **kwargs):
+            calls.append(1)
+            return real_fit(*args, **kwargs)
+
+        with patch("hapla.packed_cy.fitWindow", side_effect=spy):
+            adaptiveFit(meta, G, False, opt, 8, pos)
+        self.assertTrue(calls)
+
 
 ### Check bounded streaming, deterministic fitting, and reusable references
 class AdaptivePipelineTests(TemporaryTests):
