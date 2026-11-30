@@ -108,8 +108,6 @@ def main(args):
         raise ValueError("Please select a valid tolerance!")
     if args.batches < 1:
         raise ValueError("Please select a valid number of mini-batches!")
-    if args.check < 1:
-        raise ValueError("Please select a valid value for convergence check!")
     if args.power < 1:
         raise ValueError("Please select a valid number of power iterations!")
     if args.chunk < 1:
@@ -190,7 +188,6 @@ def main(args):
         Z, weights, snp_count = readSnps(Z, Z_list, w_vec, q_ids, snp_vcf, args.threads, meta)
         k_vec = np.concatenate((k_vec, np.full(snp_count, 2, dtype=np.uint32)))
         W = Z.shape[0]
-        args.batches = 1
         print(
             f"Added {snp_count:,} SNPs ({weights[f_vec[-1] :].sum():,.1f} window equivalents).",
             flush=True,
@@ -398,12 +395,22 @@ def main(args):
     if snp_count:
         stats["snp_markers"] = snp_count
 
-    # Reuse fixed-partition scratch across full and mini-batch updates
+    # Reuse fixed-partition scratch across full and mini-batch updates; keep float64 Hessians
+    # during mini-batch warm-up and skip mini-batching for projection, hybrid SNPs, or small W
+    batches = (
+        1
+        if args.projection is not None or snp_vcf is not None
+        else min(args.batches, max(1, W // 32))
+    )
     Q1, Q2, Qz, T = (np.empty_like(Q) for _ in range(4))
-    P1, P2, Pz = (None, None, None) if args.projection else (np.empty_like(P) for _ in range(3))
+    P1, P2, Pz = (
+        (None, None, None) if args.projection is not None else (np.empty_like(P) for _ in range(3))
+    )
     pt, qt = functions.emWorkspace(N, args.K, k_vec)
     ctx = (Z, k_vec, c_vec, T, pt, qt, w_obs, y, weights)
-    sqp_ws = functions.sqpWorkspace(N, args.K, k_vec, fixed=args.projection is not None)
+    sqp_ws = functions.sqpWorkspace(
+        N, args.K, k_vec, fixed=args.projection is not None, f32_hess=batches == 1
+    )
     like = sqp_ws["like"]
 
     def score(p=P, q=Q):
@@ -416,8 +423,8 @@ def main(args):
     print(f"Initial log-like: {L_pre * L_nrm:,.1f}", flush=True)
     n_retry = 0
     ts = time()
-    functions.emStep(P, Q, P1, Q1, ctx, qo=q_obs, scratch=P2)
-    functions.emStep(P if P1 is None else P1, Q1, P2, Q2, ctx, qo=q_obs, scratch=P2)
+    functions.emStep(P, Q, P1, Q1, ctx, qo=q_obs)
+    functions.emStep(P if P1 is None else P1, Q1, P2, Q2, ctx, qo=q_obs)
     L_cur = score(P if P2 is None else P2, Q2)
     if np.isfinite(L_cur) and L_cur >= L_pre:
         if P2 is not None:
@@ -433,14 +440,11 @@ def main(args):
         else:
             L_cur = L_pre
         n_retry += 1
-    if not np.isfinite(L_cur):
-        raise ValueError("Non-finite ancestry log-likelihood during warm-up")
     L_pre = L_cur
     stats["priming_seconds"] = time() - ts
     printTiming("Warm-up complete.", stats["priming_seconds"])
 
-    # Check convergence on full-data checkpoints
-    batches = min(args.batches, W)
+    # Run mini-batch warm-up with immediate halving, then pipelined full-data QN
     s_win = np.arange(W, dtype=np.uint32) if batches > 1 else None
     L_bat = L_pre
     conv, stalled = False, False
@@ -451,25 +455,24 @@ def main(args):
     for it in range(1, args.iter + 1):
         if batches > 1:
             rng.shuffle(s_win)
-            step = W // batches
             for b in range(batches):
-                rows = s_win[b * step : W if b == batches - 1 else (b + 1) * step]
-                functions.sqpStep(P, Q, P if P1 is not None else None, Q, ctx, sqp_ws, rows)
+                rows = s_win[(b * W) // batches : ((b + 1) * W) // batches]
+                functions.sqpStep(P, Q, P, Q, ctx, sqp_ws, rows)
             L_cur = score()
             if not np.isfinite(L_cur):
                 raise ValueError("Non-finite ancestry log-likelihood during estimation")
             halved = False
-            if L_cur < L_bat + args.tole:
+            if L_cur <= L_bat + args.tole:
                 batches //= 2
                 halved = True
                 print(f"Mini-batches: {batches}", flush=True)
-                L_bat = float("-inf")
                 if batches == 1:
+                    if it < args.iter:
+                        functions.sqpSetPrecision(sqp_ws, N, args.K, k_vec, f32_hess=True)
                     functions.zalReset(sqp_ws)
                     L_pre = L_cur
-            else:
-                L_bat = L_cur
-            if it % args.check and it != args.iter and not halved:
+            L_bat = L_cur
+            if it % 5 and it != args.iter and not halved:
                 continue
         else:
             L_cur, recovered, stalled = functions.sqpQuasi(
@@ -482,11 +485,16 @@ def main(args):
             conv = not stalled and 0.0 <= L_cur - L_pre <= args.tole
             if conv:
                 # Confirm the stopping decision with one constrained SQP step
-                functions.sqpStep(P, Q, P1, Q1, ctx, sqp_ws)
+                if P1 is not None and sqp_ws["p_ready"]:
+                    P1[:] = sqp_ws["p_next"]
+                    sqp_ws["p_ready"] = False
+                    functions.sqpStepQ(P1, Q, Q1, ctx, sqp_ws)
+                else:
+                    functions.sqpStep(P, Q, P1, Q1, ctx, sqp_ws)
                 check = score(P if P1 is None else P1, Q1)
                 if not np.isfinite(check) or check < L_cur:
                     # Confirm with a guaranteed-monotone EM step before declaring convergence
-                    functions.emStep(P, Q, P1, Q1, ctx, qo=q_obs, scratch=P2)
+                    functions.emStep(P, Q, P1, Q1, ctx, qo=q_obs)
                     check = score(P if P1 is None else P1, Q1)
                 if not np.isfinite(check) or check < L_cur:
                     stalled = not np.isfinite(check) or L_cur - check > args.tole
@@ -500,7 +508,7 @@ def main(args):
                     if not conv:
                         functions.zalReset(sqp_ws)
             L_pre = L_cur
-            if it % args.check and it != args.iter and not conv and not stalled:
+            if it % 5 and it != args.iter and not conv and not stalled:
                 continue
         history.append(dict(iteration=it, batches=batches, loglike=L_cur * L_nrm))
         now = time()
@@ -539,7 +547,7 @@ def main(args):
         for p in (args.filelist, args.keep, args.supervised, args.projection, snp_vcf, snp_path)
         if p is not None
     ]
-    if args.projection and F > 1:
+    if args.projection is not None and F > 1:
         inputs += P_list
     stale = (".P", ".plist", ".snp.P") + tuple(p_sfxs if F > 1 else ())
     ts = time()

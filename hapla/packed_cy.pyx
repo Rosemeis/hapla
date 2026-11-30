@@ -4430,7 +4430,7 @@ cdef int _validateClusterParams(
         or not 1 <= n_iter <= 2**31 - 1
     ):
         raise ValueError("Use 1..255 clusters and a 32-bit positive iteration limit")
-    if not isinstance(min_mac, (int, np.integer)) or min_mac < 1:
+    if not isinstance(min_mac, (int, np.integer)) or isinstance(min_mac, bool) or min_mac < 1:
         raise ValueError("min_mac must be a positive integer")
     return 0
 

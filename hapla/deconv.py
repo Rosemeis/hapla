@@ -11,10 +11,9 @@ from hashlib import sha256
 from pathlib import Path
 from time import perf_counter
 
-import numpy as np
-
 from hapla.runtime import (
     commitOutputs,
+    configureThreads,
     printDone,
     printHeader,
     printTiming,
@@ -109,6 +108,8 @@ def suffixes(paths):
 
 ### Stream expanded assignments through one bounded window buffer and hash on write
 def writeClusters(prefix, source, labels, path, selected, ids, rows, include_original):
+    import numpy as np
+
     from hapla.formats import MAGIC, HashingWriter
     from hapla.identity import readIdentity, writeIdentity
     from hapla.vcf_cy import expandDeconv
@@ -145,11 +146,16 @@ def writeBcf(*args):
 
 ### Load a filtered ancestry matrix from memory or spilled temporary storage
 def _loadPath(item):
+    import numpy as np
+
     return item if isinstance(item, np.ndarray) else np.load(item, mmap_mode="r")
 
 
 ### Select ancestry copies globally and publish all chromosome outputs together
 def main(args):
+    configureThreads(1)
+    import numpy as np
+
     from hapla.formats import mapLabels, readMetadata
     from hapla.vcf_cy import BcfThreadPool, deconvWeights, writePathFile
 
@@ -160,7 +166,6 @@ def main(args):
     paths, ids, _, _ = readMetadata(paths, meta=meta)
     N = len(ids)
     weight = np.zeros((N, args.K), np.int64)
-    total = 0
     base = resolveOutput(args.out)
     with ExitStack() as stack:
         tmp = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="hapla-deconv-")))

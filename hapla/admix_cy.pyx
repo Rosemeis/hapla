@@ -64,8 +64,8 @@ cdef extern from *:
                 a->bad = 2;
             } else {
                 int e = 0;
-                a->prod = frexp(a->prod, &e);
-                a->ex += (int64_t)e;
+                a->prod = frexp(a->prod, &e) * 2.0;
+                a->ex += (int64_t)e - 1;
                 a->cnt = 0;
                 return;
             }
@@ -263,10 +263,10 @@ cdef extern from *:
         }
         for (int i = n - 1; i >= 0; --i) {
             const double *ui = U + (ptrdiff_t)i * ld;
-            double s = b[i];
-            HAPLA_OMP_SIMD(omp simd reduction(-:s))
-            for (int k = i + 1; k < n; ++k) s -= ui[k] * b[k];
-            b[i] = s / ui[i];
+            double acc = 0.0;
+            HAPLA_OMP_SIMD(omp simd reduction(+:acc))
+            for (int k = i + 1; k < n; ++k) acc += ui[k] * b[k];
+            b[i] = (b[i] - acc) / ui[i];
         }
     }
 
@@ -425,7 +425,7 @@ cdef extern from *:
                 hapla_chol_solve(nf, A, nf, b);
                 for (int a = 0; a < nf; ++a) d[fr[a]] = b[a];
             }
-            int changed = 0, kkt = 1;
+            int kkt = 1;
             for (int i = 0; i < K; ++i) {
                 int ns = 0;
                 if (state[i] == 0) {
@@ -441,11 +441,9 @@ cdef extern from *:
                 }
                 if (ns != state[i]) {
                     state[i] = ns;
-                    changed = 1;
                 }
             }
             if (kkt) return;
-            if (!changed) break;
         }
     fallback_box:
         for (int i = 0; i < K; ++i) {
@@ -567,7 +565,7 @@ cdef extern from *:
                 hapla_chol_solve(nf, A, nf, b);
                 for (int a = 0; a < nf; ++a) d[fc[a]] = b[a];
             }
-            int changed = 0, kkt = 1;
+            int kkt = 1;
             for (int k = 0; k < K; ++k) {
                 uint8_t ns = state[k];
                 if (state[k] == 0) {
@@ -579,11 +577,9 @@ cdef extern from *:
                 }
                 if (ns != state[k]) {
                     state[k] = ns;
-                    changed = 1;
                 }
             }
             if (kkt) return;
-            if (!changed) break;
         }
     fallback_lb:
         // Primal active-set fallback from feasible d = max(lo, 0)
@@ -746,6 +742,7 @@ cdef extern from *:
             if (st[k] == 0) { fc[nf++] = k; u0[k] = lo_c[k]; }
             else { ac[na++] = k; u0[k] = lo_c[k]; }
         }
+        int ok = 1;
         if (nf == 1) {
             const int i0 = fc[0];
             double s = g_c[i0];
@@ -848,9 +845,11 @@ cdef extern from *:
                         if (j > i) S[fj * K + fi] += s;
                     }
                 }
+            } else {
+                ok = 0;
             }
         }
-        valid[c] = 1;
+        valid[c] = (uint8_t)ok;
     }
 
     // Evaluate dual objective Psi(nu), residual sum_c d_c(nu), and update cluster cache if commit
@@ -1042,14 +1041,18 @@ cdef extern from *:
         double *gs_d = gs_lo + C;
 
         // Window-scale curvature ridge
-        double tr_sum = 0.0;
+        double tr_sum = 0.0, dmax = 0.0;
         for (int c = 0; c < C; ++c) {
             if (!active_c[c]) continue;
             const double *Hc = H_w + (ptrdiff_t)c * kp;
-            for (int k = 0; k < K; ++k) tr_sum += Hc[row_off[k] + k];
+            for (int k = 0; k < K; ++k) {
+                const double dkk = Hc[row_off[k] + k];
+                tr_sum += dkk;
+                if (dkk > dmax) dmax = dkk;
+            }
         }
         const double tau = tr_sum / (double)(n_active * K);
-        const double ridge = (f32h ? 1e-5 : 1e-8) * tau + 1e-12;
+        const double ridge = (f32h ? 1e-5 * dmax : 1e-8 * tau) + 1e-12;
 
         // Fast exact path for biallelic windows (C == 2): single K-variable box QP
         if (C == 2) {
@@ -1278,9 +1281,11 @@ cdef extern from *:
         int *fr = state + K;
 
         hapla_unpack_sym(hp, H, K);
-        double tr = 0.0, gmax = 0.0;
+        double tr = 0.0, dmax = 0.0, gmax = 0.0;
         for (int k = 0; k < K; ++k) {
-            tr += H[k * K + k];
+            const double dkk = H[k * K + k];
+            tr += dkk;
+            if (dkk > dmax) dmax = dkk;
             const double ag = fabs(g[k]);
             if (ag > gmax) gmax = ag;
         }
@@ -1288,7 +1293,7 @@ cdef extern from *:
             if (out != q) memcpy(out, q, (size_t)K * sizeof(double));
             return;
         }
-        const double ridge = (f32h ? 1e-5 : 1e-8) * (tr / (double)K) + 1e-12;
+        const double ridge = (f32h ? 1e-5 * dmax : 1e-8 * (tr / (double)K)) + 1e-12;
         const double mtol = 1e-11 * (gmax + tr / (double)K) + 1e-12;
         const double qhi = 1.0 - (double)(K - 1) * PRO_LO;
         for (int k = 0; k < K; ++k) {
@@ -1327,7 +1332,7 @@ cdef extern from *:
                 const double h00 = H[i0 * K + i0] + ridge;
                 const double h01 = H[i0 * K + i1];
                 const double h11 = H[i1 * K + i1] + ridge;
-                const double den = h00 - 2.0 * h01 + h11;
+                const double den = fmax(h00 - 2.0 * h01 + h11, 2.0 * ridge);
                 const double target = -sumW;
                 b[0] = ((s0 - s1) + (h11 - h01) * target) / den;
                 b[1] = target - b[0];
@@ -3002,13 +3007,15 @@ cpdef void normalizeP(
 
 
 ### Return reusable SQP workspace dimensions for P and Q updates
-def sqpWorkspace(Py_ssize_t N, Py_ssize_t K, const u32[::1] k_vec):
+def sqpWorkspace(
+    Py_ssize_t N, Py_ssize_t K, const u32[::1] k_vec, bint f32_hess = True, bint fixed = False
+):
     cdef:
         int nt = max(1, omp.omp_get_max_threads())
         int c_max = 1
         Py_ssize_t w, kp = K * (K + 1) // 2
         Py_ssize_t q_cap, p_cap, pd_len, pi_len, pu_len, qd_len, qi_len
-        bint f32h = K >= 8
+        bint f32h = f32_hess and K >= 8
         Py_ssize_t elem = 4 if f32h else 8
     if not 1 <= K <= 46340:
         raise ValueError("SQP requires 1 <= K <= 46340")
@@ -3022,20 +3029,20 @@ def sqpWorkspace(Py_ssize_t N, Py_ssize_t K, const u32[::1] k_vec):
     qi_len = hapla_q_ws_ints(<int>K)
 
     # Cap shared outer-product buffers to 64 MiB for Q and 4 MiB per window slab for P
-    q_cap = N if (N * kp * elem <= (64 << 20) or N <= nt * 64) else nt * 64
+    q_cap = N if (N * kp * elem <= (64 << 20) or N <= 64) else nt * 64
     p_cap = max(<Py_ssize_t>c_max, (4 << 20) // max(1, elem * kp))
     return (
-        None if f32h else np.empty((q_cap, kp), dtype=np.float64),
+        None if (fixed or f32h) else np.empty((q_cap, kp), dtype=np.float64),
         None if f32h else np.empty((p_cap, kp), dtype=np.float64),
-        np.empty((q_cap, kp), dtype=np.float32) if f32h else None,
+        np.empty((q_cap, kp), dtype=np.float32) if (not fixed and f32h) else None,
         np.empty((p_cap, kp), dtype=np.float32) if f32h else None,
-        np.empty((nt, c_max * kp), dtype=np.float32) if f32h else None,
+        np.empty((nt, c_max * kp), dtype=np.float32) if (not fixed and f32h) else None,
         np.empty((nt, 64 * kp), dtype=np.float32) if f32h else None,
         np.empty((N, K), dtype=np.float64),
         np.empty((N, kp), dtype=np.float64),
-        np.empty((nt, pd_len), dtype=np.float64),
-        np.empty((nt, pi_len), dtype=np.int32),
-        np.empty((nt, pu_len), dtype=np.uint8),
+        None if fixed else np.empty((nt, pd_len), dtype=np.float64),
+        None if fixed else np.empty((nt, pi_len), dtype=np.int32),
+        None if fixed else np.empty((nt, pu_len), dtype=np.uint8),
         np.empty((nt, qd_len), dtype=np.float64),
         np.empty((nt, qi_len), dtype=np.int32),
         np.empty((nt, K), dtype=np.uint8),
@@ -3109,7 +3116,7 @@ def sqpP(
     else:
         q_cap = q_out.shape[0]
         qo_ptr = &q_out[0, 0]
-    precomp = q_cap >= N
+    precomp = q_cap >= N and (N * kp * (4 if use_f32 else 8) <= (64 << 20) or N <= 64)
     if not precomp:
         if q_cap < 64:
             raise ValueError("SQP Q outer-product buffer too small for tiled path")

@@ -87,8 +87,13 @@ def checkArgs(args):
         or args.date_min >= args.date_max
     ):
         raise ValueError("Date bounds must be finite, positive, and increasing")
+    if args.date_samples == "":
+        raise ValueError("Date sample path must not be empty")
     if not args.dating and (
-        args.date_samples or args.date_jackknife or args.date_min != 1 or args.date_max != 500
+        args.date_samples is not None
+        or args.date_jackknife
+        or args.date_min != 1
+        or args.date_max != 500
     ):
         raise ValueError("Date options require --dating")
     if args.regularized and args.fixed_model:
@@ -127,7 +132,7 @@ def readWindows(rows, counts, args):
     regions, lengths, seen = [], [], set()
     prev, start = None, 0
     for w, row in enumerate(rows):
-        chrom, beg, end, length, _, count = row
+        chrom, beg, _, length, _, count = row
         if count != counts[w]:
             raise ValueError("Window cluster counts differ")
         if prev is None or chrom != prev[0]:
@@ -572,9 +577,7 @@ def main(args):
             out[".plist"].write_text("".join(f"{pfx}{s}.P\n" for s in stems), encoding="utf-8")
         mode = "Viterbi" if args.viterbi else ("Mean posterior" if len(alpha) > 1 else "Posterior")
         print(f"\n{mode} decoding:", flush=True)
-        for index, (pfx, stem, (Z, c, use, regions, size), p) in enumerate(
-            zip(paths, stems, data, P)
-        ):
+        for index, (pfx, stem, (Z, c, use, regions, _), p) in enumerate(zip(paths, stems, data, P)):
             start = perf_counter()
             row = stats["files"][index]
             size = batchSize(N, len(Z), regions, K, len(alpha), args, decode=True)

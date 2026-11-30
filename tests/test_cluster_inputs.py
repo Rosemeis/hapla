@@ -59,7 +59,7 @@ class ClusterInputTests(TemporaryTests):
                 command("cluster", "--bcf", pth, "--out", pfx, *common, *win)
             for nt, shared in ((1, False), (4, False), (4, True)):
                 pfx = self.root / f"{tag}.batch{nt}.{shared}"
-                outs = [Path(f"{pfx}.file{i}") for i in (1, 2)]
+                outs = [Path(f"{pfx}.chr{i}") for i in (1, 2)]
                 win = ["--windows", *starts] if tag == "windows" else []
                 base = ["cluster", "--bcf", *paths, "--threads", nt, *common, *win]
                 res = command(*base, "--out", *([pfx] if shared else outs))
@@ -88,6 +88,22 @@ class ClusterInputTests(TemporaryTests):
         self.assertEqual(res.stdout.count("Time elapsed:"), 2)
         command("cluster", "--bcf", paths[0], "--size", 8, "--min-mac", 1, cwd=self.root)
         self.assertTrue((self.root / "hapla.cluster.bca").is_file())
+        custom = self.root / "custom"
+        command(
+            "cluster",
+            "--bcf",
+            *paths,
+            "--size",
+            8,
+            "--min-mac",
+            1,
+            "--out",
+            custom,
+            "--prefix",
+            "part",
+        )
+        for i in (1, 2):
+            self.assertTrue(Path(f"{custom}.part{i}.bca").is_file())
 
         # Wall-clock gaps between files must not enter either file's elapsed time
         argv = ["hapla", "cluster", "--bcf", *map(str, paths), "--size", "8", "--min-mac", "1"]
@@ -113,6 +129,8 @@ class ClusterInputTests(TemporaryTests):
         for options, message in (
             (["--out", "", "--size", 8], "filename"),
             (["--out", str(self.root) + "/", "--size", 8], "filename"),
+            (["--out", self.root / "bad", "--prefix", "../bad", "--size", 8], "filename"),
+            (["--out", self.root / "bad", "--prefix", "", "--size", 8], "filename"),
             (["--out", *outs, "extra", "--size", 8], "output counts differ"),
             (["--out", *outs, "--windows", starts[0]], "window counts differ"),
             (["--out", *outs, "--windows", *starts, starts[0]], "window counts differ"),

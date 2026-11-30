@@ -71,7 +71,7 @@ def writeMatrix(path, X, fmt="%.10g"):
         return
     row = " ".join([fmt] * X.shape[1]) + "\n"
     chunk = max(1, 8192 // max(1, X.shape[1]))
-    with nullcontext(path) if hasattr(path, "write") else open(path, "w") as dst:
+    with nullcontext(path) if hasattr(path, "write") else open(path, "w", encoding="utf-8") as dst:
         for beg in range(0, len(X), chunk):
             block = X[beg : beg + chunk]
             dst.write((row * len(block)) % tuple(block.flat))

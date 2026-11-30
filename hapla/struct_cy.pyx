@@ -10,18 +10,13 @@ import numpy as np
 cimport openmp as omp
 from cpython.bytes cimport PyBytes_AS_STRING, PyBytes_FromStringAndSize
 from cython.parallel cimport prange
-from libc.math cimport sqrt
-from libc.stdint cimport int64_t, uint8_t, uint16_t, uint32_t, uint64_t
-from libc.stdio cimport snprintf
+from libc.stdint cimport int64_t, uint8_t, uint64_t
 from libc.stdlib cimport free, malloc
 from libc.string cimport memchr, memcpy, memset
 
 ctypedef uint8_t u8
-ctypedef uint16_t u16
-ctypedef uint32_t u32
 ctypedef uint64_t u64
 ctypedef int64_t i64
-ctypedef float f32
 ctypedef double f64
 
 cdef extern from *:
@@ -265,7 +260,7 @@ cdef extern from *:
             int64_t cw = c[w];
             if (c[w + 1] <= cw) continue;
             const uint8_t * HAPLA_RESTRICT zw = Z + w * H;
-            if (obs == NULL || obs[w] == twoN) {
+            if (obs[w] == twoN) {
                 for (int64_t i = i0; i < i1; ++i) {
                     int64_t r = cw + zw[2 * i];
                     int64_t s = cw + zw[2 * i + 1];
@@ -777,6 +772,26 @@ cdef extern from *:
         return v * pow(10.0, (double)shift);
     }
 
+    static inline int hapla_snprintf_g10(char *dst, size_t cap, double v) {
+        int n = snprintf(dst, cap, "%.10g", v);
+        if (n <= 0 || (size_t)n >= cap) return n;
+        char *dot = (char *)memchr(dst, '.', (size_t)n);
+        if (dot == NULL) return n;
+        char *exp = (char *)memchr(dot, 'e', (size_t)(dst + n - dot));
+        if (exp == NULL) exp = (char *)memchr(dot, 'E', (size_t)(dst + n - dot));
+        char *end = (exp != NULL) ? exp : (dst + n);
+        char *trim = end;
+        while (trim > dot && trim[-1] == '0') trim--;
+        if (trim > dst && trim[-1] == '.') trim--;
+        if (trim < end) {
+            size_t tail = (size_t)(dst + n - end);
+            if (tail > 0) memmove(trim, end, tail);
+            n -= (int)(end - trim);
+            dst[n] = '\0';
+        }
+        return n;
+    }
+
     static inline int hapla_fmt_g10_one(char *dst, size_t cap, double v) {
         if (cap < 24) return -1;
         if (isnan(v)) {
@@ -796,7 +811,7 @@ cdef extern from *:
             return (int)(p - dst);
         }
         if (v < 1e-290 || v > 1e290) {
-            return snprintf(dst, cap, "%.10g", (p > dst) ? -v : v);
+            return hapla_snprintf_g10(dst, cap, (p > dst) ? -v : v);
         }
         int e = (int)floor(log10(v));
         double scaled = hapla_scale10(v, 9 - e);
@@ -812,11 +827,11 @@ cdef extern from *:
         double fl = floor(scaled);
         double frac = scaled - fl;
         if (fabs(frac - 0.5) < 1e-3) {
-            return snprintf(dst, cap, "%.10g", (p > dst) ? -v : v);
+            return hapla_snprintf_g10(dst, cap, (p > dst) ? -v : v);
         }
         uint64_t m = (uint64_t)(frac > 0.5 ? fl + 1.0 : fl);
         if (m < 1000000000ULL || m > 10000000000ULL) {
-            return snprintf(dst, cap, "%.10g", (p > dst) ? -v : v);
+            return hapla_snprintf_g10(dst, cap, (p > dst) ? -v : v);
         }
         if (m == 10000000000ULL) {
             m = 1000000000ULL;
@@ -1162,6 +1177,9 @@ cpdef void variation(const u8[:, ::1] Z, const i64[::1] c, const f64[::1] p, f64
         raise ValueError("Invalid dosage variation dimensions")
     if out.shape[0] != p.shape[0]:
         raise ValueError("Invalid dosage variation output dimensions")
+    for w in range(W):
+        if not 0 <= c[w + 1] - c[w] <= 255:
+            raise ValueError("Population structure requires 0..255 clusters per window")
     for w in prange(W, nogil=True, schedule="static"):
         if c[w + 1] > c[w]:
             _variation(&Z[w, 0], &p[c[w]], &out[c[w]], N, c[w + 1] - c[w])
@@ -1290,17 +1308,18 @@ cpdef void rightProduct(
 ### Center and scale the packed GRM without allocating a square matrix
 cpdef f64 normalizeGram(f64[::1] G, f64 den, Py_ssize_t N, bint center):
     cdef:
-        Py_ssize_t i, j, off
+        Py_ssize_t i, j, off, size
         f64 inv, val, total, trace = 0.0, mean = 0.0, scale = 1.0
         f64[::1] u
-    if N < 1 or den <= 0.0 or G.shape[0] < N * (N + 1) // 2:
+    if N < 1 or den <= 0.0:
+        raise ValueError("Invalid GRM normalization dimensions or denominator")
+    size = N * (N + 1) // 2
+    if G.shape[0] < size:
         raise ValueError("Invalid GRM normalization dimensions or denominator")
     inv = 0.5 / den
     u = np.zeros(N) if center else None
     if not center:
-        for i in prange(
-            G.shape[0], nogil=True, schedule="static", use_threads_if=G.shape[0] >= 262144
-        ):
+        for i in prange(size, nogil=True, schedule="static", use_threads_if=size >= 262144):
             G[i] *= inv
         with nogil:
             for i in range(N):
@@ -1367,6 +1386,9 @@ def gram(
         raise ValueError("Invalid Gram observed-count dimensions")
     if W == 0 or N == 0:
         return
+    for w in range(W):
+        if not 0 <= c[w + 1] - c[w] <= 255:
+            raise ValueError("Population structure requires 0..255 clusters per window")
     if obs is not None:
         obs_ptr = &obs[0]
     if threads < 1:

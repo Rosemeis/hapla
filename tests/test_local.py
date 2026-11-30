@@ -1187,3 +1187,28 @@ class LocalPipeline(TemporaryTests):
         for line in plist:
             self.assertNotIn("no_such_dir", line)
             self.assertTrue(Path(line).is_file())
+
+        # Ka == 1 overflowed shift_sum and negative normalizeP entries must raise ValueError
+        with self.assertRaisesRegex(ValueError, "Nonfinite"):
+            cy.posterior(np.array([[[-1e308], [-1e308]]]), np.array([[1.0]]), 0.1)
+        with self.assertRaisesRegex(ValueError, "sum to one"):
+            cy.normalizeP(np.array([[2.0], [-1.0]]), np.array([0, 2], np.int64))
+
+        # Empty --date-samples "" must be rejected with and without --dating
+        for extra in ((), ("--dating", "--map", str(self.root / "missing.map"))):
+            res = command(
+                "local",
+                "--clusters",
+                ref,
+                "--pfile",
+                f"{ref}.P",
+                "--qfile",
+                f"{ref}.Q",
+                "--date-samples",
+                "",
+                *extra,
+                "--out",
+                self.root / "baddate",
+                success=False,
+            )
+            self.assertIn("must not be empty", res.stderr)

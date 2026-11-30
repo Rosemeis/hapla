@@ -433,7 +433,7 @@ class AdmixtureTests(TemporaryTests):
             for j, (z, c) in enumerate(zip(np.array_split(Z, 2), np.array_split(k, 2)), 1)
         ]
         opts = ("admix", "--clusters", *refs, "--power", 2, "--als-iter", 4, "--als-tole", 0)
-        opts += ("--iter", 3, "--check", 1, "--tole", 0, "--batches", 3)
+        opts += ("--iter", 3, "--tole", 0, "--batches", 3)
         keys = ("Initial log-like", "Final log-like", "Iterations", "Final batches", "Converged")
         for K in (3, 5, 6, 8, 16):
             for nt in (1, 2, 4, 8):
@@ -584,8 +584,6 @@ class AdmixtureTests(TemporaryTests):
             "--random-init",
             "--iter",
             1,
-            "--check",
-            5,
             "--batches",
             1,
             "--out",
@@ -669,8 +667,6 @@ class AdmixtureTests(TemporaryTests):
                 nt,
                 "--iter",
                 3,
-                "--check",
-                1,
                 "--batches",
                 2,
                 "--out",
@@ -732,7 +728,6 @@ class AdmixtureTests(TemporaryTests):
                 iter=1,
                 tole=1e-9,
                 batches=1,
-                check=1,
                 power=2,
                 chunk=8,
                 als_iter=10,
@@ -1189,8 +1184,6 @@ class AdmixtureTests(TemporaryTests):
                 5,
                 "--batches",
                 2,
-                "--check",
-                1,
                 "--out",
                 out,
             )
@@ -1219,7 +1212,7 @@ class AdmixtureTests(TemporaryTests):
             )
             proj.append(Path(f"{out}.proj.K8.s42.Q").read_text())
         self.assertEqual(proj[0], proj[1])
-        for bad_opt in (("--p-prior", "1"), ("--loo",)):
+        for bad_opt in (("--p-prior", "1"), ("--loo",), ("--check", "5")):
             res = command("admix", "--clusters", ref, "--K", 8, *bad_opt, success=False)
             self.assertIn("unrecognized arguments", res.stderr)
 
@@ -1265,14 +1258,14 @@ class AdmixtureTests(TemporaryTests):
             real_step = functions.sqpStep
             step_calls = [0]
 
-            def fake_step(*a, **kw):
+            def fakeStep(*a, **kw):
                 res = real_step(*a, **kw)
                 step_calls[0] += 1
                 return ll1 if step_calls[0] == 2 else res
 
             like_calls = iter([-30.0, -30.0, -30.0, ll2])
             with (
-                patch.object(functions, "sqpStep", side_effect=fake_step),
+                patch.object(functions, "sqpStep", side_effect=fakeStep),
                 patch.object(cy, "likelihood", side_effect=lambda *a, **kw: next(like_calls)),
             ):
                 functions.sqpQuasi(P, Q.copy(), None, None, None, Q1, Q2, Qz, ctx, ws, -20.0, 1.0)
@@ -1439,3 +1432,281 @@ class AdmixtureTests(TemporaryTests):
         for line in plist:
             self.assertNotIn("no_dir", line)
             self.assertTrue(Path(line).is_file())
+
+    def test_minibatch_halving_f64_warmup_projection_skip_and_pipelined_fallback(self):
+        from hapla import admix
+
+        # Projection skips mini-batching even on W >= 64, and W < 64 enforces the 32-window floor
+        rng = np.random.default_rng(912)
+        N, W, K = 20, 128, 8
+        k = np.full(W, 4, dtype=np.uint32)
+        Z = rng.integers(0, 4, (W, 2 * N), dtype=np.uint8)
+        ref = writeClusters(self.root, "mb128", Z, np.r_[0, np.cumsum(k)])
+        ref_small = writeClusters(self.root, "mb32", Z[:32], np.r_[0, np.cumsum(k[:32])])
+
+        res_small = command(
+            "admix",
+            "--clusters",
+            ref_small,
+            "--K",
+            4,
+            "--random-init",
+            "--iter",
+            2,
+            "--batches",
+            16,
+            "--out",
+            self.root / "small",
+        )
+        self.assertEqual(readLog(f"{self.root / 'small'}.K4.s42")["Final batches"], "1")
+        self.assertNotIn("Mini-batches:", res_small.stdout)
+
+        P_ref = np.full((W * 4, K), 0.25)
+        pfile = self.root / "ref.P"
+        np.savetxt(pfile, P_ref)
+        res_proj = command(
+            "admix",
+            "--clusters",
+            ref,
+            "--K",
+            K,
+            "--projection",
+            pfile,
+            "--iter",
+            2,
+            "--batches",
+            16,
+            "--out",
+            self.root / "proj128",
+        )
+        self.assertEqual(readLog(f"{self.root / 'proj128'}.proj.K{K}.s42")["Final batches"], "1")
+        self.assertNotIn("Mini-batches:", res_proj.stdout)
+
+        # Mini-batch warm-up keeps float64 Hessians at K=8, halves on consecutive flat epochs,
+        # and switches to float32 Hessians only when entering full-data QN (batches == 1)
+        args = Namespace(
+            clusters=[str(ref)],
+            filelist=None,
+            K=K,
+            keep=None,
+            threads=1,
+            seed=42,
+            iter=3,
+            tole=1e-9,
+            batches=4,
+            power=2,
+            chunk=64,
+            als_iter=5,
+            als_tole=1e-4,
+            subsampling=4,
+            random_init=True,
+            supervised=None,
+            projection=None,
+            no_freqs=True,
+            prefix="chr",
+            out=str(self.root / "halve"),
+            snp_vcf=None,
+        )
+        step_f32, qn_f32 = [], []
+        real_step = functions.sqpStep
+        real_quasi = functions.sqpQuasi
+
+        def spyStep(P, Q, Pn, Qn, ctx, ws, *a, **kw):
+            step_f32.append(ws["f32"])
+            return real_step(P, Q, Pn, Qn, ctx, ws, *a, **kw)
+
+        def spyQuasi(P, Q, P1, P2, Pz, Q1, Q2, Qz, ctx, ws, *a, **kw):
+            qn_f32.append(ws["f32"])
+            return real_quasi(P, Q, P1, P2, Pz, Q1, Q2, Qz, ctx, ws, *a, **kw)
+
+        # Force two consecutive flat epochs so batches halves 4 -> 2 (it 1) -> 1 (it 2)
+        like_seq = iter([-10.0, -9.0, -9.5, -9.6])
+        real_like = cy.likelihood
+
+        def fakeLike(*a, **kw):
+            try:
+                return next(like_seq)
+            except StopIteration:
+                return real_like(*a, **kw)
+
+        with (
+            patch.object(functions, "sqpStep", side_effect=spyStep),
+            patch.object(functions, "sqpQuasi", side_effect=spyQuasi),
+            patch.object(cy, "likelihood", side_effect=fakeLike),
+            redirect_stdout(StringIO()),
+        ):
+            st = admix.main(args)
+        self.assertEqual(st["final_batches"], 1)
+        # 4 batches in epoch 1 + 2 batches in epoch 2 -> all 6 mini-batch calls in float64
+        self.assertEqual(step_f32[:6], [False] * 6)
+        # Iteration 3 runs full-data QN with float32 Hessians enabled
+        self.assertEqual(qn_f32, [True])
+
+        # Non-speculative pipelined sqpP on fallback matches unpipelined bit-for-bit
+        P0, Q0, ctx = fixture(5)
+        P_a, Q_a = P0.copy(), Q0.copy()
+        P_b, Q_b = P0.copy(), Q0.copy()
+        bufs_a = [np.empty_like(P0) for _ in range(3)] + [np.empty_like(Q0) for _ in range(3)]
+        bufs_b = [np.empty_like(P0) for _ in range(3)] + [np.empty_like(Q0) for _ in range(3)]
+        ws_a = functions.sqpWorkspace(len(Q0), 5, ctx[1])
+        ws_b = functions.sqpWorkspace(len(Q0), 5, ctx[1])
+        norm = 2.0 * len(Q0) * float(ctx[1].sum())
+        ll0 = cy.likelihood(ctx[0], P0, Q0, ctx[2], ws_a["like"], ctx[6], None, norm)
+        with patch.object(functions, "_zalSolve", return_value=None):
+            ll_a, _, _ = functions.sqpQuasi(P_a, Q_a, *bufs_a, ctx, ws_a, ll0, norm)
+            ll_b, _, _ = functions.sqpQuasi(P_b, Q_b, *bufs_b, ctx, ws_b, ll0, norm)
+        self.assertTrue(ws_a["p_ready"])
+        p_check = np.empty_like(P_a)
+        functions.sqpStepP(P_a, Q_a, p_check, ctx, ws_b)
+        np.testing.assert_array_equal(ws_a["p_next"], p_check)
+        # Clear ws_b's cache and verify pipelined next iteration saves 1 sqpP call & matches exact
+        ws_b["p_ready"] = False
+        calls_a, calls_b = [0], [0]
+        real_p = functions.sqpStepP
+
+        def countP(counter):
+            def wrapped(*a, **kw):
+                counter[0] += 1
+                return real_p(*a, **kw)
+
+            return wrapped
+
+        with patch.object(functions, "sqpStepP", side_effect=countP(calls_a)):
+            ll2_a, _, _ = functions.sqpQuasi(P_a, Q_a, *bufs_a, ctx, ws_a, ll_a, norm)
+        with patch.object(functions, "sqpStepP", side_effect=countP(calls_b)):
+            ll2_b, _, _ = functions.sqpQuasi(P_b, Q_b, *bufs_b, ctx, ws_b, ll_b, norm)
+        self.assertEqual(calls_a[0] + 1, calls_b[0])
+        self.assertEqual(ll2_a, ll2_b)
+        np.testing.assert_array_equal(P_a, P_b)
+        np.testing.assert_array_equal(Q_a, Q_b)
+
+        # (P1, Q1)-wins fallback caches P2 == sqpP(P1, Q1), resets ZAL, and sets p_ready
+        P_c, Q_c = P0.copy(), Q0.copy()
+        bufs_c = [np.empty_like(P0) for _ in range(3)] + [np.empty_like(Q0) for _ in range(3)]
+        ws_c = functions.sqpWorkspace(len(Q0), 5, ctx[1])
+        ws_c["count"] = 2
+        real_step_p = functions.sqpStepP
+        p_calls = [0]
+
+        def fakeP1Wins(*a, **kw):
+            res = real_step_p(*a, **kw)
+            p_calls[0] += 1
+            if p_calls[0] == 2:
+                return ll0 + 1.0
+            if p_calls[0] == 3:
+                return ll0 + 0.5
+            return res
+
+        with (
+            patch.object(functions, "_zalSolve", return_value=None),
+            patch.object(functions, "sqpStepP", side_effect=fakeP1Wins),
+        ):
+            ll_c, _, _ = functions.sqpQuasi(P_c, Q_c, *bufs_c, ctx, ws_c, ll0, norm)
+        self.assertEqual(ll_c, ll0 + 1.0)
+        self.assertEqual(ws_c["count"], 0)
+        self.assertTrue(ws_c["p_ready"])
+        p_chk1 = np.empty_like(P_c)
+        functions.sqpStepP(P_c, Q_c, p_chk1, ctx, ws_b)
+        np.testing.assert_array_equal(ws_c["p_next"], p_chk1)
+
+        # sqpSetPrecision resets p_ready on precision switch and is a no-op for K < 8
+        ws_lo = functions.sqpWorkspace(len(Q0), 5, ctx[1], f32_hess=False)
+        ws_lo["p_ready"] = True
+        functions.sqpSetPrecision(ws_lo, len(Q0), 5, ctx[1], f32_hess=True)
+        self.assertFalse(ws_lo["f32"])
+        self.assertTrue(ws_lo["p_ready"])
+        ws_hi = functions.sqpWorkspace(2, 8, np.array([2], np.uint32), f32_hess=False)
+        ws_hi["p_ready"] = True
+        functions.sqpSetPrecision(ws_hi, 2, 8, np.array([2], np.uint32), f32_hess=True)
+        self.assertTrue(ws_hi["f32"])
+        self.assertFalse(ws_hi["p_ready"])
+
+        # DBL_TRUE_MIN subnormals in hapla_log_mul2 must stay finite (not underflow 0.5*5e-324)
+        Z_sub = np.zeros((1, 2), dtype=np.uint8)
+        c_sub = np.array([0, 4], dtype=np.uint32)
+        P_sub = np.array([5e-324, 0.0, 1.0, 1.0], dtype=np.float64)
+        Q_sub = np.array([[1.0, 0.0]], dtype=np.float64)
+        ll_sub = cy.likelihood(Z_sub, P_sub, Q_sub, c_sub, np.empty(1), None, None, 1.0)
+        self.assertTrue(np.isfinite(ll_sub))
+        self.assertAlmostEqual(ll_sub, 2.0 * np.log(5e-324), delta=1e-6)
+
+        # Concentrated curvature at large K with f32_hess=True must not flip sign or divide by 0
+        K_big, W_big = 210, 500
+        k_big = np.full(W_big, 2, dtype=np.uint32)
+        c_big = np.arange(0, 2 * W_big + 1, 2, dtype=np.uint32) * K_big
+        Z_big = np.zeros((W_big, 2), dtype=np.uint8)
+        Z_big[W_big // 2 :, :] = 1
+        P_big = np.full((W_big, 2, K_big), 1e-5, dtype=np.float64)
+        P_big[:, 0, :2] = 0.5001
+        P_big[:, 1, :2] = 0.4999
+        P_big[:, 0, 2:] = 1e-5
+        P_big[:, 1, 2:] = 1.0 - 1e-5
+        P_big = P_big.ravel()
+        Q_big = np.full((1, K_big), 1e-5, dtype=np.float64)
+        Q_big[0, 0] = 0.5 * (1.0 - (K_big - 2) * 1e-5)
+        Q_big[0, 1] = Q_big[0, 0]
+        ws_big = cy.sqpWorkspace(1, K_big, k_big, f32_hess=True, fixed=True)
+        Q_out_big = np.empty_like(Q_big)
+        ll_before = cy.likelihood(Z_big, P_big, Q_big, c_big, np.empty(W_big), None, None, 1.0)
+        cy.sqpQ(
+            Z_big,
+            P_big,
+            Q_big,
+            Q_out_big,
+            k_big,
+            c_big,
+            None,
+            ws_big[6],
+            ws_big[7],
+            ws_big[11],
+            ws_big[12],
+            ws_big[13],
+            ws_big[14],
+            p_out_f=ws_big[3],
+            hq_blk=ws_big[5],
+        )
+        self.assertTrue(np.isfinite(Q_out_big).all())
+        ll_after = cy.likelihood(Z_big, P_big, Q_out_big, c_big, np.empty(W_big), None, None, 1.0)
+        self.assertGreaterEqual(ll_after, ll_before)
+
+        # --tole 0 on zero-improvement monomorphic windows (W=64) must halve to 1 and converge
+        ref_mono = writeClusters(
+            self.root, "mono64", np.zeros((64, 8), np.uint8), np.arange(65, dtype=np.int64)
+        )
+        command(
+            "admix",
+            "--clusters",
+            ref_mono,
+            "--K",
+            2,
+            "--random-init",
+            "--tole",
+            0,
+            "--batches",
+            4,
+            "--iter",
+            10,
+            "--out",
+            self.root / "mono_out",
+        )
+        st_mono = readLog(f"{self.root / 'mono_out'}.K2.s42")
+        self.assertEqual(st_mono["Final batches"], "1")
+        self.assertEqual(st_mono["Converged"], "yes")
+
+        # 32-window floor boundary: W=63 stays at 1 batch while W=64 allows 2
+        ref_63 = writeClusters(self.root, "mb63", Z[:63], np.r_[0, np.cumsum(k[:63])])
+        command(
+            "admix",
+            "--clusters",
+            ref_63,
+            "--K",
+            4,
+            "--random-init",
+            "--iter",
+            1,
+            "--batches",
+            16,
+            "--out",
+            self.root / "out63",
+        )
+        self.assertEqual(readLog(f"{self.root / 'out63'}.K4.s42")["Final batches"], "1")

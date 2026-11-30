@@ -26,6 +26,7 @@ cdef extern from *:
     """
     #include <math.h>
     #include <stdint.h>
+    #include <stdio.h>
     #include <stdlib.h>
     #include <string.h>
     #ifdef _OPENMP
@@ -1407,8 +1408,11 @@ def evalWindows(
 ### Extract sparse missingness pattern (sample indices and h in {0, 1}) for one window
 def missingPattern(const u8[::1] z):
     cdef:
-        Py_ssize_t N = z.shape[0] // 2, i, count = 0, pos = 0
+        Py_ssize_t N, i, count = 0, pos = 0
         u8 a, b
+    if z.shape[0] % 2:
+        raise ValueError("Missingness pattern requires diploid haplotype rows")
+    N = z.shape[0] // 2
     for i in range(N):
         if z[2 * i] == 255 or z[2 * i + 1] == 255:
             count += 1
@@ -1571,15 +1575,19 @@ cdef int _row(const f64* a, const f64* b, char* buf, Py_ssize_t N, i64* size) no
 def writeMatrix(int fd, const f64[:, ::1] A, const f64[:, ::1] B = None):
     cdef:
         Py_ssize_t M = A.shape[0], N = A.shape[1], start, i, row, end
-        Py_ssize_t width = 32 * N + 1, batch = max(1, min(256, 16 * 1024**2 // width))
-        u8[:, ::1] buf = np.empty((batch, width), np.uint8)
-        i64[::1] size = np.empty(batch, np.int64)
+        Py_ssize_t width, batch
+        u8[:, ::1] buf
+        i64[::1] size
         int copy, bad = 0
         FILE* out
     if N < 1:
         raise ValueError("Residual output requires nonempty rows")
     if B is not None and (B.shape[0] != M or B.shape[1] != N):
         raise ValueError("Correlation output dimensions differ")
+    width = 32 * N + 1
+    batch = max(1, min(256, 16 * 1024**2 // width))
+    buf = np.empty((batch, width), np.uint8)
+    size = np.empty(batch, np.int64)
     copy = dup(fd)
     if copy < 0:
         raise OSError("Cannot duplicate residual output handle")

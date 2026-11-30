@@ -30,6 +30,7 @@ def createBuffer(read, ids, chroms, limit, *, sites=None, b_read=16 * 1024**2):
         variants=0,
         time=0.0,
         eof=False,
+        peek=None,
     )
 
 
@@ -39,7 +40,7 @@ def fillBuffer(buf, n):
     left = end - beg
     if n > len(buf["pos"]):
         raise ValueError("A window exceeds the input buffer. Increase --buffer-mb")
-    if left >= n or buf["eof"]:
+    if left >= n or (buf["eof"] and buf["peek"] is None):
         return left
     keys = ("G", "pos", "rid", "miss")
     if beg and left:
@@ -50,6 +51,15 @@ def fillBuffer(buf, n):
                 memmove(arr.ctypes.data, arr.ctypes.data + beg * step, left * step)
             else:
                 arr[:left] = arr[beg:end]
+    if buf["peek"] is not None:
+        for key, val in zip(keys, buf["peek"]):
+            buf[key][left] = val[0]
+        buf["peek"] = None
+        left += 1
+        buf["variants"] += 1
+        if left >= n or buf["eof"]:
+            buf["beg"], buf["end"] = 0, left
+            return left
     stop = min(len(buf["pos"]), left + max(n - left, buf["chunk"]))
     start = perf_counter()
     m = buf["read"](*(buf[k][left:stop] for k in keys))
@@ -60,6 +70,31 @@ def fillBuffer(buf, n):
     buf["beg"], buf["end"] = 0, left + m
     buf["variants"] += m
     return left + m
+
+
+### Probe one record past a full buffer to distinguish EOF or boundaries from overflow
+def _probeFull(buf):
+    if buf["eof"]:
+        return None
+    if buf["peek"] is not None:
+        return buf["peek"]
+    H = buf["G"].shape[1]
+    peek = (
+        np.empty((1, H), np.uint8),
+        np.empty(1, np.int64),
+        np.empty(1, np.int32),
+        np.empty(1, np.uint8),
+    )
+    start = perf_counter()
+    m = buf["read"](*peek)
+    buf["time"] += perf_counter() - start
+    if m == 0:
+        buf["eof"] = True
+        if buf["sites"] is not None:
+            buf["sites"](True)
+        return None
+    buf["peek"] = peek
+    return peek
 
 
 ### Advance while retaining overlapping variants for the next window
@@ -117,6 +152,13 @@ def physicalWindows(buf, length):
             n = int(np.searchsorted(pos, limit, side="right"))
             if n < end or end < buf["end"] - buf["beg"] or buf["eof"]:
                 break
+            if buf["end"] - buf["beg"] == len(buf["pos"]):
+                nxt = _probeFull(buf)
+                if nxt is None:
+                    break
+                if int(nxt[2][0]) != int(buf["rid"][buf["beg"]]) or int(nxt[1][0]) > limit:
+                    break
+                raise ValueError("A window exceeds the input buffer. Increase --buffer-mb")
             fillBuffer(buf, buf["end"] - buf["beg"] + 1)
         yield takeWindow(buf, n)
         advanceBuffer(buf, n)
@@ -187,6 +229,13 @@ def predefinedWindows(buf, idx):
             while not buf["eof"]:
                 if chromosomeEnd(buf) < buf["end"] - buf["beg"]:
                     raise ValueError("A predefined window crosses a chromosome boundary")
+                if buf["end"] - buf["beg"] == len(buf["pos"]):
+                    nxt = _probeFull(buf)
+                    if nxt is None:
+                        break
+                    if int(nxt[2][0]) != int(buf["rid"][buf["beg"]]):
+                        raise ValueError("A predefined window crosses a chromosome boundary")
+                    raise ValueError("A window exceeds the input buffer. Increase --buffer-mb")
                 fillBuffer(buf, buf["end"] - buf["beg"] + 1)
             n = buf["end"] - buf["beg"]
         if chromosomeEnd(buf) < n:

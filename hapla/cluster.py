@@ -6,7 +6,6 @@ from contextlib import ExitStack
 from copy import copy
 from functools import partial
 from hashlib import sha256
-from os import sep
 from pathlib import Path
 from threading import local
 from time import perf_counter
@@ -14,11 +13,13 @@ from time import perf_counter
 from hapla.runtime import (
     batches,
     batchSize,
+    checkOutputs,
     commitOutputs,
     openReader,
     printDone,
     printHeader,
     printMissing,
+    resolveOutput,
     runBatches,
     stageOutputs,
     threadPlan,
@@ -196,6 +197,8 @@ def fitBatch(batch, opt, medians, missing, minimum=None, plink=False):
 def main(args):
     if not args.vcf:
         raise ValueError("Provide an existing phased VCF/BCF with --bcf or --vcf")
+    if not args.prefix or any(x in args.prefix for x in ("/", "\\")):
+        raise ValueError("Output chromosome prefix must be a filename component")
     n = len(args.vcf)
     out = args.out
     if out is None:
@@ -203,9 +206,8 @@ def main(args):
         for sfx in (".gz", ".bgz", ".bcf", ".vcf"):
             out = [p.removesuffix(sfx) for p in out]
     elif len(out) == 1 and n > 1:
-        if out[0].split(sep)[-1] in ("", ".", ".."):
-            raise ValueError("Output prefix must include a filename")
-        out = [f"{out[0]}.file{i}" for i in range(1, n + 1)]
+        resolveOutput(out[0])
+        out = [f"{out[0]}.{args.prefix}{i}" for i in range(1, n + 1)]
     if len(out) != n:
         raise ValueError(
             "--out requires one shared prefix or one per VCF/BCF input. "
@@ -215,7 +217,7 @@ def main(args):
         raise ValueError(
             "--windows requires one file per VCF/BCF input. Input and window counts differ"
         )
-    if len({Path(p).resolve() for p in out}) != n:
+    if len({resolveOutput(p) for p in out}) != n:
         raise ValueError("Output prefixes must be distinct")
     jobs = []
     for pth, pfx, win in zip(args.vcf, out, args.windows or [None] * n):
@@ -226,20 +228,17 @@ def main(args):
     nt, nio = threadPlan(args.threads, args.io_threads)
     from hapla.formats import outputSuffixes
 
+    # Check every output against all inputs before reading maps or opening inputs
+    inputs = [*args.vcf, *(args.windows or []), args.map]
+    sfxs = outputSuffixes(args.medians, args.plink)
+    for cur in jobs:
+        checkOutputs(cur.out, sfxs, inputs)
     if args.map is not None:
         from hapla.maps import readMap
 
         data = readMap(args.map)
     else:
         data = None
-
-    # Check every output against all inputs before publishing the first chromosome
-    inputs = [*args.vcf, *(args.windows or []), args.map]
-    if n > 1:
-        sfxs = outputSuffixes(args.medians, args.plink)
-        with ExitStack() as stack:
-            for cur in jobs:
-                stageOutputs(stack, cur.out, sfxs, inputs)
     printHeader("cluster", jobs[0])
     stats = []
     for i, cur in enumerate(jobs, 1):
@@ -383,7 +382,7 @@ def clusterFile(args, nt, nio, data, inputs):
         key = sha256(site_id.digest() + fit_key.digest() + digests[".win"].digest())
         writeIdentity(out, key.hexdigest(), stats["windows"], stats["clusters"], hashes=digests)
 
-        # Flush staged files before replacing previous outputs
+        # Record run statistics and publish staged outputs
         stats.update(
             samples=len(src.samples),
             variants=buf["variants"],

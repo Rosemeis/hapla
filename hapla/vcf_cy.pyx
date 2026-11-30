@@ -1,6 +1,6 @@
 # cython: language_level=3
 # cython: boundscheck=False, wraparound=False, initializedcheck=False
-"""Bounded native HTSlib reading of phased, diploid, biallelic GT."""
+"""Native HTSlib VCF/BCF I/O and deconvolution path/support kernels."""
 
 __author__ = "Jonas Meisner"
 
@@ -1282,6 +1282,8 @@ def writeDeconvBcf(
                 if seen == width[w]:
                     seen = 0
                     w += 1
+        if error == 6:
+            raise OSError(f"Cannot write BCF record: {out}")
         if error or w != W or seen:
             reason = {
                 1: "Malformed or truncated BCF record",
@@ -1289,7 +1291,6 @@ def writeDeconvBcf(
                 3: "Genotype input has more variants than cluster windows",
                 4: "Cannot remove unsupported sample FORMAT fields",
                 5: "Cannot update output genotypes",
-                6: "Cannot write BCF record",
                 7: "Only biallelic variants are supported",
                 8: "Genotype coordinates differ from cluster windows",
                 9: "Only phased diploid biallelic GT is supported",

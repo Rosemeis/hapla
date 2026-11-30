@@ -84,8 +84,8 @@ def resolveOutput(pfx):
     return raw.parent.resolve() / raw.name
 
 
-### Stage all requested files beside their final destinations
-def stageOutputs(stack, pfx, sfxs, inputs=(), *, stale=_OPTIONAL):
+### Validate destination files and input collisions without touching the filesystem
+def checkOutputs(pfx, sfxs, inputs=(), *, stale=_OPTIONAL):
     pfx = resolveOutput(pfx)
     sources = dict.fromkeys(Path(p).resolve() for p in inputs if p is not None)
     for sfx in dict.fromkeys((*sfxs, *stale)):
@@ -96,6 +96,12 @@ def stageOutputs(stack, pfx, sfxs, inputs=(), *, stale=_OPTIONAL):
             dst.exists() and any(src.exists() and os.path.samefile(dst, src) for src in sources)
         ):
             raise ValueError(f"Output conflicts with input: {dst}")
+    return pfx
+
+
+### Stage all requested files beside their final destinations
+def stageOutputs(stack, pfx, sfxs, inputs=(), *, stale=_OPTIONAL):
+    pfx = checkOutputs(pfx, sfxs, inputs, stale=stale)
     pfx.parent.mkdir(parents=True, exist_ok=True)
     tmp = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix=".hapla-", dir=pfx.parent)))
     return {sfx: tmp / f"output{sfx}" for sfx in sfxs}

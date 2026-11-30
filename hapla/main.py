@@ -206,6 +206,12 @@ def main():
         default="window",
         help="Mark an affected haplotype window missing, or reject missing GT (window)",
     )
+    clu.add_argument(
+        "--prefix",
+        default="chr",
+        metavar="OUTPUT",
+        help="Prefix for multiple output files when one --out is given (chr)",
+    )
 
     # hapla predict
     pre.add_argument(
@@ -219,13 +225,17 @@ def main():
     pca.add_argument(
         "--grm", action="store_true", help="Estimate genome-wide relationship matrix (GRM)"
     )
-    pca.add_argument("--projection", metavar="FILE", help="Project samples on to existing PC space")
+    pca.add_argument(
+        "--projection", metavar="PREFIX", help="Project samples onto existing PC space"
+    )
     pca.add_argument(
         "--grm-no-center", action="store_true", help="Disable GRM centering and Gower scaling"
     )
     pca.add_argument("--pca", type=int, metavar="INT", help="Perform PCA and extract eigenvectors")
     pca.add_argument("--loadings", action="store_true", help="Save frequencies and loadings of SVD")
-    pca.add_argument("--raw", action="store_true", help="Raw output without '*.fam' info")
+    pca.add_argument(
+        "--raw", action="store_true", help="Omit FID/IID columns from eigenvector output"
+    )
     pca.add_argument(
         "--hsm", action="store_true", help="Export the full haplotype sharing kernel in GCTA format"
     )
@@ -270,13 +280,6 @@ def main():
     )
     adm.add_argument(
         "--batches", type=int, default=16, metavar="INT", help="Number of initial mini-batches (16)"
-    )
-    adm.add_argument(
-        "--check",
-        type=int,
-        default=5,
-        metavar="INT",
-        help="Number of iterations between convergence checks (5)",
     )
     adm.add_argument("--supervised", metavar="FILE", help="Path to population assignment file")
     adm.add_argument(

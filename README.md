@@ -80,8 +80,8 @@ hapla local --clusters chr{1..22} \
 - Pass multiple cluster prefixes via shell expansion (`--clusters chr{1..22}`) or
   `--filelist prefixes.txt` in genomic order. Sample IDs and order must match
   across files; `P` lists must follow cluster order and `Q` rows must follow sample order.
-- Keep `.bca`, `.ids`, `.win`, and `.ref` together (plus `.bcm`, `.blk`, `.sites`
-  when `--medians` is used).
+- Keep `.bca`, `.ids`, `.win`, and `.ref` together (plus `.bcm`, `.blk`, `.wix`,
+  and `.sites` when `--medians` is used).
 - Outputs are staged atomically so failed runs preserve previous files. Every
   command writes a `.log` with parameters, diagnostics, and timings.
 - Run `hapla COMMAND --help` for the complete option list and defaults.
@@ -112,16 +112,16 @@ Choose one windowing scheme:
   any mismatch); `--min-freq` (0.001) and `--min-mac` (5) prune rare clusters;
   `--max-clusters` caps clusters per window in `1..255` (255; byte 255 encodes
   missing); `--max-iterations` (1000) bounds growth/pruning rounds.
-- **Extras & I/O**: `--medians` writes `.bcm`, `.blk`, and `.sites` for `predict`
+- **Extras & I/O**: `--medians` writes `.bcm`, `.blk`, `.wix`, and `.sites` for `predict`
   and `local --medians`; `--plink` exports binary PLINK (`.bed`/`.bim`/`.fam`,
   with optional `--duplicate-fid`); `--buffer-mb` (256), `--io-threads`, and
   `--batch-windows` (32) tune streaming memory and worker granularity.
 - **Multi-file batching**: pass multiple inputs to process chromosomes sequentially
   using all `--threads`. Supply paired `--out` prefixes, one shared `--out`
-  (producing `<out>.file1`, `<out>.file2`, ...), or omit `--out` to name outputs
-  after each input stem in the current directory (single input defaults to `hapla.cluster`).
-  A shared `--map` may cover all chromosomes; a failure stops the run while
-  preserving completed files.
+  (producing `<out>.chr1`, `<out>.chr2`, ...; `--prefix` changes `chr`), or omit
+  `--out` to name outputs after each input stem in the current directory (single
+  input defaults to `hapla.cluster`). A shared `--map` may cover all chromosomes;
+  a failure stops the run while preserving completed files.
 
 ### Out-of-sample assignment (`predict`)
 
@@ -168,7 +168,7 @@ hapla struct --clusters chr{1..22} --hsm-svd 20 --hsm-groups 5 --threads 8 --out
 - `--hsm-groups INT`: clusters samples in sharing-kernel space (`.hsm.grp`).
   Groups summarize sharing structure and need not represent discrete populations.
 - `--hsm`: exports the full centered sharing kernel in GCTA format
-  (`.hsm.grm.bin`, `.hsm.grm.N.bin`, `.hsm.grm.id`; quadratic storage).
+  (`.hsm.grm.bin`, `.hsm.grm.id`; quadratic storage).
 - **Sharing weights & options**: `--hsm-sqrt` applies a square-root transform to
   sharing profiles before centering; `--map FILE` weights runs in genetic Morgans
   instead of Mb physical distance; `--hsm-matches` (32) caps tied maximal matches;
@@ -193,9 +193,10 @@ hapla admix --clusters chr{1..22} --K 5 --threads 8 --out fit
     the same SNP input and the companion `.snp.P` file.
 - **Initialization & convergence**: initialized via subsampled SVD/ALS
   (`--subsampling` 4, `--als-iter` 1000, `--als-tole` 1e-4, `--power` 11,
-  `--chunk` 4096) followed by mini-batch warmup (`--batches` 16), or `--random-init`.
-  Control main optimization with `--iter` (1000), `--tole` (1e-9), `--check` (5),
-  and `--seed` (42). Compare multiple seeds per `K`; component order can permute.
+  `--chunk` 4096) followed by float64 mini-batch warm-up (`--batches` 16,
+  skipped for `--projection` or small window counts), or `--random-init`.
+  Control main optimization with `--iter` (1000), `--tole` (1e-9), and
+  `--seed` (42). Compare multiple seeds per `K`; component order can permute.
 - **Subsetting & outputs**: `--keep FILE` restricts analysis to listed sample IDs;
   `--no-freqs` skips writing `P`; `--prefix` (`chr`) names per-file `P` outputs.
   Files are named `<out>.K<K>.s<seed>` (or `<out>.proj.K<K>.s<seed>` for projection)

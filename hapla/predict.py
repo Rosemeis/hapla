@@ -10,6 +10,7 @@ from time import perf_counter
 
 from hapla.runtime import (
     batchSize,
+    checkOutputs,
     commitOutputs,
     openReader,
     printDone,
@@ -196,8 +197,12 @@ def main(args):
     from hapla.identity import readIdentity, writeIdentity
     from hapla.windows import createBuffer
 
-    # Map the reference and protect all input paths
+    # Validate outputs before hashing the reference and open inputs before creating directories
     start = perf_counter()
+    inputs = [args.vcf]
+    inputs += [f"{args.ref}{s}" for s in (".bcm", ".win", ".wix", ".sites", ".ref")]
+    sfxs = outputSuffixes(False, args.plink)
+    checkOutputs(args.out, sfxs, inputs)
     ident = readIdentity(args.ref, (".bcm", ".win", ".wix", ".sites"))
     ref, R = readReference(args.ref)
     if ident["windows"] != len(ref) or ident["clusters"] != sum(k for _, k, _ in ref):
@@ -206,15 +211,13 @@ def main(args):
 
     R_arr = R.view(np.ndarray) if isinstance(R, np.memmap) else R
     mem = args.buffer_mb * 1024**2
-    inputs = [args.vcf]
-    inputs += [f"{args.ref}{s}" for s in (".bcm", ".win", ".wix", ".sites", ".ref")]
     stats = dict(windows=0, missing_assignments=0)
     printHeader("predict", args)
     with ExitStack() as stack:
-        out = stageOutputs(stack, args.out, outputSuffixes(False, args.plink), inputs)
         sites = stack.enter_context(open(f"{args.ref}.sites", "rb"))
         readHeader(sites)
         src, stats["diagnostics"] = openReader(stack, args.vcf, nio)
+        out = stageOutputs(stack, args.out, sfxs, inputs)
         ids = src.samples
         print(
             f"Data size: {len(ids):,} samples, {len(ref):,} windows\nPredicting clusters.",
@@ -272,7 +275,7 @@ def main(args):
 
         writeIdentity(out, ident["reference"], ident["windows"], ident["clusters"], hashes=digests)
 
-        # Flush staged files before replacing previous outputs
+        # Record run statistics and publish staged outputs
         stats.update(
             samples=len(ids),
             clusters=ident["clusters"],

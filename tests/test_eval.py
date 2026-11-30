@@ -313,3 +313,9 @@ class EvaluationPipeline(TemporaryTests):
         self.assertGreater(s_m, 1.0)
         np.testing.assert_array_equal(correlation(C_m, s_m), np.zeros((N_m, N_m)))
         np.testing.assert_array_equal(correlation(E_m, v_m), np.zeros((N_m, N_m)))
+
+        # missingPattern must reject odd haplotype lengths
+        from hapla import eval_cy
+
+        with self.assertRaises(ValueError):
+            eval_cy.missingPattern(np.zeros(3, dtype=np.uint8))

@@ -11,9 +11,9 @@ cimport openmp as omp
 from cython.parallel cimport prange, threadid
 from libc.math cimport sqrt
 from libc.stdint cimport int32_t, int64_t, uint8_t, uint32_t
-from libc.stdio cimport FILE, fclose, fopen, fwrite
+from libc.stdio cimport FILE, fclose, fopen
 from libc.stdlib cimport free, malloc
-from libc.string cimport memcpy, memmove, memset
+from libc.string cimport memcpy, memmove
 
 ctypedef uint8_t u8
 ctypedef uint32_t u32
@@ -1114,7 +1114,7 @@ def transpose(
                 tcnt[t, j] = p + 1
 
 
-### Apply sparse sharing to a narrow sketch with 8-column register blocking
+### Apply sparse sharing to a narrow sketch with 4-entry row unrolling
 def product(
     const i64[::1] ptr,
     const u32[::1] col,

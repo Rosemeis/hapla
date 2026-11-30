@@ -328,3 +328,4 @@ def main(args):
         writeLog(out, "eval", args, stats)
         commitOutputs(args.out, out, stale=())
     printDone(args.out, out, stats["elapsed_seconds"])
+    return stats

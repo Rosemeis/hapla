@@ -568,3 +568,27 @@ class StructurePipeline(TemporaryTests):
                 success=False,
             )
             self.assertIn("error:", res.stderr)
+
+        # variation and gram must reject >255 clusters and non-monotone offsets
+        with self.assertRaises(ValueError):
+            cy.variation(
+                np.zeros((1, 2), np.uint8),
+                np.array([0, 256], np.int64),
+                np.zeros(256),
+                np.zeros(256),
+            )
+        with self.assertRaises(ValueError):
+            cy.gram(
+                np.zeros((2, 2), np.uint8), np.array([0, 2, 1], np.int64), np.ones(1), np.zeros(1)
+            )
+
+        # normalizeGram(center=False) must only scale the N*(N+1)//2 lower triangle
+        G_ov = np.array([2.0, 0.0, 2.0, 99.0], dtype=np.float64)
+        cy.normalizeGram(G_ov, 1.0, 2, False)
+        np.testing.assert_array_equal(G_ov, [1.0, 0.0, 1.0, 99.0])
+
+        # formatMatrix must match Python %.10g on tie-to-even values rounding to scientific
+        tie = np.array([[10000000005.0, 12345678905.0, -10000000005.0]], dtype=np.float64)
+        got = cy.formatMatrix(tie).decode("ascii").strip().split()
+        exp = [f"{v:.10g}" for v in tie[0]]
+        self.assertEqual(got, exp)

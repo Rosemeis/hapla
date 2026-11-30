@@ -467,8 +467,6 @@ class FormatAndPipelineTests(TemporaryTests):
                 5,
                 "--batches",
                 1,
-                "--check",
-                1,
                 "--seed",
                 1,
                 "--out",
@@ -544,6 +542,74 @@ class FormatAndPipelineTests(TemporaryTests):
         self.assertEqual(p.size, 0)
         self.assertEqual(Path(f"{prefix}.bcm").read_bytes(), MAGIC)
         self.assertEqual(Path(f"{prefix}.bed").read_bytes(), bytes((108, 27, 1)))
+
+    def test_exact_buffer_eof_windows_and_clean_preflight_validation(self):
+        from hapla import packed_cy
+
+        # Exact-capacity windows at EOF and mid-file boundaries must not falsely overflow
+        vcf = self.root / "exact10.vcf"
+        writeVcf(vcf, [("1", 10 * (i + 1), ("0|1",)) for i in range(10)], samples=("s0",))
+        with Reader(vcf) as r:
+            buf = createBuffer(r.readInto, r.samples, r.contigs, 15 * 10)
+            wins = list(physicalWindows(buf, 1000))
+            self.assertEqual([(m[0], m[4]) for m, _, _ in wins], [(0, 10)])
+        with Reader(vcf) as r:
+            buf = createBuffer(r.readInto, r.samples, r.contigs, 15 * 10)
+            wins = list(predefinedWindows(buf, [0]))
+            self.assertEqual([(m[0], m[4]) for m, _, _ in wins], [(0, 10)])
+
+        # Mid-file exact-capacity physical window followed by a second window must preserve records
+        vcf2 = self.root / "exact12.vcf"
+        rows = [("1", i + 1, ("0|1",)) for i in range(10)] + [
+            ("1", 500, ("1|0",)),
+            ("1", 501, ("1|1",)),
+        ]
+        writeVcf(vcf2, rows, samples=("s0",))
+        with Reader(vcf2) as r:
+            buf = createBuffer(r.readInto, r.samples, r.contigs, 15 * 10)
+            wins = list(physicalWindows(buf, 50))
+            self.assertEqual([(m[0], m[4]) for m, _, _ in wins], [(0, 10), (10, 2)])
+            self.assertEqual(wins[1][0][2], 500)
+
+        # Multi-file preflight must not create parent directories when a later output is invalid
+        ghost = self.root / "ghost_dir"
+        res = command(
+            "cluster",
+            "--vcf",
+            vcf,
+            vcf2,
+            "--size",
+            5,
+            "--out",
+            ghost / "a",
+            str(self.root) + "/",
+            success=False,
+        )
+        self.assertIn("filename", res.stderr)
+        self.assertFalse(ghost.exists())
+
+        # Unrelated symlink a -> b must not trigger a false output collision for --out a b
+        link = self.root / "sym_a"
+        link.symlink_to(self.root / "sym_b")
+        command(
+            "cluster",
+            "--vcf",
+            vcf,
+            vcf2,
+            "--size",
+            5,
+            "--min-mac",
+            1,
+            "--out",
+            link,
+            self.root / "sym_b",
+        )
+        self.assertTrue((self.root / "sym_a.bca").is_file())
+        self.assertTrue((self.root / "sym_b.bca").is_file())
+
+        # packed_cy rejects boolean min_mac
+        with self.assertRaisesRegex(ValueError, "min_mac"):
+            packed_cy.fitWindow(np.zeros((2, 4), np.uint8), min_mac=True)
 
 
 if __name__ == "__main__":

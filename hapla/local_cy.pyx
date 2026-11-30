@@ -2826,16 +2826,19 @@ def normalizeP(f64[:, ::1] P, const i64[::1] c):
     cdef:
         Py_ssize_t W = c.shape[0] - 1, K = P.shape[1], w, k, a
         f64 total, inv
-        int bad = 0
+        int bad = 0, neg
     if not _offsetsValid(c) or c[W] != P.shape[0] or K < 1:
         raise ValueError("Invalid frequency dimensions")
     for w in prange(W, nogil=True, schedule="static"):
         if c[w + 1] > c[w]:
             for k in range(K):
                 total = 0
+                neg = 0
                 for a in range(c[w], c[w + 1]):
+                    if not isfinite(P[a, k]) or P[a, k] < 0:
+                        neg = 1
                     total = total + P[a, k]
-                if not isfinite(total) or fabs(total - 1) > 1e-5:
+                if neg or not isfinite(total) or fabs(total - 1) > 1e-5:
                     bad |= 1
                 else:
                     inv = 1.0 / total
@@ -3632,6 +3635,8 @@ cdef int _runHaplotype(
     if mode < 0:
         return -1
     if Ka == 1:
+        if not isfinite(shift_sum):
+            return -1
         _oneState(
             shift_sum, act[0], W, K, A, exp_s, step_s,
             G_out, count_out, D_out, P_out, ll_out, mean_ll_out,
