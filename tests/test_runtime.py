@@ -73,9 +73,14 @@ class OutputTests(TemporaryTests):
     def test_cli_double_dash_prefix_and_commit_rollback_resilience(self):
         from hapla.runtime import commitOutputs, stageOutputs
 
-        # Leading "--" before a subcommand must work, and removed fatash alias must fail
+        # Leading "--" before a subcommand must work across Python 3.11+, without
+        # treating "-- --version" as an option, and removed fatash alias must fail
         res = command("--", "local", "--version")
         self.assertIn(f"v{hapla.__version__}", res.stdout)
+        res_h = command("--", "local")
+        self.assertIn("usage: hapla local", res_h.stdout)
+        res_d = command("--", "--version", success=False)
+        self.assertIn("invalid choice", res_d.stderr)
         res_f = command("fatash", "--version", success=False)
         self.assertIn("invalid choice", res_f.stderr)
 

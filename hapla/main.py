@@ -562,14 +562,15 @@ def main():
 
     # Parse once and dispatch through the matching command parser
     argv = list(sys.argv[1:])
-    args = parser.parse_args(argv)
+    parse_argv = argv[1:] if len(argv) > 1 and argv[0] == "--" and argv[1] in cmds else argv
+    args = parser.parse_args(parse_argv)
     cmd = args._command
     if cmd is None:
         parser.print_help()
         return
     del args._command
     sub = cmds[cmd]
-    if not argv[argv.index(cmd) + 1 :]:
+    if not parse_argv[parse_argv.index(cmd) + 1 :]:
         sub.print_help()
         return
     run = import_module(f"hapla.{cmd}").main
