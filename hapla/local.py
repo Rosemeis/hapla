@@ -98,6 +98,9 @@ def checkArgs(args):
         raise ValueError("Date options require --dating")
     if args.regularized and args.fixed_model:
         raise ValueError("--regularized requires P/Q refinement, not --fixed-model")
+    w = getattr(args, "emission_weight", 1.0)
+    if not isfinite(w) or not 0 < w <= 1:
+        raise ValueError("--emission-weight must be in (0, 1]")
     if args.iter < 1 or not all(
         isfinite(v) and v >= 0 for v in (args.tole, args.p_prior, args.q_prior)
     ):
@@ -251,6 +254,8 @@ def refine(data, P, Q, alpha, args, dist=None):
     tick = perf_counter()
     K = Q.shape[1]
     tp, tq = (args.p_prior, args.q_prior) if args.regularized else (0.0, 0.0)
+    # Emissions raised to the power ew (composite likelihood); the M-step maximizes ew * loglik + prior
+    ew = getattr(args, "emission_weight", 1.0)
     baseP, baseQ = P, Q
     obs = np.zeros(len(Q), np.int64)
     for Z, _, use, _, _ in data:
@@ -270,9 +275,11 @@ def refine(data, P, Q, alpha, args, dist=None):
         for f, ((Z, c, use, regions, size), p, base) in enumerate(zip(data, P, baseP)):
             d = dist[f] if dist is not None else None
             table = cy.emissionTable(p, c, K)
-            cache = cy.scaleTable(table, c, Q)
             if p is not base:
                 prior += cy.penalty(base, p, tp, table)
+            if ew != 1.0:
+                table *= ew
+            cache = cy.scaleTable(table, c, Q)
             countP = None if finish else np.zeros_like(p)
             llf = np.zeros(Z.shape[1])
             batch_rows = min(size, Z.shape[1])
@@ -307,7 +314,7 @@ def refine(data, P, Q, alpha, args, dist=None):
             # Reduce haplotypes once per file, independent of batch and thread budgets
             ll += float(llf.sum())
             if not finish:
-                nextP.append(cy.refineP(base, countP, c, K, tp))
+                nextP.append(cy.refineP(base, countP, c, K, tp / ew))
             del table, cache
         obj = ll + prior
         gain = obj - history[-1]["objective"] if history else None
@@ -351,6 +358,7 @@ def refine(data, P, Q, alpha, args, dist=None):
         printTiming(f"({it:,})  {label}: {history[-1]['objective']:,.1f}", perf_counter() - lap)
     info = dict(
         mode="regularized" if args.regularized else "baum-welch",
+        emission_weight=ew,
         p_prior=tp,
         q_prior=tq,
         iterations=it,
@@ -499,6 +507,7 @@ def main(args):
         ensemble=("Viterbi plurality" if args.viterbi else "mean posterior")
         if len(alpha) > 1
         else None,
+        emission_weight=args.emission_weight,
     )
     print(f"Data size: {len(ids):,} samples, {len(counts):,} windows, {K:,} ancestries", flush=True)
     offset, data, P, chroms = 0, [], [], []
@@ -558,7 +567,9 @@ def main(args):
 
             print("\nDating with supplied P/Q:", flush=True)
             with TemporaryDirectory(prefix="hapla-date-") as tmp:
-                stats["dating"] = fit(data, P, Q, chroms, ids, dist, args, tmp)
+                ew = args.emission_weight
+                PW = P if ew == 1.0 else [p**ew for p in P]
+                stats["dating"] = fit(data, PW, Q, chroms, ids, dist, args, tmp)
             alpha = np.array([stats["dating"]["generations"]])
             writeDate(out[".date"], stats["dating"])
         if not use_alpha:
@@ -596,6 +607,8 @@ def main(args):
                     else np.empty(0, np.float32)
                 )
             table = cy.emissionTable(p, c, K, likes)
+            if args.emission_weight != 1.0:
+                table *= args.emission_weight
             writeMatrix(out[f"{stem}.P"], p.reshape(-1, K))
             row.update(
                 decode(

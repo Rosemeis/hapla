@@ -431,6 +431,38 @@ class HMMCorrectness(unittest.TestCase):
             self.assertEqual(info["stop"], "no_observations")
             self.assertEqual(info["iterations"], 0)
 
+    def test_emission_weight_tempers_refinement(self):
+        rng = np.random.default_rng(5)
+        W, N, K, tp, ew = 4, 3, 2, 4.0, 0.4
+        c = np.arange(0, 3 * W + 1, 3, dtype=np.int64)
+        Z = rng.integers(0, 3, (W, 2 * N), dtype=np.uint8)
+        base = np.concatenate([rng.dirichlet([0.5] * 3, K).T for _ in range(W)])
+        Q = rng.dirichlet([1.0] * K, N)
+        data = [(Z, c, np.ones(W, np.uint8), [(0, W)], 2 * N)]
+        count, ll = np.zeros_like(base), 0.0
+        for h in range(2 * N):
+            E = ew * np.log(base[c[:-1] + Z[:, h]])
+            G, _, L, _, _ = enumerateHMM(E, Q[h // 2], 0.1)
+            ll += L
+            np.add.at(count, c[:-1] + Z[:, h], G)
+        args = Namespace(
+            regularized=True, p_prior=tp, q_prior=0, iter=1, tole=0, emission_weight=ew
+        )
+        pp, _, info = refine(data, [base.ravel()], Q, [0.1], args)
+        expected = base.copy()
+        for w in range(W):
+            C = count[c[w] : c[w + 1]]
+            expected[c[w] : c[w + 1]] = (ew * C + tp * base[c[w] : c[w + 1]]) / (
+                ew * C.sum(axis=0) + tp
+            )
+        np.testing.assert_allclose(pp[0].reshape(-1, K), expected, atol=1e-12)
+        first, last = info["history"]
+        self.assertAlmostEqual(first["log_likelihood"], ll, places=10)
+        self.assertEqual(info["emission_weight"], ew)
+        penalty = tp * np.sum(base * np.log(pp[0].reshape(-1, K) / base))
+        self.assertAlmostEqual(last["objective"], last["log_likelihood"] + penalty, places=8)
+        self.assertGreater(last["objective"], first["objective"])
+
     def test_progress_times_completed_updates_and_final_partial_block(self):
         rng = np.random.default_rng(0)
         W, N, K = 7, 4, 3
@@ -802,6 +834,29 @@ class LocalPipeline(TemporaryTests):
         np.testing.assert_allclose(
             np.loadtxt(f"{out}.prob"), np.concatenate(confidence, axis=1), atol=5e-9
         )
+
+    def test_emission_weight_cli(self):
+        ref, *_ = self.fixture()
+        common = ["--clusters", ref, "--pfile", f"{ref}.P", "--qfile", f"{ref}.Q", "--alpha", 0.1]
+        for bad in (0, 1.5, "nan"):
+            r = command(
+                "local",
+                *common,
+                "--emission-weight",
+                bad,
+                "--out",
+                self.root / "bad",
+                success=False,
+            )
+            self.assertIn("--emission-weight must be in (0, 1]", r.stderr + r.stdout)
+        command("local", *common, "--out", self.root / "default")
+        command("local", *common, "--emission-weight", 1, "--out", self.root / "one")
+        self.assertEqual(
+            Path(f"{self.root / 'default'}.path").read_bytes(),
+            Path(f"{self.root / 'one'}.path").read_bytes(),
+        )
+        command("local", *common, "--emission-weight", 0.5, "--out", self.root / "half")
+        self.assertEqual(readLog(self.root / "half")["Emission weight"], "0.5")
 
     def test_fitting_modes_and_saved_model_reuse(self):
         ref, _, _, _, Q = self.fixture()

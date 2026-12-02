@@ -470,6 +470,13 @@ def main():
         help="P pseudocount mass per window and ancestry with --regularized (10)",
     )
     lai.add_argument(
+        "--emission-weight",
+        type=float,
+        default=1.0,
+        metavar="FLOAT",
+        help="Power on window emissions (1/beta) to offset correlated windows (1)",
+    )
+    lai.add_argument(
         "--q-prior",
         type=float,
         default=10,
