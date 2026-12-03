@@ -9,6 +9,11 @@ from importlib import import_module
 from hapla import __version__
 
 
+### Emission weight as a number or "auto"
+def weight(value):
+    return value if value == "auto" else float(value)
+
+
 ### Parse command options and dispatch once
 def main():
     parser = argparse.ArgumentParser(prog="hapla")
@@ -399,7 +404,9 @@ def main():
     )
     date = lai.add_mutually_exclusive_group()
     date.add_argument(
-        "--dating", action="store_true", help="Fit one admixture time with supplied P/Q and --map"
+        "--dating",
+        action="store_true",
+        help="Fit one admixture time with --map (refined P/Q with --emission-weight auto)",
     )
     date.add_argument(
         "--time",
@@ -471,10 +478,10 @@ def main():
     )
     lai.add_argument(
         "--emission-weight",
-        type=float,
+        type=weight,
         default=1.0,
-        metavar="FLOAT",
-        help="Power on window emissions (1/beta) to offset correlated windows (1)",
+        metavar="FLOAT|auto",
+        help="Power on window emissions to offset correlated windows, or auto to estimate it (1)",
     )
     lai.add_argument(
         "--q-prior",

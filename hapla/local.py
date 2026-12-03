@@ -78,7 +78,8 @@ def checkArgs(args):
     if args.viterbi and args.save_posteriors:
         raise ValueError("--save-posteriors requires posterior decoding")
     transitionArgs(args)
-    if args.dating and (args.regularized or args.medians):
+    auto = getattr(args, "emission_weight", 1.0) == "auto"
+    if args.dating and (args.medians or (args.regularized and not auto)):
         raise ValueError(
             "Dating uses supplied P/Q and hard cluster emissions without regularization"
         )
@@ -99,8 +100,10 @@ def checkArgs(args):
     if args.regularized and args.fixed_model:
         raise ValueError("--regularized requires P/Q refinement, not --fixed-model")
     w = getattr(args, "emission_weight", 1.0)
-    if not isfinite(w) or not 0 < w <= 1:
-        raise ValueError("--emission-weight must be in (0, 1]")
+    if auto and args.medians:
+        raise ValueError("--emission-weight auto uses hard cluster emissions, not --medians")
+    if not auto and (not isinstance(w, float) or not isfinite(w) or not 0 < w <= 1):
+        raise ValueError("--emission-weight must be in (0, 1] or auto")
     if args.iter < 1 or not all(
         isfinite(v) and v >= 0 for v in (args.tole, args.p_prior, args.q_prior)
     ):
@@ -246,7 +249,7 @@ def haplotypes(Z, size, buf=None):
 
 
 ### Fit window frequencies and one individual Q across all chromosome chains
-def refine(data, P, Q, alpha, args, dist=None):
+def refine(data, P, Q, alpha, args, dist=None, ew=None):
     import numpy as np
 
     from hapla import local_cy as cy
@@ -254,8 +257,9 @@ def refine(data, P, Q, alpha, args, dist=None):
     tick = perf_counter()
     K = Q.shape[1]
     tp, tq = (args.p_prior, args.q_prior) if args.regularized else (0.0, 0.0)
-    # Emissions raised to the power ew (composite likelihood); the M-step maximizes ew * loglik + prior
-    ew = getattr(args, "emission_weight", 1.0)
+    # Emissions raised to the power ew (composite likelihood), so M-steps use ew * loglik + prior
+    if ew is None:
+        ew = getattr(args, "emission_weight", 1.0)
     baseP, baseQ = P, Q
     obs = np.zeros(len(Q), np.int64)
     for Z, _, use, _, _ in data:
@@ -459,6 +463,10 @@ def main(args):
     q_ids = checkQIds(args.qfile, ids)
     Q = readQ(args.qfile, len(ids))
     K, N = Q.shape[1], 2 * len(Q)
+    auto = args.emission_weight == "auto"
+    ew = 1.0 if auto else args.emission_weight
+    # Dating fixes the supplied P/Q unless the weight is estimated, which dates refined P/Q
+    fixed = args.fixed_model or (args.dating and not auto)
     use_alpha, grid = transitionArgs(args)
     if use_alpha:
         if args.alpha is not None:
@@ -507,10 +515,10 @@ def main(args):
         ensemble=("Viterbi plurality" if args.viterbi else "mean posterior")
         if len(alpha) > 1
         else None,
-        emission_weight=args.emission_weight,
+        emission_weight=ew,
     )
     print(f"Data size: {len(ids):,} samples, {len(counts):,} windows, {K:,} ancestries", flush=True)
-    offset, data, P, chroms = 0, [], [], []
+    offset, data, P, chroms, spacing = 0, [], [], [], []
     dist, gmap = None, None
     if use_alpha:
         stats["alpha"] = alpha.tolist()
@@ -539,15 +547,17 @@ def main(args):
             regions, use = readWindows(rows, k, args)
             if args.dating:
                 chroms.append([rows[beg][0] for beg, _ in regions])
+            if auto:
+                from hapla.weight import gaps
+
+                spacing.append(gaps(rows, regions))
             if dist is not None:
                 dist.append(
                     distances(rows, regions, gmap)
                     if gmap is not None
                     else physicalDistances(rows, regions)
                 )
-            size = batchSize(
-                N, W, regions, K, len(alpha), args, decode=args.fixed_model or args.dating
-            )
+            size = batchSize(N, W, regions, K, len(alpha), args, decode=fixed)
             data.append((Z, c, use, regions, size))
             P.append(readP(pfile, c, K))
             stats["files"].append(
@@ -562,25 +572,44 @@ def main(args):
             )
         del gmap, rows, meta, mapped, obs
         printMissing(sum(row["missing_assignments"] for row in stats["files"]), N * len(counts))
+        if auto:
+            from hapla import weight
+
+            # Fits before dating use a pilot time; otherwise the requested transitions
+            rate0 = np.array([weight.PILOT]) if args.dating else alpha
+
+            def fitted(w):
+                return (P, Q) if fixed else refine(data, P, Q, rate0, args, dist, w)[:2]
+
+            L = weight.horizon(spacing)
+            ew, stats["weight_estimate"] = weight.estimate(data, P, Q, rate0, dist, args, L, fitted)
+            stats["emission_weight"] = ew
+            if args.dating:
+                stats["weight_estimate"]["pilot_generations"] = weight.PILOT
         if args.dating:
             from hapla.dating import fit, writeDate
 
-            print("\nDating with supplied P/Q:", flush=True)
+            PD, QD = P, Q
+            if not fixed:
+                mode = "Regularized Baum-Welch" if args.regularized else "Baum-Welch"
+                print(f"\n{mode} before dating:", flush=True)
+                PD, QD, _ = refine(data, P, Q, rate0, args, dist, ew)
+            print(f"\nDating with {'supplied' if fixed else 'refined'} P/Q:", flush=True)
             with TemporaryDirectory(prefix="hapla-date-") as tmp:
-                ew = args.emission_weight
-                PW = P if ew == 1.0 else [p**ew for p in P]
-                stats["dating"] = fit(data, PW, Q, chroms, ids, dist, args, tmp)
+                PW = PD if ew == 1.0 else [p**ew for p in PD]
+                stats["dating"] = fit(data, PW, QD, chroms, ids, dist, args, tmp)
+            del PD, QD, PW
             alpha = np.array([stats["dating"]["generations"]])
             writeDate(out[".date"], stats["dating"])
         if not use_alpha:
             stats["generations"] = float(alpha[0]) if len(alpha) == 1 else alpha.tolist()
-        if args.fixed_model or args.dating:
+        if fixed:
             stats["fit"] = dict(mode="fixed", iterations=0, stop="fixed_model")
             print("\nFixed model.", flush=True)
         else:
             mode = "Regularized Baum-Welch" if args.regularized else "Baum-Welch"
             print(f"\n{mode}:", flush=True)
-            P, Q, stats["fit"] = refine(data, P, Q, alpha, args, dist)
+            P, Q, stats["fit"] = refine(data, P, Q, alpha, args, dist, ew)
         writeMatrix(out[".Q"], Q)
         out[".ids"].write_text("".join(f"{x}\n" for x in ids), encoding="utf-8")
         if len(paths) > 1:
@@ -607,8 +636,8 @@ def main(args):
                     else np.empty(0, np.float32)
                 )
             table = cy.emissionTable(p, c, K, likes)
-            if args.emission_weight != 1.0:
-                table *= args.emission_weight
+            if ew != 1.0:
+                table *= ew
             writeMatrix(out[f"{stem}.P"], p.reshape(-1, K))
             row.update(
                 decode(
