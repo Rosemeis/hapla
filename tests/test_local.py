@@ -682,7 +682,14 @@ class LocalPipeline(TemporaryTests):
             "--tole",
             0,
         )
-        for flags in ((), ("--regularized",), ("--fixed-model",), ("--fixed-model", "--viterbi")):
+        grid = ("--time-num", 5)  # the v1.1 default ensemble
+        for flags in (
+            (),
+            (*grid, "--no-regularized"),
+            grid,
+            (*grid, "--fixed-model"),
+            (*grid, "--fixed-model", "--viterbi"),
+        ):
             expected = None
             save = () if "--viterbi" in flags else ("--save-posteriors",)
             for threads in (1, 2, 4, 8):
@@ -701,9 +708,10 @@ class LocalPipeline(TemporaryTests):
                 suffixes = (".P", ".Q", ".ids", ".path") + ((".prob",) if save else ())
                 files = [Path(f"{out}{s}").read_bytes() for s in suffixes]
                 log = readLog(out)
-                score = {k: log.get(k) for k in ("Mode", "Iterations", "Stop", "Mean log-like")}
+                keys = ("Mode", "Iterations", "Stop", "Mean log-like", "Log-like", "Generations")
+                score = {k: log.get(k) for k in keys}
                 if save:
-                    self.assertIsNotNone(score["Mean log-like"])
+                    self.assertIsNotNone(score["Mean log-like"] or score["Log-like"])
                 history = Path(f"{out}.log").read_text().partition("  History:\n")[2]
                 if "--fixed-model" not in flags:
                     self.assertTrue(history)
@@ -711,7 +719,8 @@ class LocalPipeline(TemporaryTests):
                 if expected is None:
                     expected = actual
                 self.assertEqual(actual, expected)
-                if threads in (1, 8) and "--viterbi" not in flags:
+                # The five-rate ensemble outgrows 1 MiB; one dated rate fits every haplotype
+                if threads in (1, 8) and flags and "--viterbi" not in flags:
                     self.assertEqual(int(log["Batch haplotypes"]) == 134, threads == 1)
 
     def test_decode_likelihood_is_independent_of_batches(self):
@@ -757,6 +766,8 @@ class LocalPipeline(TemporaryTests):
                 "--qfile",
                 f"{ref}.Q",
                 "--fixed-model",
+                "--time-num",
+                5,
                 "--threads",
                 threads,
                 "--buffer-mb",
@@ -861,8 +872,8 @@ class LocalPipeline(TemporaryTests):
     def test_fitting_modes_and_saved_model_reuse(self):
         ref, _, _, _, Q = self.fixture()
         for flag, mode in (
-            ([], "baum-welch"),
-            (["--regularized"], "regularized"),
+            (["--no-regularized"], "baum-welch"),
+            ([], "regularized"),
             (["--fixed-model"], "fixed"),
         ):
             out = self.root / mode

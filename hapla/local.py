@@ -21,6 +21,19 @@ from hapla.runtime import (
 )
 
 
+### Default to the estimated weight, dating and regularized refinement. Constant alphas and
+### ensembles keep the weight at one, and --medians also keeps the time fixed
+def resolveDefaults(args):
+    grid = [getattr(args, f"{x}_{y}") for x in ("alpha", "time") for y in ("min", "max", "num")]
+    rates = args.alpha is not None or args.alpha_ensemble or any(v is not None for v in grid)
+    if getattr(args, "dating", None) is None:
+        args.dating = not (rates or args.time is not None or args.medians)
+    if getattr(args, "emission_weight", None) is None:
+        args.emission_weight = 1.0 if rates or args.medians else "auto"
+    if getattr(args, "regularized", None) is None:
+        args.regularized = not args.fixed_model
+
+
 ### Resolve distance-scaled vs constant-alpha transition mode and validate options
 def transitionArgs(args):
     has_alpha_grid = any(v is not None for v in (args.alpha_min, args.alpha_max, args.alpha_num))
@@ -36,8 +49,6 @@ def transitionArgs(args):
         )
     if args.alpha is not None and (args.alpha_ensemble or has_alpha_grid):
         raise ValueError("Choose either --alpha or --alpha-ensemble")
-    if args.dating and args.map is None:
-        raise ValueError("--dating requires --map")
     if args.dating and args.time is not None:
         raise ValueError("Cannot combine --dating with --time")
     if (args.time is not None or args.dating) and has_time_grid:
@@ -77,12 +88,11 @@ def checkArgs(args):
         raise ValueError("Phase correction distance must be nonnegative")
     if args.viterbi and args.save_posteriors:
         raise ValueError("--save-posteriors requires posterior decoding")
+    resolveDefaults(args)
     transitionArgs(args)
-    auto = getattr(args, "emission_weight", 1.0) == "auto"
-    if args.dating and (args.medians or (args.regularized and not auto)):
-        raise ValueError(
-            "Dating uses supplied P/Q and hard cluster emissions without regularization"
-        )
+    auto = args.emission_weight == "auto"
+    if args.dating and args.medians:
+        raise ValueError("Dating uses hard cluster emissions, not --medians")
     if (
         not all(isfinite(v) and v > 0 for v in (args.date_min, args.date_max))
         or args.date_min >= args.date_max
@@ -96,10 +106,12 @@ def checkArgs(args):
         or args.date_min != 1
         or args.date_max != 500
     ):
-        raise ValueError("Date options require --dating")
+        raise ValueError(
+            "Date options require dating, which --time, --alpha and ensembles turn off"
+        )
     if args.regularized and args.fixed_model:
         raise ValueError("--regularized requires P/Q refinement, not --fixed-model")
-    w = getattr(args, "emission_weight", 1.0)
+    w = args.emission_weight
     if auto and args.medians:
         raise ValueError("--emission-weight auto uses hard cluster emissions, not --medians")
     if not auto and (not isinstance(w, float) or not isfinite(w) or not 0 < w <= 1):
@@ -464,10 +476,14 @@ def main(args):
     q_ids = checkQIds(args.qfile, ids)
     Q = readQ(args.qfile, len(ids))
     K, N = Q.shape[1], 2 * len(Q)
+    from hapla import weight
+
+    if K == 1 and args.dating:  # one ancestry never switches, so there is no time to date
+        print("One ancestry: dating skipped.", flush=True)
+        args.dating, args.time = False, weight.PILOT
     auto = args.emission_weight == "auto"
     ew = 1.0 if auto else args.emission_weight
-    # Dating fixes the supplied P/Q unless the weight is estimated, which dates refined P/Q
-    fixed = args.fixed_model or (args.dating and not auto)
+    fixed = args.fixed_model
     use_alpha, grid = transitionArgs(args)
     if use_alpha:
         if args.alpha is not None:
@@ -574,11 +590,9 @@ def main(args):
         del gmap, rows, meta, mapped, obs
         printMissing(sum(row["missing_assignments"] for row in stats["files"]), N * len(counts))
         last = None  # latest weight fit, reused for dating
+        # Fits before dating use a pilot time; otherwise the requested transitions
+        rate0 = np.array([weight.PILOT]) if args.dating else alpha
         if auto:
-            from hapla import weight
-
-            # Fits before dating use a pilot time; otherwise the requested transitions
-            rate0 = np.array([weight.PILOT]) if args.dating else alpha
 
             def fitted(w, iters):
                 return (P, Q) if fixed else refine(data, P, Q, rate0, args, dist, w, iters)[:2]
@@ -590,12 +604,12 @@ def main(args):
             if not stats["weight_estimate"]["converged"]:
                 last = None
             stats["emission_weight"] = ew
-            if args.dating:
-                stats["weight_estimate"]["pilot_generations"] = weight.PILOT
         if args.dating:
             from hapla.dating import fit, writeDate
 
             # A converged weight's last fit is at the pilot time and within tolerance of the weight
+            if not fixed:
+                stats["pilot_generations"] = weight.PILOT
             if fixed:
                 PD, QD = P, Q
             elif last is not None:
@@ -607,8 +621,8 @@ def main(args):
             print(f"\nDating with {'supplied' if fixed else 'refined'} P/Q:", flush=True)
             with TemporaryDirectory(prefix="hapla-date-") as tmp:
                 PW = PD if ew == 1.0 else [p**ew for p in PD]
-                # With the estimated weight, large samples are dated on an even spread of individuals
-                cap = auto and not args.date_samples and len(ids) > weight.DATING
+                # Large samples are dated on an even spread of individuals
+                cap = not args.date_samples and len(ids) > weight.DATING
                 pick = weight.spread(len(ids), weight.DATING) if cap else None
                 stats["dating"] = fit(data, PW, QD, chroms, ids, dist, args, tmp, pick)
             del PD, QD, PW

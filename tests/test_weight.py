@@ -121,7 +121,7 @@ class Weight(TemporaryTests):
         ref, g = self.fixture()
         opts = ["--clusters", ref, "--pfile", f"{ref}.P", "--qfile", f"{ref}.Q", "--time", 20]
         opts += ["--regularized"]
-        command("local", *opts, "--out", self.root / "plain")
+        command("local", *opts, "--emission-weight", 1, "--out", self.root / "plain")
         runs = {}
         for threads in (1, 4):
             out = self.root / f"auto{threads}"
@@ -161,13 +161,42 @@ class Weight(TemporaryTests):
         np.testing.assert_allclose(np.loadtxt(f"{fixed}.Q"), np.loadtxt(f"{ref}.Q"), atol=1e-9)
         self.assertTrue(3 < float(readLog(fixed)["Generations"]) < 12)
 
+    def test_defaults_estimate_weight_date_and_regularize(self):
+        ref, g = self.fixture()
+        opts = ["--clusters", ref, "--pfile", f"{ref}.P", "--qfile", f"{ref}.Q"]
+        sfx = (".path", ".P", ".Q", ".date")
+        flags = ["--dating", "--regularized", "--emission-weight", "auto"]
+        for name, extra in (("default", []), ("explicit", flags)):
+            command("local", *opts, "--map", g, *extra, "--out", self.root / name)
+        for s in sfx:
+            self.assertEqual(
+                *(Path(f"{self.root / n}{s}").read_bytes() for n in ("default", "explicit"))
+            )
+        # Without a map, dating uses the 1 cM/Mb physical proxy
+        command("local", *opts, "--out", self.root / "proxy")
+        log = readLog(self.root / "proxy")
+        self.assertEqual(log["Distance unit"], "Morgans (1 cM/Mb)")
+        self.assertTrue(Path(f"{self.root / 'proxy'}.date").exists())
+        # A fixed weight still dates a refined model; constant alphas keep the paper model
+        command("local", *opts, "--map", g, "--emission-weight", 1, "--out", self.root / "one")
+        log = readLog(self.root / "one")
+        self.assertEqual(float(log["Pilot generations"]), weight.PILOT)
+        self.assertIn("regularized", log["Mode"])
+        command("local", *opts, "--alpha-ensemble", "--out", self.root / "paper")
+        log = readLog(self.root / "paper")
+        self.assertEqual(float(log["Emission weight"]), 1.0)
+        self.assertIn("regularized", log["Mode"])
+        self.assertFalse(Path(f"{self.root / 'paper'}.date").exists())
+        command("local", *opts, "--time", 20, "--no-regularized", "--out", self.root / "plain")
+        self.assertNotIn("regularized", readLog(self.root / "plain")["Mode"])
+
     def test_auto_weight_validation(self):
         ref, g = self.fixture()
         opts = ["--clusters", ref, "--pfile", f"{ref}.P", "--qfile", f"{ref}.Q"]
         for flags, message in (
             (["--emission-weight", "a"], "invalid weight value"),
             (["--emission-weight", 0], "--emission-weight must be in (0, 1] or auto"),
-            (["--map", g, "--dating", "--regularized"], "without regularization"),
+            (["--fixed-model", "--medians", "--dating"], "not --medians"),
             (["--fixed-model", "--medians", "--emission-weight", "auto"], "not --medians"),
         ):
             res = command("local", *opts, *flags, "--out", self.root / "bad", success=False)
