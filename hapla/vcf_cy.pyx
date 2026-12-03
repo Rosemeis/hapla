@@ -550,9 +550,13 @@ cdef extern from *:
         Py_ssize_t W,
         Py_ssize_t min_len,
         const int64_t *__restrict breaks,
-        Py_ssize_t n_breaks
+        Py_ssize_t n_breaks,
+        const int64_t *__restrict beg_bp,
+        const int64_t *__restrict end_bp,
+        int64_t min_bp
     ) {
-        if (min_len <= 1 || W <= 0 || H <= 0) return;
+        int use_bp = beg_bp != NULL && end_bp != NULL && min_bp > 0;
+        if ((min_len <= 1 && !use_bp) || W <= 0 || H <= 0) return;
         for (Py_ssize_t h = 0; h < H; h++) {
             int16_t *__restrict row = arr + h * W;
             Py_ssize_t seg_beg = 0;
@@ -564,7 +568,11 @@ cdef extern from *:
                 int16_t cur = row[seg_beg];
                 for (Py_ssize_t w = seg_beg + 1; w <= seg_end; w++) {
                     if (w == seg_end || row[w] != cur) {
-                        if (cur != -1 && (w - run_beg) < min_len) {
+                        int short_run = (w - run_beg) < min_len;
+                        if (!short_run && use_bp) {
+                            short_run = end_bp[w - 1] - beg_bp[run_beg] < min_bp;
+                        }
+                        if (cur != -1 && short_run) {
                             for (Py_ssize_t t = run_beg; t < w; t++) row[t] = -1;
                         }
                         if (w < seg_end) {
@@ -685,7 +693,8 @@ cdef extern from *:
         const char*, int16_t*, Py_ssize_t, Py_ssize_t, double
     ) noexcept nogil
     void hapla_filter_tracts(
-        int16_t*, Py_ssize_t, Py_ssize_t, Py_ssize_t, const int64_t*, Py_ssize_t
+        int16_t*, Py_ssize_t, Py_ssize_t, Py_ssize_t, const int64_t*, Py_ssize_t,
+        const int64_t*, const int64_t*, int64_t
     ) noexcept nogil
     int hapla_write_path_file(const char*, const int16_t*, Py_ssize_t, Py_ssize_t) noexcept nogil
     void hapla_deconv_weights(
@@ -769,15 +778,31 @@ def filterHomozygous(int16_t[:, ::1] arr):
                     r1[w] = -1
 
 
-### Mask ancestry tracts shorter than min_len within chromosome segments in place
-def filterTracts(int16_t[:, ::1] arr, Py_ssize_t min_len, breaks=()):
+### Mask ancestry tracts shorter than min_len windows or spanning fewer than min_bp base pairs
+### (first window start to last window end) within chromosome segments in place
+def filterTracts(
+    int16_t[:, ::1] arr, Py_ssize_t min_len, breaks=(), bounds=None, int64_t min_bp=0
+):
     cdef:
         Py_ssize_t H = arr.shape[0], W = arr.shape[1]
         object brk_obj = np.ascontiguousarray(breaks, dtype=np.int64)
         const int64_t[::1] brk
+        const int64_t[::1] beg
+        const int64_t[::1] end
         Py_ssize_t nb
         const int64_t* brk_ptr
-    if H == 0 or W == 0 or min_len <= 1:
+        const int64_t* beg_ptr = NULL
+        const int64_t* end_ptr = NULL
+    if min_bp > 0:
+        if bounds is None:
+            raise ValueError("Physical tract filtering requires window coordinates")
+        beg = np.ascontiguousarray(bounds[0], dtype=np.int64)
+        end = np.ascontiguousarray(bounds[1], dtype=np.int64)
+        if beg.shape[0] != W or end.shape[0] != W:
+            raise ValueError("Window coordinates must match the path width")
+        if W > 0:
+            beg_ptr, end_ptr = &beg[0], &end[0]
+    if H == 0 or W == 0 or (min_len <= 1 and min_bp <= 0):
         return
     if brk_obj.ndim != 1:
         raise ValueError("Segment breaks must be one-dimensional")
@@ -787,7 +812,7 @@ def filterTracts(int16_t[:, ::1] arr, Py_ssize_t min_len, breaks=()):
     brk = brk_obj
     brk_ptr = &brk[0] if nb > 0 else NULL
     with nogil:
-        hapla_filter_tracts(&arr[0, 0], H, W, min_len, brk_ptr, nb)
+        hapla_filter_tracts(&arr[0, 0], H, W, min_len, brk_ptr, nb, beg_ptr, end_ptr, min_bp)
 
 
 ### Write an int16 ancestry path matrix in exact space-separated integer format
