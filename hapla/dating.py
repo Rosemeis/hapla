@@ -49,13 +49,12 @@ def maximize(score, lo, hi):
 
 
 ### Cache compact target labels once, then score chromosomes with bounded scratch
-def fit(data, P, Q, chroms, ids, dist, args, tmp):
+def fit(data, P, Q, chroms, ids, dist, args, tmp, pick=None):
     tick = perf_counter()
-    pick = (
-        sampleIndices(ids, args.date_samples, ordered=True)
-        if args.date_samples
-        else np.arange(len(ids))
-    )
+    if args.date_samples:
+        pick = sampleIndices(ids, args.date_samples, ordered=True)
+    subset = pick is not None
+    pick = pick if subset else np.arange(len(ids))
     q = np.repeat(Q[pick], 2, axis=0)
     K = Q.shape[1]
     h = (2 * pick[:, None] + [0, 1]).ravel()
@@ -74,7 +73,7 @@ def fit(data, P, Q, chroms, ids, dist, args, tmp):
                 w = end - beg
                 z = raw[off : off + n_h * w].reshape(n_h, w)
                 off += n_h * w
-                if args.date_samples:
+                if subset:
                     for i in range(0, n_h, size):
                         z[i : i + size] = Z[beg:end, h[i : i + size]].T
                 else:

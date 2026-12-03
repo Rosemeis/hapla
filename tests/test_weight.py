@@ -42,6 +42,43 @@ class Weight(TemporaryTests):
         # Runs shorter than three horizons are skipped and leave the weight at one
         self.assertEqual(weight.tau([(z, table, D)], data, 2, W)[:2], (1.0, 0))
 
+    def test_dating_pick_matches_sample_file(self):
+        from contextlib import redirect_stdout
+        from io import StringIO
+        from types import SimpleNamespace
+
+        from hapla.dating import fit
+
+        rng = np.random.default_rng(3)
+        N, W, t, step = 40, 2000, 10, 2.5e-4
+        Q = rng.dirichlet([2, 2], N)
+        Z = np.empty((W, 2 * N), np.uint8)
+        for h in range(2 * N):
+            a = np.empty(W, int)
+            a[0] = rng.random() > Q[h // 2, 0]
+            for w in range(1, W):
+                jump = rng.random() < -np.expm1(-t * step)
+                a[w] = (rng.random() > Q[h // 2, 0]) if jump else a[w - 1]
+            Z[:, h] = 2 * a + rng.integers(0, 2, W)
+        p = np.tile([[0.45, 0.05], [0.45, 0.05], [0.05, 0.45], [0.05, 0.45]], (W, 1)).ravel()
+        c = np.arange(0, 4 * W + 1, 4, dtype=np.int64)
+        d = np.full(W, step)
+        d[0] = 0
+        data = [(Z, c, np.ones(W, np.uint8), [(0, W)], 16)]
+        ids = np.array([f"s{i}" for i in range(N)])
+        args = SimpleNamespace(date_samples=None, date_min=1, date_max=500, date_jackknife=False)
+        pick = weight.spread(N, 10)
+        self.assertEqual(pick.tolist(), [0, 4, 8, 13, 17, 21, 26, 30, 34, 39])
+        sub = self.root / "sub.txt"
+        sub.write_text("\n".join(ids[pick]) + "\n")
+        with redirect_stdout(StringIO()):
+            dates = [fit(data, [p], Q, [["1"]], ids, [d], args, self.root, pick)]
+            args.date_samples = sub
+            dates.append(fit(data, [p], Q, [["1"]], ids, [d], args, self.root))
+        self.assertEqual(dates[0]["samples"], 10)
+        self.assertEqual(dates[0]["generations"], dates[1]["generations"])
+        self.assertTrue(5 < dates[0]["generations"] < 20, dates[0]["generations"])
+
     def test_horizon_from_window_spacing(self):
         rows = [("1", 25000 * w, 25000 * w + 1000, 0, 1, 2) for w in range(10)]
         self.assertEqual(weight.horizon([weight.gaps(rows, [(0, 10)])]), 60)

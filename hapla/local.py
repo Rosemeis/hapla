@@ -607,7 +607,10 @@ def main(args):
             print(f"\nDating with {'supplied' if fixed else 'refined'} P/Q:", flush=True)
             with TemporaryDirectory(prefix="hapla-date-") as tmp:
                 PW = PD if ew == 1.0 else [p**ew for p in PD]
-                stats["dating"] = fit(data, PW, QD, chroms, ids, dist, args, tmp)
+                # With the estimated weight, large samples are dated on an even spread of individuals
+                cap = auto and not args.date_samples and len(ids) > weight.DATING
+                pick = weight.spread(len(ids), weight.DATING) if cap else None
+                stats["dating"] = fit(data, PW, QD, chroms, ids, dist, args, tmp, pick)
             del PD, QD, PW
             alpha = np.array([stats["dating"]["generations"]])
             writeDate(out[".date"], stats["dating"])

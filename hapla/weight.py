@@ -15,6 +15,12 @@ FLOOR = -20.0  # log-probability floor for exact zero frequencies
 PILOT = 20.0  # generations for the fits before dating
 ROUNDS, TOLERANCE = 6, 0.005  # refit until the weight changes less than the tolerance
 FIRST = 5  # iterations of the first fit (weight one), which only sets the starting weight
+DATING = 5000  # individuals for dating, spread evenly over the input order
+
+
+### Up to m indices spread evenly over n
+def spread(n, m):
+    return np.unique(np.linspace(0, n - 1, min(m, n)).astype(np.int64))
 
 
 ### Spacing of window midpoints within chains
@@ -106,7 +112,7 @@ def tau(decoded, data, K, L):
 ### Fit, decode a sample, and set the weight to 1/tau; repeat from the new weight until it settles
 def estimate(data, P, Q, rates, dist, args, L, fit):
     K = Q.shape[1]
-    pick = np.unique(np.linspace(0, len(Q) - 1, min(SAMPLES, len(Q))).astype(np.int64))
+    pick = spread(len(Q), SAMPLES)
     ew, done, last = 1.0, False, None
     info = dict(samples=len(pick), max_lag=L, runs=[], lag1=[], tau=[], weights=[])
     for r in range(ROUNDS):

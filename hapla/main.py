@@ -433,7 +433,9 @@ def main():
         help="Number of log-spaced rates in the distance-scaled ensemble (5)",
     )
     lai.add_argument(
-        "--date-samples", metavar="FILE", help="Sample IDs for dating, one per line (all)"
+        "--date-samples",
+        metavar="FILE",
+        help="Sample IDs for dating, one per line (all; 5,000 spread evenly with --emission-weight auto)",
     )
     lai.add_argument(
         "--date-min", type=float, default=1, metavar="FLOAT", help="Minimum date in generations (1)"
