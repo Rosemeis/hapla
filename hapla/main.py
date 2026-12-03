@@ -327,7 +327,10 @@ def main():
     )
 
     # hapla local
-    lai.description = "Local ancestry inference with Baum-Welch fitting of supplied P/Q by default."
+    lai.description = (
+        "Local ancestry inference. By default, estimates the emission weight, dates one admixture "
+        "time and refits P/Q with regularized Baum-Welch before decoding."
+    )
     lai.add_argument(
         "-e",
         "--pfilelist",
@@ -406,13 +409,14 @@ def main():
     date.add_argument(
         "--dating",
         action="store_true",
-        help="Fit one admixture time with --map (refined P/Q with --emission-weight auto)",
+        default=None,
+        help="Fit one admixture time (default without --time, --alpha, ensembles or --medians)",
     )
     date.add_argument(
         "--time",
         type=float,
         metavar="FLOAT",
-        help="Fixed transition rate per Morgan (with --map or 1 cM/Mb physical proxy)",
+        help="Fixed admixture time per Morgan instead of dating (--map or 1 cM/Mb physical proxy)",
     )
     lai.add_argument(
         "--time-min",
@@ -435,7 +439,7 @@ def main():
     lai.add_argument(
         "--date-samples",
         metavar="FILE",
-        help="Sample IDs for dating, one per line (all; 5,000 spread evenly with --emission-weight auto)",
+        help="Sample IDs for dating, one per line (5,000 spread evenly)",
     )
     lai.add_argument(
         "--date-min", type=float, default=1, metavar="FLOAT", help="Minimum date in generations (1)"
@@ -455,8 +459,9 @@ def main():
     fit = lai.add_mutually_exclusive_group()
     fit.add_argument(
         "--regularized",
-        action="store_true",
-        help="Regularize P/Q updates toward input estimates using --p-prior and --q-prior",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Regularize P/Q updates toward input estimates using --p-prior and --q-prior (on)",
     )
     fit.add_argument(
         "--fixed-model", action="store_true", help="Decode supplied P/Q without fitting"
@@ -481,9 +486,10 @@ def main():
     lai.add_argument(
         "--emission-weight",
         type=weight,
-        default=1.0,
+        default=None,
         metavar="FLOAT|auto",
-        help="Power on window emissions to offset correlated windows, or auto to estimate it (1)",
+        help="Power on window emissions to offset correlated windows (auto; 1 with --alpha, "
+        "ensembles or --medians)",
     )
     lai.add_argument(
         "--q-prior",

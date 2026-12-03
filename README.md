@@ -15,7 +15,7 @@ with native C/Cython kernels and OpenMP parallelism.
 | `predict` | Assign new phased VCF/BCF samples to saved cluster medians |
 | `struct` | Run matrix-free PCA, projection, GRM, or haplotype sharing (HSM) analyses |
 | `admix` | Estimate global ancestry proportions `Q` and cluster frequencies `P` |
-| `local` | Infer local ancestry paths and optionally date admixture with a haploid HMM |
+| `local` | Infer local ancestry paths and date admixture with a haploid HMM |
 | `deconv` | Extract ancestry-specific cluster bundles or masked BCFs from local ancestry paths |
 | `eval` | Evaluate `Q` fit via empirical, expected, and corrected residual correlations |
 
@@ -216,17 +216,17 @@ hapla local --clusters chr{1..22} \
 
 ### Transition parameterizations
 
-- **Distance-scaled ensemble (default)**: averages posteriors (or takes Viterbi
-  plurality) across log-spaced transition rates per Morgan using physical window
-  midpoints (1 cM/Mb proxy Morgans), or genetic Morgans when `--map FILE` is given.
-  Defaults to 5 rates in `[0.01, 100]` per Morgan (`--time-min`, `--time-max`,
-  `--time-num`).
-- **Fixed rate (`--time FLOAT`)**: single transition rate per Morgan (with `--map`
-  or the 1 cM/Mb physical proxy).
-- **Admixture dating (`--map FILE --dating`)**: fits one admixture time in
-  generations with supplied `P`/`Q` and writes `.date` (with optional
-  `--date-samples FILE`, `--date-min` 1, `--date-max` 500, and
-  `--date-jackknife` for leave-one-chromosome-out uncertainty).
+- **Dated admixture time (default)**: fits one admixture time in generations by
+  maximum likelihood and writes `.date`. Distances are genetic Morgans with
+  `--map FILE`, otherwise physical window midpoints at 1 cM/Mb. Samples larger
+  than 5,000 are dated on 5,000 evenly spread individuals (`--date-samples FILE`
+  to choose them, `--date-min` 1, `--date-max` 500, and `--date-jackknife` for
+  leave-one-chromosome-out uncertainty).
+- **Fixed time (`--time FLOAT`)**: single transition rate per Morgan instead of
+  dating.
+- **Distance-scaled ensemble**: averages posteriors (or takes Viterbi plurality)
+  across log-spaced rates per Morgan when any of `--time-min` (0.01),
+  `--time-max` (100) or `--time-num` (5) is given.
 - **Constant per-window rates**: `--alpha-ensemble` uses a constant per-window
   multi-alpha grid (`--alpha-min` 4, `--alpha-max` 9, `--alpha-num` 5 for
   `10^-9..10^-4`); `--alpha FLOAT` sets a single per-window rate.
@@ -236,11 +236,20 @@ all cluster windows.
 
 ### Model fitting, decoding, and filtering
 
-- **Model updates**: default runs Baum–Welch P/Q refinement (`--iter` 10,
-  `--tole` 1e-5); `--regularized` adds Dirichlet priors toward input `P`/`Q`
-  (`--p-prior` 10, `--q-prior` 10); `--fixed-model` decodes supplied `P`/`Q`
-  without refinement (required when using `--medians` soft cluster likelihoods
-  from `.blk`).
+- **Emission weight**: neighbouring windows share linkage disequilibrium, so the
+  HMM would count the same evidence several times. By default (`--emission-weight
+  auto`) window emissions are raised to the power `1/beta`, where `beta` is the
+  integrated autocorrelation time of the per-window evidence within called
+  ancestry tracts (200 evenly spread individuals). Fitting and estimation
+  alternate until the weight settles, at a pilot time of 20 generations when
+  dating. `--emission-weight FLOAT` in `(0, 1]` fixes the weight; it is 1 with
+  `--alpha`, the ensembles or `--medians`.
+- **Model updates**: default runs regularized Baum–Welch P/Q refinement with
+  Dirichlet priors toward input `P`/`Q` (`--p-prior` 10, `--q-prior` 10;
+  `--iter` 10, `--tole` 1e-5); `--no-regularized` drops the priors;
+  `--fixed-model` decodes supplied `P`/`Q` without refinement (required when using
+  `--medians` soft cluster likelihoods from `.blk`). `--alpha-ensemble` with the
+  other defaults is the published model.
 - **Decoding & post-processing**: posterior decoding is the default; add
   `--save-posteriors` to write `.prob` decoded-call support (a diagnostic, not a
   calibrated probability) or `--viterbi` for Viterbi paths. `--phase-correct [INT]`
