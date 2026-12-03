@@ -531,6 +531,12 @@ def main():
         help="Mask retained ancestry tracts shorter than this many windows",
     )
     dec.add_argument(
+        "--min-tract-bp",
+        type=int,
+        metavar="INT",
+        help="Mask retained ancestry tracts spanning fewer base pairs (window start to end)",
+    )
+    dec.add_argument(
         "--homozygous-only",
         action="store_true",
         help="Retain a window only when both haplotypes have the same ancestry call",
