@@ -249,7 +249,7 @@ def haplotypes(Z, size, buf=None):
 
 
 ### Fit window frequencies and one individual Q across all chromosome chains
-def refine(data, P, Q, alpha, args, dist=None, ew=None):
+def refine(data, P, Q, alpha, args, dist=None, ew=None, iters=None):
     import numpy as np
 
     from hapla import local_cy as cy
@@ -260,6 +260,7 @@ def refine(data, P, Q, alpha, args, dist=None, ew=None):
     # Emissions raised to the power ew (composite likelihood), so M-steps use ew * loglik + prior
     if ew is None:
         ew = getattr(args, "emission_weight", 1.0)
+    iters = args.iter if iters is None else iters
     baseP, baseQ = P, Q
     obs = np.zeros(len(Q), np.int64)
     for Z, _, use, _, _ in data:
@@ -271,8 +272,8 @@ def refine(data, P, Q, alpha, args, dist=None, ew=None):
     stop = "no_observations" if n == 0 else "iteration_limit"
     z_pool = np.empty(0, np.uint8)
     work = {}
-    for it in range(args.iter + 1 if n else 0):
-        finish = it == args.iter
+    for it in range(iters + 1 if n else 0):
+        finish = it == iters
         nextP = []
         countQ = None if finish else np.zeros_like(Q)
         ll, prior = 0.0, 0.0 if Q is baseQ else cy.penalty(baseQ.ravel(), Q.ravel(), tq)
@@ -572,25 +573,34 @@ def main(args):
             )
         del gmap, rows, meta, mapped, obs
         printMissing(sum(row["missing_assignments"] for row in stats["files"]), N * len(counts))
+        last = None  # latest weight fit, reused for dating
         if auto:
             from hapla import weight
 
             # Fits before dating use a pilot time; otherwise the requested transitions
             rate0 = np.array([weight.PILOT]) if args.dating else alpha
 
-            def fitted(w):
-                return (P, Q) if fixed else refine(data, P, Q, rate0, args, dist, w)[:2]
+            def fitted(w, iters):
+                return (P, Q) if fixed else refine(data, P, Q, rate0, args, dist, w, iters)[:2]
 
             L = weight.horizon(spacing)
-            ew, stats["weight_estimate"] = weight.estimate(data, P, Q, rate0, dist, args, L, fitted)
+            ew, stats["weight_estimate"], last = weight.estimate(
+                data, P, Q, rate0, dist, args, L, fitted
+            )
+            if not stats["weight_estimate"]["converged"]:
+                last = None
             stats["emission_weight"] = ew
             if args.dating:
                 stats["weight_estimate"]["pilot_generations"] = weight.PILOT
         if args.dating:
             from hapla.dating import fit, writeDate
 
-            PD, QD = P, Q
-            if not fixed:
+            # A converged weight's last fit is at the pilot time and within tolerance of the weight
+            if fixed:
+                PD, QD = P, Q
+            elif last is not None:
+                PD, QD = last
+            else:
                 mode = "Regularized Baum-Welch" if args.regularized else "Baum-Welch"
                 print(f"\n{mode} before dating:", flush=True)
                 PD, QD, _ = refine(data, P, Q, rate0, args, dist, ew)

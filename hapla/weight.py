@@ -14,6 +14,7 @@ SPAN = 1.5e6  # autocorrelation horizon in BP (at least 20 windows); runs must s
 FLOOR = -20.0  # log-probability floor for exact zero frequencies
 PILOT = 20.0  # generations for the fits before dating
 ROUNDS, TOLERANCE = 6, 0.005  # refit until the weight changes less than the tolerance
+FIRST = 5  # iterations of the first fit (weight one), which only sets the starting weight
 
 
 ### Spacing of window midpoints within chains
@@ -106,12 +107,12 @@ def tau(decoded, data, K, L):
 def estimate(data, P, Q, rates, dist, args, L, fit):
     K = Q.shape[1]
     pick = np.unique(np.linspace(0, len(Q) - 1, min(SAMPLES, len(Q))).astype(np.int64))
-    ew, done = 1.0, False
+    ew, done, last = 1.0, False, None
     info = dict(samples=len(pick), max_lag=L, runs=[], lag1=[], tau=[], weights=[])
     for r in range(ROUNDS):
         tick = perf_counter()
         print(f"\nEmission weight, round {r + 1} (weight {ew:.3f}):", flush=True)
-        Pr, Qr = fit(ew)
+        Pr, Qr = last = fit(ew, min(args.iter, FIRST) if r == 0 else None)
         t, runs, rho1 = tau(calls(data, Pr, Qr, rates, dist, args, ew, pick), data, K, L)
         info["runs"].append(runs)
         if not runs:
@@ -125,4 +126,4 @@ def estimate(data, P, Q, rates, dist, args, L, fit):
         if done:
             break
     info["converged"] = done
-    return ew, info
+    return ew, info, last
