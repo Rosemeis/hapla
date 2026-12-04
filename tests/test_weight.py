@@ -42,12 +42,13 @@ class Weight(TemporaryTests):
         # Runs shorter than three horizons are skipped and leave the weight at one
         self.assertEqual(weight.tau([(z, table, D)], data, 2, W)[:2], (1.0, 0))
 
-    def test_dating_pick_matches_sample_file(self):
+    def test_subset_dating_matches_sample_file(self):
         from contextlib import redirect_stdout
         from io import StringIO
         from types import SimpleNamespace
 
         from hapla.dating import fit
+        from hapla.local import subset
 
         rng = np.random.default_rng(3)
         N, W, t, step = 40, 2000, 10, 2.5e-4
@@ -67,12 +68,17 @@ class Weight(TemporaryTests):
         data = [(Z, c, np.ones(W, np.uint8), [(0, W)], 16)]
         ids = np.array([f"s{i}" for i in range(N)])
         args = SimpleNamespace(date_samples=None, date_min=1, date_max=500, date_jackknife=False)
+        args.__dict__.update(viterbi=False, fixed_model=False, save_posteriors=False)
+        args.__dict__.update(buffer_mb=256, threads=1)
         pick = weight.spread(N, 10)
         self.assertEqual(pick.tolist(), [0, 4, 8, 13, 17, 21, 26, 30, 34, 39])
         sub = self.root / "sub.txt"
         sub.write_text("\n".join(ids[pick]) + "\n")
+        part, q, names = subset(data, Q, list(ids), 10, 1, args)
+        self.assertEqual(names, list(ids[pick]))
+        np.testing.assert_array_equal(part[0][0], Z[:, (2 * pick[:, None] + [0, 1]).ravel()])
         with redirect_stdout(StringIO()):
-            dates = [fit(data, [p], Q, [["1"]], ids, [d], args, self.root, pick)]
+            dates = [fit(part, [p], q, [["1"]], names, [d], args, self.root)]
             args.date_samples = sub
             dates.append(fit(data, [p], Q, [["1"]], ids, [d], args, self.root))
         self.assertEqual(dates[0]["samples"], 10)

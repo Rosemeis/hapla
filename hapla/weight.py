@@ -15,7 +15,7 @@ FLOOR = -20.0  # log-probability floor for exact zero frequencies
 PILOT = 20.0  # generations for the fits before dating
 ROUNDS, TOLERANCE = 6, 0.005  # refit until the weight changes less than the tolerance
 FIRST = 5  # iterations of the first fit (weight one), which only sets the starting weight
-DATING = 5000  # individuals for dating, spread evenly over the input order
+SUBSET = 5000  # larger samples fit the weight and the date on this many, spread evenly over the input order
 
 
 ### Up to m indices spread evenly over n

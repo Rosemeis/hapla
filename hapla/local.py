@@ -445,6 +445,27 @@ def decode(Z, table, Q, c, use, regions, size, alpha, args, path, prob, dist=Non
     return dict(phase_corrections=n_fix, **{key: None if args.viterbi else float(ll.sum())})
 
 
+### Restrict the data to m individuals spread evenly over the input order
+def subset(data, Q, ids, m, A, args):
+    import numpy as np
+
+    from hapla.weight import spread
+
+    pick = spread(len(ids), m)
+    cols = (2 * pick[:, None] + [0, 1]).ravel()
+    part = [
+        (
+            np.ascontiguousarray(Z[:, cols]),
+            c,
+            use,
+            regions,
+            batchSize(len(cols), len(Z), regions, len(Q[0]), A, args),
+        )
+        for Z, c, use, regions, _ in data
+    ]
+    return part, np.ascontiguousarray(Q[pick]), [ids[i] for i in pick]
+
+
 ### Validate inputs, estimate priors, and publish the complete result set atomically
 def main(args):
     checkArgs(args)
@@ -592,14 +613,21 @@ def main(args):
         last = None  # latest weight fit, reused for dating
         # Fits before dating use a pilot time; otherwise the requested transitions
         rate0 = np.array([weight.PILOT]) if args.dating else alpha
+        # Large samples fit the weight and the date on an even spread of individuals
+        big = (auto or args.dating) and not args.date_samples and len(ids) > weight.SUBSET
+        dataW, QW, idsW = data, Q, ids
+        if big:
+            dataW, QW, idsW = subset(data, Q, ids, weight.SUBSET, len(rate0), args)
+            stats["subset_samples"] = len(idsW)
+            print(f"Weight and date from {len(idsW):,} of {len(ids):,} samples.", flush=True)
         if auto:
 
             def fitted(w, iters):
-                return (P, Q) if fixed else refine(data, P, Q, rate0, args, dist, w, iters)[:2]
+                return (P, QW) if fixed else refine(dataW, P, QW, rate0, args, dist, w, iters)[:2]
 
             L = weight.horizon(spacing)
             ew, stats["weight_estimate"], last = weight.estimate(
-                data, P, Q, rate0, dist, args, L, fitted
+                dataW, P, QW, rate0, dist, args, L, fitted
             )
             if not stats["weight_estimate"]["converged"]:
                 last = None
@@ -611,23 +639,21 @@ def main(args):
             if not fixed:
                 stats["pilot_generations"] = weight.PILOT
             if fixed:
-                PD, QD = P, Q
+                PD, QD = P, QW
             elif last is not None:
                 PD, QD = last
             else:
                 mode = "Regularized Baum-Welch" if args.regularized else "Baum-Welch"
                 print(f"\n{mode} before dating:", flush=True)
-                PD, QD, _ = refine(data, P, Q, rate0, args, dist, ew)
+                PD, QD, _ = refine(dataW, P, QW, rate0, args, dist, ew)
             print(f"\nDating with {'supplied' if fixed else 'refined'} P/Q:", flush=True)
             with TemporaryDirectory(prefix="hapla-date-") as tmp:
                 PW = PD if ew == 1.0 else [p**ew for p in PD]
-                # Large samples are dated on an even spread of individuals
-                cap = not args.date_samples and len(ids) > weight.DATING
-                pick = weight.spread(len(ids), weight.DATING) if cap else None
-                stats["dating"] = fit(data, PW, QD, chroms, ids, dist, args, tmp, pick)
+                stats["dating"] = fit(dataW, PW, QD, chroms, idsW, dist, args, tmp)
             del PD, QD, PW
             alpha = np.array([stats["dating"]["generations"]])
             writeDate(out[".date"], stats["dating"])
+        dataW = QW = idsW = None  # release the subset before the final fit
         if not use_alpha:
             stats["generations"] = float(alpha[0]) if len(alpha) == 1 else alpha.tolist()
         if fixed:

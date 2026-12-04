@@ -218,9 +218,11 @@ hapla local --clusters chr{1..22} \
 
 - **Dated admixture time (default)**: fits one admixture time in generations by
   maximum likelihood and writes `.date`. Distances are genetic Morgans with
-  `--map FILE`, otherwise physical window midpoints at 1 cM/Mb. Samples larger
-  than 5,000 are dated on 5,000 evenly spread individuals (`--date-samples FILE`
-  to choose them, `--date-min` 1, `--date-max` 500, and `--date-jackknife` for
+  `--map FILE`, otherwise physical window midpoints at 1 cM/Mb. With more than
+  5,000 samples, the emission weight and the date are fitted on 5,000 spread
+  evenly over the input order, and the final refit and decoding use everyone
+  (`--date-samples FILE` dates the listed samples instead and fits the weight on
+  all; `--date-min` 1, `--date-max` 500, and `--date-jackknife` for
   leave-one-chromosome-out uncertainty).
 - **Fixed time (`--time FLOAT`)**: single transition rate per Morgan instead of
   dating.
