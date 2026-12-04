@@ -17,7 +17,7 @@ from hapla import local_cy as cy
 from hapla import sharing
 from hapla.dating import maximize
 from hapla.local import refine
-from hapla.maps import coordinates, distances, physicalDistances, readMap
+from hapla.maps import coordinates, distances, fastMap, physicalDistances, readLines, readMap
 
 
 ### Enumerate paths and latent refreshes with a separate transition at every boundary
@@ -85,6 +85,33 @@ class MapTests(TemporaryTests):
             p.write_text(text)
             with self.assertRaises(ValueError):
                 readMap(p)
+
+    def test_fast_parser_matches_line_parser_or_defers(self):
+        rng = np.random.default_rng(11)
+        lines = []
+        for i, chrom in enumerate(("chr1", "1", "chr2", "X")):
+            bp = np.cumsum(rng.integers(1, 5000, 400)) + (10**7 if i == 1 else 1)
+            cm = np.cumsum(rng.random(400) * 0.01) + (50 if i == 1 else 0)
+            lines += [f"{chrom}\t{b}\t{c:.10g}" for b, c in zip(bp, cm)]
+        for header, gz in (("", False), ("chr pos cm\n", True), ("Chrom BP cM extra\n", False)):
+            body = lines if "extra" not in header else [f"{x}\t7" for x in lines]
+            p = self.root / ("fast.gz" if gz else "fast")
+            (gzip.open(p, "wt") if gz else open(p, "w")).write(header + "\n".join(body) + "\n")
+            text = (gzip.open(p, "rt") if gz else open(p)).read()
+            fast, slow = fastMap(text), readLines(p)
+            self.assertIsNotNone(fast)
+            self.assertEqual(list(fast), list(slow))
+            for chrom in slow:
+                self.assertEqual(fast[chrom].tobytes(), slow[chrom].tobytes())
+        for text in (
+            "# chr pos cm\n1 1 0\n1 2 1",
+            "pos chr cm\n1 1 0\n2 1 1",
+            "1 1 0\n\n1 2 1",
+            "1 1 0\n1 1.5 1",
+            "chr 1 0\nchr 2 1",
+            "1 1 0",
+        ):
+            self.assertIsNone(fastMap(text))
 
     def test_genetic_sharing_matches_dense_reference_and_uniform_scaling(self):
         rng = np.random.default_rng(719)

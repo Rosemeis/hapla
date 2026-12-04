@@ -2,6 +2,8 @@
 
 __author__ = "Thomas Bøggild"
 
+from concurrent.futures import ThreadPoolExecutor
+from itertools import repeat
 from time import perf_counter
 
 import numpy as np
@@ -16,6 +18,7 @@ PILOT = 20.0  # generations for the fits before dating
 ROUNDS, TOLERANCE = 6, 0.005  # refit until the weight changes less than the tolerance
 FIRST = 5  # iterations of the first fit (weight one), which only sets the starting weight
 SUBSET = 5000  # larger samples fit the weight and the date on this many, spread evenly over the input order
+FFT_THREADS = 4  # numpy holds the GIL around each small FFT, so more threads do not help
 
 
 ### Up to m indices spread evenly over n
@@ -69,10 +72,19 @@ def calls(data, P, Q, rates, dist, args, ew, pick):
     return out
 
 
+### Unnormalized autocovariance of one centred run at lags 0..L (zero-padded FFT)
+def acov(x, L):
+    x = x - x.mean()
+    n = len(x)
+    f = np.fft.rfft(x, 2 * n)
+    return np.fft.irfft(f * np.conj(f), 2 * n)[: L + 1]
+
+
 ### Integrated autocorrelation time of the per-window log-likelihood ratio between the called
-### ancestry and its strongest competitor, pooled over long runs (Geyer initial positive sequence)
-def tau(decoded, data, K, L):
-    num, den, runs = np.zeros(L + 1), np.zeros(L + 1), 0
+### ancestry and its strongest competitor, pooled over long runs (Geyer initial positive sequence).
+### The FFTs run in threads; their sums keep the run order, so the result does not depend on threads
+def tau(decoded, data, K, L, threads=1):
+    num, den, runs, xs = np.zeros(L + 1), np.zeros(L + 1), 0, []
     for (z, table, D), (_, c, use, regions, _) in zip(decoded, data):
         for beg, end in regions:
             E = cy.emissions(z, table, c, use, K, beg, end)
@@ -89,13 +101,12 @@ def tau(decoded, data, K, L):
                     a = d[s]
                     tot = e_run.sum(0)
                     tot[a] = -np.inf
-                    x = e_run[:, a] - e_run[:, int(tot.argmax())]
-                    x = x - x.mean()
-                    n = len(x)
-                    f = np.fft.rfft(x, 2 * n)
-                    num += np.fft.irfft(f * np.conj(f), 2 * n)[: L + 1]
-                    den += n - np.arange(L + 1)
+                    xs.append(e_run[:, a] - e_run[:, int(tot.argmax())])
+                    den += len(xs[-1]) - np.arange(L + 1)
                     runs += 1
+    with ThreadPoolExecutor(max(1, min(threads, FFT_THREADS))) as pool:
+        for part in pool.map(acov, xs, repeat(L)):
+            num += part
     if not runs or num[0] <= 0:
         return 1.0, runs, float("nan")
     rho = num / den
@@ -119,7 +130,8 @@ def estimate(data, P, Q, rates, dist, args, L, fit):
         tick = perf_counter()
         print(f"\nEmission weight, round {r + 1} (weight {ew:.3f}):", flush=True)
         Pr, Qr = last = fit(ew, min(args.iter, FIRST) if r == 0 else None)
-        t, runs, rho1 = tau(calls(data, Pr, Qr, rates, dist, args, ew, pick), data, K, L)
+        decoded = calls(data, Pr, Qr, rates, dist, args, ew, pick)
+        t, runs, rho1 = tau(decoded, data, K, L, args.threads)
         info["runs"].append(runs)
         if not runs:
             print("No called run is long enough to estimate the weight. Keeping it.", flush=True)
