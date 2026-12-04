@@ -261,7 +261,7 @@ def haplotypes(Z, size, buf=None):
 
 
 ### Fit window frequencies and one individual Q across all chromosome chains
-def refine(data, P, Q, alpha, args, dist=None, ew=None, iters=None):
+def refine(data, P, Q, rates, args, dist=None, ew=None, iters=None):
     import numpy as np
 
     from hapla import local_cy as cy
@@ -319,7 +319,7 @@ def refine(data, P, Q, alpha, args, dist=None, ew=None, iters=None):
                         use,
                         beg,
                         end,
-                        alpha,
+                        rates,
                         step,
                         finish,
                         countP,
@@ -396,7 +396,7 @@ def refine(data, P, Q, alpha, args, dist=None, ew=None, iters=None):
 
 
 ### Decode batches and write haplotypes in sample order without a full posterior cube
-def decode(Z, table, Q, c, use, regions, size, alpha, args, path, prob, dist=None):
+def decode(Z, table, Q, c, use, regions, size, rates, args, path, prob, dist=None):
     import numpy as np
 
     from hapla import local_cy as cy
@@ -428,7 +428,7 @@ def decode(Z, table, Q, c, use, regions, size, alpha, args, path, prob, dist=Non
                     use,
                     beg,
                     end,
-                    alpha,
+                    rates,
                     step,
                     args.viterbi,
                     D,
@@ -441,7 +441,7 @@ def decode(Z, table, Q, c, use, regions, size, alpha, args, path, prob, dist=Non
             cy.writeRows(dst.fileno(), D=D)
             if conf:
                 cy.writeRows(conf.fileno(), P=probs)
-    key = "log_likelihood" if len(alpha) == 1 else "mean_log_likelihood"
+    key = "log_likelihood" if len(rates) == 1 else "mean_log_likelihood"
     return dict(phase_corrections=n_fix, **{key: None if args.viterbi else float(ll.sum())})
 
 
@@ -508,16 +508,16 @@ def main(args):
     use_alpha, grid = transitionArgs(args)
     if use_alpha:
         if args.alpha is not None:
-            alpha = np.array([args.alpha])
+            rates = np.array([args.alpha])
         else:
             with np.errstate(over="ignore", under="ignore"):
-                alpha = np.logspace(-grid[1], -grid[0], grid[2])
+                rates = np.logspace(-grid[1], -grid[0], grid[2])
     elif args.time is not None or args.dating:
-        alpha = np.array([args.time if args.time is not None else 1.0])
+        rates = np.array([args.time if args.time is not None else 1.0])
     else:
         with np.errstate(over="ignore", under="ignore"):
-            alpha = np.geomspace(grid[0], grid[1], grid[2])
-    if not np.all(np.isfinite(alpha)) or np.any(alpha <= 0):
+            rates = np.geomspace(grid[0], grid[1], grid[2])
+    if not np.all(np.isfinite(rates)) or np.any(rates <= 0):
         raise ValueError("Transition rates must be finite and positive")
     stems = [f".{args.prefix}{i + 1}" if len(paths) > 1 else "" for i in range(len(paths))]
     sfxs = [".log", ".Q", ".ids"] + [f"{s}{x}" for s in stems for x in (".path", ".P")]
@@ -551,7 +551,7 @@ def main(args):
         threads=args.threads,
         decoding="Viterbi" if args.viterbi else "posterior",
         ensemble=("Viterbi plurality" if args.viterbi else "mean posterior")
-        if len(alpha) > 1
+        if len(rates) > 1
         else None,
         emission_weight=ew,
     )
@@ -559,7 +559,7 @@ def main(args):
     offset, data, P, chroms, spacing = 0, [], [], [], []
     dist, gmap = None, None
     if use_alpha:
-        stats["alpha"] = alpha.tolist()
+        stats["alpha"] = rates.tolist()
         print("Transitions: constant per window", flush=True)
     elif args.map is not None:
         from hapla.maps import distances, readMap
@@ -595,7 +595,7 @@ def main(args):
                     if gmap is not None
                     else physicalDistances(rows, regions)
                 )
-            size = batchSize(N, W, regions, K, len(alpha), args, decode=fixed)
+            size = batchSize(N, W, regions, K, len(rates), args, decode=fixed)
             data.append((Z, c, use, regions, size))
             P.append(readP(pfile, c, K))
             stats["files"].append(
@@ -612,7 +612,7 @@ def main(args):
         printMissing(sum(row["missing_assignments"] for row in stats["files"]), N * len(counts))
         last = None  # latest weight fit, reused for dating
         # Fits before dating use a pilot time; otherwise the requested transitions
-        rate0 = np.array([weight.PILOT]) if args.dating else alpha
+        rate0 = np.array([weight.PILOT]) if args.dating else rates
         # Large samples fit the weight and the date on an even spread of individuals
         big = (auto or args.dating) and not args.date_samples and len(ids) > weight.SUBSET
         dataW, QW, idsW = data, Q, ids
@@ -651,29 +651,29 @@ def main(args):
                 PW = PD if ew == 1.0 else [p**ew for p in PD]
                 stats["dating"] = fit(dataW, PW, QD, chroms, idsW, dist, args, tmp)
             del PD, QD, PW
-            alpha = np.array([stats["dating"]["generations"]])
+            rates = np.array([stats["dating"]["generations"]])
             writeDate(out[".date"], stats["dating"])
         dataW = QW = idsW = None  # release the subset before the final fit
         if not use_alpha:
-            stats["generations"] = float(alpha[0]) if len(alpha) == 1 else alpha.tolist()
+            stats["generations"] = float(rates[0]) if len(rates) == 1 else rates.tolist()
         if fixed:
             stats["fit"] = dict(mode="fixed", iterations=0, stop="fixed_model")
             print("\nFixed model.", flush=True)
         else:
             mode = "Regularized Baum-Welch" if args.regularized else "Baum-Welch"
             print(f"\n{mode}:", flush=True)
-            P, Q, stats["fit"] = refine(data, P, Q, alpha, args, dist, ew)
+            P, Q, stats["fit"] = refine(data, P, Q, rates, args, dist, ew)
         writeMatrix(out[".Q"], Q)
         out[".ids"].write_text("".join(f"{x}\n" for x in ids), encoding="utf-8")
         if len(paths) > 1:
             pfx = resolveOutput(args.out)
             out[".plist"].write_text("".join(f"{pfx}{s}.P\n" for s in stems), encoding="utf-8")
-        mode = "Viterbi" if args.viterbi else ("Mean posterior" if len(alpha) > 1 else "Posterior")
+        mode = "Viterbi" if args.viterbi else ("Mean posterior" if len(rates) > 1 else "Posterior")
         print(f"\n{mode} decoding:", flush=True)
         for index, (pfx, stem, (Z, c, use, regions, _), p) in enumerate(zip(paths, stems, data, P)):
             start = perf_counter()
             row = stats["files"][index]
-            size = batchSize(N, len(Z), regions, K, len(alpha), args, decode=True)
+            size = batchSize(N, len(Z), regions, K, len(rates), args, decode=True)
             row["batch_haplotypes"] = size
             likes = None
             if args.medians:
@@ -701,7 +701,7 @@ def main(args):
                     use,
                     regions,
                     size,
-                    alpha,
+                    rates,
                     args,
                     out[f"{stem}.path"],
                     out.get(f"{stem}.prob"),
