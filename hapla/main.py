@@ -389,7 +389,7 @@ def main():
     lai.add_argument(
         "--save-posteriors",
         action="store_true",
-        help="Save decoded-call support values from posterior decoding",
+        help="Save the posterior probability of each decoded call (.prob)",
     )
     lai.add_argument(
         "--phase-correct",
@@ -526,7 +526,7 @@ def main():
     dec.add_argument(
         "--support-filelist",
         metavar="FILE",
-        help="One call-support file per cluster input, in input order",
+        help="One call posterior-probability (.prob) file per cluster input, in input order",
     )
     dec.add_argument("-k", "--K", type=int, metavar="INT", help="Number of ancestry labels")
     dec.add_argument(
@@ -544,7 +544,7 @@ def main():
         "--min-call-support",
         type=float,
         metavar="FLOAT",
-        help="Mask decoded calls below this support value",
+        help="Mask decoded calls with a posterior probability below this value",
     )
     dec.add_argument(
         "--min-tract-windows",

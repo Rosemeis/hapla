@@ -253,8 +253,11 @@ all cluster windows.
   `--medians` soft cluster likelihoods from `.blk`). `--alpha-ensemble` with the
   other defaults is the published model.
 - **Decoding & post-processing**: posterior decoding is the default; add
-  `--save-posteriors` to write `.prob` decoded-call support (a diagnostic, not a
-  calibrated probability) or `--viterbi` for Viterbi paths. `--phase-correct [INT]`
+  `--save-posteriors` to write `.prob`, the posterior probability of each decoded
+  call (named call support in options such as `deconv --min-call-support`). With
+  the default estimated emission weight it was close to calibrated in simulations
+  (somewhat overconfident above 0.95); with an emission weight of one or a rate
+  ensemble it overstates certainty. `--viterbi` gives Viterbi paths. `--phase-correct [INT]`
   corrects reciprocal phase switches within a window distance (default `0`).
 - **Window filtering & memory**: filter windows by physical length with
   `--min-length`, `--max-length`, or `--quantile`; `--buffer-mb` (256) caps HMM
@@ -275,9 +278,10 @@ hapla deconv --clusters chr{1..22} --path-filelist paths.txt --K 5 --threads 8 -
   cluster bundles (`.bca`, `.ids`, `.win`, `.ref`) and a `.filelist`; `--format bcf`
   writes masked BCFs and `.bcfs` (requires `--bcf-filelist FILE` matching cluster
   order, sample order, and coordinates); `--format both` writes both.
-- **Filtering**: `--min-call-support FLOAT` masks calls below threshold (requires
-  `--support-filelist FILE` from `local --save-posteriors`); `--min-tract-windows INT`
-  masks shorter ancestry tracts; `--homozygous-only` retains a window only when both
+- **Filtering**: `--min-call-support FLOAT` masks calls whose posterior probability
+  is below the threshold (requires `--support-filelist FILE`, the `.prob` files from
+  `local --save-posteriors`); `--min-tract-windows INT` or `--min-tract-bp INT` masks
+  ancestry tracts spanning fewer windows or base pairs; `--homozygous-only` retains a window only when both
   haplotypes share the same ancestry; `--min-fraction` (0.05) drops copies with less
   retained data.
 - **Extras**: `--include-original` prepends unmasked original samples before
