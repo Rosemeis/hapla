@@ -431,6 +431,38 @@ class HMMCorrectness(unittest.TestCase):
             self.assertEqual(info["stop"], "no_observations")
             self.assertEqual(info["iterations"], 0)
 
+    def test_emission_weight_tempers_refinement(self):
+        rng = np.random.default_rng(5)
+        W, N, K, tp, ew = 4, 3, 2, 4.0, 0.4
+        c = np.arange(0, 3 * W + 1, 3, dtype=np.int64)
+        Z = rng.integers(0, 3, (W, 2 * N), dtype=np.uint8)
+        base = np.concatenate([rng.dirichlet([0.5] * 3, K).T for _ in range(W)])
+        Q = rng.dirichlet([1.0] * K, N)
+        data = [(Z, c, np.ones(W, np.uint8), [(0, W)], 2 * N)]
+        count, ll = np.zeros_like(base), 0.0
+        for h in range(2 * N):
+            E = ew * np.log(base[c[:-1] + Z[:, h]])
+            G, _, L, _, _ = enumerateHMM(E, Q[h // 2], 0.1)
+            ll += L
+            np.add.at(count, c[:-1] + Z[:, h], G)
+        args = Namespace(
+            regularized=True, p_prior=tp, q_prior=0, iter=1, tole=0, emission_weight=ew
+        )
+        pp, _, info = refine(data, [base.ravel()], Q, [0.1], args)
+        expected = base.copy()
+        for w in range(W):
+            C = count[c[w] : c[w + 1]]
+            expected[c[w] : c[w + 1]] = (ew * C + tp * base[c[w] : c[w + 1]]) / (
+                ew * C.sum(axis=0) + tp
+            )
+        np.testing.assert_allclose(pp[0].reshape(-1, K), expected, atol=1e-12)
+        first, last = info["history"]
+        self.assertAlmostEqual(first["log_likelihood"], ll, places=10)
+        self.assertEqual(info["emission_weight"], ew)
+        penalty = tp * np.sum(base * np.log(pp[0].reshape(-1, K) / base))
+        self.assertAlmostEqual(last["objective"], last["log_likelihood"] + penalty, places=8)
+        self.assertGreater(last["objective"], first["objective"])
+
     def test_progress_times_completed_updates_and_final_partial_block(self):
         rng = np.random.default_rng(0)
         W, N, K = 7, 4, 3
@@ -650,7 +682,14 @@ class LocalPipeline(TemporaryTests):
             "--tole",
             0,
         )
-        for flags in ((), ("--regularized",), ("--fixed-model",), ("--fixed-model", "--viterbi")):
+        grid = ("--time-num", 5)  # the v1.1 default ensemble
+        for flags in (
+            (),
+            (*grid, "--no-regularized"),
+            grid,
+            (*grid, "--fixed-model"),
+            (*grid, "--fixed-model", "--viterbi"),
+        ):
             expected = None
             save = () if "--viterbi" in flags else ("--save-posteriors",)
             for threads in (1, 2, 4, 8):
@@ -669,9 +708,10 @@ class LocalPipeline(TemporaryTests):
                 suffixes = (".P", ".Q", ".ids", ".path") + ((".prob",) if save else ())
                 files = [Path(f"{out}{s}").read_bytes() for s in suffixes]
                 log = readLog(out)
-                score = {k: log.get(k) for k in ("Mode", "Iterations", "Stop", "Mean log-like")}
+                keys = ("Mode", "Iterations", "Stop", "Mean log-like", "Log-like", "Generations")
+                score = {k: log.get(k) for k in keys}
                 if save:
-                    self.assertIsNotNone(score["Mean log-like"])
+                    self.assertIsNotNone(score["Mean log-like"] or score["Log-like"])
                 history = Path(f"{out}.log").read_text().partition("  History:\n")[2]
                 if "--fixed-model" not in flags:
                     self.assertTrue(history)
@@ -679,7 +719,8 @@ class LocalPipeline(TemporaryTests):
                 if expected is None:
                     expected = actual
                 self.assertEqual(actual, expected)
-                if threads in (1, 8) and "--viterbi" not in flags:
+                # The five-rate ensemble outgrows 1 MiB; one dated rate fits every haplotype
+                if threads in (1, 8) and flags and "--viterbi" not in flags:
                     self.assertEqual(int(log["Batch haplotypes"]) == 134, threads == 1)
 
     def test_decode_likelihood_is_independent_of_batches(self):
@@ -725,6 +766,8 @@ class LocalPipeline(TemporaryTests):
                 "--qfile",
                 f"{ref}.Q",
                 "--fixed-model",
+                "--time-num",
+                5,
                 "--threads",
                 threads,
                 "--buffer-mb",
@@ -803,11 +846,34 @@ class LocalPipeline(TemporaryTests):
             np.loadtxt(f"{out}.prob"), np.concatenate(confidence, axis=1), atol=5e-9
         )
 
+    def test_emission_weight_cli(self):
+        ref, *_ = self.fixture()
+        common = ["--clusters", ref, "--pfile", f"{ref}.P", "--qfile", f"{ref}.Q", "--alpha", 0.1]
+        for bad in (0, 1.5, "nan"):
+            r = command(
+                "local",
+                *common,
+                "--emission-weight",
+                bad,
+                "--out",
+                self.root / "bad",
+                success=False,
+            )
+            self.assertIn("--emission-weight must be in (0, 1]", r.stderr + r.stdout)
+        command("local", *common, "--out", self.root / "default")
+        command("local", *common, "--emission-weight", 1, "--out", self.root / "one")
+        self.assertEqual(
+            Path(f"{self.root / 'default'}.path").read_bytes(),
+            Path(f"{self.root / 'one'}.path").read_bytes(),
+        )
+        command("local", *common, "--emission-weight", 0.5, "--out", self.root / "half")
+        self.assertEqual(readLog(self.root / "half")["Emission weight"], "0.5")
+
     def test_fitting_modes_and_saved_model_reuse(self):
         ref, _, _, _, Q = self.fixture()
         for flag, mode in (
-            ([], "baum-welch"),
-            (["--regularized"], "regularized"),
+            (["--no-regularized"], "baum-welch"),
+            ([], "regularized"),
             (["--fixed-model"], "fixed"),
         ):
             out = self.root / mode

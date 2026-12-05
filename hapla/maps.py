@@ -3,6 +3,7 @@
 __author__ = "Jonas Meisner"
 
 import gzip
+import io
 from array import array
 from math import isfinite
 
@@ -14,14 +15,77 @@ def chromosome(chrom):
     return str(chrom).removeprefix("chr")
 
 
+NAMES = (
+    {"chr", "chrom", "chromosome"},
+    {"bp", "pos", "position", "position(bp)"},
+    {"cm", "genetic", "genetic_map(cm)", "map(cm)"},
+)
+
+
 ### Read cumulative cM, with an optional header and gzip compression
 def readMap(path):
-    data, cols = {}, (0, 1, 2)
-    names = (
-        {"chr", "chrom", "chromosome"},
-        {"bp", "pos", "position", "position(bp)"},
-        {"cm", "genetic", "genetic_map(cm)", "map(cm)"},
-    )
+    op = gzip.open if str(path).endswith(".gz") else open
+    with op(path, "rt", encoding="utf-8") as src:
+        data = fastMap(src.read())
+    return readLines(path) if data is None else data
+
+
+### Vectorized parse of the common layout (chromosome first, optional plain header, no "#" or blank
+### lines, all values valid); returns None otherwise, so readLines decides and reports errors
+def fastMap(text):
+    text = text.rstrip()
+    end = text.find("\n")
+    first = (text if end < 0 else text[:end]).split()
+    if not first or "#" in text or end < 0:
+        return None
+    keys = [s.lower() for s in first]
+    idx = [[i for i, s in enumerate(keys) if s in group] for group in NAMES]
+    cols, body = (0, 1, 2), text
+    if all(len(i) == 1 for i in idx):
+        cols, body = tuple(i[0] for i in idx), text[end + 1 :]
+    if cols[0] != 0:
+        return None
+    try:
+        names = [line.split(None, 1)[0] for line in body.split("\n")]
+        values = np.loadtxt(
+            io.StringIO(body), usecols=cols[1:], dtype=np.float64, comments=None, ndmin=2
+        )
+    except (ValueError, IndexError):
+        return None
+    bp, cm = values[:, 0], values[:, 1]
+    if len(names) != len(values) or not (
+        np.isfinite(bp).all() and np.isfinite(cm).all() and (bp >= 1).all() and (cm >= 0).all()
+    ):
+        return None
+    if np.any(bp != np.trunc(bp)):
+        return None
+    names = np.array(names)
+    cut = np.r_[0, np.flatnonzero(names[1:] != names[:-1]) + 1, len(names)]
+    blocks = {}
+    for beg, stop in zip(cut[:-1], cut[1:]):
+        chrom = chromosome(names[beg])
+        if not chrom:
+            return None
+        blocks.setdefault(chrom, []).append(np.arange(beg, stop))
+    rows = {chrom: np.concatenate(r) for chrom, r in blocks.items()}
+    return checked({chrom: np.column_stack((bp[r], cm[r])) for chrom, r in rows.items()})
+
+
+### Each chromosome needs increasing positions and nondecreasing cM
+def checked(data):
+    if not data:
+        raise ValueError("Genetic map is empty")
+    for chrom, a in data.items():
+        if len(a) < 2 or np.any(np.diff(a[:, 0]) <= 0) or np.any(np.diff(a[:, 1]) < 0):
+            raise ValueError(
+                f"Map chromosome {chrom} needs increasing positions and nondecreasing cM"
+            )
+    return data
+
+
+### Line-by-line parse of every accepted layout, with line-numbered errors
+def readLines(path):
+    data, cols, names = {}, (0, 1, 2), NAMES
     op = gzip.open if str(path).endswith(".gz") else open
     with op(path, "rt", encoding="utf-8") as src:
         for n, line in enumerate(src, 1):
@@ -59,16 +123,7 @@ def readMap(path):
             if chrom not in data:
                 data[chrom] = array("d")
             data[chrom].extend((bp, cm))
-    if not data:
-        raise ValueError("Genetic map is empty")
-    for chrom, rows in data.items():
-        a = np.asarray(rows).reshape(-1, 2)
-        if len(a) < 2 or np.any(np.diff(a[:, 0]) <= 0) or np.any(np.diff(a[:, 1]) < 0):
-            raise ValueError(
-                f"Map chromosome {chrom} needs increasing positions and nondecreasing cM"
-            )
-        data[chrom] = a
-    return data
+    return checked({c: np.asarray(r).reshape(-1, 2) for c, r in data.items()})
 
 
 ### Interpolate window starts, physical midpoints, and ends in Morgans

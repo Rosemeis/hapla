@@ -17,7 +17,7 @@ from hapla import local_cy as cy
 from hapla import sharing
 from hapla.dating import maximize
 from hapla.local import refine
-from hapla.maps import coordinates, distances, physicalDistances, readMap
+from hapla.maps import coordinates, distances, fastMap, physicalDistances, readLines, readMap
 
 
 ### Enumerate paths and latent refreshes with a separate transition at every boundary
@@ -85,6 +85,33 @@ class MapTests(TemporaryTests):
             p.write_text(text)
             with self.assertRaises(ValueError):
                 readMap(p)
+
+    def test_fast_parser_matches_line_parser_or_defers(self):
+        rng = np.random.default_rng(11)
+        lines = []
+        for i, chrom in enumerate(("chr1", "1", "chr2", "X")):
+            bp = np.cumsum(rng.integers(1, 5000, 400)) + (10**7 if i == 1 else 1)
+            cm = np.cumsum(rng.random(400) * 0.01) + (50 if i == 1 else 0)
+            lines += [f"{chrom}\t{b}\t{c:.10g}" for b, c in zip(bp, cm)]
+        for header, gz in (("", False), ("chr pos cm\n", True), ("Chrom BP cM extra\n", False)):
+            body = lines if "extra" not in header else [f"{x}\t7" for x in lines]
+            p = self.root / ("fast.gz" if gz else "fast")
+            (gzip.open(p, "wt") if gz else open(p, "w")).write(header + "\n".join(body) + "\n")
+            text = (gzip.open(p, "rt") if gz else open(p)).read()
+            fast, slow = fastMap(text), readLines(p)
+            self.assertIsNotNone(fast)
+            self.assertEqual(list(fast), list(slow))
+            for chrom in slow:
+                self.assertEqual(fast[chrom].tobytes(), slow[chrom].tobytes())
+        for text in (
+            "# chr pos cm\n1 1 0\n1 2 1",
+            "pos chr cm\n1 1 0\n2 1 1",
+            "1 1 0\n\n1 2 1",
+            "1 1 0\n1 1.5 1",
+            "chr 1 0\nchr 2 1",
+            "1 1 0",
+        ):
+            self.assertIsNone(fastMap(text))
 
     def test_genetic_sharing_matches_dense_reference_and_uniform_scaling(self):
         rng = np.random.default_rng(719)
@@ -384,7 +411,7 @@ class GeneticHMM(unittest.TestCase):
 
 ### Exercise complete map-based analyses and simulated date recovery
 class GeneticPipeline(TemporaryTests):
-    def test_dating_uses_decoder_budget_without_explicit_fixed_model(self):
+    def test_fixed_model_dating_uses_decoder_budget(self):
         W, K = 9000, 5
         a = np.arange(W) // 400
         Z = np.column_stack((a % K, (a + 2) % K)).astype(np.uint8)
@@ -404,18 +431,16 @@ class GeneticPipeline(TemporaryTests):
             "--map",
             g,
             "--dating",
+            "--fixed-model",
+            "--emission-weight",
+            1,
             "--buffer-mb",
             2,
         )
-        expected, actual = self.root / "fixed", self.root / "dated"
-        command(*opts, "--fixed-model", "--out", expected)
-        values = Path(f"{expected}.date").read_text().splitlines()
+        out = self.root / "fixed"
+        command(*opts, "--out", out)
+        values = Path(f"{out}.date").read_text().splitlines()
         self.assertEqual(dict(zip(values[0].split(), values[1].split()))["status"], "converged")
-        command(*opts, "--out", actual)
-        for suffix in (".date", ".P", ".Q", ".ids", ".path"):
-            self.assertEqual(
-                Path(f"{actual}{suffix}").read_bytes(), Path(f"{expected}{suffix}").read_bytes()
-            )
 
     def fixture(self):
         rng = np.random.default_rng(20260929)
@@ -449,7 +474,8 @@ class GeneticPipeline(TemporaryTests):
 
     def test_dating_self_reuse_threads_jackknife_and_map_rescaling(self):
         ref, g, t = self.fixture()
-        opts = ["--clusters", ref, "--pfile", f"{ref}.P", "--qfile", f"{ref}.Q"]
+        opts = ["--clusters", ref, "--pfile", f"{ref}.P", "--qfile", f"{ref}.Q", "--fixed-model"]
+        opts += ["--emission-weight", 1]
         out, again = self.root / "dated", self.root / "again"
         expected = None
         for threads in (1, 2, 4, 8):
@@ -490,7 +516,6 @@ class GeneticPipeline(TemporaryTests):
             g,
             "--time",
             fitted,
-            "--fixed-model",
             "--save-posteriors",
             "--threads",
             4,
@@ -526,7 +551,6 @@ class GeneticPipeline(TemporaryTests):
         ref, g, _ = self.fixture()
         opts = ["--clusters", ref, "--pfile", f"{ref}.P", "--qfile", f"{ref}.Q"]
         for flags in (
-            ["--dating"],
             ["--map", g, "--time", 0],
             ["--map", g, "--time", 20, "--alpha", 0.1],
             ["--map", g, "--alpha-ensemble"],
@@ -539,8 +563,9 @@ class GeneticPipeline(TemporaryTests):
             ["--map", g, "--dating", "--time", 20],
             ["--time-min", 10, "--time-max", 5],
             ["--time-min", 0],
-            ["--map", g, "--dating", "--regularized"],
-            ["--date-min", 2],
+            ["--map", g, "--dating", "--medians", "--fixed-model"],
+            ["--time", 20, "--date-min", 2],
+            ["--alpha-ensemble", "--date-max", 100],
             ["--map", g, "--dating", "--date-min", 501],
         ):
             res = command("local", *opts, *flags, "--out", self.root / "bad", success=False)
@@ -549,6 +574,7 @@ class GeneticPipeline(TemporaryTests):
     def test_distance_scaled_ensembles_and_map_free_time(self):
         ref, g, _ = self.fixture()
         opts = ["--clusters", ref, "--pfile", f"{ref}.P", "--qfile", f"{ref}.Q", "--fixed-model"]
+        opts += ["--emission-weight", 1]
         Z = np.frombuffer(Path(f"{ref}.bca").read_bytes()[8:], np.uint8).reshape(1800, 48)
         P = np.loadtxt(f"{ref}.P")
         Q = np.loadtxt(f"{ref}.Q")
@@ -561,9 +587,9 @@ class GeneticPipeline(TemporaryTests):
         d_gen = distances(rows, regions, readMap(g))
         d_phys = physicalDistances(rows, regions)
 
-        # Genetic map without --time or --dating runs the multi-rate distance-scaled ensemble
+        # Genetic map with --time-num runs the multi-rate distance-scaled ensemble
         out_map = self.root / "map-ens"
-        command("local", *opts, "--map", g, "--save-posteriors", "--out", out_map)
+        command("local", *opts, "--map", g, "--time-num", 5, "--save-posteriors", "--out", out_map)
         log_map = readLog(out_map)
         self.assertEqual(log_map["Distance unit"], "Morgans")
         self.assertEqual(log_map["Ensemble"], "mean posterior")
@@ -580,7 +606,7 @@ class GeneticPipeline(TemporaryTests):
 
         # Genetic map multi-rate Viterbi ensemble
         out_vit = self.root / "map-vit"
-        command("local", *opts, "--map", g, "--viterbi", "--out", out_vit)
+        command("local", *opts, "--map", g, "--time-num", 5, "--viterbi", "--out", out_vit)
         exp_v = [
             cy.viterbi(
                 cy.emissions(Z.T.copy(), table, c, use, 3, beg, end), q, rates, dist=d_gen[beg:end]
