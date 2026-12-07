@@ -43,6 +43,8 @@ def checkArgs(args):
         raise ValueError("--min-call-support must lie between zero and one")
     if args.min_tract_windows is not None and args.min_tract_windows < 1:
         raise ValueError("--min-tract-windows must be positive")
+    if getattr(args, "min_tract_bp", None) is not None and args.min_tract_bp < 1:
+        raise ValueError("--min-tract-bp must be positive")
     paths, lai = readPaths(args.filelist, args.clusters), readPaths(args.path_filelist)
     if len(paths) != len(lai):
         raise ValueError("Cluster and path file lists must have the same number of rows")
@@ -79,7 +81,7 @@ def _runJobs(fn, items, workers):
 
 
 ### Mask unsupported calls and short tracts within each chromosome
-def filterPath(path, support, N, W, args, breaks=()):
+def filterPath(path, support, N, W, args, breaks=(), bounds=None):
     from hapla.vcf_cy import applySupportFile, filterHomozygous, filterTracts, readPathFile
 
     arr = readPathFile(path, 2 * N, W, args.K)
@@ -87,8 +89,9 @@ def filterPath(path, support, N, W, args, breaks=()):
         applySupportFile(support, arr, args.min_call_support)
     if args.homozygous_only:
         filterHomozygous(arr)
-    if args.min_tract_windows is not None:
-        filterTracts(arr, args.min_tract_windows, breaks)
+    min_win, min_bp = args.min_tract_windows, getattr(args, "min_tract_bp", None)
+    if min_win is not None or min_bp is not None:
+        filterTracts(arr, min_win or 0, breaks, bounds, min_bp or 0)
     return arr
 
 
@@ -177,8 +180,9 @@ def main(args):
             rows = meta[j]
             W = len(rows)
             breaks = [w for w in range(1, W) if rows[w][0] != rows[w - 1][0]]
+            bounds = tuple(np.asarray([row[i] for row in rows], np.int64) for i in (1, 2))
             current = filterPath(
-                lai[j], None if support is None else support[j], N, W, args, breaks
+                lai[j], None if support is None else support[j], N, W, args, breaks, bounds
             )
             w_loc = np.zeros((N, args.K), np.int64)
             deconvWeights(current, widths_list[j], w_loc)
@@ -305,6 +309,7 @@ def main(args):
             min_fraction=args.min_fraction,
             min_call_support=args.min_call_support,
             min_tract_windows=args.min_tract_windows,
+            min_tract_bp=getattr(args, "min_tract_bp", None),
             homozygous_only=args.homozygous_only,
             saved_filtered_paths=args.save_filtered_paths,
             elapsed_seconds=perf_counter() - start,

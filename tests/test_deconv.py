@@ -9,7 +9,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
-from helpers import TemporaryTests, command, toBcf, writeClusters, writeVcf
+from helpers import TemporaryTests, command, readLog, toBcf, writeClusters, writeVcf
 
 from hapla import deconv, vcf_cy
 from hapla.formats import mapLabels
@@ -201,6 +201,35 @@ class DeconvolutionTests(TemporaryTests):
         out = deconv.filterPath(self.path, None, 3, 4, args, breaks=[2])
         np.testing.assert_array_equal(out, -1)
 
+    def test_physical_tract_filter_uses_window_coordinates(self):
+        args = SimpleNamespace(
+            K=2, min_call_support=None, homozygous_only=False, min_tract_windows=None
+        )
+        bounds = (np.array([1, 101, 201, 301]), np.array([100, 200, 300, 400]))
+        args.min_tract_bp = 150
+        out = deconv.filterPath(self.path, None, 3, 4, args, bounds=bounds)
+        np.testing.assert_array_equal(out[:2], [[0, 0, 1, 1], [0, 0, 1, 1]])
+        np.testing.assert_array_equal(out[2:4], -1)
+        np.testing.assert_array_equal(out[4:], 1)
+        args.min_tract_bp = 250
+        out = deconv.filterPath(self.path, None, 3, 4, args, bounds=bounds)
+        np.testing.assert_array_equal(out[:4], -1)
+        np.testing.assert_array_equal(out[4:], 1)
+        out = deconv.filterPath(self.path, None, 3, 4, args, breaks=[2], bounds=bounds)
+        np.testing.assert_array_equal(out, -1)
+        # Either threshold masks: two windows pass 150 bp but not three windows
+        args.min_tract_bp, args.min_tract_windows = 150, 3
+        out = deconv.filterPath(self.path, None, 3, 4, args, bounds=bounds)
+        np.testing.assert_array_equal(out[:4], -1)
+        np.testing.assert_array_equal(out[4:], 1)
+        with self.assertRaisesRegex(ValueError, "coordinates"):
+            deconv.filterPath(self.path, None, 3, 4, args)
+
+    def test_physical_tract_filter_runs_from_the_command_line(self):
+        self.call("--min-tract-bp", "1", "--min-fraction", "0")
+        self.assertIn("1", readLog(self.root / "out")["Min tract bp"])
+        self.call("--min-tract-bp", "0", success=False)
+
     def test_native_expansion_and_counts_match_dense_reference(self):
         rng = np.random.default_rng(512)
         N, W, K = 7, 13, 3
@@ -314,6 +343,18 @@ class DeconvolutionTests(TemporaryTests):
         tr = np.array([[0, 0, 0, 0, 1, 1, 1], [2, 2, 2, 2, 2, 2, 2]], np.int16)
         vcf_cy.filterTracts(tr, 3, breaks=[4, 2, 2])
         np.testing.assert_array_equal(tr, [[-1, -1, -1, -1, 1, 1, 1], [-1, -1, -1, -1, 2, 2, 2]])
+
+        # Physical tract filter: span from the first window start to the last window end, masked runs untouched
+        tr = np.array([[0, 0, 1, 1, 1, -1, 2], [3, 3, 3, 3, 3, 3, 3]], np.int16)
+        beg, end = np.arange(7) * 100 + 1, np.arange(7) * 100 + 100
+        vcf_cy.filterTracts(tr, 0, bounds=(beg, end), min_bp=250)
+        np.testing.assert_array_equal(tr, [[-1, -1, 1, 1, 1, -1, -1], [3, 3, 3, 3, 3, 3, 3]])
+        vcf_cy.filterTracts(tr, 0, breaks=[3], bounds=(beg, end), min_bp=350)
+        np.testing.assert_array_equal(tr, [[-1, -1, -1, -1, -1, -1, -1], [-1, -1, -1, 3, 3, 3, 3]])
+        with self.assertRaisesRegex(ValueError, "coordinates"):
+            vcf_cy.filterTracts(tr, 0, min_bp=1)
+        with self.assertRaisesRegex(ValueError, "width"):
+            vcf_cy.filterTracts(tr, 0, bounds=(beg[:3], end[:3]), min_bp=1)
 
         # Multi-tile (>64 windows) expandDeconv + duplicate selected + S=0 + deconvWeights
         rng = np.random.default_rng(77)

@@ -9,6 +9,11 @@ from importlib import import_module
 from hapla import __version__
 
 
+### Emission weight as a number or "auto"
+def weight(value):
+    return value if value == "auto" else float(value)
+
+
 ### Parse command options and dispatch once
 def main():
     parser = argparse.ArgumentParser(prog="hapla")
@@ -322,7 +327,10 @@ def main():
     )
 
     # hapla local
-    lai.description = "Local ancestry inference with Baum-Welch fitting of supplied P/Q by default."
+    lai.description = (
+        "Local ancestry inference. By default, estimates the emission weight, dates one admixture "
+        "time and refits P/Q with regularized Baum-Welch before decoding."
+    )
     lai.add_argument(
         "-e",
         "--pfilelist",
@@ -381,7 +389,7 @@ def main():
     lai.add_argument(
         "--save-posteriors",
         action="store_true",
-        help="Save decoded-call support values from posterior decoding",
+        help="Save the posterior probability of each decoded call (.prob)",
     )
     lai.add_argument(
         "--phase-correct",
@@ -399,13 +407,16 @@ def main():
     )
     date = lai.add_mutually_exclusive_group()
     date.add_argument(
-        "--dating", action="store_true", help="Fit one admixture time with supplied P/Q and --map"
+        "--dating",
+        action="store_true",
+        default=None,
+        help="Fit one admixture time (default without --time, --alpha, ensembles or --medians)",
     )
     date.add_argument(
         "--time",
         type=float,
         metavar="FLOAT",
-        help="Fixed transition rate per Morgan (with --map or 1 cM/Mb physical proxy)",
+        help="Fixed admixture time per Morgan instead of dating (--map or 1 cM/Mb physical proxy)",
     )
     lai.add_argument(
         "--time-min",
@@ -426,7 +437,9 @@ def main():
         help="Number of log-spaced rates in the distance-scaled ensemble (5)",
     )
     lai.add_argument(
-        "--date-samples", metavar="FILE", help="Sample IDs for dating, one per line (all)"
+        "--date-samples",
+        metavar="FILE",
+        help="Sample IDs for dating, one per line (5,000 spread evenly)",
     )
     lai.add_argument(
         "--date-min", type=float, default=1, metavar="FLOAT", help="Minimum date in generations (1)"
@@ -446,8 +459,9 @@ def main():
     fit = lai.add_mutually_exclusive_group()
     fit.add_argument(
         "--regularized",
-        action="store_true",
-        help="Regularize P/Q updates toward input estimates using --p-prior and --q-prior",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Regularize P/Q updates toward input estimates using --p-prior and --q-prior (on)",
     )
     fit.add_argument(
         "--fixed-model", action="store_true", help="Decode supplied P/Q without fitting"
@@ -468,6 +482,14 @@ def main():
         default=10,
         metavar="FLOAT",
         help="P pseudocount mass per window and ancestry with --regularized (10)",
+    )
+    lai.add_argument(
+        "--emission-weight",
+        type=weight,
+        default=None,
+        metavar="FLOAT|auto",
+        help="Power on window emissions to offset correlated windows (auto; 1 with --alpha, "
+        "ensembles or --medians)",
     )
     lai.add_argument(
         "--q-prior",
@@ -504,7 +526,7 @@ def main():
     dec.add_argument(
         "--support-filelist",
         metavar="FILE",
-        help="One call-support file per cluster input, in input order",
+        help="One call posterior-probability (.prob) file per cluster input, in input order",
     )
     dec.add_argument("-k", "--K", type=int, metavar="INT", help="Number of ancestry labels")
     dec.add_argument(
@@ -522,13 +544,19 @@ def main():
         "--min-call-support",
         type=float,
         metavar="FLOAT",
-        help="Mask decoded calls below this support value",
+        help="Mask decoded calls with a posterior probability below this value",
     )
     dec.add_argument(
         "--min-tract-windows",
         type=int,
         metavar="INT",
         help="Mask retained ancestry tracts shorter than this many windows",
+    )
+    dec.add_argument(
+        "--min-tract-bp",
+        type=int,
+        metavar="INT",
+        help="Mask retained ancestry tracts spanning fewer base pairs (window start to end)",
     )
     dec.add_argument(
         "--homozygous-only",
