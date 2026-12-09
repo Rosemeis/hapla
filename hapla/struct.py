@@ -198,11 +198,11 @@ def project(data, p, U, vals, chunk):
     a = scale(p)
     V = np.zeros((data[0][0].shape[1] // 2, K))
     shift = np.zeros(K)
-    den = np.sqrt(vals * M)
+    inv = 1.0 / np.sqrt(vals * M)
     buf = np.empty((min(M, max(chunk, 255)), K))
     for Z, c, s, obs in blocks(data, chunk):
         A = buf[: c[-1]]
-        np.divide(a[s, None], den, out=A)
+        np.multiply(a[s, None], inv, out=A)
         A *= U[s]
         shift += 2.0 * (p[s] @ A)
         cy.rightProduct(Z, c, A, V, p[s], obs)
@@ -498,7 +498,7 @@ def main(args):
                 missingness="haplotype mean imputation",
                 count_is_pairwise_observed=False,
             )
-            G, den = grm(
+            G, _ = grm(
                 data, p, args.chunk, not args.grm_no_center, info=info, threads=args.threads
             )
             fill = np.full(min(262144, len(G)), count, dtype="<f4")
@@ -527,13 +527,13 @@ def main(args):
             printTiming("PCA complete.", stats["pca_seconds"])
             del V, S, a
         if args.projection is not None:
-            from hapla import struct_cy as cy
+            from hapla.formats import readMatrix
 
             tick = perf_counter()
             print("\nProjecting samples.", flush=True)
-            vals = cy.parseMatrix(np.fromfile(f"{args.projection}.val", dtype=np.uint8), 1)
-            U = cy.parseMatrix(np.fromfile(f"{args.projection}.load", dtype=np.uint8), 2)
-            freq = cy.parseMatrix(np.fromfile(f"{args.projection}.freq", dtype=np.uint8), 1)
+            vals = readMatrix(f"{args.projection}.val", ndmin=1)
+            U = readMatrix(f"{args.projection}.load", ndmin=2)
+            freq = readMatrix(f"{args.projection}.freq", ndmin=1)
             if len(freq) != M:
                 raise ValueError("Number of clusters does not match the reference")
             V = project(data, freq, U, vals, args.chunk)

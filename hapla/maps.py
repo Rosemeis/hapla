@@ -4,6 +4,7 @@ __author__ = "Jonas Meisner"
 
 import gzip
 import io
+import zlib
 from array import array
 from math import isfinite
 
@@ -25,8 +26,11 @@ NAMES = (
 ### Read cumulative cM, with an optional header and gzip compression
 def readMap(path):
     op = gzip.open if str(path).endswith(".gz") else open
-    with op(path, "rt", encoding="utf-8") as src:
-        data = fastMap(src.read())
+    try:
+        with op(path, "rt", encoding="utf-8") as src:
+            data = fastMap(src.read())
+    except (EOFError, zlib.error) as err:
+        raise OSError(f"Invalid or truncated gzip genetic map: {path}") from err
     return readLines(path) if data is None else data
 
 
@@ -87,42 +91,47 @@ def checked(data):
 def readLines(path):
     data, cols, names = {}, (0, 1, 2), NAMES
     op = gzip.open if str(path).endswith(".gz") else open
-    with op(path, "rt", encoding="utf-8") as src:
-        for n, line in enumerate(src, 1):
-            row = line.split()
-            if not row:
-                continue
-            if not data:
-                hdr = row[1:] if row[0] == "#" else row
-                keys = [s.lower().lstrip("#") if i == 0 else s.lower() for i, s in enumerate(hdr)]
-                idx = [[i for i, s in enumerate(keys) if s in group] for group in names]
-                if all(len(i) == 1 for i in idx) and (
-                    not row[0].startswith("#")
-                    or (len(hdr) <= 5 and not any(s.endswith(":") for s in hdr))
-                ):
-                    cols = tuple(i[0] for i in idx)
+    try:
+        with op(path, "rt", encoding="utf-8") as src:
+            for n, line in enumerate(src, 1):
+                row = line.split()
+                if not row:
                     continue
-            if row[0].startswith("#"):
-                continue
-            try:
-                chrom = chromosome(row[cols[0]])
-                bp, cm = float(row[cols[1]]), float(row[cols[2]])
-                if (
-                    not chrom
-                    or not isfinite(bp)
-                    or not isfinite(cm)
-                    or bp < 1
-                    or bp != int(bp)
-                    or cm < 0
-                ):
-                    raise ValueError
-            except (ValueError, IndexError):
-                raise ValueError(
-                    f"Invalid map line {n}. Use chromosome, position in bp, cumulative cM"
-                ) from None
-            if chrom not in data:
-                data[chrom] = array("d")
-            data[chrom].extend((bp, cm))
+                if not data:
+                    hdr = row[1:] if row[0] == "#" else row
+                    keys = [
+                        s.lower().lstrip("#") if i == 0 else s.lower() for i, s in enumerate(hdr)
+                    ]
+                    idx = [[i for i, s in enumerate(keys) if s in group] for group in names]
+                    if all(len(i) == 1 for i in idx) and (
+                        not row[0].startswith("#")
+                        or (len(hdr) <= 5 and not any(s.endswith(":") for s in hdr))
+                    ):
+                        cols = tuple(i[0] for i in idx)
+                        continue
+                if row[0].startswith("#"):
+                    continue
+                try:
+                    chrom = chromosome(row[cols[0]])
+                    bp, cm = float(row[cols[1]]), float(row[cols[2]])
+                    if (
+                        not chrom
+                        or not isfinite(bp)
+                        or not isfinite(cm)
+                        or bp < 1
+                        or bp != int(bp)
+                        or cm < 0
+                    ):
+                        raise ValueError
+                except (ValueError, IndexError):
+                    raise ValueError(
+                        f"Invalid map line {n}. Use chromosome, position in bp, cumulative cM"
+                    ) from None
+                if chrom not in data:
+                    data[chrom] = array("d")
+                data[chrom].extend((bp, cm))
+    except (EOFError, zlib.error) as err:
+        raise OSError(f"Invalid or truncated gzip genetic map: {path}") from err
     return checked({c: np.asarray(r).reshape(-1, 2) for c, r in data.items()})
 
 

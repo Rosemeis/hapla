@@ -221,14 +221,11 @@ hapla local --clusters chr{1..22} \
   `--map FILE`, otherwise physical window midpoints at 1 cM/Mb. With more than
   5,000 samples, the emission weight and the date are fitted on 5,000 spread
   evenly over the input order, and the final refit and decoding use everyone
-  (`--date-samples FILE` dates the listed samples instead and fits the weight on
-  all; `--date-min` 1, `--date-max` 500, and `--date-jackknife` for
-  leave-one-chromosome-out uncertainty).
+  (`--date-samples FILE` dates the listed samples instead while still fitting
+  the weight on the 5,000-sample subset; `--date-min` 1, `--date-max` 500, and
+  `--date-jackknife` for leave-one-chromosome-out uncertainty).
 - **Fixed time (`--time FLOAT`)**: single transition rate per Morgan instead of
   dating.
-- **Distance-scaled ensemble**: averages posteriors (or takes Viterbi plurality)
-  across log-spaced rates per Morgan when any of `--time-min` (0.01),
-  `--time-max` (100) or `--time-num` (5) is given.
 - **Constant per-window rates**: `--alpha-ensemble` uses a constant per-window
   multi-alpha grid (`--alpha-min` 4, `--alpha-max` 9, `--alpha-num` 5 for
   `10^-9..10^-4`); `--alpha FLOAT` sets a single per-window rate.
@@ -240,12 +237,13 @@ all cluster windows.
 
 - **Emission weight**: neighbouring windows share linkage disequilibrium, so the
   HMM would count the same evidence several times. By default (`--emission-weight
-  auto`) window emissions are raised to the power `1/beta`, where `beta` is the
-  integrated autocorrelation time of the per-window evidence within called
-  ancestry tracts (200 evenly spread individuals). Fitting and estimation
-  alternate until the weight settles, at a pilot time of 20 generations when
-  dating. `--emission-weight FLOAT` in `(0, 1]` fixes the weight; it is 1 with
-  `--alpha`, the ensembles or `--medians`.
+  auto`) window emissions are raised to the power `1/tau`, where `tau` is the
+  integrated autocorrelation time of the mean-centred per-window evidence
+  (observed minus model-expected LLR) within called ancestry tracts (200 evenly
+  spread individuals), calibrated in two steps (a pilot fit from weight `0.2` at
+  20 generations when dating, then a full fit at `1/tau` whose refined model is
+  reused for dating). `--emission-weight FLOAT` in `(0, 1]` fixes the weight; it
+  is 1 with constant-alpha options or `--medians`.
 - **Model updates**: default runs regularized Baum–Welch P/Q refinement with
   Dirichlet priors toward input `P`/`Q` (`--p-prior` 10, `--q-prior` 10;
   `--iter` 10, `--tole` 1e-5); `--no-regularized` drops the priors;

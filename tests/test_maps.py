@@ -96,8 +96,11 @@ class MapTests(TemporaryTests):
         for header, gz in (("", False), ("chr pos cm\n", True), ("Chrom BP cM extra\n", False)):
             body = lines if "extra" not in header else [f"{x}\t7" for x in lines]
             p = self.root / ("fast.gz" if gz else "fast")
-            (gzip.open(p, "wt") if gz else open(p, "w")).write(header + "\n".join(body) + "\n")
-            text = (gzip.open(p, "rt") if gz else open(p)).read()
+            op = gzip.open if gz else open
+            with op(p, "wt", encoding="utf-8") as dst:
+                dst.write(header + "\n".join(body) + "\n")
+            with op(p, "rt", encoding="utf-8") as src:
+                text = src.read()
             fast, slow = fastMap(text), readLines(p)
             self.assertIsNotNone(fast)
             self.assertEqual(list(fast), list(slow))
@@ -260,12 +263,68 @@ class GeneticHMM(unittest.TestCase):
                 )
 
     def test_date_bounds_and_nonidentifiability(self):
-        t, _, status = maximize(lambda x: -((x - np.log(27)) ** 2), 1, 500)
-        self.assertAlmostEqual(t, 27, delta=0.01)
-        self.assertEqual(status, "converged")
+        for batch_fn in (None, lambda xs: [-((x - np.log(27)) ** 2) for x in xs]):
+            t, _, status = maximize(lambda x: -((x - np.log(27)) ** 2), 1, 500, batch=batch_fn)
+            self.assertAlmostEqual(t, 27, delta=0.01)
+            self.assertEqual(status, "converged")
         for fun, stop in ((lambda x: x, "upper_bound"), (lambda x: -x, "lower_bound")):
             self.assertEqual(maximize(fun, 1, 500)[2], stop)
+            self.assertEqual(maximize(fun, 1, 500, batch=lambda xs: [fun(x) for x in xs])[2], stop)
         self.assertEqual(maximize(lambda x: 1, 1, 500), (None, 1, "flat"))
+
+    def test_map_score_batch_and_paired_region_equivalence(self):
+        rng = np.random.default_rng(202612)
+        for K in (2, 5, 8, 9):
+            W, N = 80, 6
+            c = np.arange(0, 4 * W + 1, 4, dtype=np.int64)
+            P = np.vstack([rng.dirichlet(np.ones(4), K).T for _ in range(W)]).ravel()
+            Q = rng.dirichlet(np.ones(K), N // 2)
+            q = np.repeat(Q, 2, axis=0)
+            Z = rng.integers(0, 4, (N, W), dtype=np.uint8)
+            Z[0, 17] = 255
+            use = np.ones(W, np.uint8)
+            use[23] = 0
+            d = np.r_[0.0, rng.uniform(1e-4, 2e-3, W - 1)]
+            # mapScoreBatch across B=1, 2, 3, 4, 8, 17 matches single-time mapScore
+            for ts in ([15.0], [5.0, 25.0], [5.0, 15.0, 40.0], np.geomspace(1.0, 500.0, 17)):
+                got = cy.mapScoreBatch(Z, P, c, use, Q, d, ts)
+                ref = np.array([cy.mapScore(Z, P, c, use, q, d, float(t)).sum() for t in ts])
+                np.testing.assert_allclose(got, ref, rtol=1e-12, atol=1e-10)
+            # Paired fast path (scaled!=None, beg>0) matches non-paired fallback (scaled=None)
+            table = cy.emissionTable(P, c, K)
+            scaled = cy.scaleTable(table, c, Q)
+            beg, end = 12, W - 5
+            for dist_in, rate in ((d[beg:end], np.array([18.0])), (None, np.array([1e-4]))):
+                cp1, cq1, ll1 = np.zeros_like(P), np.zeros_like(Q), np.zeros(N)
+                cp2, cq2, ll2 = np.zeros_like(P), np.zeros_like(Q), np.zeros(N)
+                cy.refineRegion(
+                    Z, table, scaled, Q, c, use, beg, end, rate, dist_in, False, cp1, cq1, ll1, {}
+                )
+                cy.refineRegion(
+                    Z, table, None, Q, c, use, beg, end, rate, dist_in, False, cp2, cq2, ll2, {}
+                )
+                np.testing.assert_allclose(cp1, cp2, rtol=1e-12, atol=1e-12)
+                np.testing.assert_allclose(cq1, cq2, rtol=1e-12, atol=1e-12)
+                np.testing.assert_allclose(ll1, ll2, rtol=1e-12, atol=1e-11)
+                lf1, lf2 = np.zeros(N), np.zeros(N)
+                cy.refineRegion(
+                    Z, table, scaled, Q, c, use, beg, end, rate, dist_in, True, None, None, lf1, {}
+                )
+                cy.refineRegion(
+                    Z, table, None, Q, c, use, beg, end, rate, dist_in, True, None, None, lf2, {}
+                )
+                np.testing.assert_allclose(lf1, lf2, rtol=1e-12, atol=1e-11)
+                D1, P1, ld1 = np.zeros((N, W), np.uint8), np.zeros((N, W)), np.zeros(N)
+                D2, P2, ld2 = np.zeros((N, W), np.uint8), np.zeros((N, W)), np.zeros(N)
+                cy.decodeRegion(
+                    Z, table, scaled, Q, c, use, beg, end, rate, dist_in, False, D1, P1, ld1, {}
+                )
+                cy.decodeRegion(
+                    Z, table, None, Q, c, use, beg, end, rate, dist_in, False, D2, P2, ld2, {}
+                )
+                np.testing.assert_array_equal(D1[:, beg:end], D2[:, beg:end])
+                np.testing.assert_allclose(P1[:, beg:end], P2[:, beg:end], rtol=1e-12, atol=1e-12)
+                np.testing.assert_allclose(ld1, ld2, rtol=1e-12, atol=1e-11)
 
     def test_direct_score_handles_empty_frequencies_and_zero_priors(self):
         q = np.array([[1.0, 0.0], [0.5, 0.5]])
@@ -557,13 +616,12 @@ class GeneticPipeline(TemporaryTests):
             ["--time", 20, "--alpha-ensemble"],
             ["--alpha", 0.1, "--alpha-ensemble"],
             ["--alpha", 0.1, "--alpha-min", 3],
-            ["--alpha-min", 3, "--time-min", 1],
-            ["--time", 20, "--time-min", 1],
-            ["--map", g, "--dating", "--time-min", 1],
+            ["--time-min", 1],
+            ["--time-max", 10],
+            ["--time-num", 5],
             ["--map", g, "--dating", "--time", 20],
-            ["--time-min", 10, "--time-max", 5],
-            ["--time-min", 0],
             ["--map", g, "--dating", "--medians", "--fixed-model"],
+            ["--map", g, "--medians", "--fixed-model"],
             ["--time", 20, "--date-min", 2],
             ["--alpha-ensemble", "--date-max", 100],
             ["--map", g, "--dating", "--date-min", 501],
@@ -587,29 +645,29 @@ class GeneticPipeline(TemporaryTests):
         d_gen = distances(rows, regions, readMap(g))
         d_phys = physicalDistances(rows, regions)
 
-        # Genetic map with --time-num runs the multi-rate distance-scaled ensemble
-        out_map = self.root / "map-ens"
-        command("local", *opts, "--map", g, "--time-num", 5, "--save-posteriors", "--out", out_map)
+        # Genetic map with fixed --time runs distance-scaled posterior decoding
+        out_map = self.root / "map-time"
+        command("local", *opts, "--map", g, "--time", 25, "--save-posteriors", "--out", out_map)
         log_map = readLog(out_map)
         self.assertEqual(log_map["Distance unit"], "Morgans")
-        self.assertEqual(log_map["Ensemble"], "mean posterior")
-        self.assertIn("Mean log-like", log_map)
-        rates = np.geomspace(0.01, 100.0, 5)
+        self.assertEqual(float(log_map["Generations"]), 25.0)
+        self.assertNotIn("Ensemble", log_map)
+        self.assertIn("Log-like", log_map)
         exp_p, exp_pr = [], []
         for beg, end in regions:
             E = cy.emissions(Z.T.copy(), table, c, use, 3, beg, end)
-            G, _, _ = cy.posterior(E, q, rates, dist=d_gen[beg:end])
+            G, _, _ = cy.posterior(E, q, [25.0], dist=d_gen[beg:end])
             exp_p.append(G.argmax(axis=2))
             exp_pr.append(G.max(axis=2))
         np.testing.assert_array_equal(np.loadtxt(f"{out_map}.path"), np.hstack(exp_p))
         np.testing.assert_allclose(np.loadtxt(f"{out_map}.prob"), np.hstack(exp_pr), atol=5e-9)
 
-        # Genetic map multi-rate Viterbi ensemble
+        # Genetic map with fixed --time Viterbi decoding
         out_vit = self.root / "map-vit"
-        command("local", *opts, "--map", g, "--time-num", 5, "--viterbi", "--out", out_vit)
+        command("local", *opts, "--map", g, "--time", 25, "--viterbi", "--out", out_vit)
         exp_v = [
             cy.viterbi(
-                cy.emissions(Z.T.copy(), table, c, use, 3, beg, end), q, rates, dist=d_gen[beg:end]
+                cy.emissions(Z.T.copy(), table, c, use, 3, beg, end), q, [25.0], dist=d_gen[beg:end]
             )
             for beg, end in regions
         ]
@@ -630,33 +688,6 @@ class GeneticPipeline(TemporaryTests):
             exp_pr.append(G.max(axis=2))
         np.testing.assert_array_equal(np.loadtxt(f"{out_t}.path"), np.hstack(exp_p))
         np.testing.assert_allclose(np.loadtxt(f"{out_t}.prob"), np.hstack(exp_pr), atol=5e-9)
-
-        # Custom --time-min/--time-max/--time-num ensemble
-        out_g = self.root / "phys-grid"
-        command(
-            "local",
-            *opts,
-            "--time-min",
-            0.5,
-            "--time-max",
-            50,
-            "--time-num",
-            3,
-            "--save-posteriors",
-            "--out",
-            out_g,
-        )
-        custom = np.geomspace(0.5, 50.0, 3)
-        exp_p = [
-            cy.posterior(
-                cy.emissions(Z.T.copy(), table, c, use, 3, beg, end),
-                q,
-                custom,
-                dist=d_phys[beg:end],
-            )[0].argmax(axis=2)
-            for beg, end in regions
-        ]
-        np.testing.assert_array_equal(np.loadtxt(f"{out_g}.path"), np.hstack(exp_p))
 
         # Opt-in --alpha-ensemble uses constant per-window rates
         out_a = self.root / "alpha-ens"

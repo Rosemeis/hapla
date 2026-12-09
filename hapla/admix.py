@@ -10,6 +10,7 @@ from time import perf_counter as time
 
 from hapla.runtime import (
     blasThreads,
+    checkOutputs,
     commitOutputs,
     configureThreads,
     printDone,
@@ -118,6 +119,7 @@ def main(args):
         raise ValueError("Please select a valid tolerance in ALS!")
     if args.subsampling < 2:
         raise ValueError("Please select a valid subsampling factor!")
+    resolveOutput(args.out)
     printHeader("admix", args)
     p_out = f"{args.out}.proj" if args.projection is not None else f"{args.out}"
     f_out = f"{p_out}.K{args.K}.s{args.seed}"
@@ -131,7 +133,14 @@ def main(args):
     import numpy as np
 
     from hapla import admix_cy, functions, struct_cy
-    from hapla.formats import mapLabels, readMetadata, readPaths, sampleIndices, writeMatrix
+    from hapla.formats import (
+        mapLabels,
+        readMatrix,
+        readMetadata,
+        readPaths,
+        sampleIndices,
+        writeMatrix,
+    )
 
     blasThreads(1)
 
@@ -151,7 +160,8 @@ def main(args):
 
     # Select samples from keep file
     if args.keep is not None:
-        keep = sampleIndices(z_ids, args.keep)
+        keep_ord = sampleIndices(z_ids, args.keep, ordered=True)
+        keep = np.sort(keep_ord)
         hap_idx = np.empty(keep.shape[0] * 2, dtype=np.uint32)
         hap_idx[0::2] = 2 * keep
         hap_idx[1::2] = 2 * keep + 1
@@ -159,6 +169,7 @@ def main(args):
         print(f"Selected samples: {N:,}/{N_all:,}", flush=True)
     else:
         keep = None
+        keep_ord = None
         hap_idx = None
         N = N_all
     q_ids = z_ids if keep is None else z_ids[keep]
@@ -240,11 +251,16 @@ def main(args):
     if args.supervised is not None:
         if not os.path.isfile(args.supervised):
             raise ValueError("Population assignment file doesn't exist!")
-        y = np.loadtxt(args.supervised, ndmin=1)
+        y = readMatrix(args.supervised, ndmin=1)
         if y.ndim != 1 or not np.all(np.isfinite(y)) or np.any(y != np.floor(y)):
             raise ValueError("Population assignments require one integer per sample")
         if args.keep is not None and y.shape[0] == N_all:
             y = y[keep]
+        elif args.keep is not None and y.shape[0] == N and not np.array_equal(keep_ord, keep):
+            raise ValueError(
+                "Subsetted --supervised requires --keep IDs in input order; "
+                "provide assignments for all input samples instead"
+            )
         if y.shape[0] != N:
             raise ValueError("Number of samples differ between files!")
         if np.max(y) > args.K:
@@ -272,7 +288,7 @@ def main(args):
 
             P = np.empty(M * args.K)
             for p in range(F):
-                p_tmp = np.loadtxt(P_list[p], dtype=float, ndmin=2)
+                p_tmp = readMatrix(P_list[p], ndmin=2)
                 shape = (int(c_vec[f_vec[p + 1]] - c_vec[f_vec[p]]) // args.K, args.K)
                 if p_tmp.size == 0 and shape[0] == 0:
                     p_tmp = p_tmp.reshape(shape)
@@ -282,7 +298,7 @@ def main(args):
                 P[c_vec[f_vec[p]] : c_vec[f_vec[p + 1]]] = p_tmp
             del p_tmp
         else:
-            P = np.loadtxt(args.projection, dtype=float, ndmin=2)
+            P = readMatrix(args.projection, ndmin=2)
             if P.shape != (M_clusters, args.K):
                 raise ValueError("Number of haplotype clusters doesn't match!")
             P = P.ravel()
@@ -291,7 +307,7 @@ def main(args):
             snp_path = Path(args.projection).with_suffix(".snp.P")
             if not snp_path.is_file():
                 raise ValueError("Hybrid projection requires the reference .snp.P frequency file")
-            p_tmp = np.loadtxt(snp_path, dtype=float, ndmin=2)
+            p_tmp = readMatrix(snp_path, ndmin=2)
             if p_tmp.shape != (snp_count * 2, args.K):
                 raise ValueError("Reference SNP P rows/columns do not match the BCF input and K")
             if F == 1:
@@ -394,6 +410,25 @@ def main(args):
     )
     if snp_count:
         stats["snp_markers"] = snp_count
+
+    # Validate output targets and input collisions before running estimation
+    sfxs = [".Q", ".ids", ".log"]
+    p_sfxs = [f".{args.prefix}{f + 1}.P" for f in range(F)] if F > 1 else [".P"]
+    freqs = not args.no_freqs and args.projection is None
+    if freqs:
+        sfxs += p_sfxs + ([".plist"] if F > 1 else [])
+        if snp_vcf is not None:
+            sfxs += [".snp.P"]
+    inputs = [f"{p}{s}" for p in Z_list for s in (".bca", ".win", ".ids")]
+    inputs += [
+        p
+        for p in (args.filelist, args.keep, args.supervised, args.projection, snp_vcf, snp_path)
+        if p is not None
+    ]
+    if args.projection is not None and F > 1:
+        inputs += P_list
+    stale = (".P", ".plist", ".snp.P") + tuple(p_sfxs if F > 1 else ())
+    checkOutputs(f_out, sfxs, inputs, stale=stale)
 
     # Reuse fixed-partition scratch across full and mini-batch updates; keep float64 Hessians
     # during mini-batch warm-up and skip mini-batching for projection, hybrid SNPs, or small W
@@ -534,22 +569,6 @@ def main(args):
     )
 
     # Publish all requested files together after successful calculation
-    sfxs = [".Q", ".ids", ".log"]
-    p_sfxs = [f".{args.prefix}{f + 1}.P" for f in range(F)] if F > 1 else [".P"]
-    freqs = not args.no_freqs and P1 is not None
-    if freqs:
-        sfxs += p_sfxs + ([".plist"] if F > 1 else [])
-        if snp_vcf is not None:
-            sfxs += [".snp.P"]
-    inputs = [f"{p}{s}" for p in Z_list for s in (".bca", ".win", ".ids")]
-    inputs += [
-        p
-        for p in (args.filelist, args.keep, args.supervised, args.projection, snp_vcf, snp_path)
-        if p is not None
-    ]
-    if args.projection is not None and F > 1:
-        inputs += P_list
-    stale = (".P", ".plist", ".snp.P") + tuple(p_sfxs if F > 1 else ())
     ts = time()
     with ExitStack() as stack:
         out = stageOutputs(stack, f_out, sfxs, inputs, stale=stale)

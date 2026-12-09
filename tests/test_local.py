@@ -682,7 +682,7 @@ class LocalPipeline(TemporaryTests):
             "--tole",
             0,
         )
-        grid = ("--time-num", 5)  # the v1.1 default ensemble
+        grid = ("--alpha-ensemble",)
         for flags in (
             (),
             (*grid, "--no-regularized"),
@@ -766,8 +766,7 @@ class LocalPipeline(TemporaryTests):
                 "--qfile",
                 f"{ref}.Q",
                 "--fixed-model",
-                "--time-num",
-                5,
+                "--alpha-ensemble",
                 "--threads",
                 threads,
                 "--buffer-mb",
@@ -781,14 +780,12 @@ class LocalPipeline(TemporaryTests):
             np.testing.assert_array_equal(a, b)
         table = cy.emissionTable(P.ravel(), c, 3)
         E = cy.emissions(Z.T.copy(), table, c, np.ones(len(Z), np.uint8), 3, 0, len(Z))
-        d = np.full(len(Z), 1e-8)
-        d[0] = 0.0
-        G, _, _ = cy.posterior(E, np.repeat(Q, 2, axis=0), np.geomspace(0.01, 100.0, 5), dist=d)
-        np.testing.assert_array_equal(result[0][0], G.argmax(axis=2))
-        np.testing.assert_allclose(result[0][1], G.max(axis=2), atol=5e-9)
+        Ga, _, _ = cy.posterior(E, np.repeat(Q, 2, axis=0), np.logspace(-9, -4, 5))
+        np.testing.assert_array_equal(result[0][0], Ga.argmax(axis=2))
+        np.testing.assert_allclose(result[0][1], Ga.max(axis=2), atol=5e-9)
 
-        # Verify opt-in constant-alpha ensemble reproduces the per-window grid
-        out_a = self.root / "alpha-ens"
+        # Fixed distance-scaled time reproduces direct physical-distance decoding
+        out_t = self.root / "phys-time"
         command(
             "local",
             "--filelist",
@@ -798,16 +795,21 @@ class LocalPipeline(TemporaryTests):
             "--qfile",
             f"{ref}.Q",
             "--fixed-model",
-            "--alpha-ensemble",
+            "--time",
+            25,
+            "--emission-weight",
+            1,
             "--buffer-mb",
             1,
             "--save-posteriors",
             "--out",
-            out_a,
+            out_t,
         )
-        Ga, _, _ = cy.posterior(E, np.repeat(Q, 2, axis=0), np.logspace(-9, -4, 5))
-        np.testing.assert_array_equal(np.loadtxt(f"{out_a}.path"), Ga.argmax(axis=2))
-        np.testing.assert_allclose(np.loadtxt(f"{out_a}.prob"), Ga.max(axis=2), atol=5e-9)
+        d = np.full(len(Z), 1e-8)
+        d[0] = 0.0
+        Gt, _, _ = cy.posterior(E, np.repeat(Q, 2, axis=0), [25.0], dist=d)
+        np.testing.assert_array_equal(np.loadtxt(f"{out_t}.path"), Gt.argmax(axis=2))
+        np.testing.assert_allclose(np.loadtxt(f"{out_t}.prob"), Gt.max(axis=2), atol=5e-9)
 
     def test_multichromosome_resets_and_no_phase_correction_across_boundary(self):
         ref, Z, c, P, Q = self.fixture(W=8, missing=False)
@@ -1012,6 +1014,9 @@ class LocalPipeline(TemporaryTests):
             ["--loo"],
             ["--medians"],
             ["--block", 2],
+            ["--time-min", 1],
+            ["--time-max", 10],
+            ["--time-num", 5],
         ):
             result = command(
                 "local",

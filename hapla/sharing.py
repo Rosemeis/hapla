@@ -93,6 +93,8 @@ def paint(path, count, x, left, right, bins=1):
         else cache(path / "segments", np.uint32, (n, 3))
     )
     row = np.empty(129, np.int64)
+    raw_buf = np.empty((min(1048576, n), 4), np.uint32)
+    raw_u8 = raw_buf.view(np.uint8).reshape(-1)
     val_buf = np.empty(0, np.float64)
     col_buf = np.empty(0, np.uint32)
     out_buf = np.empty(0, np.float64)
@@ -121,8 +123,15 @@ def paint(path, count, x, left, right, bins=1):
             pos = ptr[:-1] - off
             with pth.open("rb") as src:
                 for beg in range(0, size, 1048576):
-                    rec = np.fromfile(src, np.uint32, count=4 * min(1048576, size - beg))
-                    cy.group(rec.reshape(-1, 4), pos, seg)
+                    m = int(min(1048576, size - beg))
+                    view = memoryview(raw_u8)[: 16 * m]
+                    got = 0
+                    while got < 16 * m:
+                        r = src.readinto(view[got:])
+                        if not r:
+                            break
+                        got += r
+                    cy.group(raw_buf[: got // 16], pos, seg)
             pth.unlink()
             for beg in range(first, last, 128):
                 end = min(beg + 128, last)
@@ -158,7 +167,7 @@ def paint(path, count, x, left, right, bins=1):
                 col_buf[:n].tofile(cols)
                 out_buf[:n].tofile(vals)
                 rows[beg + 1 : end + 1] = rows[beg] + rsub[1:]
-    del seg, val_buf, col_buf, out_buf, work_buf, c_scratch
+    del seg, raw_buf, raw_u8, val_buf, col_buf, out_buf, work_buf, c_scratch
     (path / "segments").unlink(missing_ok=True)
     n = int(rows[-1])
     if n == 0:
@@ -266,16 +275,23 @@ def build(
     if span <= 0:
         raise ValueError("No usable haplotype sharing: no variable windows with positive length")
 
-    def match(job):
-        path, Z, info, cut, *_ = job
-        return cy.matches(Z, cut, info, rank, min(matches, H - 2), bytes(path / "matches"), bins)
-
     limit = getrlimit(RLIMIT_NOFILE)[0]
     nt = min(threads, len(jobs))
     if limit > 0:
         nt = min(nt, max(1, (limit - 64) // bins))
-    with ThreadPoolExecutor(max_workers=nt) as pool:
-        runs = list(pool.map(match, jobs))
+    nt_chr = max(1, threads // nt)
+
+    def match(job):
+        path, Z, info, cut, *_ = job
+        return cy.matches(
+            Z, cut, info, rank, min(matches, H - 2), bytes(path / "matches"), bins, nt_chr
+        )
+
+    if nt == 1:
+        runs = [match(job) for job in jobs]
+    else:
+        with ThreadPoolExecutor(max_workers=nt) as pool:
+            runs = list(pool.map(match, jobs))
     info = dict(
         chromosomes=len(jobs),
         index_threads=nt,
@@ -376,7 +392,9 @@ def grm(path, data, mean, ss, tile=None, threads=1):
     if nt > 1:
         blasThreads(1)
     with (
-        ThreadPoolExecutor(max_workers=nt) if nt > 1 else nullcontext() as pool,
+        ThreadPoolExecutor(max_workers=nt, initializer=blasThreads, initargs=(1,))
+        if nt > 1
+        else nullcontext() as pool,
         Path(path).open("wb") as dst,
     ):
         if pool is None:

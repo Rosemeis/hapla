@@ -62,8 +62,8 @@ def covariance(data, Q, chunk=1024, *, return_scale=False):
         return tmp
 
     def flushTarget(target, left, right):
-        L_cat = np.concatenate(left)
-        R_cat = np.concatenate(right)
+        L_cat = left[0] if len(left) == 1 else np.concatenate(left)
+        R_cat = right[0] if len(right) == 1 else np.concatenate(right)
         if L_cat.shape[0] <= 32:
             cy.addSymRank2k(target, np.ascontiguousarray(L_cat.T), np.ascontiguousarray(R_cat.T))
         else:
@@ -97,23 +97,6 @@ def covariance(data, Q, chunk=1024, *, return_scale=False):
             flushTarget(C, left_C, right_C)
             rows_C = 0
 
-    # Evaluate a list of windows in bounded cluster batches so A fits in L2 cache
-    def runWindowBatches(Z, c, win_indices, Ub, v_out, h_vec=None, B_acc=None, ATA_acc=None):
-        beg = 0
-        nw = len(win_indices)
-        while beg < nw:
-            acc_m = 0
-            end = beg
-            while end < nw:
-                k_w = int(c[win_indices[end] + 1] - c[win_indices[end]])
-                if end > beg and acc_m + k_w > 4096:
-                    break
-                acc_m += k_w
-                end += 1
-            sub = np.asarray(win_indices[beg:end], dtype=np.int64)
-            cy.evalWindows(Z, c, sub, Ub, v_out, h_vec, B_acc, ATA_acc)
-            beg = end
-
     has_missing = any(obs is not None for _, _, obs in data)
 
     if not has_missing:
@@ -130,9 +113,9 @@ def covariance(data, Q, chunk=1024, *, return_scale=False):
             if W == 0 or c[W] == 0:
                 continue
             cy.gramAccum(Z, c, C)
-            win_idx = np.flatnonzero(np.diff(c) > 0).astype(np.int64)
+            win_idx = np.flatnonzero(np.diff(c) > 0).astype(np.int64, copy=False)
             if len(win_idx):
-                runWindowBatches(Z, c, win_idx, U, full)
+                cy.evalWindows(Z, c, win_idx, U, full)
 
         # Complete-data exact projection: C = (I - U U') S (I - U U')
         s_scale = float(np.max(np.diag(C))) if N else 0.0
@@ -156,7 +139,7 @@ def covariance(data, Q, chunk=1024, *, return_scale=False):
             ks = np.diff(c)
             if r_full < N:
                 mask = ks > 0 if obs is None else (ks > 0) & (obs == 2 * N)
-                w_comp = np.flatnonzero(mask).astype(np.int64)
+                w_comp = np.flatnonzero(mask).astype(np.int64, copy=False)
                 act[w_comp] = 1
                 complete_per_file.append(w_comp)
             else:
@@ -174,13 +157,15 @@ def covariance(data, Q, chunk=1024, *, return_scale=False):
 
         # Evaluate each unique missingness pattern once
         h_buf = np.empty(N, dtype=np.float64)
+        D_buf = np.empty_like(Q_arr)
         part_v = np.zeros(N, dtype=np.float64)
         for key, items in miss_groups.items():
             m_idx, m_h = miss_meta[key]
             h_buf.fill(2.0)
             h_buf[m_idx] = m_h
             n_obs = N - int(np.count_nonzero(m_h == 0))
-            u = basis(h_buf[:, None] * Q_arr)
+            np.multiply(h_buf[:, None], Q_arr, out=D_buf)
+            u = basis(D_buf)
             r_u = u.shape[1]
             if r_u == n_obs:
                 continue  # Zero residual degrees of freedom for this pattern
@@ -201,8 +186,10 @@ def covariance(data, Q, chunk=1024, *, return_scale=False):
                 while end < n_items and items[end][0] == f_cur:
                     end += 1
                 Z_f, c_f, _ = data[f_cur]
-                w_list = [items[p][1] for p in range(pos, end)]
-                runWindowBatches(Z_f, c_f, w_list, u, part_v, h_buf, B_part, ATA_part)
+                w_arr = np.fromiter(
+                    (items[p][1] for p in range(pos, end)), dtype=np.int64, count=end - pos
+                )
+                cy.evalWindows(Z_f, c_f, w_arr, u, part_v, h_buf, B_part, ATA_part)
                 pos = end
             queueE(u, part_v)
             queueC(u, 0.5 * u @ ATA_part - B_part)
@@ -214,7 +201,7 @@ def covariance(data, Q, chunk=1024, *, return_scale=False):
             ATA_full = np.zeros((r_full, r_full), dtype=np.float64)
             for (Z, c, _), w_comp in zip(data, complete_per_file):
                 if w_comp is not None and len(w_comp):
-                    runWindowBatches(Z, c, w_comp, U, full, None, B_full, ATA_full)
+                    cy.evalWindows(Z, c, w_comp, U, full, None, B_full, ATA_full)
             queueE(U, full)
             queueC(U, 0.5 * U @ ATA_full - B_full)
 
@@ -296,11 +283,12 @@ def main(args):
         data, _ = readData(paths, k, sizes, len(ids), freq=False)
     q_ids = checkQIds(args.qfile, ids)
     Q = readQ(args.qfile, len(ids), minimum=2, maximum=None)
+    miss_total = sum(int((2 * len(ids) - o).sum()) for _, _, o in data if o is not None)
     stats = dict(
         samples=len(ids),
         windows=len(k),
         ancestries=Q.shape[1],
-        missing_assignments=sum(int((2 * len(ids) - o).sum()) for _, _, o in data if o is not None),
+        missing_assignments=miss_total,
         read_seconds=perf_counter() - start,
     )
     print(

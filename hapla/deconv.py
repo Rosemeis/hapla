@@ -81,17 +81,17 @@ def _runJobs(fn, items, workers):
 
 
 ### Mask unsupported calls and short tracts within each chromosome
-def filterPath(path, support, N, W, args, breaks=(), bounds=None):
+def filterPath(path, support, N, W, args, breaks=(), bounds=None, threads=1):
     from hapla.vcf_cy import applySupportFile, filterHomozygous, filterTracts, readPathFile
 
-    arr = readPathFile(path, 2 * N, W, args.K)
+    arr = readPathFile(path, 2 * N, W, args.K, threads)
     if support is not None:
-        applySupportFile(support, arr, args.min_call_support)
+        applySupportFile(support, arr, args.min_call_support, threads)
     if args.homozygous_only:
-        filterHomozygous(arr)
+        filterHomozygous(arr, threads)
     min_win, min_bp = args.min_tract_windows, getattr(args, "min_tract_bp", None)
     if min_win is not None or min_bp is not None:
-        filterTracts(arr, min_win or 0, breaks, bounds, min_bp or 0)
+        filterTracts(arr, min_win or 0, breaks, bounds, min_bp or 0, threads)
     return arr
 
 
@@ -102,15 +102,17 @@ def suffixes(paths):
         name = Path(path).name
         tag = name.rsplit(".", 1)[-1] if "." in name else str(i)
         tag = "".join(c if c.isalnum() or c in "_-" else "_" for c in tag) or str(i)
-        while tag in seen:
+        while tag.casefold() in seen:
             tag = f"{tag}_{i}"
-        seen.add(tag)
+        seen.add(tag.casefold())
         out.append(tag)
     return out
 
 
-### Stream expanded assignments through one bounded window buffer and hash on write
-def writeClusters(prefix, source, labels, path, selected, ids, rows, include_original):
+### Stream expanded assignments through bounded window buffers and hash on write
+def writeClusters(
+    prefix, source, labels, path, selected, ids, rows, include_original, threads=1
+):
     import numpy as np
 
     from hapla.formats import MAGIC, HashingWriter
@@ -119,18 +121,48 @@ def writeClusters(prefix, source, labels, path, selected, ids, rows, include_ori
 
     W = len(rows)
     files = {s: Path(f"{prefix}{s}") for s in (".bca", ".ids", ".win", ".ref")}
-    ref = readIdentity(source, (".bca", ".ids", ".win"))
     chunk = min(W, max(1, 8 * 1024**2 // (2 * len(ids))))
-    buf = np.empty((chunk, 2 * len(ids)), np.uint8)
-    with files[".bca"].open("wb", buffering=1024**2) as raw_dst:
-        dst = HashingWriter(raw_dst)
-        dst.write(MAGIC)
-        for beg in range(0, W, chunk):
-            end = min(W, beg + chunk)
-            out = buf[: end - beg]
-            expandDeconv(labels[beg:end], path, selected, out, beg, include_original)
-            dst.write(memoryview(out).cast("B"))
-        bca_hash = dst.hexdigest()
+    if threads <= 1 or W <= chunk:
+        ref = readIdentity(source, (".bca", ".ids", ".win"))
+        buf = np.empty((chunk, 2 * len(ids)), np.uint8)
+        with files[".bca"].open("wb", buffering=1024**2) as raw_dst:
+            dst = HashingWriter(raw_dst)
+            dst.write(MAGIC)
+            for beg in range(0, W, chunk):
+                end = min(W, beg + chunk)
+                out = buf[: end - beg]
+                expandDeconv(labels[beg:end], path, selected, out, beg, include_original, threads)
+                dst.write(memoryview(out).cast("B"))
+            bca_hash = dst.hexdigest()
+    else:
+        bufs = (
+            np.empty((chunk, 2 * len(ids)), np.uint8),
+            np.empty((chunk, 2 * len(ids)), np.uint8),
+        )
+        nt_exp = max(1, threads - 1)
+        h_obj = sha256(MAGIC)
+        with (
+            files[".bca"].open("wb", buffering=1024**2) as raw_dst,
+            ThreadPoolExecutor(max_workers=3) as pool,
+        ):
+            ref_fut = pool.submit(readIdentity, source, (".bca", ".ids", ".win"))
+            raw_dst.write(MAGIC)
+            wr_fut = h_fut = None
+            for idx, beg in enumerate(range(0, W, chunk)):
+                end = min(W, beg + chunk)
+                out = bufs[idx & 1][: end - beg]
+                expandDeconv(labels[beg:end], path, selected, out, beg, include_original, nt_exp)
+                if wr_fut is not None:
+                    wr_fut.result()
+                    h_fut.result()
+                mv = memoryview(out).cast("B")
+                wr_fut = pool.submit(raw_dst.write, mv)
+                h_fut = pool.submit(h_obj.update, mv)
+            if wr_fut is not None:
+                wr_fut.result()
+                h_fut.result()
+            ref = ref_fut.result()
+        bca_hash = h_obj.hexdigest()
     ids_bytes = "".join(f"{s}\n" for s in ids).encode("utf-8")
     files[".ids"].write_bytes(ids_bytes)
     shutil.copyfile(f"{source}.win", files[".win"])
@@ -156,7 +188,7 @@ def _loadPath(item):
 
 ### Select ancestry copies globally and publish all chromosome outputs together
 def main(args):
-    configureThreads(1)
+    configureThreads(args.threads, blas=1)
     import numpy as np
 
     from hapla.formats import mapLabels, readMetadata
@@ -174,7 +206,14 @@ def main(args):
         tmp = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="hapla-deconv-")))
         widths_list = [np.asarray([row[4] for row in rows], np.int64) for rows in meta]
         total_path_bytes = sum(2 * N * len(rows) * 2 for rows in meta)
-        spill = total_path_bytes > _PATH_MEM_LIMIT
+        spill = len(paths) > 1 and total_path_bytes > _PATH_MEM_LIMIT
+
+        filtered = [None] * len(paths)
+        max_chrom_bytes = max(2 * N * len(rows) * 2 for rows in meta)
+        p_workers = min(len(paths), args.threads)
+        if spill:
+            p_workers = max(1, min(p_workers, _PATH_MEM_LIMIT // max(1, max_chrom_bytes)))
+        nt_prep = max(1, args.threads // p_workers)
 
         def prepareChrom(j):
             rows = meta[j]
@@ -182,21 +221,16 @@ def main(args):
             breaks = [w for w in range(1, W) if rows[w][0] != rows[w - 1][0]]
             bounds = tuple(np.asarray([row[i] for row in rows], np.int64) for i in (1, 2))
             current = filterPath(
-                lai[j], None if support is None else support[j], N, W, args, breaks, bounds
+                lai[j], None if support is None else support[j], N, W, args, breaks, bounds, nt_prep
             )
             w_loc = np.zeros((N, args.K), np.int64)
-            deconvWeights(current, widths_list[j], w_loc)
+            deconvWeights(current, widths_list[j], w_loc, nt_prep)
             if spill:
                 saved = tmp / f"path{j}.npy"
                 np.save(saved, current)
                 return j, saved, w_loc
             return j, current, w_loc
 
-        filtered = [None] * len(paths)
-        max_chrom_bytes = max(2 * N * len(rows) * 2 for rows in meta)
-        p_workers = min(len(paths), args.threads)
-        if spill:
-            p_workers = max(1, min(p_workers, _PATH_MEM_LIMIT // max(1, max_chrom_bytes)))
         for j, item, w_loc in _runJobs(prepareChrom, range(len(paths)), p_workers):
             filtered[j] = item
             weight += w_loc
@@ -238,6 +272,8 @@ def main(args):
         out = stageOutputs(stack, base, sfxs, inputs, stale=stale)
         if args.format in ("clusters", "both"):
             out_ids = [*ids, *copy_ids] if args.include_original else copy_ids
+            c_workers = min(len(paths), args.threads)
+            nt_clu = max(1, args.threads // c_workers)
 
             def writeClu(j):
                 prefix, rows, tag = paths[j], meta[j], tags[j]
@@ -250,9 +286,10 @@ def main(args):
                     out_ids,
                     rows,
                     args.include_original,
+                    nt_clu,
                 )
 
-            for _ in _runJobs(writeClu, range(len(paths)), min(len(paths), args.threads)):
+            for _ in _runJobs(writeClu, range(len(paths)), c_workers):
                 pass
             del out_ids
             out[".filelist"].write_text(
@@ -291,11 +328,13 @@ def main(args):
                 "".join(f"{base}.{tag}.bcf\n" for tag in tags), encoding="utf-8"
             )
         if args.save_filtered_paths:
+            s_workers = min(len(paths), args.threads)
+            nt_save = max(1, args.threads // s_workers)
 
             def savePath(j):
-                writePathFile(out[f".{tags[j]}.path"], _loadPath(filtered[j]))
+                writePathFile(out[f".{tags[j]}.path"], _loadPath(filtered[j]), nt_save)
 
-            for _ in _runJobs(savePath, range(len(tags)), min(len(paths), args.threads)):
+            for _ in _runJobs(savePath, range(len(tags)), s_workers):
                 pass
             out[".paths"].write_text(
                 "".join(f"{base}.{tag}.path\n" for tag in tags), encoding="utf-8"

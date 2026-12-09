@@ -9,10 +9,19 @@ import math
 
 import numpy as np
 
-from libc.math cimport lgamma, log, log2
-from libc.stdint cimport uint8_t, uint16_t, uint32_t, uint64_t
+from cpython.unicode cimport PyUnicode_FromStringAndSize
+from libc.math cimport ceil, lgamma, log, log2
+from libc.stdint cimport int32_t, int64_t, uint8_t, uint16_t, uint32_t, uint64_t
 from libc.stdlib cimport free, malloc, realloc
-from libc.string cimport memcpy, memset
+from libc.string cimport memcpy, memmove, memset
+
+from hapla._simd cimport (
+    hapla_has_avx2,
+    hapla_has_avx512,
+    hapla_has_avx512_popcnt,
+    hapla_has_popcnt,
+    hapla_simd_caps,
+)
 
 ctypedef uint8_t u8
 ctypedef uint32_t u32
@@ -22,58 +31,42 @@ cdef u32 EMPTY = <u32>0xFFFFFFFF
 cdef double LOG_1E5 = log(1e-5)
 cdef double LOG_1M1E5 = log(1.0 - 1e-5)
 
+
 cdef extern from *:
-    """
+    r"""
     #include <stdint.h>
     #include <stddef.h>
     #include <string.h>
-
-    #if defined(__aarch64__) || defined(_M_ARM64)
-    #include <arm_neon.h>
-    #define HAPLA_NEON 1
-    #define HAPLA_SSE2 0
-    #elif defined(__SSE2__)
-    #include <emmintrin.h>
-    #define HAPLA_NEON 0
-    #define HAPLA_SSE2 1
-    #else
-    #define HAPLA_NEON 0
-    #define HAPLA_SSE2 0
-    #endif
 
     static inline unsigned hapla_ctz(unsigned long long value) {
         return (unsigned)__builtin_ctzll(value);
     }
 
-    #if (defined(__x86_64__) || defined(_M_X64)) && !defined(__POPCNT__) \
-        && (defined(__GNUC__) || defined(__clang__))
-    #define HAPLA_X86_DISPATCH 1
     static inline unsigned hapla_popcount_sw(unsigned long long v) {
         v = v - ((v >> 1) & 0x5555555555555555ULL);
         v = (v & 0x3333333333333333ULL) + ((v >> 2) & 0x3333333333333333ULL);
         return (unsigned)((((v + (v >> 4)) & 0x0F0F0F0F0F0F0F0FULL)
             * 0x0101010101010101ULL) >> 56);
     }
-    static int hapla_popcnt_state = 0;
-    static inline void hapla_init_cpu(void) {
-        __builtin_cpu_init();
-        hapla_popcnt_state = __builtin_cpu_supports("popcnt") ? 1 : 0;
-    }
-    static inline int hapla_use_popcnt(void) {
-        return hapla_popcnt_state;
-    }
-    __attribute__((target("popcnt")))
+
+    #if HAPLA_POPCNT && !HAPLA_POPCNT_NATIVE
+    #define HAPLA_PKD_RT_POPCNT 1
+    HAPLA_TARGET_POPCNT
     static unsigned hapla_popcount_hw(unsigned long long value) {
         return (unsigned)__builtin_popcountll(value);
     }
     static inline unsigned hapla_popcount(unsigned long long value) {
-        return hapla_use_popcnt() ? hapla_popcount_hw(value) : hapla_popcount_sw(value);
+        return hapla_has_popcnt() ? hapla_popcount_hw(value) : hapla_popcount_sw(value);
     }
-    #else
-    #define HAPLA_X86_DISPATCH 0
-    static inline void hapla_init_cpu(void) {}
+    #elif HAPLA_POPCNT_NATIVE || HAPLA_NEON
+    #define HAPLA_PKD_RT_POPCNT 0
     static inline unsigned hapla_popcount(unsigned long long value) {
         return (unsigned)__builtin_popcountll(value);
+    }
+    #else
+    #define HAPLA_PKD_RT_POPCNT 0
+    static inline unsigned hapla_popcount(unsigned long long value) {
+        return hapla_popcount_sw(value);
     }
     #endif
 
@@ -98,633 +91,59 @@ cdef extern from *:
         uint8x16_t c1 = vcntq_u8(veorq_u8(vx, vreinterpretq_u8_u64(vld1q_u64(b + 2))));
         uint8x16_t c2 = vcntq_u8(veorq_u8(vx, vreinterpretq_u8_u64(vld1q_u64(b + 4))));
         uint8x16_t c3 = vcntq_u8(veorq_u8(vx, vreinterpretq_u8_u64(vld1q_u64(b + 6))));
-        uint8x16_t p01 = vpaddq_u8(c0, c1);
-        uint8x16_t p23 = vpaddq_u8(c2, c3);
-        return vpaddlq_u16(vpaddlq_u8(vpaddq_u8(p01, p23)));
+        return vpaddlq_u16(vpaddlq_u8(vpaddq_u8(vpaddq_u8(c0, c1), vpaddq_u8(c2, c3))));
     }
 
-    static inline uint32x4_t hapla_pop4_multi_neon(
-        const uint64_t *__restrict x,
-        const uint64_t *__restrict b,
-        Py_ssize_t Q
+    static inline uint32_t hapla_dist_words_nat(
+        const uint64_t *__restrict a, const uint64_t *__restrict b, Py_ssize_t Q
     ) {
-        const uint64_t *__restrict b0 = b;
-        const uint64_t *__restrict b1 = b + Q;
-        const uint64_t *__restrict b2 = b + 2 * Q;
-        const uint64_t *__restrict b3 = b + 3 * Q;
-        uint8x16_t vx0 = vreinterpretq_u8_u64(vld1q_u64(x));
-        uint8x16_t a0 = vcntq_u8(veorq_u8(vx0, vreinterpretq_u8_u64(vld1q_u64(b0))));
-        uint8x16_t a1 = vcntq_u8(veorq_u8(vx0, vreinterpretq_u8_u64(vld1q_u64(b1))));
-        uint8x16_t a2 = vcntq_u8(veorq_u8(vx0, vreinterpretq_u8_u64(vld1q_u64(b2))));
-        uint8x16_t a3 = vcntq_u8(veorq_u8(vx0, vreinterpretq_u8_u64(vld1q_u64(b3))));
-        Py_ssize_t q = 2;
-        for (; q + 2 <= Q; q += 2) {
-            uint8x16_t vx = vreinterpretq_u8_u64(vld1q_u64(x + q));
-            a0 = vaddq_u8(a0, vcntq_u8(veorq_u8(vx, vreinterpretq_u8_u64(vld1q_u64(b0 + q)))));
-            a1 = vaddq_u8(a1, vcntq_u8(veorq_u8(vx, vreinterpretq_u8_u64(vld1q_u64(b1 + q)))));
-            a2 = vaddq_u8(a2, vcntq_u8(veorq_u8(vx, vreinterpretq_u8_u64(vld1q_u64(b2 + q)))));
-            a3 = vaddq_u8(a3, vcntq_u8(veorq_u8(vx, vreinterpretq_u8_u64(vld1q_u64(b3 + q)))));
-        }
-        uint16x8_t p01 = vpaddq_u16(vpaddlq_u8(a0), vpaddlq_u8(a1));
-        uint16x8_t p23 = vpaddq_u16(vpaddlq_u8(a2), vpaddlq_u8(a3));
-        uint32x4_t d4 = vpaddlq_u16(vpaddq_u16(p01, p23));
-        if (q < Q) {
-            uint64_t tail_b[4] = {b0[q], b1[q], b2[q], b3[q]};
-            d4 = vaddq_u32(d4, hapla_pop4_q1_neon(x[q], tail_b));
-        }
-        return d4;
-    }
-
-    static inline uint32_t hapla_dist_words(
-        const uint64_t *__restrict a,
-        const uint64_t *__restrict b,
-        Py_ssize_t Q
-    ) {
-        if (Q == 1) {
-            return (unsigned)__builtin_popcountll(a[0] ^ b[0]);
-        }
-        if (Q == 2) {
-            uint8x16_t d = veorq_u8(
-                vreinterpretq_u8_u64(vld1q_u64(a)),
-                vreinterpretq_u8_u64(vld1q_u64(b))
-            );
-            return (uint32_t)vaddlvq_u8(vcntq_u8(d));
-        }
+        if (Q == 1) return (unsigned)__builtin_popcountll(a[0] ^ b[0]);
+        if (Q == 2) return (uint32_t)vaddlvq_u8(hapla_xor_cnt2_neon(a, b));
         uint32_t total = 0;
         Py_ssize_t q = 0;
         while (q + 2 <= Q) {
             uint8x16_t acc = vdupq_n_u8(0);
-            Py_ssize_t end = q + 60;
-            if (end > Q) end = Q;
+            Py_ssize_t end = q + 60 < Q ? q + 60 : Q;
             for (; q + 2 <= end; q += 2) {
-                uint8x16_t va = vreinterpretq_u8_u64(vld1q_u64(a + q));
-                uint8x16_t vb = vreinterpretq_u8_u64(vld1q_u64(b + q));
-                acc = vaddq_u8(acc, vcntq_u8(veorq_u8(va, vb)));
+                acc = vaddq_u8(acc, hapla_xor_cnt2_neon(a + q, b + q));
             }
             total += (uint32_t)vaddlvq_u8(acc);
         }
-        if (q < Q) {
-            total += (unsigned)__builtin_popcountll(a[q] ^ b[q]);
-        }
+        if (q < Q) total += (unsigned)__builtin_popcountll(a[q] ^ b[q]);
         return total;
     }
 
-    static uint8_t hapla_best_q1(
-        uint64_t x,
-        const uint64_t *__restrict R_act,
-        const uint8_t *__restrict act_idx,
-        int n_act,
-        uint32_t B,
-        uint32_t *__restrict best_out
+    static inline uint32_t hapla_dist_lim_nat(
+        const uint64_t *__restrict a, const uint64_t *__restrict b, Py_ssize_t Q, uint32_t best
     ) {
-        uint32_t best = B + 1;
-        uint8_t dst = 0;
-        int m = 0;
-        for (; m + 4 <= n_act; m += 4) {
-            uint32x4_t d4 = hapla_pop4_q1_neon(x, R_act + m);
-            if (vminvq_u32(d4) <= best) {
-                uint32_t ds[4];
-                vst1q_u32(ds, d4);
-                if (ds[0] <= best) { best = ds[0]; dst = act_idx[m + 0]; }
-                if (ds[1] <= best) { best = ds[1]; dst = act_idx[m + 1]; }
-                if (ds[2] <= best) { best = ds[2]; dst = act_idx[m + 2]; }
-                if (ds[3] <= best) { best = ds[3]; dst = act_idx[m + 3]; }
-            }
+        if (Q <= 8) return hapla_dist_words_nat(a, b, Q);
+        uint32_t d = 0;
+        Py_ssize_t q = 0;
+        for (; q + 8 <= Q; q += 8) {
+            uint8x16_t acc = hapla_xor_cnt2_neon(a + q + 0, b + q + 0);
+            acc = vaddq_u8(acc, hapla_xor_cnt2_neon(a + q + 2, b + q + 2));
+            acc = vaddq_u8(acc, hapla_xor_cnt2_neon(a + q + 4, b + q + 4));
+            acc = vaddq_u8(acc, hapla_xor_cnt2_neon(a + q + 6, b + q + 6));
+            d += (uint32_t)vaddlvq_u8(acc);
+            if (d > best) return d;
         }
-        for (; m < n_act; m++) {
-            uint32_t d = (unsigned)__builtin_popcountll(x ^ R_act[m]);
-            if (d <= best) { best = d; dst = act_idx[m]; }
-        }
-        *best_out = best;
-        return dst;
+        if (q < Q) d += hapla_dist_words_nat(a + q, b + q, Q - q);
+        return d;
     }
 
-    static uint8_t hapla_best_q2(
-        const uint64_t *__restrict x,
-        const uint64_t *__restrict R_act,
-        const uint8_t *__restrict act_idx,
-        int n_act,
-        uint32_t B,
-        uint32_t *__restrict best_out
-    ) {
-        uint8x16_t vx = vreinterpretq_u8_u64(vld1q_u64(x));
-        uint32_t best = B + 1;
-        uint8_t dst = 0;
-        int m = 0;
-        for (; m + 4 <= n_act; m += 4) {
-            uint32x4_t d4 = hapla_pop4_q2_neon(vx, R_act + (Py_ssize_t)m * 2);
-            if (vminvq_u32(d4) <= best) {
-                uint32_t ds[4];
-                vst1q_u32(ds, d4);
-                if (ds[0] <= best) { best = ds[0]; dst = act_idx[m + 0]; }
-                if (ds[1] <= best) { best = ds[1]; dst = act_idx[m + 1]; }
-                if (ds[2] <= best) { best = ds[2]; dst = act_idx[m + 2]; }
-                if (ds[3] <= best) { best = ds[3]; dst = act_idx[m + 3]; }
-            }
-        }
-        for (; m < n_act; m++) {
-            uint8x16_t vr = vreinterpretq_u8_u64(vld1q_u64(R_act + (Py_ssize_t)m * 2));
-            uint32_t d = (uint32_t)vaddlvq_u8(vcntq_u8(veorq_u8(vx, vr)));
-            if (d <= best) { best = d; dst = act_idx[m]; }
-        }
-        *best_out = best;
-        return dst;
-    }
-
-    static uint8_t hapla_best_multi(
-        const uint64_t *__restrict x,
-        uint32_t px,
-        const uint64_t *__restrict R_act,
-        const uint32_t *__restrict pop_R_act,
-        const uint8_t *__restrict act_idx,
-        int n_act,
-        Py_ssize_t Q,
-        uint32_t B,
-        uint32_t *__restrict best_out
-    ) {
-        uint32_t best = B + 1;
-        uint8_t dst = 0;
-        if (Q <= 16) {
-            int m = 0;
-            for (; m + 4 <= n_act; m += 4) {
-                uint32x4_t d4 = hapla_pop4_multi_neon(x, R_act + (Py_ssize_t)m * Q, Q);
-                if (vminvq_u32(d4) <= best) {
-                    uint32_t ds[4];
-                    vst1q_u32(ds, d4);
-                    if (ds[0] <= best) { best = ds[0]; dst = act_idx[m + 0]; }
-                    if (ds[1] <= best) { best = ds[1]; dst = act_idx[m + 1]; }
-                    if (ds[2] <= best) { best = ds[2]; dst = act_idx[m + 2]; }
-                    if (ds[3] <= best) { best = ds[3]; dst = act_idx[m + 3]; }
-                }
-            }
-            for (; m < n_act; m++) {
-                uint32_t d = hapla_dist_words(x, R_act + (Py_ssize_t)m * Q, Q);
-                if (d <= best) { best = d; dst = act_idx[m]; }
-            }
-        } else {
-            for (int m = 0; m < n_act; m++) {
-                uint32_t pr = pop_R_act[m];
-                uint32_t lb = px >= pr ? px - pr : pr - px;
-                if (lb > best) continue;
-                const uint64_t *r = R_act + (Py_ssize_t)m * Q;
-                uint32_t d = 0;
-                Py_ssize_t q = 0;
-                for (; q + 8 <= Q; q += 8) {
-                    uint8x16_t acc = hapla_xor_cnt2_neon(x + q + 0, r + q + 0);
-                    acc = vaddq_u8(acc, hapla_xor_cnt2_neon(x + q + 2, r + q + 2));
-                    acc = vaddq_u8(acc, hapla_xor_cnt2_neon(x + q + 4, r + q + 4));
-                    acc = vaddq_u8(acc, hapla_xor_cnt2_neon(x + q + 6, r + q + 6));
-                    d += (uint32_t)vaddlvq_u8(acc);
-                    if (d > best) break;
-                }
-                if (d <= best && q < Q) {
-                    d += hapla_dist_words(x + q, r + q, Q - q);
-                }
-                if (d <= best) { best = d; dst = act_idx[m]; }
-            }
-        }
-        *best_out = best;
-        return dst;
-    }
-
-    static Py_ssize_t hapla_scan_chg1_q1(
-        const uint64_t *__restrict X0,
-        uint32_t *__restrict d_vec,
-        const uint8_t *__restrict z,
-        uint32_t *__restrict hit_idx,
-        Py_ssize_t U,
-        uint64_t r0,
-        uint8_t k0,
-        int is_max
-    ) {
-        Py_ssize_t n_hit = 0, i = 0;
-        for (; i + 4 <= U; i += 4) {
-            uint32x4_t d4 = hapla_pop4_q1_neon(r0, X0 + i);
-            uint32x4_t b4 = vld1q_u32(d_vec + i);
-            if (vmaxvq_u32(vcleq_u32(d4, b4))) {
-                uint32_t ds[4];
-                vst1q_u32(ds, d4);
-                for (int t = 0; t < 4; t++) {
-                    Py_ssize_t idx = i + t;
-                    uint32_t d = ds[t], bi = d_vec[idx];
-                    if (is_max ? (d <= bi && z[idx] != k0) : (d < bi || (d == bi && k0 > z[idx]))) {
-                        d_vec[idx] = d;
-                        hit_idx[n_hit++] = (uint32_t)idx;
-                    }
-                }
-            }
-        }
-        for (; i < U; i++) {
-            uint32_t d = (unsigned)__builtin_popcountll(X0[i] ^ r0), bi = d_vec[i];
-            if (is_max ? (d <= bi && z[i] != k0) : (d < bi || (d == bi && k0 > z[i]))) {
-                d_vec[i] = d;
-                hit_idx[n_hit++] = (uint32_t)i;
-            }
-        }
-        return n_hit;
-    }
-
-    static Py_ssize_t hapla_scan_chg_q1(
-        const uint64_t *__restrict X0,
-        uint32_t *__restrict d_vec,
-        const uint8_t *__restrict z,
-        const uint64_t *__restrict R_chg,
-        const uint8_t *__restrict c_idx,
-        int changed,
-        uint32_t *__restrict hit_idx,
-        uint8_t *__restrict hit_dst,
-        Py_ssize_t U
-    ) {
-        Py_ssize_t n_hit = 0, i = 0;
-        for (; i + 4 <= U; i += 4) {
-            uint8x16_t x01 = vreinterpretq_u8_u64(vld1q_u64(X0 + i));
-            uint8x16_t x23 = vreinterpretq_u8_u64(vld1q_u64(X0 + i + 2));
-            uint32x4_t b4 = vld1q_u32(d_vec + i);
-            uint32_t best4[4];
-            uint8_t dst4[4];
-            int init = 0;
-            for (int m = 0; m < changed; m++) {
-                uint8x16_t vr = vreinterpretq_u8_u64(vdupq_n_u64(R_chg[m]));
-                uint32x4_t t01 = vpaddlq_u16(vpaddlq_u8(vcntq_u8(veorq_u8(vr, x01))));
-                uint32x4_t t23 = vpaddlq_u16(vpaddlq_u8(vcntq_u8(veorq_u8(vr, x23))));
-                uint32x4_t d4 = vpaddq_u32(t01, t23);
-                if (vmaxvq_u32(vcleq_u32(d4, b4))) {
-                    uint32_t ds[4];
-                    vst1q_u32(ds, d4);
-                    uint8_t k = c_idx[m];
-                    if (!init) {
-                        vst1q_u32(best4, b4);
-                        dst4[0] = z[i + 0]; dst4[1] = z[i + 1];
-                        dst4[2] = z[i + 2]; dst4[3] = z[i + 3];
-                        init = 1;
-                    }
-                    int upd = 0;
-                    for (int t = 0; t < 4; t++) {
-                        if (ds[t] < best4[t] || (ds[t] == best4[t] && k > dst4[t])) {
-                            best4[t] = ds[t];
-                            dst4[t] = k;
-                            upd = 1;
-                        }
-                    }
-                    if (upd) b4 = vld1q_u32(best4);
-                }
-            }
-            if (init) {
-                for (int t = 0; t < 4; t++) {
-                    if (dst4[t] != z[i + t]) {
-                        d_vec[i + t] = best4[t];
-                        hit_idx[n_hit] = (uint32_t)(i + t);
-                        hit_dst[n_hit] = dst4[t];
-                        n_hit++;
-                    }
-                }
-            }
-        }
-        for (; i < U; i++) {
-            uint64_t x = X0[i];
-            uint32_t best = d_vec[i];
-            uint8_t old = z[i], dst = old;
-            for (int m = 0; m < changed; m++) {
-                uint32_t d = (unsigned)__builtin_popcountll(x ^ R_chg[m]);
-                uint8_t k = c_idx[m];
-                if (d < best || (d == best && k > dst)) { best = d; dst = k; }
-            }
-            if (dst != old) {
-                d_vec[i] = best;
-                hit_idx[n_hit] = (uint32_t)i;
-                hit_dst[n_hit] = dst;
-                n_hit++;
-            }
-        }
-        return n_hit;
-    }
-
-    static Py_ssize_t hapla_scan_chg1_q2(
-        const uint64_t *__restrict X,
-        uint32_t *__restrict d_vec,
-        const uint8_t *__restrict z,
-        const uint64_t *__restrict r0,
-        uint8_t k0,
-        int is_max,
-        uint32_t *__restrict hit_idx,
-        Py_ssize_t U
-    ) {
-        Py_ssize_t n_hit = 0, i = 0;
-        uint8x16_t vr = vreinterpretq_u8_u64(vld1q_u64(r0));
-        for (; i + 4 <= U; i += 4) {
-            uint32x4_t d4 = hapla_pop4_q2_neon(vr, X + i * 2);
-            uint32x4_t b4 = vld1q_u32(d_vec + i);
-            if (vmaxvq_u32(vcleq_u32(d4, b4))) {
-                uint32_t ds[4];
-                vst1q_u32(ds, d4);
-                for (int t = 0; t < 4; t++) {
-                    Py_ssize_t idx = i + t;
-                    uint32_t d = ds[t], bi = d_vec[idx];
-                    if (is_max ? (d <= bi && z[idx] != k0) : (d < bi || (d == bi && k0 > z[idx]))) {
-                        d_vec[idx] = d;
-                        hit_idx[n_hit++] = (uint32_t)idx;
-                    }
-                }
-            }
-        }
-        for (; i < U; i++) {
-            uint8x16_t vx = vreinterpretq_u8_u64(vld1q_u64(X + i * 2));
-            uint32_t d = (uint32_t)vaddlvq_u8(vcntq_u8(veorq_u8(vx, vr))), bi = d_vec[i];
-            if (is_max ? (d <= bi && z[i] != k0) : (d < bi || (d == bi && k0 > z[i]))) {
-                d_vec[i] = d;
-                hit_idx[n_hit++] = (uint32_t)i;
-            }
-        }
-        return n_hit;
-    }
-
-    static Py_ssize_t hapla_scan_chg_q2(
-        const uint64_t *__restrict X,
-        uint32_t *__restrict d_vec,
-        const uint8_t *__restrict z,
-        const uint64_t *__restrict R_chg,
-        const uint8_t *__restrict c_idx,
-        int changed,
-        uint32_t *__restrict hit_idx,
-        uint8_t *__restrict hit_dst,
-        Py_ssize_t U
-    ) {
-        Py_ssize_t n_hit = 0, i = 0;
-        for (; i + 4 <= U; i += 4) {
-            uint8x16_t x0 = vreinterpretq_u8_u64(vld1q_u64(X + (i + 0) * 2));
-            uint8x16_t x1 = vreinterpretq_u8_u64(vld1q_u64(X + (i + 1) * 2));
-            uint8x16_t x2 = vreinterpretq_u8_u64(vld1q_u64(X + (i + 2) * 2));
-            uint8x16_t x3 = vreinterpretq_u8_u64(vld1q_u64(X + (i + 3) * 2));
-            uint32x4_t b4 = vld1q_u32(d_vec + i);
-            uint32_t best4[4];
-            uint8_t dst4[4];
-            int init = 0;
-            for (int m = 0; m < changed; m++) {
-                uint8x16_t vr = vreinterpretq_u8_u64(vld1q_u64(R_chg + (Py_ssize_t)m * 2));
-                uint8x16_t c0 = vcntq_u8(veorq_u8(vr, x0));
-                uint8x16_t c1 = vcntq_u8(veorq_u8(vr, x1));
-                uint8x16_t c2 = vcntq_u8(veorq_u8(vr, x2));
-                uint8x16_t c3 = vcntq_u8(veorq_u8(vr, x3));
-                uint8x16_t p01 = vpaddq_u8(c0, c1);
-                uint8x16_t p23 = vpaddq_u8(c2, c3);
-                uint32x4_t d4 = vpaddlq_u16(vpaddlq_u8(vpaddq_u8(p01, p23)));
-                if (vmaxvq_u32(vcleq_u32(d4, b4))) {
-                    uint32_t ds[4];
-                    vst1q_u32(ds, d4);
-                    uint8_t k = c_idx[m];
-                    if (!init) {
-                        vst1q_u32(best4, b4);
-                        dst4[0] = z[i + 0]; dst4[1] = z[i + 1];
-                        dst4[2] = z[i + 2]; dst4[3] = z[i + 3];
-                        init = 1;
-                    }
-                    int upd = 0;
-                    for (int t = 0; t < 4; t++) {
-                        if (ds[t] < best4[t] || (ds[t] == best4[t] && k > dst4[t])) {
-                            best4[t] = ds[t];
-                            dst4[t] = k;
-                            upd = 1;
-                        }
-                    }
-                    if (upd) b4 = vld1q_u32(best4);
-                }
-            }
-            if (init) {
-                for (int t = 0; t < 4; t++) {
-                    if (dst4[t] != z[i + t]) {
-                        d_vec[i + t] = best4[t];
-                        hit_idx[n_hit] = (uint32_t)(i + t);
-                        hit_dst[n_hit] = dst4[t];
-                        n_hit++;
-                    }
-                }
-            }
-        }
-        for (; i < U; i++) {
-            uint8x16_t vx = vreinterpretq_u8_u64(vld1q_u64(X + i * 2));
-            uint32_t best = d_vec[i];
-            uint8_t old = z[i], dst = old;
-            for (int m = 0; m < changed; m++) {
-                uint8x16_t vr = vreinterpretq_u8_u64(vld1q_u64(R_chg + (Py_ssize_t)m * 2));
-                uint32_t d = (uint32_t)vaddlvq_u8(vcntq_u8(veorq_u8(vx, vr)));
-                uint8_t k = c_idx[m];
-                if (d < best || (d == best && k > dst)) { best = d; dst = k; }
-            }
-            if (dst != old) {
-                d_vec[i] = best;
-                hit_idx[n_hit] = (uint32_t)i;
-                hit_dst[n_hit] = dst;
-                n_hit++;
-            }
-        }
-        return n_hit;
-    }
-
-    static Py_ssize_t hapla_scan_chg1_multi(
-        const uint64_t *__restrict X,
-        const uint32_t *__restrict pop_X,
-        uint32_t *__restrict d_vec,
-        const uint8_t *__restrict z,
-        const uint64_t *__restrict r0,
-        uint32_t pr0,
-        uint8_t k0,
-        int is_max,
-        uint32_t *__restrict hit_idx,
-        Py_ssize_t U,
-        Py_ssize_t Q
-    ) {
-        Py_ssize_t n_hit = 0;
-        if (Q <= 16) {
-            Py_ssize_t i = 0;
-            for (; i + 4 <= U; i += 4) {
-                uint32x4_t d4 = hapla_pop4_multi_neon(r0, X + i * Q, Q);
-                uint32x4_t b4 = vld1q_u32(d_vec + i);
-                if (vmaxvq_u32(vcleq_u32(d4, b4))) {
-                    uint32_t ds[4];
-                    vst1q_u32(ds, d4);
-                    for (int t = 0; t < 4; t++) {
-                        Py_ssize_t idx = i + t;
-                        uint32_t d = ds[t], bi = d_vec[idx];
-                        if (
-                            is_max
-                            ? (d <= bi && z[idx] != k0)
-                            : (d < bi || (d == bi && k0 > z[idx]))
-                        ) {
-                            d_vec[idx] = d;
-                            hit_idx[n_hit++] = (uint32_t)idx;
-                        }
-                    }
-                }
-            }
-            for (; i < U; i++) {
-                uint32_t d = hapla_dist_words(X + i * Q, r0, Q);
-                uint32_t bi = d_vec[i];
-                if (is_max ? (d <= bi && z[i] != k0) : (d < bi || (d == bi && k0 > z[i]))) {
-                    d_vec[i] = d;
-                    hit_idx[n_hit++] = (uint32_t)i;
-                }
-            }
-        } else {
-            for (Py_ssize_t i = 0; i < U; i++) {
-                uint32_t bi = d_vec[i];
-                uint32_t px = pop_X[i];
-                uint32_t lb = px >= pr0 ? px - pr0 : pr0 - px;
-                if (lb > bi) continue;
-                const uint64_t *xi = X + i * Q;
-                uint32_t d = 0;
-                Py_ssize_t q = 0;
-                for (; q + 8 <= Q; q += 8) {
-                    uint8x16_t acc = hapla_xor_cnt2_neon(xi + q + 0, r0 + q + 0);
-                    acc = vaddq_u8(acc, hapla_xor_cnt2_neon(xi + q + 2, r0 + q + 2));
-                    acc = vaddq_u8(acc, hapla_xor_cnt2_neon(xi + q + 4, r0 + q + 4));
-                    acc = vaddq_u8(acc, hapla_xor_cnt2_neon(xi + q + 6, r0 + q + 6));
-                    d += (uint32_t)vaddlvq_u8(acc);
-                    if (d > bi) break;
-                }
-                if (d <= bi && q < Q) {
-                    d += hapla_dist_words(xi + q, r0 + q, Q - q);
-                }
-                if (is_max ? (d <= bi && z[i] != k0) : (d < bi || (d == bi && k0 > z[i]))) {
-                    d_vec[i] = d;
-                    hit_idx[n_hit++] = (uint32_t)i;
-                }
-            }
-        }
-        return n_hit;
-    }
-
-    static Py_ssize_t hapla_scan_chg_multi(
-        const uint64_t *__restrict X,
-        const uint32_t *__restrict pop_X,
-        uint32_t *__restrict d_vec,
-        const uint8_t *__restrict z,
-        const uint64_t *__restrict R_chg,
-        const uint32_t *__restrict pop_R_chg,
-        const uint8_t *__restrict c_idx,
-        int changed,
-        uint32_t *__restrict hit_idx,
-        uint8_t *__restrict hit_dst,
-        Py_ssize_t U,
-        Py_ssize_t Q
-    ) {
-        Py_ssize_t n_hit = 0;
-        if (Q <= 16) {
-            Py_ssize_t i = 0;
-            for (; i + 4 <= U; i += 4) {
-                const uint64_t *xi4 = X + i * Q;
-                uint32x4_t b4 = vld1q_u32(d_vec + i);
-                uint32_t best4[4];
-                uint8_t dst4[4];
-                int init = 0;
-                for (int m = 0; m < changed; m++) {
-                    uint32x4_t d4 = hapla_pop4_multi_neon(R_chg + (Py_ssize_t)m * Q, xi4, Q);
-                    if (vmaxvq_u32(vcleq_u32(d4, b4))) {
-                        uint32_t ds[4];
-                        vst1q_u32(ds, d4);
-                        uint8_t k = c_idx[m];
-                        if (!init) {
-                            vst1q_u32(best4, b4);
-                            dst4[0] = z[i + 0]; dst4[1] = z[i + 1];
-                            dst4[2] = z[i + 2]; dst4[3] = z[i + 3];
-                            init = 1;
-                        }
-                        int upd = 0;
-                        for (int t = 0; t < 4; t++) {
-                            if (ds[t] < best4[t] || (ds[t] == best4[t] && k > dst4[t])) {
-                                best4[t] = ds[t];
-                                dst4[t] = k;
-                                upd = 1;
-                            }
-                        }
-                        if (upd) b4 = vld1q_u32(best4);
-                    }
-                }
-                if (init) {
-                    for (int t = 0; t < 4; t++) {
-                        if (dst4[t] != z[i + t]) {
-                            d_vec[i + t] = best4[t];
-                            hit_idx[n_hit] = (uint32_t)(i + t);
-                            hit_dst[n_hit] = dst4[t];
-                            n_hit++;
-                        }
-                    }
-                }
-            }
-            for (; i < U; i++) {
-                uint32_t best = d_vec[i];
-                uint8_t old = z[i], dst = old;
-                const uint64_t *xi = X + i * Q;
-                for (int m = 0; m < changed; m++) {
-                    uint32_t d = hapla_dist_words(xi, R_chg + (Py_ssize_t)m * Q, Q);
-                    uint8_t k = c_idx[m];
-                    if (d < best || (d == best && k > dst)) { best = d; dst = k; }
-                }
-                if (dst != old) {
-                    d_vec[i] = best;
-                    hit_idx[n_hit] = (uint32_t)i;
-                    hit_dst[n_hit] = dst;
-                    n_hit++;
-                }
-            }
-        } else {
-            for (Py_ssize_t i = 0; i < U; i++) {
-                uint32_t best = d_vec[i];
-                uint32_t px = pop_X[i];
-                uint8_t old = z[i], dst = old;
-                const uint64_t *xi = X + i * Q;
-                for (int m = 0; m < changed; m++) {
-                    uint32_t pr = pop_R_chg[m];
-                    uint32_t lb = px >= pr ? px - pr : pr - px;
-                    uint8_t k = c_idx[m];
-                    if (lb > best || (lb == best && k <= dst)) continue;
-                    const uint64_t *r = R_chg + (Py_ssize_t)m * Q;
-                    uint32_t d = 0;
-                    Py_ssize_t q = 0;
-                    for (; q + 8 <= Q; q += 8) {
-                        uint8x16_t acc = hapla_xor_cnt2_neon(xi + q + 0, r + q + 0);
-                        acc = vaddq_u8(acc, hapla_xor_cnt2_neon(xi + q + 2, r + q + 2));
-                        acc = vaddq_u8(acc, hapla_xor_cnt2_neon(xi + q + 4, r + q + 4));
-                        acc = vaddq_u8(acc, hapla_xor_cnt2_neon(xi + q + 6, r + q + 6));
-                        d += (uint32_t)vaddlvq_u8(acc);
-                        if (d > best) break;
-                    }
-                    if (d <= best && q < Q) {
-                        d += hapla_dist_words(xi + q, r + q, Q - q);
-                    }
-                    if (d < best || (d == best && k > dst)) { best = d; dst = k; }
-                }
-                if (dst != old) {
-                    d_vec[i] = best;
-                    hit_idx[n_hit] = (uint32_t)i;
-                    hit_dst[n_hit] = dst;
-                    n_hit++;
-                }
-            }
-        }
-        return n_hit;
-    }
-
-    static void hapla_pop_rows(
-        const uint64_t *__restrict X,
-        uint32_t *__restrict pop_X,
-        Py_ssize_t U,
-        Py_ssize_t Q
+    static void hapla_pop_rows_nat(
+        const uint64_t *__restrict X, uint32_t *__restrict pop_X, Py_ssize_t U, Py_ssize_t Q
     ) {
         if (Q == 1) {
             Py_ssize_t i = 0;
-            for (; i + 4 <= U; i += 4) {
-                vst1q_u32(pop_X + i, hapla_pop4_q1_neon(0, X + i));
-            }
+            for (; i + 4 <= U; i += 4) vst1q_u32(pop_X + i, hapla_pop4_q1_neon(0, X + i));
             for (; i < U; i++) pop_X[i] = (unsigned)__builtin_popcountll(X[i]);
         } else if (Q == 2) {
             uint8x16_t zero = vdupq_n_u8(0);
             Py_ssize_t i = 0;
-            for (; i + 4 <= U; i += 4) {
-                vst1q_u32(pop_X + i, hapla_pop4_q2_neon(zero, X + i * 2));
-            }
+            for (; i + 4 <= U; i += 4) vst1q_u32(pop_X + i, hapla_pop4_q2_neon(zero, X + i * 2));
             for (; i < U; i++) {
-                uint8x16_t vx = vreinterpretq_u8_u64(vld1q_u64(X + i * 2));
-                pop_X[i] = (uint32_t)vaddlvq_u8(vcntq_u8(vx));
+                pop_X[i] = (uint32_t)vaddlvq_u8(vcntq_u8(vreinterpretq_u8_u64(vld1q_u64(X + i * 2))));
             }
         } else {
             for (Py_ssize_t i = 0; i < U; i++) {
@@ -733,8 +152,7 @@ cdef extern from *:
                 Py_ssize_t q = 0;
                 while (q + 2 <= Q) {
                     uint8x16_t acc = vdupq_n_u8(0);
-                    Py_ssize_t end = q + 60;
-                    if (end > Q) end = Q;
+                    Py_ssize_t end = q + 60 < Q ? q + 60 : Q;
                     for (; q + 2 <= end; q += 2) {
                         acc = vaddq_u8(acc, vcntq_u8(vreinterpretq_u8_u64(vld1q_u64(xi + q))));
                     }
@@ -746,288 +164,157 @@ cdef extern from *:
         }
     }
 
-    static inline uint32_t hapla_dist_lim(
-        const uint64_t *__restrict a,
-        const uint64_t *__restrict b,
-        Py_ssize_t Q,
-        uint32_t best
+    static uint8_t hapla_best_center_nat(
+        const uint64_t *__restrict x, uint32_t px, const uint64_t *__restrict R_act,
+        const uint32_t *__restrict pop_R_act, const uint8_t *__restrict act_idx,
+        int n_act, Py_ssize_t Q, uint32_t B, uint32_t *__restrict best_out
     ) {
+        uint32_t best = B + 1;
+        uint8_t dst = 0;
+        int m = 0;
         if (Q == 1) {
-            return (unsigned)__builtin_popcountll(a[0] ^ b[0]);
-        }
-        if (Q == 2) {
-            uint8x16_t d = veorq_u8(
-                vreinterpretq_u8_u64(vld1q_u64(a)),
-                vreinterpretq_u8_u64(vld1q_u64(b))
-            );
-            return (uint32_t)vaddlvq_u8(vcntq_u8(d));
-        }
-        if (Q <= 8) {
-            return hapla_dist_words(a, b, Q);
-        }
-        uint32_t d = 0;
-        Py_ssize_t q = 0;
-        for (; q + 8 <= Q; q += 8) {
-            uint8x16_t acc = hapla_xor_cnt2_neon(a + q + 0, b + q + 0);
-            acc = vaddq_u8(acc, hapla_xor_cnt2_neon(a + q + 2, b + q + 2));
-            acc = vaddq_u8(acc, hapla_xor_cnt2_neon(a + q + 4, b + q + 4));
-            acc = vaddq_u8(acc, hapla_xor_cnt2_neon(a + q + 6, b + q + 6));
-            d += (uint32_t)vaddlvq_u8(acc);
-            if (d > best) return d;
-        }
-        if (q < Q) {
-            d += hapla_dist_words(a + q, b + q, Q - q);
-        }
-        return d;
-    }
-
-    static void hapla_best_tri(
-        const uint64_t *__restrict X,
-        const uint32_t *__restrict pts,
-        const uint32_t *__restrict d0s,
-        Py_ssize_t n_pts,
-        const uint64_t *__restrict r_ref,
-        const uint64_t *__restrict R_act,
-        const uint8_t *__restrict act_idx,
-        int n_act,
-        int skip_k,
-        Py_ssize_t Q,
-        uint32_t B,
-        uint32_t *__restrict d_vec,
-        uint8_t *__restrict out_dst
-    ) {
-        uint64_t keys[256];
-        uint32_t cc_ord[256];
-        uint8_t ord_m[256];
-        uint8_t k_ord[256];
-        for (int m = 0; m < n_act; m++) {
-            uint32_t cc = hapla_dist_words(r_ref, R_act + (Py_ssize_t)m * Q, Q);
-            keys[m] = ((uint64_t)cc << 8) | (uint64_t)m;
-        }
-        int gap = 1;
-        while (gap < n_act / 3) gap = gap * 3 + 1;
-        while (gap >= 1) {
-            for (int i = gap; i < n_act; i++) {
-                uint64_t kv = keys[i];
-                int j = i;
-                while (j >= gap && keys[j - gap] > kv) {
-                    keys[j] = keys[j - gap];
-                    j -= gap;
+            uint64_t x0 = x[0];
+            for (; m + 4 <= n_act; m += 4) {
+                uint32x4_t d4 = hapla_pop4_q1_neon(x0, R_act + m);
+                if (vminvq_u32(d4) <= best) {
+                    uint32_t ds[4];
+                    vst1q_u32(ds, d4);
+                    for (int t = 0; t < 4; t++) {
+                        uint8_t k = act_idx[m + t];
+                        if (ds[t] < best || (ds[t] == best && k > dst)) { best = ds[t]; dst = k; }
+                    }
                 }
-                keys[j] = kv;
             }
-            gap /= 3;
-        }
-        for (int m = 0; m < n_act; m++) {
-            uint8_t om = (uint8_t)(keys[m] & 255u);
-            cc_ord[m] = (uint32_t)(keys[m] >> 8);
-            ord_m[m] = om;
-            k_ord[m] = act_idx[om];
-        }
-        if (Q == 1) {
-            uint64_t R_ord[256];
-            for (int m = 0; m < n_act; m++) R_ord[m] = R_act[ord_m[m]];
-            for (Py_ssize_t t = 0; t < n_pts; t++) {
-                Py_ssize_t idx = (Py_ssize_t)pts[t];
-                uint64_t xi = X[idx];
-                uint32_t d0 = d0s[t];
-                uint32_t best = skip_k >= 0 ? d0 : (B + 1);
-                uint8_t dst = skip_k >= 0 ? (uint8_t)skip_k : 0;
-                for (int m = 0; m < n_act; m++) {
-                    uint32_t cc_m = cc_ord[m];
-                    if (cc_m > d0 && (cc_m - d0) > best) break;
-                    uint8_t k = k_ord[m];
-                    if ((int)k == skip_k) continue;
-                    uint32_t lb = cc_m >= d0 ? cc_m - d0 : d0 - cc_m;
-                    if (lb > best || (lb == best && k <= dst)) continue;
-                    uint32_t d = (unsigned)__builtin_popcountll(xi ^ R_ord[m]);
-                    if (d < best || (d == best && k > dst)) { best = d; dst = k; }
+            for (; m < n_act; m++) {
+                uint32_t d = (unsigned)__builtin_popcountll(x0 ^ R_act[m]);
+                uint8_t k = act_idx[m];
+                if (d < best || (d == best && k > dst)) { best = d; dst = k; }
+            }
+        } else if (Q == 2) {
+            uint8x16_t vx = vreinterpretq_u8_u64(vld1q_u64(x));
+            for (; m + 4 <= n_act; m += 4) {
+                uint32x4_t d4 = hapla_pop4_q2_neon(vx, R_act + (Py_ssize_t)m * 2);
+                if (vminvq_u32(d4) <= best) {
+                    uint32_t ds[4];
+                    vst1q_u32(ds, d4);
+                    for (int t = 0; t < 4; t++) {
+                        uint8_t k = act_idx[m + t];
+                        if (ds[t] < best || (ds[t] == best && k > dst)) { best = ds[t]; dst = k; }
+                    }
                 }
-                d_vec[idx] = best;
-                out_dst[t] = dst;
+            }
+            for (; m < n_act; m++) {
+                uint32_t d = (uint32_t)vaddlvq_u8(hapla_xor_cnt2_neon(x, R_act + (Py_ssize_t)m * 2));
+                uint8_t k = act_idx[m];
+                if (d < best || (d == best && k > dst)) { best = d; dst = k; }
             }
         } else {
-            for (Py_ssize_t t = 0; t < n_pts; t++) {
-                Py_ssize_t idx = (Py_ssize_t)pts[t];
-                const uint64_t *xi = X + idx * Q;
-                uint32_t d0 = d0s[t];
-                uint32_t best = skip_k >= 0 ? d0 : (B + 1);
-                uint8_t dst = skip_k >= 0 ? (uint8_t)skip_k : 0;
-                for (int m = 0; m < n_act; m++) {
-                    uint32_t cc_m = cc_ord[m];
-                    if (cc_m > d0 && (cc_m - d0) > best) break;
-                    uint8_t k = k_ord[m];
-                    if ((int)k == skip_k) continue;
-                    uint32_t lb = cc_m >= d0 ? cc_m - d0 : d0 - cc_m;
-                    if (lb > best || (lb == best && k <= dst)) continue;
-                    uint32_t d = hapla_dist_lim(xi, R_act + (Py_ssize_t)ord_m[m] * Q, Q, best);
-                    if (d < best || (d == best && k > dst)) { best = d; dst = k; }
+            for (; m < n_act; m++) {
+                if (Q > 16) {
+                    uint32_t pr = pop_R_act[m];
+                    uint32_t lb = px >= pr ? px - pr : pr - px;
+                    if (lb > best) continue;
                 }
-                d_vec[idx] = best;
-                out_dst[t] = dst;
+                uint32_t d = hapla_dist_lim_nat(x, R_act + (Py_ssize_t)m * Q, Q, best);
+                uint8_t k = act_idx[m];
+                if (d < best || (d == best && k > dst)) { best = d; dst = k; }
             }
+        }
+        *best_out = best;
+        return dst;
+    }
+
+    static void hapla_best_batch_nat(
+        const uint64_t *__restrict X, const uint32_t *__restrict pts, Py_ssize_t n_pts,
+        const uint64_t *__restrict R_act, const uint8_t *__restrict act_idx, int n_act,
+        uint32_t B, uint32_t *__restrict d_vec, uint8_t *__restrict out_dst
+    ) {
+        for (Py_ssize_t t = 0; t < n_pts; t++) {
+            Py_ssize_t idx = (Py_ssize_t)pts[t];
+            uint32_t best = 0;
+            out_dst[t] = hapla_best_center_nat(X + idx, 0, R_act, NULL, act_idx, n_act, 1, B, &best);
+            d_vec[idx] = best;
         }
     }
 
-    static Py_ssize_t hapla_scan_chg_tri(
-        const uint64_t *__restrict X,
-        uint32_t *__restrict d_vec,
-        const uint32_t *__restrict head,
-        const uint32_t *__restrict next_u,
-        const uint64_t *__restrict R,
-        const uint64_t *__restrict R_chg,
-        const uint8_t *__restrict act_idx,
-        int n_act,
-        const uint8_t *__restrict c_idx,
-        int changed,
-        uint32_t *__restrict rad,
-        uint32_t *__restrict hit_idx,
-        uint8_t *__restrict hit_dst,
-        Py_ssize_t Q
+    static Py_ssize_t hapla_scan_chg_nat(
+        const uint64_t *__restrict X, const uint32_t *__restrict pop_X,
+        uint32_t *__restrict d_vec, const uint8_t *__restrict z,
+        const uint64_t *__restrict R_chg, const uint32_t *__restrict pop_R_chg,
+        const uint8_t *__restrict c_idx, int changed, int is_max, uint32_t *__restrict hit_idx,
+        uint8_t *__restrict hit_dst, Py_ssize_t U, Py_ssize_t Q
     ) {
         Py_ssize_t n_hit = 0;
-        uint8_t cand_m[256];
-        uint8_t cand_k[256];
-        uint32_t cand_dc[256];
-        for (int a = 0; a < n_act; a++) {
-            uint8_t c = act_idx[a];
-            uint32_t cur = head[c];
-            if (cur == 0xFFFFFFFFu) continue;
-            const uint64_t *rc = R + (Py_ssize_t)c * Q;
-            uint64_t rmax2 = (uint64_t)rad[c] << 1;
-            int n_cand = 0;
-            uint32_t min_dc = 0xFFFFFFFFu;
+        if (Q == 1 && changed == 1) {
+            uint64_t r0 = R_chg[0];
+            uint8_t k0 = c_idx[0];
+            Py_ssize_t i = 0;
+            for (; i + 4 <= U; i += 4) {
+                uint32x4_t d4 = hapla_pop4_q1_neon(r0, X + i);
+                uint32x4_t b4 = vld1q_u32(d_vec + i);
+                if (vmaxvq_u32(vcleq_u32(d4, b4))) {
+                    uint32_t ds[4];
+                    vst1q_u32(ds, d4);
+                    for (int t = 0; t < 4; t++) {
+                        Py_ssize_t idx = i + t;
+                        uint32_t d = ds[t], bi = d_vec[idx];
+                        if (is_max ? (d <= bi && z[idx] != k0) : (d < bi || (d == bi && k0 > z[idx]))) {
+                            d_vec[idx] = d;
+                            hit_idx[n_hit] = (uint32_t)idx;
+                            hit_dst[n_hit] = k0;
+                            n_hit++;
+                        }
+                    }
+                }
+            }
+            for (; i < U; i++) {
+                uint32_t d = (unsigned)__builtin_popcountll(X[i] ^ r0), bi = d_vec[i];
+                if (is_max ? (d <= bi && z[i] != k0) : (d < bi || (d == bi && k0 > z[i]))) {
+                    d_vec[i] = d;
+                    hit_idx[n_hit] = (uint32_t)i;
+                    hit_dst[n_hit] = k0;
+                    n_hit++;
+                }
+            }
+            return n_hit;
+        }
+        for (Py_ssize_t i = 0; i < U; i++) {
+            uint32_t best = d_vec[i], px = Q > 16 ? pop_X[i] : 0;
+            uint8_t old = z[i], dst = old;
+            const uint64_t *xi = X + i * Q;
             for (int m = 0; m < changed; m++) {
                 uint8_t k = c_idx[m];
-                if (k == c) continue;
-                uint32_t dc = hapla_dist_words(rc, R_chg + (Py_ssize_t)m * Q, Q);
-                if ((uint64_t)dc > rmax2 || ((uint64_t)dc == rmax2 && k < c)) continue;
-                cand_m[n_cand] = (uint8_t)m;
-                cand_k[n_cand] = k;
-                cand_dc[n_cand] = dc;
-                if (dc < min_dc) min_dc = dc;
-                n_cand++;
+                if (Q > 16) {
+                    uint32_t pr = pop_R_chg[m];
+                    uint32_t lb = px >= pr ? px - pr : pr - px;
+                    if (lb > best || (lb == best && k <= dst)) continue;
+                }
+                uint32_t d = Q == 1
+                    ? (unsigned)__builtin_popcountll(xi[0] ^ R_chg[m])
+                    : hapla_dist_lim_nat(xi, R_chg + (Py_ssize_t)m * Q, Q, best);
+                if (d < best || (d == best && k > dst)) { best = d; dst = k; }
             }
-            if (n_cand == 0) continue;
-            uint32_t new_rad = 0;
-            if (n_cand == 1) {
-                uint8_t k0 = cand_k[0];
-                uint32_t dc0 = cand_dc[0];
-                const uint64_t *r0 = R_chg + (Py_ssize_t)cand_m[0] * Q;
-                if (Q == 1) {
-                    uint64_t r0w = r0[0];
-                    while (cur != 0xFFFFFFFFu) {
-                        uint32_t bi = d_vec[cur];
-                        uint64_t bi2 = (uint64_t)bi << 1;
-                        if (bi2 > (uint64_t)dc0 || (bi2 == (uint64_t)dc0 && k0 > c)) {
-                            uint32_t d = (unsigned)__builtin_popcountll(X[cur] ^ r0w);
-                            if (d < bi || (d == bi && k0 > c)) {
-                                d_vec[cur] = d;
-                                hit_idx[n_hit] = cur;
-                                hit_dst[n_hit] = k0;
-                                n_hit++;
-                                cur = next_u[cur];
-                                continue;
-                            }
-                        }
-                        if (bi > new_rad) new_rad = bi;
-                        cur = next_u[cur];
-                    }
-                } else {
-                    while (cur != 0xFFFFFFFFu) {
-                        uint32_t bi = d_vec[cur];
-                        uint64_t bi2 = (uint64_t)bi << 1;
-                        if (bi2 > (uint64_t)dc0 || (bi2 == (uint64_t)dc0 && k0 > c)) {
-                            uint32_t d = hapla_dist_lim(X + (Py_ssize_t)cur * Q, r0, Q, bi);
-                            if (d < bi || (d == bi && k0 > c)) {
-                                d_vec[cur] = d;
-                                hit_idx[n_hit] = cur;
-                                hit_dst[n_hit] = k0;
-                                n_hit++;
-                                cur = next_u[cur];
-                                continue;
-                            }
-                        }
-                        if (bi > new_rad) new_rad = bi;
-                        cur = next_u[cur];
-                    }
-                }
-            } else if (Q == 1) {
-                uint64_t cand_r[256];
-                for (int m = 0; m < n_cand; m++) cand_r[m] = R_chg[cand_m[m]];
-                while (cur != 0xFFFFFFFFu) {
-                    uint32_t bi = d_vec[cur];
-                    if (((uint64_t)bi << 1) < (uint64_t)min_dc) {
-                        if (bi > new_rad) new_rad = bi;
-                        cur = next_u[cur];
-                        continue;
-                    }
-                    uint64_t xi = X[cur];
-                    uint32_t best = bi;
-                    uint8_t dst = c;
-                    for (int m = 0; m < n_cand; m++) {
-                        uint32_t dc = cand_dc[m];
-                        uint8_t k = cand_k[m];
-                        uint32_t lb = dc >= bi ? dc - bi : bi - dc;
-                        if (lb > best || (lb == best && k <= dst)) continue;
-                        uint32_t d = (unsigned)__builtin_popcountll(xi ^ cand_r[m]);
-                        if (d < best || (d == best && k > dst)) { best = d; dst = k; }
-                    }
-                    if (dst != c) {
-                        d_vec[cur] = best;
-                        hit_idx[n_hit] = cur;
-                        hit_dst[n_hit] = dst;
-                        n_hit++;
-                    } else if (bi > new_rad) {
-                        new_rad = bi;
-                    }
-                    cur = next_u[cur];
-                }
-            } else {
-                while (cur != 0xFFFFFFFFu) {
-                    uint32_t bi = d_vec[cur];
-                    if (((uint64_t)bi << 1) < (uint64_t)min_dc) {
-                        if (bi > new_rad) new_rad = bi;
-                        cur = next_u[cur];
-                        continue;
-                    }
-                    const uint64_t *xi = X + (Py_ssize_t)cur * Q;
-                    uint32_t best = bi;
-                    uint8_t dst = c;
-                    for (int m = 0; m < n_cand; m++) {
-                        uint32_t dc = cand_dc[m];
-                        uint8_t k = cand_k[m];
-                        uint32_t lb = dc >= bi ? dc - bi : bi - dc;
-                        if (lb > best || (lb == best && k <= dst)) continue;
-                        uint32_t d = hapla_dist_lim(xi, R_chg + (Py_ssize_t)cand_m[m] * Q, Q, best);
-                        if (d < best || (d == best && k > dst)) { best = d; dst = k; }
-                    }
-                    if (dst != c) {
-                        d_vec[cur] = best;
-                        hit_idx[n_hit] = cur;
-                        hit_dst[n_hit] = dst;
-                        n_hit++;
-                    } else if (bi > new_rad) {
-                        new_rad = bi;
-                    }
-                    cur = next_u[cur];
-                }
+            if (dst != old) {
+                d_vec[i] = best;
+                hit_idx[n_hit] = (uint32_t)i;
+                hit_dst[n_hit] = dst;
+                n_hit++;
             }
-            rad[c] = new_rad;
         }
         return n_hit;
     }
 
     static inline uint64_t hapla_median_word(
-        const uint32_t *__restrict crow,
-        Py_ssize_t bits,
-        uint32_t half
+        const uint32_t *__restrict crow, Py_ssize_t bits, uint32_t half
     ) {
         uint64_t word = 0;
         Py_ssize_t j = 0;
         if (bits >= 16) {
             uint32x4_t vhalf = vdupq_n_u32(half);
-            const uint8x16_t vbit = {1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128};
+            static const uint8_t bit_arr[16] = {
+                1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128
+            };
+            uint8x16_t vbit = vld1q_u8(bit_arr);
             for (; j + 16 <= bits; j += 16) {
                 uint16x8_t m01 = vuzp1q_u16(
                     vreinterpretq_u16_u32(vcgtq_u32(vld1q_u32(crow + j + 0), vhalf)),
@@ -1038,41 +325,53 @@ cdef extern from *:
                     vreinterpretq_u16_u32(vcgtq_u32(vld1q_u32(crow + j + 12), vhalf))
                 );
                 uint8x16_t b = vandq_u8(
-                    vuzp1q_u8(vreinterpretq_u8_u16(m01), vreinterpretq_u8_u16(m23)),
-                    vbit
+                    vuzp1q_u8(vreinterpretq_u8_u16(m01), vreinterpretq_u8_u16(m23)), vbit
                 );
                 uint64_t lo = (uint64_t)vaddv_u8(vget_low_u8(b));
                 uint64_t hi = (uint64_t)vaddv_u8(vget_high_u8(b));
                 word |= (lo | (hi << 8)) << j;
             }
         }
-        for (; j < bits; j++) {
-            word |= ((uint64_t)(crow[j] > half)) << j;
-        }
+        for (; j < bits; j++) word |= ((uint64_t)(crow[j] > half)) << j;
         return word;
     }
 
     #else
 
-    #define HAPLA_DEF_KERNELS(SFX, ATTR, POP)                                                      \
-    ATTR static uint32_t hapla_dist_words_##SFX(                                                   \
-        const uint64_t *__restrict a,                                                              \
-        const uint64_t *__restrict b,                                                              \
-        Py_ssize_t Q                                                                               \
+    #define HAPLA_DEF_BASE(SFX, FN_ATTR, INL_ATTR, POP)                                            \
+    INL_ATTR static inline uint32_t hapla_dist_words_##SFX(                                        \
+        const uint64_t *__restrict a, const uint64_t *__restrict b, Py_ssize_t Q                   \
     ) {                                                                                            \
-        uint32_t d = 0;                                                                            \
-        for (Py_ssize_t q = 0; q < Q; q++) d += POP(a[q] ^ b[q]);                                  \
-        return d;                                                                                  \
+        switch (Q) {                                                                               \
+            case 1: return POP(a[0] ^ b[0]);                                                       \
+            case 2: return POP(a[0] ^ b[0]) + POP(a[1] ^ b[1]);                                    \
+            case 3: return POP(a[0] ^ b[0]) + POP(a[1] ^ b[1]) + POP(a[2] ^ b[2]);                 \
+            case 4:                                                                                \
+                return POP(a[0] ^ b[0]) + POP(a[1] ^ b[1]) + POP(a[2] ^ b[2]) + POP(a[3] ^ b[3]);  \
+            case 5:                                                                                \
+                return POP(a[0] ^ b[0]) + POP(a[1] ^ b[1]) + POP(a[2] ^ b[2]) + POP(a[3] ^ b[3])   \
+                     + POP(a[4] ^ b[4]);                                                           \
+            case 6:                                                                                \
+                return POP(a[0] ^ b[0]) + POP(a[1] ^ b[1]) + POP(a[2] ^ b[2]) + POP(a[3] ^ b[3])   \
+                     + POP(a[4] ^ b[4]) + POP(a[5] ^ b[5]);                                        \
+            case 7:                                                                                \
+                return POP(a[0] ^ b[0]) + POP(a[1] ^ b[1]) + POP(a[2] ^ b[2]) + POP(a[3] ^ b[3])   \
+                     + POP(a[4] ^ b[4]) + POP(a[5] ^ b[5]) + POP(a[6] ^ b[6]);                     \
+            case 8:                                                                                \
+                return POP(a[0] ^ b[0]) + POP(a[1] ^ b[1]) + POP(a[2] ^ b[2]) + POP(a[3] ^ b[3])   \
+                     + POP(a[4] ^ b[4]) + POP(a[5] ^ b[5]) + POP(a[6] ^ b[6]) + POP(a[7] ^ b[7]);  \
+            default: {                                                                             \
+                uint32_t d = 0;                                                                    \
+                for (Py_ssize_t q = 0; q < Q; q++) d += POP(a[q] ^ b[q]);                          \
+                return d;                                                                          \
+            }                                                                                      \
+        }                                                                                          \
     }                                                                                              \
                                                                                                    \
-    ATTR static inline uint32_t hapla_dist_lim_##SFX(                                              \
-        const uint64_t *__restrict a,                                                              \
-        const uint64_t *__restrict b,                                                              \
-        Py_ssize_t Q,                                                                              \
-        uint32_t best                                                                              \
+    INL_ATTR static inline uint32_t hapla_dist_lim_##SFX(                                          \
+        const uint64_t *__restrict a, const uint64_t *__restrict b, Py_ssize_t Q, uint32_t best    \
     ) {                                                                                            \
-        if (Q == 1) return POP(a[0] ^ b[0]);                                                       \
-        if (Q == 2) return POP(a[0] ^ b[0]) + POP(a[1] ^ b[1]);                                    \
+        if (Q <= 8) return hapla_dist_words_##SFX(a, b, Q);                                        \
         uint32_t d = 0;                                                                            \
         Py_ssize_t q = 0;                                                                          \
         for (; q + 4 <= Q; q += 4) {                                                               \
@@ -1084,335 +383,8 @@ cdef extern from *:
         return d;                                                                                  \
     }                                                                                              \
                                                                                                    \
-    ATTR static uint8_t hapla_best_q1_##SFX(                                                       \
-        uint64_t x,                                                                                \
-        const uint64_t *__restrict R_act,                                                          \
-        const uint8_t *__restrict act_idx,                                                         \
-        int n_act,                                                                                 \
-        uint32_t B,                                                                                \
-        uint32_t *__restrict best_out                                                              \
-    ) {                                                                                            \
-        uint32_t best = B + 1;                                                                     \
-        uint8_t dst = 0;                                                                           \
-        int m = 0;                                                                                 \
-        for (; m + 4 <= n_act; m += 4) {                                                           \
-            uint32_t d0 = POP(x ^ R_act[m + 0]);                                                   \
-            uint32_t d1 = POP(x ^ R_act[m + 1]);                                                   \
-            uint32_t d2 = POP(x ^ R_act[m + 2]);                                                   \
-            uint32_t d3 = POP(x ^ R_act[m + 3]);                                                   \
-            if (d0 <= best) { best = d0; dst = act_idx[m + 0]; }                                   \
-            if (d1 <= best) { best = d1; dst = act_idx[m + 1]; }                                   \
-            if (d2 <= best) { best = d2; dst = act_idx[m + 2]; }                                   \
-            if (d3 <= best) { best = d3; dst = act_idx[m + 3]; }                                   \
-        }                                                                                          \
-        for (; m < n_act; m++) {                                                                   \
-            uint32_t d = POP(x ^ R_act[m]);                                                        \
-            if (d <= best) { best = d; dst = act_idx[m]; }                                         \
-        }                                                                                          \
-        *best_out = best;                                                                          \
-        return dst;                                                                                \
-    }                                                                                              \
-                                                                                                   \
-    ATTR static uint8_t hapla_best_q2_##SFX(                                                       \
-        const uint64_t *__restrict x,                                                              \
-        const uint64_t *__restrict R_act,                                                          \
-        const uint8_t *__restrict act_idx,                                                         \
-        int n_act,                                                                                 \
-        uint32_t B,                                                                                \
-        uint32_t *__restrict best_out                                                              \
-    ) {                                                                                            \
-        uint64_t x0 = x[0], x1 = x[1];                                                             \
-        uint32_t best = B + 1;                                                                     \
-        uint8_t dst = 0;                                                                           \
-        int m = 0;                                                                                 \
-        for (; m + 2 <= n_act; m += 2) {                                                           \
-            const uint64_t *__restrict r = R_act + (Py_ssize_t)m * 2;                              \
-            uint32_t d0 = POP(x0 ^ r[0]) + POP(x1 ^ r[1]);                                         \
-            uint32_t d1 = POP(x0 ^ r[2]) + POP(x1 ^ r[3]);                                         \
-            if (d0 <= best) { best = d0; dst = act_idx[m + 0]; }                                   \
-            if (d1 <= best) { best = d1; dst = act_idx[m + 1]; }                                   \
-        }                                                                                          \
-        for (; m < n_act; m++) {                                                                   \
-            const uint64_t *__restrict r = R_act + (Py_ssize_t)m * 2;                              \
-            uint32_t d = POP(x0 ^ r[0]) + POP(x1 ^ r[1]);                                          \
-            if (d <= best) { best = d; dst = act_idx[m]; }                                         \
-        }                                                                                          \
-        *best_out = best;                                                                          \
-        return dst;                                                                                \
-    }                                                                                              \
-                                                                                                   \
-    ATTR static uint8_t hapla_best_multi_##SFX(                                                    \
-        const uint64_t *__restrict x,                                                              \
-        uint32_t px,                                                                               \
-        const uint64_t *__restrict R_act,                                                          \
-        const uint32_t *__restrict pop_R_act,                                                      \
-        const uint8_t *__restrict act_idx,                                                         \
-        int n_act,                                                                                 \
-        Py_ssize_t Q,                                                                              \
-        uint32_t B,                                                                                \
-        uint32_t *__restrict best_out                                                              \
-    ) {                                                                                            \
-        uint32_t best = B + 1;                                                                     \
-        uint8_t dst = 0;                                                                           \
-        if (Q <= 4) {                                                                              \
-            uint64_t x0 = x[0], x1 = x[1], x2 = x[2], x3 = Q == 4 ? x[3] : 0;                      \
-            for (int m = 0; m < n_act; m++) {                                                      \
-                const uint64_t *__restrict r = R_act + (Py_ssize_t)m * Q;                          \
-                uint32_t d = POP(x0 ^ r[0]) + POP(x1 ^ r[1]) + POP(x2 ^ r[2]);                     \
-                if (Q == 4) d += POP(x3 ^ r[3]);                                                   \
-                if (d <= best) { best = d; dst = act_idx[m]; }                                     \
-            }                                                                                      \
-        } else {                                                                                   \
-            for (int m = 0; m < n_act; m++) {                                                      \
-                if (Q > 16) {                                                                      \
-                    uint32_t pr = pop_R_act[m];                                                    \
-                    uint32_t lb = px >= pr ? px - pr : pr - px;                                    \
-                    if (lb > best) continue;                                                       \
-                }                                                                                  \
-                const uint64_t *__restrict r = R_act + (Py_ssize_t)m * Q;                          \
-                uint32_t d = 0;                                                                    \
-                Py_ssize_t q = 0;                                                                  \
-                for (; q + 4 <= Q; q += 4) {                                                       \
-                    d += POP(x[q + 0] ^ r[q + 0]) + POP(x[q + 1] ^ r[q + 1])                       \
-                       + POP(x[q + 2] ^ r[q + 2]) + POP(x[q + 3] ^ r[q + 3]);                      \
-                    if (d > best) break;                                                           \
-                }                                                                                  \
-                if (d <= best) {                                                                   \
-                    for (; q < Q; q++) d += POP(x[q] ^ r[q]);                                      \
-                }                                                                                  \
-                if (d <= best) { best = d; dst = act_idx[m]; }                                     \
-            }                                                                                      \
-        }                                                                                          \
-        *best_out = best;                                                                          \
-        return dst;                                                                                \
-    }                                                                                              \
-                                                                                                   \
-    ATTR static Py_ssize_t hapla_scan_chg1_q1_##SFX(                                               \
-        const uint64_t *__restrict X0,                                                             \
-        uint32_t *__restrict d_vec,                                                                \
-        const uint8_t *__restrict z,                                                               \
-        uint32_t *__restrict hit_idx,                                                              \
-        Py_ssize_t U,                                                                              \
-        uint64_t r0,                                                                               \
-        uint8_t k0,                                                                                \
-        int is_max                                                                                 \
-    ) {                                                                                            \
-        Py_ssize_t n_hit = 0, i = 0;                                                               \
-        if (is_max) {                                                                              \
-            for (; i + 4 <= U; i += 4) {                                                           \
-                uint32_t d0 = POP(X0[i + 0] ^ r0);                                                 \
-                uint32_t d1 = POP(X0[i + 1] ^ r0);                                                 \
-                uint32_t d2 = POP(X0[i + 2] ^ r0);                                                 \
-                uint32_t d3 = POP(X0[i + 3] ^ r0);                                                 \
-                if (d0 <= d_vec[i + 0] && z[i + 0] != k0) {                                        \
-                    d_vec[i + 0] = d0; hit_idx[n_hit++] = (uint32_t)(i + 0);                       \
-                }                                                                                  \
-                if (d1 <= d_vec[i + 1] && z[i + 1] != k0) {                                        \
-                    d_vec[i + 1] = d1; hit_idx[n_hit++] = (uint32_t)(i + 1);                       \
-                }                                                                                  \
-                if (d2 <= d_vec[i + 2] && z[i + 2] != k0) {                                        \
-                    d_vec[i + 2] = d2; hit_idx[n_hit++] = (uint32_t)(i + 2);                       \
-                }                                                                                  \
-                if (d3 <= d_vec[i + 3] && z[i + 3] != k0) {                                        \
-                    d_vec[i + 3] = d3; hit_idx[n_hit++] = (uint32_t)(i + 3);                       \
-                }                                                                                  \
-            }                                                                                      \
-            for (; i < U; i++) {                                                                   \
-                uint32_t d = POP(X0[i] ^ r0);                                                      \
-                if (d <= d_vec[i] && z[i] != k0) {                                                 \
-                    d_vec[i] = d; hit_idx[n_hit++] = (uint32_t)i;                                  \
-                }                                                                                  \
-            }                                                                                      \
-        } else {                                                                                   \
-            for (; i < U; i++) {                                                                   \
-                uint32_t d = POP(X0[i] ^ r0), bi = d_vec[i];                                       \
-                if (d < bi || (d == bi && k0 > z[i])) {                                            \
-                    d_vec[i] = d; hit_idx[n_hit++] = (uint32_t)i;                                  \
-                }                                                                                  \
-            }                                                                                      \
-        }                                                                                          \
-        return n_hit;                                                                              \
-    }                                                                                              \
-                                                                                                   \
-    ATTR static Py_ssize_t hapla_scan_chg_q1_##SFX(                                                \
-        const uint64_t *__restrict X0,                                                             \
-        uint32_t *__restrict d_vec,                                                                \
-        const uint8_t *__restrict z,                                                               \
-        const uint64_t *__restrict R_chg,                                                          \
-        const uint8_t *__restrict c_idx,                                                           \
-        int changed,                                                                               \
-        uint32_t *__restrict hit_idx,                                                              \
-        uint8_t *__restrict hit_dst,                                                               \
-        Py_ssize_t U                                                                               \
-    ) {                                                                                            \
-        Py_ssize_t n_hit = 0;                                                                      \
-        for (Py_ssize_t i = 0; i < U; i++) {                                                       \
-            uint64_t x = X0[i];                                                                    \
-            uint32_t best = d_vec[i];                                                              \
-            uint8_t old = z[i], dst = old;                                                         \
-            for (int m = 0; m < changed; m++) {                                                    \
-                uint32_t d = POP(x ^ R_chg[m]);                                                    \
-                uint8_t k = c_idx[m];                                                              \
-                if (d < best || (d == best && k > dst)) { best = d; dst = k; }                     \
-            }                                                                                      \
-            if (dst != old) {                                                                      \
-                d_vec[i] = best;                                                                   \
-                hit_idx[n_hit] = (uint32_t)i;                                                      \
-                hit_dst[n_hit] = dst;                                                              \
-                n_hit++;                                                                           \
-            }                                                                                      \
-        }                                                                                          \
-        return n_hit;                                                                              \
-    }                                                                                              \
-                                                                                                   \
-    ATTR static Py_ssize_t hapla_scan_chg1_q2_##SFX(                                               \
-        const uint64_t *__restrict X,                                                              \
-        uint32_t *__restrict d_vec,                                                                \
-        const uint8_t *__restrict z,                                                               \
-        const uint64_t *__restrict r0,                                                             \
-        uint8_t k0,                                                                                \
-        int is_max,                                                                                \
-        uint32_t *__restrict hit_idx,                                                              \
-        Py_ssize_t U                                                                               \
-    ) {                                                                                            \
-        Py_ssize_t n_hit = 0;                                                                      \
-        uint64_t a0 = r0[0], a1 = r0[1];                                                           \
-        for (Py_ssize_t i = 0; i < U; i++) {                                                       \
-            const uint64_t *__restrict xi = X + i * 2;                                             \
-            uint32_t d = POP(xi[0] ^ a0) + POP(xi[1] ^ a1), bi = d_vec[i];                         \
-            if (is_max ? (d <= bi && z[i] != k0) : (d < bi || (d == bi && k0 > z[i]))) {           \
-                d_vec[i] = d; hit_idx[n_hit++] = (uint32_t)i;                                      \
-            }                                                                                      \
-        }                                                                                          \
-        return n_hit;                                                                              \
-    }                                                                                              \
-                                                                                                   \
-    ATTR static Py_ssize_t hapla_scan_chg_q2_##SFX(                                                \
-        const uint64_t *__restrict X,                                                              \
-        uint32_t *__restrict d_vec,                                                                \
-        const uint8_t *__restrict z,                                                               \
-        const uint64_t *__restrict R_chg,                                                          \
-        const uint8_t *__restrict c_idx,                                                           \
-        int changed,                                                                               \
-        uint32_t *__restrict hit_idx,                                                              \
-        uint8_t *__restrict hit_dst,                                                               \
-        Py_ssize_t U                                                                               \
-    ) {                                                                                            \
-        Py_ssize_t n_hit = 0;                                                                      \
-        for (Py_ssize_t i = 0; i < U; i++) {                                                       \
-            uint64_t x0 = X[i * 2], x1 = X[i * 2 + 1];                                             \
-            uint32_t best = d_vec[i];                                                              \
-            uint8_t old = z[i], dst = old;                                                         \
-            for (int m = 0; m < changed; m++) {                                                    \
-                const uint64_t *__restrict r = R_chg + (Py_ssize_t)m * 2;                          \
-                uint32_t d = POP(x0 ^ r[0]) + POP(x1 ^ r[1]);                                      \
-                uint8_t k = c_idx[m];                                                              \
-                if (d < best || (d == best && k > dst)) { best = d; dst = k; }                     \
-            }                                                                                      \
-            if (dst != old) {                                                                      \
-                d_vec[i] = best;                                                                   \
-                hit_idx[n_hit] = (uint32_t)i;                                                      \
-                hit_dst[n_hit] = dst;                                                              \
-                n_hit++;                                                                           \
-            }                                                                                      \
-        }                                                                                          \
-        return n_hit;                                                                              \
-    }                                                                                              \
-                                                                                                   \
-    ATTR static Py_ssize_t hapla_scan_chg1_multi_##SFX(                                            \
-        const uint64_t *__restrict X,                                                              \
-        const uint32_t *__restrict pop_X,                                                          \
-        uint32_t *__restrict d_vec,                                                                \
-        const uint8_t *__restrict z,                                                               \
-        const uint64_t *__restrict r0,                                                             \
-        uint32_t pr0,                                                                              \
-        uint8_t k0,                                                                                \
-        int is_max,                                                                                \
-        uint32_t *__restrict hit_idx,                                                              \
-        Py_ssize_t U,                                                                              \
-        Py_ssize_t Q                                                                               \
-    ) {                                                                                            \
-        Py_ssize_t n_hit = 0;                                                                      \
-        for (Py_ssize_t i = 0; i < U; i++) {                                                       \
-            uint32_t bi = d_vec[i];                                                                \
-            if (Q > 16) {                                                                          \
-                uint32_t px = pop_X[i];                                                            \
-                uint32_t lb = px >= pr0 ? px - pr0 : pr0 - px;                                     \
-                if (lb > bi) continue;                                                             \
-            }                                                                                      \
-            const uint64_t *__restrict xi = X + i * Q;                                             \
-            uint32_t d = 0;                                                                        \
-            Py_ssize_t q = 0;                                                                      \
-            for (; q + 4 <= Q; q += 4) {                                                           \
-                d += POP(xi[q + 0] ^ r0[q + 0]) + POP(xi[q + 1] ^ r0[q + 1])                       \
-                   + POP(xi[q + 2] ^ r0[q + 2]) + POP(xi[q + 3] ^ r0[q + 3]);                      \
-                if (d > bi) break;                                                                 \
-            }                                                                                      \
-            if (d <= bi) {                                                                         \
-                for (; q < Q; q++) d += POP(xi[q] ^ r0[q]);                                        \
-            }                                                                                      \
-            if (is_max ? (d <= bi && z[i] != k0) : (d < bi || (d == bi && k0 > z[i]))) {           \
-                d_vec[i] = d; hit_idx[n_hit++] = (uint32_t)i;                                      \
-            }                                                                                      \
-        }                                                                                          \
-        return n_hit;                                                                              \
-    }                                                                                              \
-                                                                                                   \
-    ATTR static Py_ssize_t hapla_scan_chg_multi_##SFX(                                             \
-        const uint64_t *__restrict X,                                                              \
-        const uint32_t *__restrict pop_X,                                                          \
-        uint32_t *__restrict d_vec,                                                                \
-        const uint8_t *__restrict z,                                                               \
-        const uint64_t *__restrict R_chg,                                                          \
-        const uint32_t *__restrict pop_R_chg,                                                      \
-        const uint8_t *__restrict c_idx,                                                           \
-        int changed,                                                                               \
-        uint32_t *__restrict hit_idx,                                                              \
-        uint8_t *__restrict hit_dst,                                                               \
-        Py_ssize_t U,                                                                              \
-        Py_ssize_t Q                                                                               \
-    ) {                                                                                            \
-        Py_ssize_t n_hit = 0;                                                                      \
-        for (Py_ssize_t i = 0; i < U; i++) {                                                       \
-            uint32_t best = d_vec[i];                                                              \
-            uint32_t px = Q > 16 ? pop_X[i] : 0;                                                   \
-            uint8_t old = z[i], dst = old;                                                         \
-            const uint64_t *__restrict xi = X + i * Q;                                             \
-            for (int m = 0; m < changed; m++) {                                                    \
-                uint8_t k = c_idx[m];                                                              \
-                if (Q > 16) {                                                                      \
-                    uint32_t pr = pop_R_chg[m];                                                    \
-                    uint32_t lb = px >= pr ? px - pr : pr - px;                                    \
-                    if (lb > best || (lb == best && k <= dst)) continue;                           \
-                }                                                                                  \
-                const uint64_t *__restrict r = R_chg + (Py_ssize_t)m * Q;                          \
-                uint32_t d = 0;                                                                    \
-                Py_ssize_t q = 0;                                                                  \
-                for (; q + 4 <= Q; q += 4) {                                                       \
-                    d += POP(xi[q + 0] ^ r[q + 0]) + POP(xi[q + 1] ^ r[q + 1])                     \
-                       + POP(xi[q + 2] ^ r[q + 2]) + POP(xi[q + 3] ^ r[q + 3]);                    \
-                    if (d > best) break;                                                           \
-                }                                                                                  \
-                if (d <= best) {                                                                   \
-                    for (; q < Q; q++) d += POP(xi[q] ^ r[q]);                                     \
-                }                                                                                  \
-                if (d < best || (d == best && k > dst)) { best = d; dst = k; }                     \
-            }                                                                                      \
-            if (dst != old) {                                                                      \
-                d_vec[i] = best;                                                                   \
-                hit_idx[n_hit] = (uint32_t)i;                                                      \
-                hit_dst[n_hit] = dst;                                                              \
-                n_hit++;                                                                           \
-            }                                                                                      \
-        }                                                                                          \
-        return n_hit;                                                                              \
-    }                                                                                              \
-                                                                                                   \
-    ATTR static void hapla_pop_rows_##SFX(                                                         \
-        const uint64_t *__restrict X,                                                              \
-        uint32_t *__restrict pop_X,                                                                \
-        Py_ssize_t U,                                                                              \
-        Py_ssize_t Q                                                                               \
+    FN_ATTR static void hapla_pop_rows_##SFX(                                                      \
+        const uint64_t *__restrict X, uint32_t *__restrict pop_X, Py_ssize_t U, Py_ssize_t Q       \
     ) {                                                                                            \
         if (Q == 1) {                                                                              \
             for (Py_ssize_t i = 0; i < U; i++) pop_X[i] = POP(X[i]);                               \
@@ -1426,249 +398,260 @@ cdef extern from *:
         }                                                                                          \
     }                                                                                              \
                                                                                                    \
-    ATTR static void hapla_best_tri_##SFX(                                                         \
-        const uint64_t *__restrict X,                                                              \
-        const uint32_t *__restrict pts,                                                            \
-        const uint32_t *__restrict d0s,                                                            \
-        Py_ssize_t n_pts,                                                                          \
-        const uint64_t *__restrict r_ref,                                                          \
-        const uint64_t *__restrict R_act,                                                          \
-        const uint8_t *__restrict act_idx,                                                         \
-        int n_act,                                                                                 \
-        int skip_k,                                                                                \
-        Py_ssize_t Q,                                                                              \
-        uint32_t B,                                                                                \
-        uint32_t *__restrict d_vec,                                                                \
-        uint8_t *__restrict out_dst                                                                \
+    FN_ATTR static uint8_t hapla_best_center_##SFX(                                                   \
+        const uint64_t *__restrict x, uint32_t px, const uint64_t *__restrict R_act,               \
+        const uint32_t *__restrict pop_R_act, const uint8_t *__restrict act_idx,                   \
+        int n_act, Py_ssize_t Q, uint32_t B, uint32_t *__restrict best_out                         \
     ) {                                                                                            \
-        uint64_t keys[256];                                                                        \
-        uint32_t cc_ord[256];                                                                      \
-        uint8_t ord_m[256];                                                                        \
-        uint8_t k_ord[256];                                                                        \
-        for (int m = 0; m < n_act; m++) {                                                          \
-            uint32_t cc = hapla_dist_words_##SFX(r_ref, R_act + (Py_ssize_t)m * Q, Q);             \
-            keys[m] = ((uint64_t)cc << 8) | (uint64_t)m;                                           \
-        }                                                                                          \
-        int gap = 1;                                                                               \
-        while (gap < n_act / 3) gap = gap * 3 + 1;                                                 \
-        while (gap >= 1) {                                                                         \
-            for (int i = gap; i < n_act; i++) {                                                    \
-                uint64_t kv = keys[i];                                                             \
-                int j = i;                                                                         \
-                while (j >= gap && keys[j - gap] > kv) {                                           \
-                    keys[j] = keys[j - gap];                                                       \
-                    j -= gap;                                                                      \
-                }                                                                                  \
-                keys[j] = kv;                                                                      \
-            }                                                                                      \
-            gap /= 3;                                                                              \
-        }                                                                                          \
-        for (int m = 0; m < n_act; m++) {                                                          \
-            uint8_t om = (uint8_t)(keys[m] & 255u);                                                \
-            cc_ord[m] = (uint32_t)(keys[m] >> 8);                                                  \
-            ord_m[m] = om;                                                                         \
-            k_ord[m] = act_idx[om];                                                                \
-        }                                                                                          \
+        uint64_t best = ((uint64_t)(B + 1) << 8) | 255u;                                           \
         if (Q == 1) {                                                                              \
-            uint64_t R_ord[256];                                                                   \
-            for (int m = 0; m < n_act; m++) R_ord[m] = R_act[ord_m[m]];                            \
-            for (Py_ssize_t t = 0; t < n_pts; t++) {                                               \
-                Py_ssize_t idx = (Py_ssize_t)pts[t];                                               \
-                uint64_t xi = X[idx];                                                              \
-                uint32_t d0 = d0s[t];                                                              \
-                uint32_t best = skip_k >= 0 ? d0 : (B + 1);                                        \
-                uint8_t dst = skip_k >= 0 ? (uint8_t)skip_k : 0;                                   \
-                for (int m = 0; m < n_act; m++) {                                                  \
-                    uint32_t cc_m = cc_ord[m];                                                     \
-                    if (cc_m > d0 && (cc_m - d0) > best) break;                                    \
-                    uint8_t k = k_ord[m];                                                          \
-                    if ((int)k == skip_k) continue;                                                \
-                    uint32_t lb = cc_m >= d0 ? cc_m - d0 : d0 - cc_m;                              \
-                    if (lb > best || (lb == best && k <= dst)) continue;                           \
-                    uint32_t d = POP(xi ^ R_ord[m]);                                               \
-                    if (d < best || (d == best && k > dst)) { best = d; dst = k; }                 \
-                }                                                                                  \
-                d_vec[idx] = best;                                                                 \
-                out_dst[t] = dst;                                                                  \
+            uint64_t x0 = x[0];                                                                    \
+            int m = 0;                                                                             \
+            for (; m + 4 <= n_act; m += 4) {                                                       \
+                uint64_t c0 = ((uint64_t)POP(x0 ^ R_act[m + 0]) << 8) | (uint64_t)(255u - act_idx[m + 0]); \
+                uint64_t c1 = ((uint64_t)POP(x0 ^ R_act[m + 1]) << 8) | (uint64_t)(255u - act_idx[m + 1]); \
+                uint64_t c2 = ((uint64_t)POP(x0 ^ R_act[m + 2]) << 8) | (uint64_t)(255u - act_idx[m + 2]); \
+                uint64_t c3 = ((uint64_t)POP(x0 ^ R_act[m + 3]) << 8) | (uint64_t)(255u - act_idx[m + 3]); \
+                if (c0 < best) best = c0;                                                          \
+                if (c1 < best) best = c1;                                                          \
+                if (c2 < best) best = c2;                                                          \
+                if (c3 < best) best = c3;                                                          \
+            }                                                                                      \
+            for (; m < n_act; m++) {                                                               \
+                uint64_t c = ((uint64_t)POP(x0 ^ R_act[m]) << 8) | (uint64_t)(255u - act_idx[m]);  \
+                if (c < best) best = c;                                                            \
+            }                                                                                      \
+        } else if (Q == 2) {                                                                       \
+            uint64_t x0 = x[0], x1 = x[1];                                                         \
+            for (int m = 0; m < n_act; m++) {                                                      \
+                const uint64_t *__restrict r = R_act + (Py_ssize_t)m * 2;                          \
+                uint64_t d = (uint64_t)(POP(x0 ^ r[0]) + POP(x1 ^ r[1]));                          \
+                uint64_t c = (d << 8) | (uint64_t)(255u - act_idx[m]);                             \
+                if (c < best) best = c;                                                            \
             }                                                                                      \
         } else {                                                                                   \
-            for (Py_ssize_t t = 0; t < n_pts; t++) {                                               \
-                Py_ssize_t idx = (Py_ssize_t)pts[t];                                               \
-                const uint64_t *xi = X + idx * Q;                                                  \
-                uint32_t d0 = d0s[t];                                                              \
-                uint32_t best = skip_k >= 0 ? d0 : (B + 1);                                        \
-                uint8_t dst = skip_k >= 0 ? (uint8_t)skip_k : 0;                                   \
-                for (int m = 0; m < n_act; m++) {                                                  \
-                    uint32_t cc_m = cc_ord[m];                                                     \
-                    if (cc_m > d0 && (cc_m - d0) > best) break;                                    \
-                    uint8_t k = k_ord[m];                                                          \
-                    if ((int)k == skip_k) continue;                                                \
-                    uint32_t lb = cc_m >= d0 ? cc_m - d0 : d0 - cc_m;                              \
-                    if (lb > best || (lb == best && k <= dst)) continue;                           \
-                    const uint64_t *r_m = R_act + (Py_ssize_t)ord_m[m] * Q;                        \
-                    uint32_t d = hapla_dist_lim_##SFX(xi, r_m, Q, best);                           \
-                    if (d < best || (d == best && k > dst)) { best = d; dst = k; }                 \
+            for (int m = 0; m < n_act; m++) {                                                      \
+                uint32_t bd = (uint32_t)(best >> 8);                                               \
+                if (Q > 16) {                                                                      \
+                    uint32_t pr = pop_R_act[m];                                                    \
+                    uint32_t lb = px >= pr ? px - pr : pr - px;                                    \
+                    if (lb > bd) continue;                                                         \
                 }                                                                                  \
-                d_vec[idx] = best;                                                                 \
-                out_dst[t] = dst;                                                                  \
+                uint64_t d = (uint64_t)hapla_dist_lim_##SFX(x, R_act + (Py_ssize_t)m * Q, Q, bd);  \
+                uint64_t c = (d << 8) | (uint64_t)(255u - act_idx[m]);                             \
+                if (c < best) best = c;                                                            \
             }                                                                                      \
+        }                                                                                          \
+        *best_out = (uint32_t)(best >> 8);                                                         \
+        return (uint8_t)(255u - (best & 255u));                                                    \
+    }                                                                                              \
+                                                                                                   \
+    FN_ATTR static void hapla_best_batch_##SFX(                                                       \
+        const uint64_t *__restrict X, const uint32_t *__restrict pts, Py_ssize_t n_pts,            \
+        const uint64_t *__restrict R_act, const uint8_t *__restrict act_idx, int n_act,            \
+        uint32_t B, uint32_t *__restrict d_vec, uint8_t *__restrict out_dst                        \
+    ) {                                                                                            \
+        uint64_t inv_k[256];                                                                       \
+        for (int m = 0; m < n_act; m++) inv_k[m] = (uint64_t)(255u - act_idx[m]);                  \
+        uint64_t init = ((uint64_t)(B + 1) << 8) | 255u;                                           \
+        for (Py_ssize_t t = 0; t < n_pts; t++) {                                                   \
+            Py_ssize_t idx = (Py_ssize_t)pts[t];                                                   \
+            uint64_t x0 = X[idx], best = init;                                                     \
+            int m = 0;                                                                             \
+            for (; m + 4 <= n_act; m += 4) {                                                       \
+                uint64_t c0 = ((uint64_t)POP(x0 ^ R_act[m + 0]) << 8) | inv_k[m + 0];              \
+                uint64_t c1 = ((uint64_t)POP(x0 ^ R_act[m + 1]) << 8) | inv_k[m + 1];              \
+                uint64_t c2 = ((uint64_t)POP(x0 ^ R_act[m + 2]) << 8) | inv_k[m + 2];              \
+                uint64_t c3 = ((uint64_t)POP(x0 ^ R_act[m + 3]) << 8) | inv_k[m + 3];              \
+                if (c0 < best) best = c0;                                                          \
+                if (c1 < best) best = c1;                                                          \
+                if (c2 < best) best = c2;                                                          \
+                if (c3 < best) best = c3;                                                          \
+            }                                                                                      \
+            for (; m < n_act; m++) {                                                               \
+                uint64_t c = ((uint64_t)POP(x0 ^ R_act[m]) << 8) | inv_k[m];                       \
+                if (c < best) best = c;                                                            \
+            }                                                                                      \
+            d_vec[idx] = (uint32_t)(best >> 8);                                                    \
+            out_dst[t] = (uint8_t)(255u - (best & 255u));                                          \
         }                                                                                          \
     }                                                                                              \
                                                                                                    \
-    ATTR static Py_ssize_t hapla_scan_chg_tri_##SFX(                                               \
-        const uint64_t *__restrict X,                                                              \
-        uint32_t *__restrict d_vec,                                                                \
-        const uint32_t *__restrict head,                                                           \
-        const uint32_t *__restrict next_u,                                                         \
-        const uint64_t *__restrict R,                                                              \
-        const uint64_t *__restrict R_chg,                                                          \
-        const uint8_t *__restrict act_idx,                                                         \
-        int n_act,                                                                                 \
-        const uint8_t *__restrict c_idx,                                                           \
-        int changed,                                                                               \
-        uint32_t *__restrict rad,                                                                  \
-        uint32_t *__restrict hit_idx,                                                              \
-        uint8_t *__restrict hit_dst,                                                               \
-        Py_ssize_t Q                                                                               \
+    FN_ATTR static Py_ssize_t hapla_scan_chg_##SFX(                                                   \
+        const uint64_t *__restrict X, const uint32_t *__restrict pop_X,                            \
+        uint32_t *__restrict d_vec, const uint8_t *__restrict z,                                   \
+        const uint64_t *__restrict R_chg, const uint32_t *__restrict pop_R_chg,                    \
+        const uint8_t *__restrict c_idx, int changed, int is_max,                                  \
+        uint32_t *__restrict hit_idx, uint8_t *__restrict hit_dst, Py_ssize_t U, Py_ssize_t Q      \
     ) {                                                                                            \
         Py_ssize_t n_hit = 0;                                                                      \
-        uint8_t cand_m[256];                                                                       \
-        uint8_t cand_k[256];                                                                       \
-        uint32_t cand_dc[256];                                                                     \
-        for (int a = 0; a < n_act; a++) {                                                          \
-            uint8_t c = act_idx[a];                                                                \
-            uint32_t cur = head[c];                                                                \
-            if (cur == 0xFFFFFFFFu) continue;                                                      \
-            const uint64_t *rc = R + (Py_ssize_t)c * Q;                                            \
-            uint64_t rmax2 = (uint64_t)rad[c] << 1;                                                \
-            int n_cand = 0;                                                                        \
-            uint32_t min_dc = 0xFFFFFFFFu;                                                         \
-            for (int m = 0; m < changed; m++) {                                                    \
-                uint8_t k = c_idx[m];                                                              \
-                if (k == c) continue;                                                              \
-                uint32_t dc = hapla_dist_words_##SFX(rc, R_chg + (Py_ssize_t)m * Q, Q);            \
-                if ((uint64_t)dc > rmax2 || ((uint64_t)dc == rmax2 && k < c)) continue;            \
-                cand_m[n_cand] = (uint8_t)m;                                                       \
-                cand_k[n_cand] = k;                                                                \
-                cand_dc[n_cand] = dc;                                                              \
-                if (dc < min_dc) min_dc = dc;                                                      \
-                n_cand++;                                                                          \
-            }                                                                                      \
-            if (n_cand == 0) continue;                                                             \
-            uint32_t new_rad = 0;                                                                  \
-            if (n_cand == 1) {                                                                     \
-                uint8_t k0 = cand_k[0];                                                            \
-                uint32_t dc0 = cand_dc[0];                                                         \
-                const uint64_t *r0 = R_chg + (Py_ssize_t)cand_m[0] * Q;                            \
-                if (Q == 1) {                                                                      \
-                    uint64_t r0w = r0[0];                                                          \
-                    while (cur != 0xFFFFFFFFu) {                                                   \
-                        uint32_t bi = d_vec[cur];                                                  \
-                        uint64_t bi2 = (uint64_t)bi << 1;                                          \
-                        if (bi2 > (uint64_t)dc0 || (bi2 == (uint64_t)dc0 && k0 > c)) {             \
-                            uint32_t d = POP(X[cur] ^ r0w);                                        \
-                            if (d < bi || (d == bi && k0 > c)) {                                   \
-                                d_vec[cur] = d;                                                    \
-                                hit_idx[n_hit] = cur;                                              \
-                                hit_dst[n_hit] = k0;                                               \
-                                n_hit++;                                                           \
-                                cur = next_u[cur];                                                 \
-                                continue;                                                          \
+        if (Q == 1) {                                                                              \
+            if (changed == 1) {                                                                    \
+                uint64_t r0 = R_chg[0];                                                            \
+                uint8_t k0 = c_idx[0];                                                             \
+                Py_ssize_t i = 0;                                                                  \
+                if (is_max) {                                                                      \
+                    for (; i + 4 <= U; i += 4) {                                                   \
+                        uint32_t d0 = POP(X[i + 0] ^ r0), d1 = POP(X[i + 1] ^ r0);                 \
+                        uint32_t d2 = POP(X[i + 2] ^ r0), d3 = POP(X[i + 3] ^ r0);                 \
+                        uint32_t b0 = d_vec[i + 0], b1 = d_vec[i + 1];                             \
+                        uint32_t b2 = d_vec[i + 2], b3 = d_vec[i + 3];                             \
+                        int mask = (d0 <= b0) | ((d1 <= b1) << 1) | ((d2 <= b2) << 2) | ((d3 <= b3) << 3); \
+                        if (__builtin_expect(mask != 0, 0)) {                                      \
+                            if ((mask & 1) && z[i + 0] != k0) {                                    \
+                                d_vec[i + 0] = d0; hit_idx[n_hit] = (uint32_t)(i + 0); hit_dst[n_hit++] = k0; \
+                            }                                                                      \
+                            if ((mask & 2) && z[i + 1] != k0) {                                    \
+                                d_vec[i + 1] = d1; hit_idx[n_hit] = (uint32_t)(i + 1); hit_dst[n_hit++] = k0; \
+                            }                                                                      \
+                            if ((mask & 4) && z[i + 2] != k0) {                                    \
+                                d_vec[i + 2] = d2; hit_idx[n_hit] = (uint32_t)(i + 2); hit_dst[n_hit++] = k0; \
+                            }                                                                      \
+                            if ((mask & 8) && z[i + 3] != k0) {                                    \
+                                d_vec[i + 3] = d3; hit_idx[n_hit] = (uint32_t)(i + 3); hit_dst[n_hit++] = k0; \
                             }                                                                      \
                         }                                                                          \
-                        if (bi > new_rad) new_rad = bi;                                            \
-                        cur = next_u[cur];                                                         \
+                    }                                                                              \
+                    for (; i < U; i++) {                                                           \
+                        uint32_t d = POP(X[i] ^ r0);                                               \
+                        if (__builtin_expect(d <= d_vec[i], 0) && z[i] != k0) {                    \
+                            d_vec[i] = d; hit_idx[n_hit] = (uint32_t)i; hit_dst[n_hit++] = k0;     \
+                        }                                                                          \
                     }                                                                              \
                 } else {                                                                           \
-                    while (cur != 0xFFFFFFFFu) {                                                   \
-                        uint32_t bi = d_vec[cur];                                                  \
-                        uint64_t bi2 = (uint64_t)bi << 1;                                          \
-                        if (bi2 > (uint64_t)dc0 || (bi2 == (uint64_t)dc0 && k0 > c)) {             \
-                            uint32_t d = hapla_dist_lim_##SFX(X + (Py_ssize_t)cur * Q, r0, Q, bi); \
-                            if (d < bi || (d == bi && k0 > c)) {                                   \
-                                d_vec[cur] = d;                                                    \
-                                hit_idx[n_hit] = cur;                                              \
-                                hit_dst[n_hit] = k0;                                               \
-                                n_hit++;                                                           \
-                                cur = next_u[cur];                                                 \
-                                continue;                                                          \
+                    for (; i + 4 <= U; i += 4) {                                                   \
+                        uint32_t d0 = POP(X[i + 0] ^ r0), d1 = POP(X[i + 1] ^ r0);                 \
+                        uint32_t d2 = POP(X[i + 2] ^ r0), d3 = POP(X[i + 3] ^ r0);                 \
+                        uint32_t b0 = d_vec[i + 0], b1 = d_vec[i + 1];                             \
+                        uint32_t b2 = d_vec[i + 2], b3 = d_vec[i + 3];                             \
+                        int mask = (d0 <= b0) | ((d1 <= b1) << 1) | ((d2 <= b2) << 2) | ((d3 <= b3) << 3); \
+                        if (__builtin_expect(mask != 0, 0)) {                                      \
+                            if ((mask & 1) && (d0 < b0 || k0 > z[i + 0])) {                        \
+                                d_vec[i + 0] = d0; hit_idx[n_hit] = (uint32_t)(i + 0); hit_dst[n_hit++] = k0; \
+                            }                                                                      \
+                            if ((mask & 2) && (d1 < b1 || k0 > z[i + 1])) {                        \
+                                d_vec[i + 1] = d1; hit_idx[n_hit] = (uint32_t)(i + 1); hit_dst[n_hit++] = k0; \
+                            }                                                                      \
+                            if ((mask & 4) && (d2 < b2 || k0 > z[i + 2])) {                        \
+                                d_vec[i + 2] = d2; hit_idx[n_hit] = (uint32_t)(i + 2); hit_dst[n_hit++] = k0; \
+                            }                                                                      \
+                            if ((mask & 8) && (d3 < b3 || k0 > z[i + 3])) {                        \
+                                d_vec[i + 3] = d3; hit_idx[n_hit] = (uint32_t)(i + 3); hit_dst[n_hit++] = k0; \
                             }                                                                      \
                         }                                                                          \
-                        if (bi > new_rad) new_rad = bi;                                            \
-                        cur = next_u[cur];                                                         \
+                    }                                                                              \
+                    for (; i < U; i++) {                                                           \
+                        uint32_t d = POP(X[i] ^ r0), bi = d_vec[i];                                \
+                        if (__builtin_expect(d <= bi, 0) && (d < bi || k0 > z[i])) {               \
+                            d_vec[i] = d; hit_idx[n_hit] = (uint32_t)i; hit_dst[n_hit++] = k0;     \
+                        }                                                                          \
                     }                                                                              \
                 }                                                                                  \
-            } else if (Q == 1) {                                                                   \
-                uint64_t cand_r[256];                                                              \
-                for (int m = 0; m < n_cand; m++) cand_r[m] = R_chg[cand_m[m]];                     \
-                while (cur != 0xFFFFFFFFu) {                                                       \
-                    uint32_t bi = d_vec[cur];                                                      \
-                    if (((uint64_t)bi << 1) < (uint64_t)min_dc) {                                  \
-                        if (bi > new_rad) new_rad = bi;                                            \
-                        cur = next_u[cur];                                                         \
-                        continue;                                                                  \
+                return n_hit;                                                                      \
+            }                                                                                      \
+            if (changed == 2) {                                                                    \
+                uint64_t r0 = R_chg[0], r1 = R_chg[1];                                             \
+                uint8_t k0 = c_idx[0], k1 = c_idx[1];                                              \
+                Py_ssize_t i = 0;                                                                  \
+                for (; i + 2 <= U; i += 2) {                                                       \
+                    uint64_t x0 = X[i], x1 = X[i + 1];                                             \
+                    uint32_t d00 = POP(x0 ^ r0), d01 = POP(x0 ^ r1);                               \
+                    uint32_t d10 = POP(x1 ^ r0), d11 = POP(x1 ^ r1);                               \
+                    uint32_t b0 = d_vec[i], b1 = d_vec[i + 1];                                     \
+                    int m0 = (d00 <= b0) | (d01 <= b0);                                            \
+                    int m1 = (d10 <= b1) | (d11 <= b1);                                            \
+                    if (__builtin_expect((m0 | m1) != 0, 0)) {                                     \
+                        if (m0) {                                                                  \
+                            uint32_t best = b0;                                                    \
+                            uint8_t old = z[i], dst = old;                                         \
+                            if (d00 < best || (d00 == best && k0 > dst)) { best = d00; dst = k0; } \
+                            if (d01 < best || (d01 == best && k1 > dst)) { best = d01; dst = k1; } \
+                            if (dst != old) {                                                      \
+                                d_vec[i] = best; hit_idx[n_hit] = (uint32_t)i; hit_dst[n_hit++] = dst; \
+                            }                                                                      \
+                        }                                                                          \
+                        if (m1) {                                                                  \
+                            uint32_t best = b1;                                                    \
+                            uint8_t old = z[i + 1], dst = old;                                     \
+                            if (d10 < best || (d10 == best && k0 > dst)) { best = d10; dst = k0; } \
+                            if (d11 < best || (d11 == best && k1 > dst)) { best = d11; dst = k1; } \
+                            if (dst != old) {                                                      \
+                                d_vec[i + 1] = best; hit_idx[n_hit] = (uint32_t)(i + 1); hit_dst[n_hit++] = dst; \
+                            }                                                                      \
+                        }                                                                          \
                     }                                                                              \
-                    uint64_t xi = X[cur];                                                          \
-                    uint32_t best = bi;                                                            \
-                    uint8_t dst = c;                                                               \
-                    for (int m = 0; m < n_cand; m++) {                                             \
-                        uint32_t dc = cand_dc[m];                                                  \
-                        uint8_t k = cand_k[m];                                                     \
-                        uint32_t lb = dc >= bi ? dc - bi : bi - dc;                                \
-                        if (lb > best || (lb == best && k <= dst)) continue;                       \
-                        uint32_t d = POP(xi ^ cand_r[m]);                                          \
-                        if (d < best || (d == best && k > dst)) { best = d; dst = k; }             \
-                    }                                                                              \
-                    if (dst != c) {                                                                \
-                        d_vec[cur] = best;                                                         \
-                        hit_idx[n_hit] = cur;                                                      \
-                        hit_dst[n_hit] = dst;                                                      \
-                        n_hit++;                                                                   \
-                    } else if (bi > new_rad) {                                                     \
-                        new_rad = bi;                                                              \
-                    }                                                                              \
-                    cur = next_u[cur];                                                             \
                 }                                                                                  \
-            } else {                                                                               \
-                while (cur != 0xFFFFFFFFu) {                                                       \
-                    uint32_t bi = d_vec[cur];                                                      \
-                    if (((uint64_t)bi << 1) < (uint64_t)min_dc) {                                  \
-                        if (bi > new_rad) new_rad = bi;                                            \
-                        cur = next_u[cur];                                                         \
-                        continue;                                                                  \
+                if (i < U) {                                                                       \
+                    uint64_t x0 = X[i];                                                            \
+                    uint32_t d00 = POP(x0 ^ r0), d01 = POP(x0 ^ r1), b0 = d_vec[i];                \
+                    if (__builtin_expect((d00 <= b0) | (d01 <= b0), 0)) {                          \
+                        uint32_t best = b0;                                                        \
+                        uint8_t old = z[i], dst = old;                                             \
+                        if (d00 < best || (d00 == best && k0 > dst)) { best = d00; dst = k0; }     \
+                        if (d01 < best || (d01 == best && k1 > dst)) { best = d01; dst = k1; }     \
+                        if (dst != old) {                                                          \
+                            d_vec[i] = best; hit_idx[n_hit] = (uint32_t)i; hit_dst[n_hit++] = dst; \
+                        }                                                                          \
                     }                                                                              \
-                    const uint64_t *xi = X + (Py_ssize_t)cur * Q;                                  \
-                    uint32_t best = bi;                                                            \
-                    uint8_t dst = c;                                                               \
-                    for (int m = 0; m < n_cand; m++) {                                             \
-                        uint32_t dc = cand_dc[m];                                                  \
-                        uint8_t k = cand_k[m];                                                     \
-                        uint32_t lb = dc >= bi ? dc - bi : bi - dc;                                \
-                        if (lb > best || (lb == best && k <= dst)) continue;                       \
-                        const uint64_t *r_m = R_chg + (Py_ssize_t)cand_m[m] * Q;                   \
-                        uint32_t d = hapla_dist_lim_##SFX(xi, r_m, Q, best);                       \
-                        if (d < best || (d == best && k > dst)) { best = d; dst = k; }             \
+                }                                                                                  \
+                return n_hit;                                                                      \
+            }                                                                                      \
+            uint64_t inv_k[256];                                                                   \
+            for (int m = 0; m < changed; m++) inv_k[m] = (uint64_t)(255u - c_idx[m]);              \
+            for (Py_ssize_t i = 0; i < U; i++) {                                                   \
+                uint64_t x = X[i];                                                                 \
+                uint32_t bi = d_vec[i];                                                            \
+                uint64_t best = ((uint64_t)(bi + 1) << 8);                                         \
+                int m = 0;                                                                         \
+                for (; m + 4 <= changed; m += 4) {                                                 \
+                    uint64_t c0 = ((uint64_t)POP(x ^ R_chg[m + 0]) << 8) | inv_k[m + 0];           \
+                    uint64_t c1 = ((uint64_t)POP(x ^ R_chg[m + 1]) << 8) | inv_k[m + 1];           \
+                    uint64_t c2 = ((uint64_t)POP(x ^ R_chg[m + 2]) << 8) | inv_k[m + 2];           \
+                    uint64_t c3 = ((uint64_t)POP(x ^ R_chg[m + 3]) << 8) | inv_k[m + 3];           \
+                    if (c0 < best) best = c0;                                                      \
+                    if (c1 < best) best = c1;                                                      \
+                    if (c2 < best) best = c2;                                                      \
+                    if (c3 < best) best = c3;                                                      \
+                }                                                                                  \
+                for (; m < changed; m++) {                                                         \
+                    uint64_t c0 = ((uint64_t)POP(x ^ R_chg[m]) << 8) | inv_k[m];                   \
+                    if (c0 < best) best = c0;                                                      \
+                }                                                                                  \
+                uint32_t bd = (uint32_t)(best >> 8);                                               \
+                if (__builtin_expect(bd <= bi, 0)) {                                               \
+                    uint8_t dst = (uint8_t)(255u - (best & 255u));                                 \
+                    if (bd < bi || dst > z[i]) {                                                   \
+                        d_vec[i] = bd;                                                             \
+                        hit_idx[n_hit] = (uint32_t)i;                                              \
+                        hit_dst[n_hit++] = dst;                                                    \
                     }                                                                              \
-                    if (dst != c) {                                                                \
-                        d_vec[cur] = best;                                                         \
-                        hit_idx[n_hit] = cur;                                                      \
-                        hit_dst[n_hit] = dst;                                                      \
-                        n_hit++;                                                                   \
-                    } else if (bi > new_rad) {                                                     \
-                        new_rad = bi;                                                              \
-                    }                                                                              \
-                    cur = next_u[cur];                                                             \
                 }                                                                                  \
             }                                                                                      \
-            rad[c] = new_rad;                                                                      \
+            return n_hit;                                                                          \
+        }                                                                                          \
+        for (Py_ssize_t i = 0; i < U; i++) {                                                       \
+            uint32_t best = d_vec[i], px = Q > 16 ? pop_X[i] : 0;                                  \
+            uint8_t old = z[i], dst = old;                                                         \
+            const uint64_t *__restrict xi = X + i * Q;                                             \
+            for (int m = 0; m < changed; m++) {                                                    \
+                uint8_t k = c_idx[m];                                                              \
+                if (Q > 16) {                                                                      \
+                    uint32_t pr = pop_R_chg[m];                                                    \
+                    uint32_t lb = px >= pr ? px - pr : pr - px;                                    \
+                    if (lb > best || (lb == best && k <= dst)) continue;                           \
+                }                                                                                  \
+                uint32_t d = hapla_dist_lim_##SFX(xi, R_chg + (Py_ssize_t)m * Q, Q, best);         \
+                if (d < best || (d == best && k > dst)) { best = d; dst = k; }                     \
+            }                                                                                      \
+            if (dst != old) {                                                                      \
+                d_vec[i] = best; hit_idx[n_hit] = (uint32_t)i; hit_dst[n_hit] = dst; n_hit++;      \
+            }                                                                                      \
         }                                                                                          \
         return n_hit;                                                                              \
     }
 
     static inline uint64_t hapla_median_word(
-        const uint32_t *__restrict crow,
-        Py_ssize_t bits,
-        uint32_t half
+        const uint32_t *__restrict crow, Py_ssize_t bits, uint32_t half
     ) {
         uint64_t word = 0;
         Py_ssize_t j = 0;
@@ -1695,242 +678,722 @@ cdef extern from *:
                 word |= mask << j;
             }
         }
-        #else
-        for (; j + 8 <= bits; j += 8) {
-            uint64_t b =
-                ((uint64_t)(crow[j + 0] > half)) |
-                ((uint64_t)(crow[j + 1] > half) << 1) |
-                ((uint64_t)(crow[j + 2] > half) << 2) |
-                ((uint64_t)(crow[j + 3] > half) << 3) |
-                ((uint64_t)(crow[j + 4] > half) << 4) |
-                ((uint64_t)(crow[j + 5] > half) << 5) |
-                ((uint64_t)(crow[j + 6] > half) << 6) |
-                ((uint64_t)(crow[j + 7] > half) << 7);
-            word |= b << j;
-        }
         #endif
-        for (; j < bits; j++) {
-            word |= ((uint64_t)(crow[j] > half)) << j;
-        }
+        for (; j < bits; j++) word |= ((uint64_t)(crow[j] > half)) << j;
         return word;
     }
 
-    #if HAPLA_X86_DISPATCH
-    HAPLA_DEF_KERNELS(sw, , hapla_popcount_sw)
-    HAPLA_DEF_KERNELS(hw, __attribute__((target("popcnt"))), (unsigned)__builtin_popcountll)
+    #endif
 
-    static inline uint32_t hapla_dist_words(const uint64_t *a, const uint64_t *b, Py_ssize_t Q) {
-        return hapla_use_popcnt() ? hapla_dist_words_hw(a, b, Q) : hapla_dist_words_sw(a, b, Q);
+    // Shared triangle-inequality and D_cc kernels (instantiated per popcnt target)
+    #define HAPLA_DEF_TRI(SFX, ATTR, POP)                                                          \
+    ATTR static void hapla_update_dcc_##SFX(                                                       \
+        const uint64_t *__restrict R_act, const uint64_t *__restrict R_chg,                        \
+        const uint64_t *__restrict R_old, const uint8_t *__restrict act_idx, int n_act,            \
+        const uint8_t *__restrict c_idx, int changed,                                              \
+        const uint8_t *__restrict deact_k, int n_deact,                                            \
+        uint32_t *__restrict D_cc, Py_ssize_t Q                                                    \
+    ) {                                                                                            \
+        for (int m = 0; m < changed; m++) {                                                        \
+            uint8_t k = c_idx[m];                                                                  \
+            const uint64_t *__restrict rk = R_chg + (Py_ssize_t)m * Q;                             \
+            uint32_t *__restrict row_k = D_cc + (Py_ssize_t)k * 256;                               \
+            row_k[k] = 0;                                                                          \
+            for (int a = 0; a < n_act; a++) {                                                      \
+                uint8_t c = act_idx[a];                                                            \
+                if (c == k) continue;                                                              \
+                uint32_t d = hapla_dist_words_##SFX(rk, R_act + (Py_ssize_t)a * Q, Q);             \
+                row_k[c] = d;                                                                      \
+                D_cc[(Py_ssize_t)c * 256 + k] = d;                                                 \
+            }                                                                                      \
+            for (int a = 0; a < n_deact; a++) {                                                    \
+                uint8_t dk = deact_k[a];                                                           \
+                D_cc[(Py_ssize_t)dk * 256 + k] =                                                   \
+                    hapla_dist_words_##SFX(R_old + (Py_ssize_t)dk * Q, rk, Q);                     \
+            }                                                                                      \
+        }                                                                                          \
+    }                                                                                              \
+                                                                                                   \
+    ATTR static Py_ssize_t hapla_shifted_pass1_##SFX(                                              \
+        const uint64_t *__restrict X, const uint64_t *__restrict rk,                               \
+        uint32_t *__restrict d_vec, const uint32_t *__restrict next_u,                             \
+        uint32_t cur, int64_t elkan_lim, Py_ssize_t Q,                                             \
+        uint32_t *__restrict hit_idx, uint32_t *__restrict tmp_d0, uint32_t *__restrict rmax_out   \
+    ) {                                                                                            \
+        Py_ssize_t cnt = 0;                                                                        \
+        uint32_t rmax = 0;                                                                         \
+        if (Q == 1) {                                                                              \
+            uint64_t rk0 = rk[0];                                                                  \
+            while (cur != 0xFFFFFFFFu) {                                                           \
+                uint32_t d_new = POP(X[cur] ^ rk0);                                                \
+                if (d_new <= d_vec[cur] || ((int64_t)d_new << 1) <= elkan_lim) {                   \
+                    d_vec[cur] = d_new;                                                            \
+                    if (d_new > rmax) rmax = d_new;                                                \
+                } else {                                                                           \
+                    hit_idx[cnt] = cur;                                                            \
+                    tmp_d0[cnt] = d_new;                                                           \
+                    cnt++;                                                                         \
+                }                                                                                  \
+                cur = next_u[cur];                                                                 \
+            }                                                                                      \
+        } else {                                                                                   \
+            while (cur != 0xFFFFFFFFu) {                                                           \
+                uint32_t d_new = hapla_dist_words_##SFX(X + (Py_ssize_t)cur * Q, rk, Q);           \
+                if (d_new <= d_vec[cur] || ((int64_t)d_new << 1) <= elkan_lim) {                   \
+                    d_vec[cur] = d_new;                                                            \
+                    if (d_new > rmax) rmax = d_new;                                                \
+                } else {                                                                           \
+                    hit_idx[cnt] = cur;                                                            \
+                    tmp_d0[cnt] = d_new;                                                           \
+                    cnt++;                                                                         \
+                }                                                                                  \
+                cur = next_u[cur];                                                                 \
+            }                                                                                      \
+        }                                                                                          \
+        *rmax_out = rmax;                                                                          \
+        return cnt;                                                                                \
+    }                                                                                              \
+                                                                                                   \
+    ATTR static void hapla_best_tri_##SFX(                                                         \
+        const uint64_t *__restrict X, const uint32_t *__restrict pts,                              \
+        const uint32_t *__restrict d0s, Py_ssize_t n_pts,                                          \
+        const uint64_t *__restrict r_ref, const uint32_t *__restrict dcc_row,                      \
+        const uint64_t *__restrict R_act, const uint8_t *__restrict act_idx, int n_act,            \
+        int skip_k, Py_ssize_t Q, uint32_t B, uint32_t *__restrict d_vec,                          \
+        uint8_t *__restrict out_dst                                                                \
+    ) {                                                                                            \
+        uint64_t lim2 = (uint64_t)B * 2u + 2u;                                                     \
+        if (skip_k >= 0) {                                                                         \
+            uint32_t max_d0 = 0;                                                                   \
+            for (Py_ssize_t t = 0; t < n_pts; t++) {                                               \
+                if (d0s[t] > max_d0) max_d0 = d0s[t];                                              \
+            }                                                                                      \
+            lim2 = (uint64_t)max_d0 << 1;                                                          \
+        }                                                                                          \
+        uint64_t keys[256];                                                                        \
+        int n_cand = 0;                                                                            \
+        if (dcc_row != NULL) {                                                                     \
+            for (int m = 0; m < n_act; m++) {                                                      \
+                uint8_t k = act_idx[m];                                                            \
+                if ((int)k == skip_k) continue;                                                    \
+                uint32_t cc = dcc_row[k];                                                          \
+                if (skip_k >= 0 && ((uint64_t)cc > lim2 || ((uint64_t)cc == lim2 && (int)k <= skip_k))) { \
+                    continue;                                                                      \
+                }                                                                                  \
+                keys[n_cand++] = ((uint64_t)cc << 8) | (uint64_t)m;                                \
+            }                                                                                      \
+        } else if (Q == 1) {                                                                       \
+            uint64_t rr = r_ref[0];                                                                \
+            for (int m = 0; m < n_act; m++) {                                                      \
+                uint8_t k = act_idx[m];                                                            \
+                if ((int)k == skip_k) continue;                                                    \
+                uint32_t cc = POP(rr ^ R_act[m]);                                                  \
+                if (skip_k >= 0 && ((uint64_t)cc > lim2 || ((uint64_t)cc == lim2 && (int)k <= skip_k))) { \
+                    continue;                                                                      \
+                }                                                                                  \
+                keys[n_cand++] = ((uint64_t)cc << 8) | (uint64_t)m;                                \
+            }                                                                                      \
+        } else {                                                                                   \
+            for (int m = 0; m < n_act; m++) {                                                      \
+                uint8_t k = act_idx[m];                                                            \
+                if ((int)k == skip_k) continue;                                                    \
+                uint32_t cc = hapla_dist_words_##SFX(r_ref, R_act + (Py_ssize_t)m * Q, Q);         \
+                if (skip_k >= 0 && ((uint64_t)cc > lim2 || ((uint64_t)cc == lim2 && (int)k <= skip_k))) { \
+                    continue;                                                                      \
+                }                                                                                  \
+                keys[n_cand++] = ((uint64_t)cc << 8) | (uint64_t)m;                                \
+            }                                                                                      \
+        }                                                                                          \
+        if (n_cand == 0) {                                                                         \
+            for (Py_ssize_t t = 0; t < n_pts; t++) {                                               \
+                d_vec[pts[t]] = d0s[t];                                                            \
+                out_dst[t] = (uint8_t)skip_k;                                                      \
+            }                                                                                      \
+            return;                                                                                \
+        }                                                                                          \
+        int do_sort = (n_pts >= 4 && n_cand >= 8);                                                 \
+        if (do_sort) {                                                                             \
+            int gap = 1;                                                                           \
+            while (gap < n_cand / 3) gap = gap * 3 + 1;                                            \
+            while (gap >= 1) {                                                                     \
+                for (int i = gap; i < n_cand; i++) {                                               \
+                    uint64_t kv = keys[i];                                                         \
+                    int j = i;                                                                     \
+                    while (j >= gap && keys[j - gap] > kv) { keys[j] = keys[j - gap]; j -= gap; }  \
+                    keys[j] = kv;                                                                  \
+                }                                                                                  \
+                gap /= 3;                                                                          \
+            }                                                                                      \
+        }                                                                                          \
+        uint32_t cc_ord[256];                                                                      \
+        uint8_t k_ord[256];                                                                        \
+        if (Q == 1) {                                                                              \
+            uint64_t R_ord[256];                                                                   \
+            for (int m = 0; m < n_cand; m++) {                                                     \
+                uint8_t om = (uint8_t)(keys[m] & 255u);                                            \
+                cc_ord[m] = (uint32_t)(keys[m] >> 8);                                              \
+                k_ord[m] = act_idx[om];                                                            \
+                R_ord[m] = R_act[om];                                                              \
+            }                                                                                      \
+            for (Py_ssize_t t = 0; t < n_pts; t++) {                                               \
+                Py_ssize_t idx = (Py_ssize_t)pts[t];                                               \
+                uint64_t xi = X[idx];                                                              \
+                uint32_t d0 = d0s[t];                                                              \
+                uint32_t best = skip_k >= 0 ? d0 : (B + 1);                                        \
+                uint8_t dst = skip_k >= 0 ? (uint8_t)skip_k : 0;                                   \
+                for (int m = 0; m < n_cand; m++) {                                                 \
+                    uint32_t cc_m = cc_ord[m];                                                     \
+                    if (do_sort && cc_m > d0 && (cc_m - d0) > best) break;                         \
+                    uint8_t k = k_ord[m];                                                          \
+                    uint32_t lb = cc_m >= d0 ? cc_m - d0 : d0 - cc_m;                              \
+                    if (lb > best || (lb == best && k <= dst)) continue;                           \
+                    uint32_t d = POP(xi ^ R_ord[m]);                                               \
+                    if (d < best || (d == best && k > dst)) { best = d; dst = k; }                 \
+                }                                                                                  \
+                d_vec[idx] = best;                                                                 \
+                out_dst[t] = dst;                                                                  \
+            }                                                                                      \
+        } else {                                                                                   \
+            const uint64_t *r_ord[256];                                                            \
+            for (int m = 0; m < n_cand; m++) {                                                     \
+                uint8_t om = (uint8_t)(keys[m] & 255u);                                            \
+                cc_ord[m] = (uint32_t)(keys[m] >> 8);                                              \
+                k_ord[m] = act_idx[om];                                                            \
+                r_ord[m] = R_act + (Py_ssize_t)om * Q;                                             \
+            }                                                                                      \
+            for (Py_ssize_t t = 0; t < n_pts; t++) {                                               \
+                Py_ssize_t idx = (Py_ssize_t)pts[t];                                               \
+                const uint64_t *__restrict xi = X + idx * Q;                                       \
+                uint32_t d0 = d0s[t];                                                              \
+                uint32_t best = skip_k >= 0 ? d0 : (B + 1);                                        \
+                uint8_t dst = skip_k >= 0 ? (uint8_t)skip_k : 0;                                   \
+                for (int m = 0; m < n_cand; m++) {                                                 \
+                    uint32_t cc_m = cc_ord[m];                                                     \
+                    if (do_sort && cc_m > d0 && (cc_m - d0) > best) break;                         \
+                    uint8_t k = k_ord[m];                                                          \
+                    uint32_t lb = cc_m >= d0 ? cc_m - d0 : d0 - cc_m;                              \
+                    if (lb > best || (lb == best && k <= dst)) continue;                           \
+                    uint32_t d = hapla_dist_lim_##SFX(xi, r_ord[m], Q, best);                      \
+                    if (d < best || (d == best && k > dst)) { best = d; dst = k; }                 \
+                }                                                                                  \
+                d_vec[idx] = best;                                                                 \
+                out_dst[t] = dst;                                                                  \
+            }                                                                                      \
+        }                                                                                          \
+    }                                                                                              \
+                                                                                                   \
+    ATTR static Py_ssize_t hapla_scan_chg_tri_##SFX(                                               \
+        const uint64_t *__restrict X, uint32_t *__restrict d_vec,                                  \
+        const uint32_t *__restrict head, const uint32_t *__restrict next_u,                        \
+        const uint32_t *__restrict D_cc, const uint64_t *__restrict R_chg,                         \
+        const uint8_t *__restrict act_idx, int n_act,                                              \
+        const uint8_t *__restrict c_idx, int changed, uint32_t *__restrict rad,                    \
+        uint32_t *__restrict hit_idx, uint8_t *__restrict hit_dst, Py_ssize_t Q                    \
+    ) {                                                                                            \
+        Py_ssize_t n_hit = 0;                                                                      \
+        uint8_t cand_m[256], cand_k[256];                                                          \
+        uint32_t cand_dc[256];                                                                     \
+        const uint64_t *cand_ptr[256];                                                             \
+        for (int a = 0; a < n_act; a++) {                                                          \
+            uint8_t c = act_idx[a];                                                                \
+            uint32_t cur = head[c];                                                                \
+            if (cur == 0xFFFFFFFFu) continue;                                                      \
+            const uint32_t *__restrict dcc_row = D_cc + (Py_ssize_t)c * 256;                       \
+            uint64_t rmax2 = (uint64_t)rad[c] << 1;                                                \
+            int n_cand = 0;                                                                        \
+            for (int m = 0; m < changed; m++) {                                                    \
+                uint8_t k = c_idx[m];                                                              \
+                if (k == c) continue;                                                              \
+                uint32_t dc = dcc_row[k];                                                          \
+                if ((uint64_t)dc > rmax2 || ((uint64_t)dc == rmax2 && k < c)) continue;            \
+                cand_m[n_cand] = (uint8_t)m;                                                       \
+                cand_k[n_cand] = k;                                                                \
+                cand_dc[n_cand] = dc;                                                              \
+                n_cand++;                                                                          \
+            }                                                                                      \
+            if (n_cand == 0) continue;                                                             \
+            uint32_t new_rad = 0;                                                                  \
+            if (n_cand == 1) {                                                                     \
+                uint8_t k0 = cand_k[0];                                                            \
+                uint32_t dc0 = cand_dc[0];                                                         \
+                const uint64_t *__restrict r0 = R_chg + (Py_ssize_t)cand_m[0] * Q;                 \
+                while (cur != 0xFFFFFFFFu) {                                                       \
+                    uint32_t bi = d_vec[cur];                                                      \
+                    uint64_t bi2 = (uint64_t)bi << 1;                                              \
+                    if (bi2 > (uint64_t)dc0 || (bi2 == (uint64_t)dc0 && k0 > c)) {                 \
+                        uint32_t d = hapla_dist_lim_##SFX(X + (Py_ssize_t)cur * Q, r0, Q, bi);     \
+                        if (d < bi || (d == bi && k0 > c)) {                                       \
+                            d_vec[cur] = d;                                                        \
+                            hit_idx[n_hit] = cur;                                                  \
+                            hit_dst[n_hit++] = k0;                                                 \
+                            cur = next_u[cur];                                                     \
+                            continue;                                                              \
+                        }                                                                          \
+                    }                                                                              \
+                    if (bi > new_rad) new_rad = bi;                                                \
+                    cur = next_u[cur];                                                             \
+                }                                                                                  \
+            } else {                                                                               \
+                for (int i = 1; i < n_cand; i++) {                                                 \
+                    uint32_t dc = cand_dc[i];                                                      \
+                    uint8_t cm = cand_m[i], ck = cand_k[i];                                        \
+                    int j = i;                                                                     \
+                    while (j > 0 && cand_dc[j - 1] > dc) {                                         \
+                        cand_dc[j] = cand_dc[j - 1];                                               \
+                        cand_m[j] = cand_m[j - 1];                                                 \
+                        cand_k[j] = cand_k[j - 1];                                                 \
+                        j--;                                                                       \
+                    }                                                                              \
+                    cand_dc[j] = dc; cand_m[j] = cm; cand_k[j] = ck;                               \
+                }                                                                                  \
+                for (int m = 0; m < n_cand; m++) {                                                 \
+                    cand_ptr[m] = R_chg + (Py_ssize_t)cand_m[m] * Q;                               \
+                }                                                                                  \
+                uint32_t min_dc = cand_dc[0];                                                      \
+                while (cur != 0xFFFFFFFFu) {                                                       \
+                    uint32_t bi = d_vec[cur];                                                      \
+                    if (((uint64_t)bi << 1) < (uint64_t)min_dc) {                                  \
+                        if (bi > new_rad) new_rad = bi;                                            \
+                        cur = next_u[cur];                                                         \
+                        continue;                                                                  \
+                    }                                                                              \
+                    uint32_t best = bi;                                                            \
+                    uint8_t dst = c;                                                               \
+                    const uint64_t *__restrict xi = X + (Py_ssize_t)cur * Q;                       \
+                    for (int m = 0; m < n_cand; m++) {                                             \
+                        uint32_t dc = cand_dc[m];                                                  \
+                        if (dc > bi && (dc - bi) > best) break;                                    \
+                        uint8_t k = cand_k[m];                                                     \
+                        uint32_t lb = dc >= bi ? dc - bi : bi - dc;                                \
+                        if (lb > best || (lb == best && k <= dst)) continue;                       \
+                        uint32_t d = hapla_dist_lim_##SFX(xi, cand_ptr[m], Q, best);               \
+                        if (d < best || (d == best && k > dst)) { best = d; dst = k; }             \
+                    }                                                                              \
+                    if (dst != c) {                                                                \
+                        d_vec[cur] = best;                                                         \
+                        hit_idx[n_hit] = cur;                                                      \
+                        hit_dst[n_hit++] = dst;                                                    \
+                    } else if (bi > new_rad) {                                                     \
+                        new_rad = bi;                                                              \
+                    }                                                                              \
+                    cur = next_u[cur];                                                             \
+                }                                                                                  \
+            }                                                                                      \
+            rad[c] = new_rad;                                                                      \
+        }                                                                                          \
+        return n_hit;                                                                              \
     }
-    static inline uint8_t hapla_best_q1(
-        uint64_t x, const uint64_t *R_act, const uint8_t *act_idx,
-        int n_act, uint32_t B, uint32_t *best_out
+
+    #if HAPLA_AVX512_POPCNT
+    HAPLA_TARGET_AVX512_POPCNT_INL
+    static inline uint32_t hapla_hsum_u64_avx512(__m512i v) {
+        __m256i s256 = _mm256_add_epi64(
+            _mm512_castsi512_si256(v), _mm512_extracti64x4_epi64(v, 1));
+        __m128i s128 = _mm_add_epi64(
+            _mm256_castsi256_si128(s256), _mm256_extracti128_si256(s256, 1));
+        return (uint32_t)_mm_cvtsi128_si32(_mm_add_epi64(s128, _mm_unpackhi_epi64(s128, s128)));
+    }
+
+    HAPLA_TARGET_AVX512_POPCNT_INL
+    static inline uint32_t hapla_dist_words_avx512(
+        const uint64_t *__restrict a, const uint64_t *__restrict b, Py_ssize_t Q
     ) {
-        return hapla_use_popcnt()
-            ? hapla_best_q1_hw(x, R_act, act_idx, n_act, B, best_out)
-            : hapla_best_q1_sw(x, R_act, act_idx, n_act, B, best_out);
+        if (Q == 1) return (unsigned)__builtin_popcountll(a[0] ^ b[0]);
+        if (Q == 2) return (unsigned)__builtin_popcountll(a[0] ^ b[0])
+                         + (unsigned)__builtin_popcountll(a[1] ^ b[1]);
+        if (Q == 3) return (unsigned)__builtin_popcountll(a[0] ^ b[0])
+                         + (unsigned)__builtin_popcountll(a[1] ^ b[1])
+                         + (unsigned)__builtin_popcountll(a[2] ^ b[2]);
+        __m512i acc = _mm512_setzero_si512();
+        Py_ssize_t q = 0;
+        for (; q + 8 <= Q; q += 8) {
+            __m512i va = _mm512_loadu_si512((const void *)(a + q));
+            __m512i vb = _mm512_loadu_si512((const void *)(b + q));
+            acc = _mm512_add_epi64(acc, _mm512_popcnt_epi64(_mm512_xor_si512(va, vb)));
+        }
+        if (q < Q) {
+            __mmask8 m = (__mmask8)((1u << (unsigned)(Q - q)) - 1u);
+            __m512i va = _mm512_maskz_loadu_epi64(m, a + q);
+            __m512i vb = _mm512_maskz_loadu_epi64(m, b + q);
+            acc = _mm512_add_epi64(acc, _mm512_popcnt_epi64(_mm512_xor_si512(va, vb)));
+        }
+        return hapla_hsum_u64_avx512(acc);
     }
-    static inline uint8_t hapla_best_q2(
-        const uint64_t *x, const uint64_t *R_act, const uint8_t *act_idx,
-        int n_act, uint32_t B, uint32_t *best_out
+
+    HAPLA_TARGET_AVX512_POPCNT_INL
+    static inline uint32_t hapla_dist_lim_avx512(
+        const uint64_t *__restrict a, const uint64_t *__restrict b, Py_ssize_t Q, uint32_t best
     ) {
-        return hapla_use_popcnt()
-            ? hapla_best_q2_hw(x, R_act, act_idx, n_act, B, best_out)
-            : hapla_best_q2_sw(x, R_act, act_idx, n_act, B, best_out);
+        if (Q <= 8) return hapla_dist_words_avx512(a, b, Q);
+        uint32_t d = 0;
+        Py_ssize_t q = 0;
+        for (; q + 8 <= Q; q += 8) {
+            __m512i va = _mm512_loadu_si512((const void *)(a + q));
+            __m512i vb = _mm512_loadu_si512((const void *)(b + q));
+            d += hapla_hsum_u64_avx512(_mm512_popcnt_epi64(_mm512_xor_si512(va, vb)));
+            if (d > best) return d;
+        }
+        if (q < Q) d += hapla_dist_words_avx512(a + q, b + q, Q - q);
+        return d;
     }
-    static inline uint8_t hapla_best_multi(
-        const uint64_t *x, uint32_t px, const uint64_t *R_act, const uint32_t *pop_R_act,
-        const uint8_t *act_idx, int n_act, Py_ssize_t Q, uint32_t B, uint32_t *best_out
+
+    HAPLA_TARGET_AVX512_POPCNT
+    static void hapla_pop_rows_avx512(
+        const uint64_t *__restrict X, uint32_t *__restrict pop_X, Py_ssize_t U, Py_ssize_t Q
     ) {
-        return hapla_use_popcnt()
-            ? hapla_best_multi_hw(x, px, R_act, pop_R_act, act_idx, n_act, Q, B, best_out)
-            : hapla_best_multi_sw(x, px, R_act, pop_R_act, act_idx, n_act, Q, B, best_out);
+        if (Q == 1) {
+            Py_ssize_t i = 0;
+            for (; i + 8 <= U; i += 8) {
+                __m512i p = _mm512_popcnt_epi64(_mm512_loadu_si512((const void *)(X + i)));
+                _mm256_storeu_si256((__m256i *)(pop_X + i), _mm512_cvtepi64_epi32(p));
+            }
+            for (; i < U; i++) pop_X[i] = (unsigned)__builtin_popcountll(X[i]);
+        } else {
+            for (Py_ssize_t i = 0; i < U; i++) {
+                const uint64_t *__restrict xi = X + i * Q;
+                __m512i acc = _mm512_setzero_si512();
+                Py_ssize_t q = 0;
+                for (; q + 8 <= Q; q += 8) {
+                    acc = _mm512_add_epi64(acc, _mm512_popcnt_epi64(_mm512_loadu_si512((const void *)(xi + q))));
+                }
+                if (q < Q) {
+                    __mmask8 m = (__mmask8)((1u << (unsigned)(Q - q)) - 1u);
+                    acc = _mm512_add_epi64(acc, _mm512_popcnt_epi64(_mm512_maskz_loadu_epi64(m, xi + q)));
+                }
+                pop_X[i] = hapla_hsum_u64_avx512(acc);
+            }
+        }
     }
-    static inline Py_ssize_t hapla_scan_chg1_q1(
-        const uint64_t *X0, uint32_t *d_vec, const uint8_t *z,
-        uint32_t *hit_idx, Py_ssize_t U, uint64_t r0, uint8_t k0, int is_max
+
+    HAPLA_TARGET_AVX512_POPCNT
+    static uint8_t hapla_best_center_avx512(
+        const uint64_t *__restrict x, uint32_t px, const uint64_t *__restrict R_act,
+        const uint32_t *__restrict pop_R_act, const uint8_t *__restrict act_idx,
+        int n_act, Py_ssize_t Q, uint32_t B, uint32_t *__restrict best_out
     ) {
-        return hapla_use_popcnt()
-            ? hapla_scan_chg1_q1_hw(X0, d_vec, z, hit_idx, U, r0, k0, is_max)
-            : hapla_scan_chg1_q1_sw(X0, d_vec, z, hit_idx, U, r0, k0, is_max);
+        uint64_t best = ((uint64_t)(B + 1) << 8) | 255u;
+        if (Q == 1) {
+            uint64_t x0 = x[0];
+            __m512i vx = _mm512_set1_epi64((long long)x0);
+            __m512i v255 = _mm512_set1_epi64(255);
+            __m512i vbest = _mm512_set1_epi64((long long)best);
+            int m = 0;
+            for (; m + 8 <= n_act; m += 8) {
+                __m512i vr = _mm512_loadu_si512((const void *)(R_act + m));
+                __m512i vd = _mm512_popcnt_epi64(_mm512_xor_si512(vx, vr));
+                __m512i vk = _mm512_cvtepu8_epi64(_mm_loadl_epi64((const __m128i *)(act_idx + m)));
+                __m512i vc = _mm512_or_si512(_mm512_slli_epi64(vd, 8), _mm512_sub_epi64(v255, vk));
+                vbest = _mm512_min_epu64(vbest, vc);
+            }
+            if (m < n_act) {
+                __mmask8 tm = (__mmask8)((1u << (unsigned)(n_act - m)) - 1u);
+                __m512i vr = _mm512_maskz_loadu_epi64(tm, R_act + m);
+                __m512i vd = _mm512_popcnt_epi64(_mm512_xor_si512(vx, vr));
+                __m128i kb = _mm_maskz_loadu_epi8((__mmask16)tm, act_idx + m);
+                __m512i vk = _mm512_cvtepu8_epi64(kb);
+                __m512i vc = _mm512_or_si512(_mm512_slli_epi64(vd, 8), _mm512_sub_epi64(v255, vk));
+                vbest = _mm512_mask_min_epu64(vbest, tm, vbest, vc);
+            }
+            best = (uint64_t)_mm512_reduce_min_epu64(vbest);
+        } else if (Q == 2) {
+            int m = 0;
+            if (n_act >= 4) {
+                __m512i vx = _mm512_broadcast_i32x4(_mm_loadu_si128((const __m128i *)x));
+                for (; m + 4 <= n_act; m += 4) {
+                    __m512i vp = _mm512_popcnt_epi64(
+                        _mm512_xor_si512(vx, _mm512_loadu_si512((const void *)(R_act + (Py_ssize_t)m * 2)))
+                    );
+                    uint64_t cnt[8];
+                    _mm512_storeu_si512((void *)cnt, vp);
+                    for (int t = 0; t < 4; t++) {
+                        uint64_t c = ((cnt[2 * t] + cnt[2 * t + 1]) << 8) | (uint64_t)(255u - act_idx[m + t]);
+                        if (c < best) best = c;
+                    }
+                }
+            }
+            uint64_t x0 = x[0], x1 = x[1];
+            for (; m < n_act; m++) {
+                const uint64_t *__restrict r = R_act + (Py_ssize_t)m * 2;
+                uint64_t d = (uint64_t)(__builtin_popcountll(x0 ^ r[0]) + __builtin_popcountll(x1 ^ r[1]));
+                uint64_t c = (d << 8) | (uint64_t)(255u - act_idx[m]);
+                if (c < best) best = c;
+            }
+        } else {
+            for (int m = 0; m < n_act; m++) {
+                uint32_t bd = (uint32_t)(best >> 8);
+                if (Q > 16) {
+                    uint32_t pr = pop_R_act[m];
+                    uint32_t lb = px >= pr ? px - pr : pr - px;
+                    if (lb > bd) continue;
+                }
+                uint64_t d = (uint64_t)hapla_dist_lim_avx512(x, R_act + (Py_ssize_t)m * Q, Q, bd);
+                uint64_t c = (d << 8) | (uint64_t)(255u - act_idx[m]);
+                if (c < best) best = c;
+            }
+        }
+        *best_out = (uint32_t)(best >> 8);
+        return (uint8_t)(255u - (best & 255u));
     }
-    static inline Py_ssize_t hapla_scan_chg_q1(
-        const uint64_t *X0, uint32_t *d_vec, const uint8_t *z,
-        const uint64_t *R_chg, const uint8_t *c_idx, int changed,
-        uint32_t *hit_idx, uint8_t *hit_dst, Py_ssize_t U
+
+    HAPLA_TARGET_AVX512_POPCNT
+    static void hapla_best_batch_avx512(
+        const uint64_t *__restrict X, const uint32_t *__restrict pts, Py_ssize_t n_pts,
+        const uint64_t *__restrict R_act, const uint8_t *__restrict act_idx, int n_act,
+        uint32_t B, uint32_t *__restrict d_vec, uint8_t *__restrict out_dst
     ) {
-        return hapla_use_popcnt()
-            ? hapla_scan_chg_q1_hw(X0, d_vec, z, R_chg, c_idx, changed, hit_idx, hit_dst, U)
-            : hapla_scan_chg_q1_sw(X0, d_vec, z, R_chg, c_idx, changed, hit_idx, hit_dst, U);
+        uint64_t inv_k[256];
+        for (int m = 0; m < n_act; m++) inv_k[m] = (uint64_t)(255u - act_idx[m]);
+        uint64_t init = ((uint64_t)(B + 1) << 8) | 255u;
+        __m512i vinit = _mm512_set1_epi64((long long)init);
+        const int n8 = n_act & ~7;
+        const __mmask8 tm = (n_act > n8) ? (__mmask8)((1u << (unsigned)(n_act - n8)) - 1u) : 0;
+        for (Py_ssize_t t = 0; t < n_pts; t++) {
+            Py_ssize_t idx = (Py_ssize_t)pts[t];
+            __m512i vx = _mm512_set1_epi64((long long)X[idx]);
+            __m512i vbest = vinit;
+            for (int m = 0; m < n8; m += 8) {
+                __m512i vd = _mm512_popcnt_epi64(
+                    _mm512_xor_si512(vx, _mm512_loadu_si512((const void *)(R_act + m)))
+                );
+                __m512i vc = _mm512_or_si512(
+                    _mm512_slli_epi64(vd, 8), _mm512_loadu_si512((const void *)(inv_k + m))
+                );
+                vbest = _mm512_min_epu64(vbest, vc);
+            }
+            if (tm) {
+                __m512i vd = _mm512_popcnt_epi64(
+                    _mm512_xor_si512(vx, _mm512_maskz_loadu_epi64(tm, R_act + n8))
+                );
+                __m512i vc = _mm512_or_si512(
+                    _mm512_slli_epi64(vd, 8), _mm512_maskz_loadu_epi64(tm, inv_k + n8)
+                );
+                vbest = _mm512_mask_min_epu64(vbest, tm, vbest, vc);
+            }
+            uint64_t best = (uint64_t)_mm512_reduce_min_epu64(vbest);
+            d_vec[idx] = (uint32_t)(best >> 8);
+            out_dst[t] = (uint8_t)(255u - (best & 255u));
+        }
     }
-    static inline Py_ssize_t hapla_scan_chg1_q2(
-        const uint64_t *X, uint32_t *d_vec, const uint8_t *z,
-        const uint64_t *r0, uint8_t k0, int is_max, uint32_t *hit_idx, Py_ssize_t U
+
+    HAPLA_TARGET_AVX512_POPCNT
+    static Py_ssize_t hapla_scan_chg_avx512(
+        const uint64_t *__restrict X, const uint32_t *__restrict pop_X,
+        uint32_t *__restrict d_vec, const uint8_t *__restrict z,
+        const uint64_t *__restrict R_chg, const uint32_t *__restrict pop_R_chg,
+        const uint8_t *__restrict c_idx, int changed, int is_max,
+        uint32_t *__restrict hit_idx, uint8_t *__restrict hit_dst, Py_ssize_t U, Py_ssize_t Q
     ) {
-        return hapla_use_popcnt()
-            ? hapla_scan_chg1_q2_hw(X, d_vec, z, r0, k0, is_max, hit_idx, U)
-            : hapla_scan_chg1_q2_sw(X, d_vec, z, r0, k0, is_max, hit_idx, U);
+        Py_ssize_t n_hit = 0;
+        if (Q == 1) {
+            if (changed == 1) {
+                uint64_t r0 = R_chg[0];
+                uint8_t k0 = c_idx[0];
+                __m512i vr0 = _mm512_set1_epi64((long long)r0);
+                Py_ssize_t i = 0;
+                for (; i + 8 <= U; i += 8) {
+                    __m256i vd = _mm512_cvtepi64_epi32(
+                        _mm512_popcnt_epi64(_mm512_xor_si512(_mm512_loadu_si512((const void *)(X + i)), vr0))
+                    );
+                    __m256i vb = _mm256_loadu_si256((const __m256i *)(d_vec + i));
+                    __mmask8 hm = _mm256_cmple_epu32_mask(vd, vb);
+                    if (__builtin_expect(hm != 0, 0)) {
+                        uint32_t ds[8];
+                        _mm256_storeu_si256((__m256i *)ds, vd);
+                        unsigned mask = (unsigned)hm;
+                        while (mask) {
+                            unsigned t = (unsigned)__builtin_ctz(mask);
+                            mask &= mask - 1u;
+                            Py_ssize_t idx = i + (Py_ssize_t)t;
+                            uint32_t d = ds[t], bi = d_vec[idx];
+                            if (is_max ? (z[idx] != k0) : (d < bi || k0 > z[idx])) {
+                                d_vec[idx] = d;
+                                hit_idx[n_hit] = (uint32_t)idx;
+                                hit_dst[n_hit++] = k0;
+                            }
+                        }
+                    }
+                }
+                for (; i < U; i++) {
+                    uint32_t d = (unsigned)__builtin_popcountll(X[i] ^ r0), bi = d_vec[i];
+                    if (__builtin_expect(d <= bi, 0) && (is_max ? (z[i] != k0) : (d < bi || k0 > z[i]))) {
+                        d_vec[i] = d; hit_idx[n_hit] = (uint32_t)i; hit_dst[n_hit++] = k0;
+                    }
+                }
+                return n_hit;
+            }
+            uint64_t inv_k[256];
+            for (int m = 0; m < changed; m++) inv_k[m] = (uint64_t)(255u - c_idx[m]);
+            __m512i v255 = _mm512_set1_epi64(255);
+            Py_ssize_t i = 0;
+            for (; i + 8 <= U; i += 8) {
+                __m512i vx = _mm512_loadu_si512((const void *)(X + i));
+                __m512i vb = _mm512_cvtepu32_epi64(_mm256_loadu_si256((const __m256i *)(d_vec + i)));
+                __m512i vz = _mm512_cvtepu8_epi64(_mm_loadl_epi64((const __m128i *)(z + i)));
+                __m512i vinit = _mm512_or_si512(_mm512_slli_epi64(vb, 8), _mm512_sub_epi64(v255, vz));
+                __m512i vbest = vinit;
+                for (int m = 0; m < changed; m++) {
+                    __m512i vr = _mm512_set1_epi64((long long)R_chg[m]);
+                    __m512i vik = _mm512_set1_epi64((long long)inv_k[m]);
+                    __m512i vd = _mm512_popcnt_epi64(_mm512_xor_si512(vx, vr));
+                    __m512i vc = _mm512_or_si512(_mm512_slli_epi64(vd, 8), vik);
+                    vbest = _mm512_min_epu64(vbest, vc);
+                }
+                __mmask8 hm = _mm512_cmpneq_epu64_mask(vbest, vinit);
+                if (__builtin_expect(hm != 0, 0)) {
+                    uint64_t out[8];
+                    _mm512_storeu_si512((void *)out, vbest);
+                    unsigned mask = (unsigned)hm;
+                    while (mask) {
+                        unsigned t = (unsigned)__builtin_ctz(mask);
+                        mask &= mask - 1u;
+                        Py_ssize_t idx = i + (Py_ssize_t)t;
+                        d_vec[idx] = (uint32_t)(out[t] >> 8);
+                        hit_idx[n_hit] = (uint32_t)idx;
+                        hit_dst[n_hit++] = (uint8_t)(255u - (out[t] & 255u));
+                    }
+                }
+            }
+            for (; i < U; i++) {
+                uint64_t x = X[i];
+                uint32_t bi = d_vec[i];
+                uint64_t init = ((uint64_t)bi << 8) | (uint64_t)(255u - z[i]);
+                uint64_t best = init;
+                for (int m = 0; m < changed; m++) {
+                    uint64_t c0 = ((uint64_t)__builtin_popcountll(x ^ R_chg[m]) << 8) | inv_k[m];
+                    if (c0 < best) best = c0;
+                }
+                if (__builtin_expect(best < init, 0)) {
+                    d_vec[i] = (uint32_t)(best >> 8);
+                    hit_idx[n_hit] = (uint32_t)i;
+                    hit_dst[n_hit++] = (uint8_t)(255u - (best & 255u));
+                }
+            }
+            return n_hit;
+        }
+        for (Py_ssize_t i = 0; i < U; i++) {
+            uint32_t best = d_vec[i], px = Q > 16 ? pop_X[i] : 0;
+            uint8_t old = z[i], dst = old;
+            const uint64_t *__restrict xi = X + i * Q;
+            for (int m = 0; m < changed; m++) {
+                uint8_t k = c_idx[m];
+                if (Q > 16) {
+                    uint32_t pr = pop_R_chg[m];
+                    uint32_t lb = px >= pr ? px - pr : pr - px;
+                    if (lb > best || (lb == best && k <= dst)) continue;
+                }
+                uint32_t d = hapla_dist_lim_avx512(xi, R_chg + (Py_ssize_t)m * Q, Q, best);
+                if (d < best || (d == best && k > dst)) { best = d; dst = k; }
+            }
+            if (dst != old) {
+                d_vec[i] = best; hit_idx[n_hit] = (uint32_t)i; hit_dst[n_hit] = dst; n_hit++;
+            }
+        }
+        return n_hit;
     }
-    static inline Py_ssize_t hapla_scan_chg_q2(
-        const uint64_t *X, uint32_t *d_vec, const uint8_t *z,
-        const uint64_t *R_chg, const uint8_t *c_idx, int changed,
-        uint32_t *hit_idx, uint8_t *hit_dst, Py_ssize_t U
-    ) {
-        return hapla_use_popcnt()
-            ? hapla_scan_chg_q2_hw(X, d_vec, z, R_chg, c_idx, changed, hit_idx, hit_dst, U)
-            : hapla_scan_chg_q2_sw(X, d_vec, z, R_chg, c_idx, changed, hit_idx, hit_dst, U);
-    }
-    static inline Py_ssize_t hapla_scan_chg1_multi(
-        const uint64_t *X, const uint32_t *pop_X, uint32_t *d_vec, const uint8_t *z,
-        const uint64_t *r0, uint32_t pr0, uint8_t k0, int is_max,
-        uint32_t *hit_idx, Py_ssize_t U, Py_ssize_t Q
-    ) {
-        return hapla_use_popcnt()
-            ? hapla_scan_chg1_multi_hw(X, pop_X, d_vec, z, r0, pr0, k0, is_max, hit_idx, U, Q)
-            : hapla_scan_chg1_multi_sw(X, pop_X, d_vec, z, r0, pr0, k0, is_max, hit_idx, U, Q);
-    }
-    static inline Py_ssize_t hapla_scan_chg_multi(
-        const uint64_t *X, const uint32_t *pop_X, uint32_t *d_vec, const uint8_t *z,
-        const uint64_t *R_chg, const uint32_t *pop_R_chg, const uint8_t *c_idx, int changed,
-        uint32_t *hit_idx, uint8_t *hit_dst, Py_ssize_t U, Py_ssize_t Q
-    ) {
-        return hapla_use_popcnt()
-            ? hapla_scan_chg_multi_hw(
-                X, pop_X, d_vec, z, R_chg, pop_R_chg, c_idx, changed, hit_idx, hit_dst, U, Q
-            )
-            : hapla_scan_chg_multi_sw(
-                X, pop_X, d_vec, z, R_chg, pop_R_chg, c_idx, changed, hit_idx, hit_dst, U, Q
-            );
-    }
-    static inline void hapla_pop_rows(
-        const uint64_t *X, uint32_t *pop_X, Py_ssize_t U, Py_ssize_t Q
-    ) {
-        if (hapla_use_popcnt()) hapla_pop_rows_hw(X, pop_X, U, Q);
-        else hapla_pop_rows_sw(X, pop_X, U, Q);
-    }
-    static inline void hapla_best_tri(
-        const uint64_t *X, const uint32_t *pts, const uint32_t *d0s, Py_ssize_t n_pts,
-        const uint64_t *r_ref, const uint64_t *R_act, const uint8_t *act_idx,
-        int n_act, int skip_k, Py_ssize_t Q, uint32_t B, uint32_t *out_best, uint8_t *out_dst
-    ) {
-        if (hapla_use_popcnt())
-            hapla_best_tri_hw(
-                X, pts, d0s, n_pts, r_ref, R_act, act_idx, n_act, skip_k, Q, B, out_best, out_dst
-            );
-        else
-            hapla_best_tri_sw(
-                X, pts, d0s, n_pts, r_ref, R_act, act_idx, n_act, skip_k, Q, B, out_best, out_dst
-            );
-    }
-    static inline Py_ssize_t hapla_scan_chg_tri(
-        const uint64_t *X, uint32_t *d_vec, const uint32_t *head, const uint32_t *next_u,
-        const uint64_t *R, const uint64_t *R_chg, const uint8_t *act_idx, int n_act,
-        const uint8_t *c_idx, int changed, uint32_t *rad, uint32_t *hit_idx, uint8_t *hit_dst,
-        Py_ssize_t Q
-    ) {
-        return hapla_use_popcnt()
-            ? hapla_scan_chg_tri_hw(
-                X, d_vec, head, next_u, R, R_chg, act_idx, n_act, c_idx, changed, rad,
-                hit_idx, hit_dst, Q
-            )
-            : hapla_scan_chg_tri_sw(
-                X, d_vec, head, next_u, R, R_chg, act_idx, n_act, c_idx, changed, rad,
-                hit_idx, hit_dst, Q
-            );
-    }
+
+    HAPLA_DEF_TRI(avx512, HAPLA_TARGET_AVX512_POPCNT, (unsigned)__builtin_popcountll)
+    #endif
+
+    #if HAPLA_PKD_RT_POPCNT
+    HAPLA_DEF_BASE(sw, , , hapla_popcount_sw)
+    HAPLA_DEF_TRI(sw, , hapla_popcount_sw)
+    HAPLA_DEF_BASE(hw, HAPLA_TARGET_POPCNT, HAPLA_TARGET_POPCNT_INL, (unsigned)__builtin_popcountll)
+    HAPLA_DEF_TRI(hw, HAPLA_TARGET_POPCNT, (unsigned)__builtin_popcountll)
+    #if HAPLA_AVX512_POPCNT
+    #define HAPLA_CALL(fn, ...) \
+        (hapla_has_avx512_popcnt() ? fn##_avx512(__VA_ARGS__) \
+            : (hapla_has_popcnt() ? fn##_hw(__VA_ARGS__) : fn##_sw(__VA_ARGS__)))
     #else
-    HAPLA_DEF_KERNELS(nat, , (unsigned)__builtin_popcountll)
+    #define HAPLA_CALL(fn, ...) (hapla_has_popcnt() ? fn##_hw(__VA_ARGS__) : fn##_sw(__VA_ARGS__))
+    #endif
+    #else
+    #if !HAPLA_NEON
+    #if HAPLA_POPCNT_NATIVE
+    HAPLA_DEF_BASE(nat, , , (unsigned)__builtin_popcountll)
+    HAPLA_DEF_TRI(nat, , (unsigned)__builtin_popcountll)
+    #else
+    HAPLA_DEF_BASE(nat, , , hapla_popcount_sw)
+    HAPLA_DEF_TRI(nat, , hapla_popcount_sw)
+    #endif
+    #else
+    HAPLA_DEF_TRI(nat, , (unsigned)__builtin_popcountll)
+    #endif
+    #if HAPLA_AVX512_POPCNT
+    #define HAPLA_CALL(fn, ...) \
+        (hapla_has_avx512_popcnt() ? fn##_avx512(__VA_ARGS__) : fn##_nat(__VA_ARGS__))
+    #else
+    #define HAPLA_CALL(fn, ...) fn##_nat(__VA_ARGS__)
+    #endif
+    #endif
 
-    static inline uint32_t hapla_dist_words(const uint64_t *a, const uint64_t *b, Py_ssize_t Q) {
-        return hapla_dist_words_nat(a, b, Q);
-    }
-    static inline uint8_t hapla_best_q1(
-        uint64_t x, const uint64_t *R_act, const uint8_t *act_idx,
-        int n_act, uint32_t B, uint32_t *best_out
-    ) {
-        return hapla_best_q1_nat(x, R_act, act_idx, n_act, B, best_out);
-    }
-    static inline uint8_t hapla_best_q2(
-        const uint64_t *x, const uint64_t *R_act, const uint8_t *act_idx,
-        int n_act, uint32_t B, uint32_t *best_out
-    ) {
-        return hapla_best_q2_nat(x, R_act, act_idx, n_act, B, best_out);
-    }
-    static inline uint8_t hapla_best_multi(
-        const uint64_t *x, uint32_t px, const uint64_t *R_act, const uint32_t *pop_R_act,
-        const uint8_t *act_idx, int n_act, Py_ssize_t Q, uint32_t B, uint32_t *best_out
-    ) {
-        return hapla_best_multi_nat(x, px, R_act, pop_R_act, act_idx, n_act, Q, B, best_out);
-    }
-    static inline Py_ssize_t hapla_scan_chg1_q1(
-        const uint64_t *X0, uint32_t *d_vec, const uint8_t *z,
-        uint32_t *hit_idx, Py_ssize_t U, uint64_t r0, uint8_t k0, int is_max
-    ) {
-        return hapla_scan_chg1_q1_nat(X0, d_vec, z, hit_idx, U, r0, k0, is_max);
-    }
-    static inline Py_ssize_t hapla_scan_chg_q1(
-        const uint64_t *X0, uint32_t *d_vec, const uint8_t *z,
-        const uint64_t *R_chg, const uint8_t *c_idx, int changed,
-        uint32_t *hit_idx, uint8_t *hit_dst, Py_ssize_t U
-    ) {
-        return hapla_scan_chg_q1_nat(X0, d_vec, z, R_chg, c_idx, changed, hit_idx, hit_dst, U);
-    }
-    static inline Py_ssize_t hapla_scan_chg1_q2(
-        const uint64_t *X, uint32_t *d_vec, const uint8_t *z,
-        const uint64_t *r0, uint8_t k0, int is_max, uint32_t *hit_idx, Py_ssize_t U
-    ) {
-        return hapla_scan_chg1_q2_nat(X, d_vec, z, r0, k0, is_max, hit_idx, U);
-    }
-    static inline Py_ssize_t hapla_scan_chg_q2(
-        const uint64_t *X, uint32_t *d_vec, const uint8_t *z,
-        const uint64_t *R_chg, const uint8_t *c_idx, int changed,
-        uint32_t *hit_idx, uint8_t *hit_dst, Py_ssize_t U
-    ) {
-        return hapla_scan_chg_q2_nat(X, d_vec, z, R_chg, c_idx, changed, hit_idx, hit_dst, U);
-    }
-    static inline Py_ssize_t hapla_scan_chg1_multi(
-        const uint64_t *X, const uint32_t *pop_X, uint32_t *d_vec, const uint8_t *z,
-        const uint64_t *r0, uint32_t pr0, uint8_t k0, int is_max,
-        uint32_t *hit_idx, Py_ssize_t U, Py_ssize_t Q
-    ) {
-        return hapla_scan_chg1_multi_nat(X, pop_X, d_vec, z, r0, pr0, k0, is_max, hit_idx, U, Q);
-    }
-    static inline Py_ssize_t hapla_scan_chg_multi(
-        const uint64_t *X, const uint32_t *pop_X, uint32_t *d_vec, const uint8_t *z,
-        const uint64_t *R_chg, const uint32_t *pop_R_chg, const uint8_t *c_idx, int changed,
-        uint32_t *hit_idx, uint8_t *hit_dst, Py_ssize_t U, Py_ssize_t Q
-    ) {
-        return hapla_scan_chg_multi_nat(
-            X, pop_X, d_vec, z, R_chg, pop_R_chg, c_idx, changed, hit_idx, hit_dst, U, Q
-        );
-    }
     static inline void hapla_pop_rows(
         const uint64_t *X, uint32_t *pop_X, Py_ssize_t U, Py_ssize_t Q
     ) {
-        hapla_pop_rows_nat(X, pop_X, U, Q);
+        HAPLA_CALL(hapla_pop_rows, X, pop_X, U, Q);
+    }
+    static inline uint8_t hapla_best_center(
+        const uint64_t *x, uint32_t px, const uint64_t *R_act, const uint32_t *pop_R_act,
+        const uint8_t *act_idx, int n_act, Py_ssize_t Q, uint32_t B, uint32_t *best_out
+    ) {
+        return HAPLA_CALL(hapla_best_center, x, px, R_act, pop_R_act, act_idx, n_act, Q, B, best_out);
+    }
+    static inline void hapla_best_batch(
+        const uint64_t *X, const uint32_t *pts, Py_ssize_t n_pts, const uint64_t *R_act,
+        const uint8_t *act_idx, int n_act, uint32_t B, uint32_t *d_vec, uint8_t *out_dst
+    ) {
+        HAPLA_CALL(hapla_best_batch, X, pts, n_pts, R_act, act_idx, n_act, B, d_vec, out_dst);
+    }
+    static inline Py_ssize_t hapla_scan_chg(
+        const uint64_t *X, const uint32_t *pop_X, uint32_t *d_vec, const uint8_t *z,
+        const uint64_t *R_chg, const uint32_t *pop_R_chg, const uint8_t *c_idx, int changed,
+        int is_max, uint32_t *hit_idx, uint8_t *hit_dst, Py_ssize_t U, Py_ssize_t Q
+    ) {
+        return HAPLA_CALL(
+            hapla_scan_chg, X, pop_X, d_vec, z, R_chg, pop_R_chg, c_idx, changed, is_max,
+            hit_idx, hit_dst, U, Q
+        );
+    }
+    static inline void hapla_update_dcc(
+        const uint64_t *R_act, const uint64_t *R_chg, const uint64_t *R_old,
+        const uint8_t *act_idx, int n_act, const uint8_t *c_idx, int changed,
+        const uint8_t *deact_k, int n_deact, uint32_t *D_cc, Py_ssize_t Q
+    ) {
+        HAPLA_CALL(
+            hapla_update_dcc, R_act, R_chg, R_old, act_idx, n_act, c_idx, changed, deact_k,
+            n_deact, D_cc, Q
+        );
+    }
+    static inline Py_ssize_t hapla_shifted_pass1(
+        const uint64_t *X, const uint64_t *rk, uint32_t *d_vec, const uint32_t *next_u,
+        uint32_t cur, int64_t elkan_lim, Py_ssize_t Q,
+        uint32_t *hit_idx, uint32_t *tmp_d0, uint32_t *rmax_out
+    ) {
+        return HAPLA_CALL(
+            hapla_shifted_pass1, X, rk, d_vec, next_u, cur, elkan_lim, Q, hit_idx, tmp_d0, rmax_out
+        );
     }
     static inline void hapla_best_tri(
         const uint64_t *X, const uint32_t *pts, const uint32_t *d0s, Py_ssize_t n_pts,
-        const uint64_t *r_ref, const uint64_t *R_act, const uint8_t *act_idx,
-        int n_act, int skip_k, Py_ssize_t Q, uint32_t B, uint32_t *out_best, uint8_t *out_dst
+        const uint64_t *r_ref, const uint32_t *dcc_row, const uint64_t *R_act,
+        const uint8_t *act_idx, int n_act, int skip_k, Py_ssize_t Q, uint32_t B,
+        uint32_t *d_vec, uint8_t *out_dst
     ) {
-        hapla_best_tri_nat(
-            X, pts, d0s, n_pts, r_ref, R_act, act_idx, n_act, skip_k, Q, B, out_best, out_dst
+        HAPLA_CALL(
+            hapla_best_tri, X, pts, d0s, n_pts, r_ref, dcc_row, R_act, act_idx, n_act, skip_k,
+            Q, B, d_vec, out_dst
         );
     }
     static inline Py_ssize_t hapla_scan_chg_tri(
         const uint64_t *X, uint32_t *d_vec, const uint32_t *head, const uint32_t *next_u,
-        const uint64_t *R, const uint64_t *R_chg, const uint8_t *act_idx, int n_act,
+        const uint32_t *D_cc, const uint64_t *R_chg, const uint8_t *act_idx, int n_act,
         const uint8_t *c_idx, int changed, uint32_t *rad, uint32_t *hit_idx, uint8_t *hit_dst,
         Py_ssize_t Q
     ) {
-        return hapla_scan_chg_tri_nat(
-            X, d_vec, head, next_u, R, R_chg, act_idx, n_act, c_idx, changed, rad,
-            hit_idx, hit_dst, Q
+        return HAPLA_CALL(
+            hapla_scan_chg_tri, X, d_vec, head, next_u, D_cc, R_chg, act_idx, n_act,
+            c_idx, changed, rad, hit_idx, hit_dst, Q
         );
     }
-    #endif
-    #endif
 
     static inline int hapla_precedes_c(const uint64_t *a, const uint64_t *b, Py_ssize_t Q) {
         for (Py_ssize_t q = Q - 1; q >= 0; q--) {
@@ -1939,40 +1402,105 @@ cdef extern from *:
         return 0;
     }
 
+    static uint32_t hapla_max_u32(const uint32_t *__restrict d, Py_ssize_t U) {
+        uint32_t mx = 0;
+        Py_ssize_t i = 0;
+        #if HAPLA_SSE2
+        if (U >= 8) {
+            __m128i bias = _mm_set1_epi32((int)0x80000000u);
+            __m128i m0 = bias, m1 = bias;
+            for (; i + 8 <= U; i += 8) {
+                __m128i a0 = _mm_xor_si128(_mm_loadu_si128((const __m128i *)(d + i + 0)), bias);
+                __m128i a1 = _mm_xor_si128(_mm_loadu_si128((const __m128i *)(d + i + 4)), bias);
+                __m128i g0 = _mm_cmpgt_epi32(a0, m0);
+                __m128i g1 = _mm_cmpgt_epi32(a1, m1);
+                m0 = _mm_or_si128(_mm_and_si128(g0, a0), _mm_andnot_si128(g0, m0));
+                m1 = _mm_or_si128(_mm_and_si128(g1, a1), _mm_andnot_si128(g1, m1));
+            }
+            __m128i g = _mm_cmpgt_epi32(m1, m0);
+            m0 = _mm_xor_si128(_mm_or_si128(_mm_and_si128(g, m1), _mm_andnot_si128(g, m0)), bias);
+            uint32_t tmp[4];
+            _mm_storeu_si128((__m128i *)tmp, m0);
+            mx = tmp[0] > tmp[1] ? tmp[0] : tmp[1];
+            if (tmp[2] > mx) mx = tmp[2];
+            if (tmp[3] > mx) mx = tmp[3];
+        }
+        #elif HAPLA_NEON
+        if (U >= 4) {
+            uint32x4_t vm = vdupq_n_u32(0);
+            for (; i + 4 <= U; i += 4) vm = vmaxq_u32(vm, vld1q_u32(d + i));
+            mx = vmaxvq_u32(vm);
+        }
+        #endif
+        for (; i < U; i++) if (d[i] > mx) mx = d[i];
+        return mx;
+    }
+
     static Py_ssize_t hapla_furthest(
-        const uint64_t *__restrict X,
-        const uint32_t *__restrict w,
-        const uint32_t *__restrict d,
-        Py_ssize_t U,
-        Py_ssize_t Q,
-        uint32_t limit
+        const uint64_t *__restrict X, const uint32_t *__restrict w,
+        const uint32_t *__restrict d, Py_ssize_t U, Py_ssize_t Q, uint32_t limit
     ) {
         Py_ssize_t best = -1, i = 0;
-        uint32_t best_d = limit, best_w = 0;
-    #if HAPLA_NEON
-        for (; i + 4 <= U; i += 4) {
-            uint32x4_t d4 = vld1q_u32(d + i);
-            if (vmaxvq_u32(d4) >= best_d) {
-                for (int t = 0; t < 4; t++) {
-                    Py_ssize_t idx = i + t;
-                    uint32_t di = d[idx];
-                    if (di < best_d) continue;
-                    if (di > best_d || best < 0) {
-                        best = idx; best_d = di; best_w = w[idx];
-                    } else {
+        uint32_t best_w = 0;
+        #if HAPLA_SSE2 || HAPLA_NEON
+        if (U >= 32) {
+            uint32_t best_d = hapla_max_u32(d, U);
+            if (best_d < limit) return -1;
+            #if HAPLA_SSE2
+            __m128i vb = _mm_set1_epi32((int)best_d);
+            for (; i + 16 <= U; i += 16) {
+                __m128i e0 = _mm_cmpeq_epi32(_mm_loadu_si128((const __m128i *)(d + i + 0)), vb);
+                __m128i e1 = _mm_cmpeq_epi32(_mm_loadu_si128((const __m128i *)(d + i + 4)), vb);
+                __m128i e2 = _mm_cmpeq_epi32(_mm_loadu_si128((const __m128i *)(d + i + 8)), vb);
+                __m128i e3 = _mm_cmpeq_epi32(_mm_loadu_si128((const __m128i *)(d + i + 12)), vb);
+                __m128i any = _mm_or_si128(_mm_or_si128(e0, e1), _mm_or_si128(e2, e3));
+                if (__builtin_expect(_mm_movemask_epi8(any) != 0, 0)) {
+                    for (int t = 0; t < 16; t++) {
+                        Py_ssize_t idx = i + t;
+                        if (d[idx] != best_d) continue;
                         uint32_t wi = w[idx];
-                        if (wi > best_w || (wi == best_w && (
-                            Q == 1
-                            ? (X[idx] < X[best])
-                            : hapla_precedes_c(X + idx * Q, X + best * Q, Q)
+                        if (best < 0 || wi > best_w || (wi == best_w && (
+                            Q == 1 ? (X[idx] < X[best]) : hapla_precedes_c(X + idx * Q, X + best * Q, Q)
                         ))) {
                             best = idx; best_w = wi;
                         }
                     }
                 }
             }
+            #else
+            uint32x4_t vb = vdupq_n_u32(best_d);
+            for (; i + 16 <= U; i += 16) {
+                uint32x4_t e0 = vceqq_u32(vld1q_u32(d + i + 0), vb);
+                uint32x4_t e1 = vceqq_u32(vld1q_u32(d + i + 4), vb);
+                uint32x4_t e2 = vceqq_u32(vld1q_u32(d + i + 8), vb);
+                uint32x4_t e3 = vceqq_u32(vld1q_u32(d + i + 12), vb);
+                if (vmaxvq_u32(vorrq_u32(vorrq_u32(e0, e1), vorrq_u32(e2, e3)))) {
+                    for (int t = 0; t < 16; t++) {
+                        Py_ssize_t idx = i + t;
+                        if (d[idx] != best_d) continue;
+                        uint32_t wi = w[idx];
+                        if (best < 0 || wi > best_w || (wi == best_w && (
+                            Q == 1 ? (X[idx] < X[best]) : hapla_precedes_c(X + idx * Q, X + best * Q, Q)
+                        ))) {
+                            best = idx; best_w = wi;
+                        }
+                    }
+                }
+            }
+            #endif
+            for (; i < U; i++) {
+                if (d[i] != best_d) continue;
+                uint32_t wi = w[i];
+                if (best < 0 || wi > best_w || (wi == best_w && (
+                    Q == 1 ? (X[i] < X[best]) : hapla_precedes_c(X + i * Q, X + best * Q, Q)
+                ))) {
+                    best = i; best_w = wi;
+                }
+            }
+            return best;
         }
-    #endif
+        #endif
+        uint32_t best_d = limit;
         for (; i < U; i++) {
             uint32_t di = d[i];
             if (di < best_d) continue;
@@ -1990,35 +1518,580 @@ cdef extern from *:
         return best;
     }
 
-    static uint32_t hapla_max_u32(const uint32_t *__restrict d, Py_ssize_t U) {
-        uint32_t mx = 0;
-        Py_ssize_t i = 0;
-    #if HAPLA_NEON
-        if (U >= 4) {
-            uint32x4_t vm = vdupq_n_u32(0);
-            for (; i + 4 <= U; i += 4) {
-                vm = vmaxq_u32(vm, vld1q_u32(d + i));
+    #if HAPLA_AVX512
+    HAPLA_TARGET_AVX512_INL
+    static inline void hapla_scatter64_avx512(uint64_t *__restrict out, __m512i vp, Py_ssize_t j) {
+        __m128i l0 = _mm512_castsi512_si128(vp);
+        __m128i l1 = _mm512_extracti32x4_epi32(vp, 1);
+        __m128i l2 = _mm512_extracti32x4_epi32(vp, 2);
+        __m128i l3 = _mm512_extracti32x4_epi32(vp, 3);
+        __m512i w0 = _mm512_cvtepu8_epi64(l0);
+        __m512i w1 = _mm512_cvtepu8_epi64(_mm_srli_si128(l0, 8));
+        __m512i w2 = _mm512_cvtepu8_epi64(l1);
+        __m512i w3 = _mm512_cvtepu8_epi64(_mm_srli_si128(l1, 8));
+        __m512i w4 = _mm512_cvtepu8_epi64(l2);
+        __m512i w5 = _mm512_cvtepu8_epi64(_mm_srli_si128(l2, 8));
+        __m512i w6 = _mm512_cvtepu8_epi64(l3);
+        __m512i w7 = _mm512_cvtepu8_epi64(_mm_srli_si128(l3, 8));
+        if (j == 0) {
+            _mm512_storeu_si512((void *)(out +  0), w0);
+            _mm512_storeu_si512((void *)(out +  8), w1);
+            _mm512_storeu_si512((void *)(out + 16), w2);
+            _mm512_storeu_si512((void *)(out + 24), w3);
+            _mm512_storeu_si512((void *)(out + 32), w4);
+            _mm512_storeu_si512((void *)(out + 40), w5);
+            _mm512_storeu_si512((void *)(out + 48), w6);
+            _mm512_storeu_si512((void *)(out + 56), w7);
+        } else {
+            unsigned int sh = (unsigned int)j;
+            _mm512_storeu_si512((void *)(out +  0), _mm512_or_si512(_mm512_loadu_si512((const void *)(out +  0)), _mm512_slli_epi64(w0, sh)));
+            _mm512_storeu_si512((void *)(out +  8), _mm512_or_si512(_mm512_loadu_si512((const void *)(out +  8)), _mm512_slli_epi64(w1, sh)));
+            _mm512_storeu_si512((void *)(out + 16), _mm512_or_si512(_mm512_loadu_si512((const void *)(out + 16)), _mm512_slli_epi64(w2, sh)));
+            _mm512_storeu_si512((void *)(out + 24), _mm512_or_si512(_mm512_loadu_si512((const void *)(out + 24)), _mm512_slli_epi64(w3, sh)));
+            _mm512_storeu_si512((void *)(out + 32), _mm512_or_si512(_mm512_loadu_si512((const void *)(out + 32)), _mm512_slli_epi64(w4, sh)));
+            _mm512_storeu_si512((void *)(out + 40), _mm512_or_si512(_mm512_loadu_si512((const void *)(out + 40)), _mm512_slli_epi64(w5, sh)));
+            _mm512_storeu_si512((void *)(out + 48), _mm512_or_si512(_mm512_loadu_si512((const void *)(out + 48)), _mm512_slli_epi64(w6, sh)));
+            _mm512_storeu_si512((void *)(out + 56), _mm512_or_si512(_mm512_loadu_si512((const void *)(out + 56)), _mm512_slli_epi64(w7, sh)));
+        }
+    }
+
+    HAPLA_TARGET_AVX512
+    static int hapla_pack_word_complete_avx512(
+        const uint8_t *__restrict G, Py_ssize_t H, Py_ssize_t j_beg, Py_ssize_t bits,
+        Py_ssize_t h0, Py_ssize_t T, uint64_t *__restrict out
+    ) {
+        uint8_t bad = 0;
+        if (bits < 8) memset(out, 0, (size_t)T * sizeof(uint64_t));
+        Py_ssize_t j = 0;
+        __m512i vbad = _mm512_setzero_si512();
+        const __m512i vfe = _mm512_set1_epi8((char)0xFEu);
+        for (; j + 8 <= bits; j += 8) {
+            const uint8_t *__restrict r0 = G + (j_beg + j + 0) * H + h0;
+            const uint8_t *__restrict r1 = G + (j_beg + j + 1) * H + h0;
+            const uint8_t *__restrict r2 = G + (j_beg + j + 2) * H + h0;
+            const uint8_t *__restrict r3 = G + (j_beg + j + 3) * H + h0;
+            const uint8_t *__restrict r4 = G + (j_beg + j + 4) * H + h0;
+            const uint8_t *__restrict r5 = G + (j_beg + j + 5) * H + h0;
+            const uint8_t *__restrict r6 = G + (j_beg + j + 6) * H + h0;
+            const uint8_t *__restrict r7 = G + (j_beg + j + 7) * H + h0;
+            Py_ssize_t t = 0;
+            for (; t + 64 <= T; t += 64) {
+                __m512i a0 = _mm512_loadu_si512((const void *)(r0 + t));
+                __m512i a1 = _mm512_loadu_si512((const void *)(r1 + t));
+                __m512i a2 = _mm512_loadu_si512((const void *)(r2 + t));
+                __m512i a3 = _mm512_loadu_si512((const void *)(r3 + t));
+                __m512i a4 = _mm512_loadu_si512((const void *)(r4 + t));
+                __m512i a5 = _mm512_loadu_si512((const void *)(r5 + t));
+                __m512i a6 = _mm512_loadu_si512((const void *)(r6 + t));
+                __m512i a7 = _mm512_loadu_si512((const void *)(r7 + t));
+                __m512i any = _mm512_or_si512(
+                    _mm512_or_si512(_mm512_or_si512(a0, a1), _mm512_or_si512(a2, a3)),
+                    _mm512_or_si512(_mm512_or_si512(a4, a5), _mm512_or_si512(a6, a7))
+                );
+                vbad = _mm512_or_si512(vbad, any);
+                __m512i p01 = _mm512_or_si512(a0, _mm512_add_epi8(a1, a1));
+                __m512i p23 = _mm512_or_si512(a2, _mm512_add_epi8(a3, a3));
+                __m512i p45 = _mm512_or_si512(a4, _mm512_add_epi8(a5, a5));
+                __m512i p67 = _mm512_or_si512(a6, _mm512_add_epi8(a7, a7));
+                __m512i p03 = _mm512_or_si512(p01, _mm512_slli_epi16(p23, 2));
+                __m512i p47 = _mm512_or_si512(p45, _mm512_slli_epi16(p67, 2));
+                __m512i vp = _mm512_or_si512(p03, _mm512_slli_epi16(p47, 4));
+                hapla_scatter64_avx512(out + t, vp, j);
             }
-            mx = vmaxvq_u32(vm);
+            for (; t < T; t++) {
+                uint8_t b0 = r0[t], b1 = r1[t], b2 = r2[t], b3 = r3[t];
+                uint8_t b4 = r4[t], b5 = r5[t], b6 = r6[t], b7 = r7[t];
+                bad |= (uint8_t)((b0 | b1 | b2 | b3 | b4 | b5 | b6 | b7) & 0xFEu);
+                uint64_t byte_val = (uint64_t)(
+                    (b0 & 1u) | ((b1 & 1u) << 1) | ((b2 & 1u) << 2) | ((b3 & 1u) << 3) |
+                    ((b4 & 1u) << 4) | ((b5 & 1u) << 5) | ((b6 & 1u) << 6) | ((b7 & 1u) << 7)
+                );
+                if (j == 0) out[t] = byte_val;
+                else out[t] |= byte_val << j;
+            }
         }
+        for (; j < bits; j++) {
+            const uint8_t *__restrict rj = G + (j_beg + j) * H + h0;
+            for (Py_ssize_t t = 0; t < T; t++) {
+                uint8_t v = rj[t];
+                bad |= (uint8_t)(v & 0xFEu);
+                out[t] |= (uint64_t)(v & 1u) << j;
+            }
+        }
+        if (_mm512_test_epi8_mask(vbad, vfe) != 0) bad = 1;
+        return bad != 0;
+    }
+
+    HAPLA_TARGET_AVX512
+    static int hapla_pack_b16_u16_avx512(
+        const uint8_t *__restrict G, Py_ssize_t H, uint16_t *__restrict out
+    ) {
+        const uint8_t *__restrict r0 = G + 0 * H, *__restrict r1 = G + 1 * H;
+        const uint8_t *__restrict r2 = G + 2 * H, *__restrict r3 = G + 3 * H;
+        const uint8_t *__restrict r4 = G + 4 * H, *__restrict r5 = G + 5 * H;
+        const uint8_t *__restrict r6 = G + 6 * H, *__restrict r7 = G + 7 * H;
+        const uint8_t *__restrict r8 = G + 8 * H, *__restrict r9 = G + 9 * H;
+        const uint8_t *__restrict ra = G + 10 * H, *__restrict rb = G + 11 * H;
+        const uint8_t *__restrict rc = G + 12 * H, *__restrict rd = G + 13 * H;
+        const uint8_t *__restrict re = G + 14 * H, *__restrict rf = G + 15 * H;
+        __m512i vbad = _mm512_setzero_si512();
+        const __m512i vfe = _mm512_set1_epi8((char)0xFEu);
+        const __m512i p_lo = _mm512_setr_epi64(0, 1, 8, 9, 2, 3, 10, 11);
+        const __m512i p_hi = _mm512_setr_epi64(4, 5, 12, 13, 6, 7, 14, 15);
+        Py_ssize_t h = 0;
+        for (; h + 64 <= H; h += 64) {
+            __m512i a0 = _mm512_loadu_si512((const void *)(r0 + h));
+            __m512i a1 = _mm512_loadu_si512((const void *)(r1 + h));
+            __m512i a2 = _mm512_loadu_si512((const void *)(r2 + h));
+            __m512i a3 = _mm512_loadu_si512((const void *)(r3 + h));
+            __m512i a4 = _mm512_loadu_si512((const void *)(r4 + h));
+            __m512i a5 = _mm512_loadu_si512((const void *)(r5 + h));
+            __m512i a6 = _mm512_loadu_si512((const void *)(r6 + h));
+            __m512i a7 = _mm512_loadu_si512((const void *)(r7 + h));
+            __m512i any0 = _mm512_or_si512(
+                _mm512_or_si512(_mm512_or_si512(a0, a1), _mm512_or_si512(a2, a3)),
+                _mm512_or_si512(_mm512_or_si512(a4, a5), _mm512_or_si512(a6, a7))
+            );
+            __m512i lo = _mm512_or_si512(
+                _mm512_or_si512(
+                    _mm512_or_si512(a0, _mm512_add_epi8(a1, a1)),
+                    _mm512_slli_epi16(_mm512_or_si512(a2, _mm512_add_epi8(a3, a3)), 2)
+                ),
+                _mm512_slli_epi16(
+                    _mm512_or_si512(
+                        _mm512_or_si512(a4, _mm512_add_epi8(a5, a5)),
+                        _mm512_slli_epi16(_mm512_or_si512(a6, _mm512_add_epi8(a7, a7)), 2)
+                    ),
+                    4
+                )
+            );
+            __m512i b0 = _mm512_loadu_si512((const void *)(r8 + h));
+            __m512i b1 = _mm512_loadu_si512((const void *)(r9 + h));
+            __m512i b2 = _mm512_loadu_si512((const void *)(ra + h));
+            __m512i b3 = _mm512_loadu_si512((const void *)(rb + h));
+            __m512i b4 = _mm512_loadu_si512((const void *)(rc + h));
+            __m512i b5 = _mm512_loadu_si512((const void *)(rd + h));
+            __m512i b6 = _mm512_loadu_si512((const void *)(re + h));
+            __m512i b7 = _mm512_loadu_si512((const void *)(rf + h));
+            __m512i any1 = _mm512_or_si512(
+                _mm512_or_si512(_mm512_or_si512(b0, b1), _mm512_or_si512(b2, b3)),
+                _mm512_or_si512(_mm512_or_si512(b4, b5), _mm512_or_si512(b6, b7))
+            );
+            vbad = _mm512_or_si512(vbad, _mm512_or_si512(any0, any1));
+            __m512i hi = _mm512_or_si512(
+                _mm512_or_si512(
+                    _mm512_or_si512(b0, _mm512_add_epi8(b1, b1)),
+                    _mm512_slli_epi16(_mm512_or_si512(b2, _mm512_add_epi8(b3, b3)), 2)
+                ),
+                _mm512_slli_epi16(
+                    _mm512_or_si512(
+                        _mm512_or_si512(b4, _mm512_add_epi8(b5, b5)),
+                        _mm512_slli_epi16(_mm512_or_si512(b6, _mm512_add_epi8(b7, b7)), 2)
+                    ),
+                    4
+                )
+            );
+            __m512i u_lo = _mm512_unpacklo_epi8(lo, hi);
+            __m512i u_hi = _mm512_unpackhi_epi8(lo, hi);
+            _mm512_storeu_si512((void *)(out + h +  0), _mm512_permutex2var_epi64(u_lo, p_lo, u_hi));
+            _mm512_storeu_si512((void *)(out + h + 32), _mm512_permutex2var_epi64(u_lo, p_hi, u_hi));
+        }
+        uint8_t bad = (_mm512_test_epi8_mask(vbad, vfe) != 0);
+        for (; h < H; h++) {
+            uint16_t v = 0;
+            uint8_t any = 0;
+            for (int b = 0; b < 16; b++) {
+                uint8_t x = G[(Py_ssize_t)b * H + h];
+                any |= x;
+                v |= (uint16_t)(x & 1u) << b;
+            }
+            bad |= (uint8_t)((any & 0xFEu) != 0);
+            out[h] = v;
+        }
+        return bad != 0;
+    }
+
+    HAPLA_TARGET_AVX512
+    static int hapla_pack_word_missing_avx512(
+        const uint8_t *__restrict G, Py_ssize_t H, Py_ssize_t j_beg, Py_ssize_t bits,
+        Py_ssize_t h0, Py_ssize_t T, uint64_t *__restrict out,
+        uint64_t *__restrict mask_out, uint8_t *__restrict miss_flag
+    ) {
+        int bad = 0;
+        memset(out, 0, (size_t)T * sizeof(uint64_t));
+        if (mask_out != NULL) memset(mask_out, 0, (size_t)T * sizeof(uint64_t));
+        const __m512i vfe = _mm512_set1_epi8((char)0xFEu);
+        Py_ssize_t j = 0;
+        for (; j + 8 <= bits; j += 8) {
+            const uint8_t *__restrict r0 = G + (j_beg + j + 0) * H + h0;
+            const uint8_t *__restrict r1 = G + (j_beg + j + 1) * H + h0;
+            const uint8_t *__restrict r2 = G + (j_beg + j + 2) * H + h0;
+            const uint8_t *__restrict r3 = G + (j_beg + j + 3) * H + h0;
+            const uint8_t *__restrict r4 = G + (j_beg + j + 4) * H + h0;
+            const uint8_t *__restrict r5 = G + (j_beg + j + 5) * H + h0;
+            const uint8_t *__restrict r6 = G + (j_beg + j + 6) * H + h0;
+            const uint8_t *__restrict r7 = G + (j_beg + j + 7) * H + h0;
+            Py_ssize_t t = 0;
+            for (; t + 64 <= T; t += 64) {
+                __m512i a0 = _mm512_loadu_si512((const void *)(r0 + t));
+                __m512i a1 = _mm512_loadu_si512((const void *)(r1 + t));
+                __m512i a2 = _mm512_loadu_si512((const void *)(r2 + t));
+                __m512i a3 = _mm512_loadu_si512((const void *)(r3 + t));
+                __m512i a4 = _mm512_loadu_si512((const void *)(r4 + t));
+                __m512i a5 = _mm512_loadu_si512((const void *)(r5 + t));
+                __m512i a6 = _mm512_loadu_si512((const void *)(r6 + t));
+                __m512i a7 = _mm512_loadu_si512((const void *)(r7 + t));
+                __m512i any = _mm512_or_si512(
+                    _mm512_or_si512(_mm512_or_si512(a0, a1), _mm512_or_si512(a2, a3)),
+                    _mm512_or_si512(_mm512_or_si512(a4, a5), _mm512_or_si512(a6, a7))
+                );
+                if (__builtin_expect(_mm512_test_epi8_mask(any, vfe) == 0, 1)) {
+                    __m512i p01 = _mm512_or_si512(a0, _mm512_add_epi8(a1, a1));
+                    __m512i p23 = _mm512_or_si512(a2, _mm512_add_epi8(a3, a3));
+                    __m512i p45 = _mm512_or_si512(a4, _mm512_add_epi8(a5, a5));
+                    __m512i p67 = _mm512_or_si512(a6, _mm512_add_epi8(a7, a7));
+                    __m512i p03 = _mm512_or_si512(p01, _mm512_slli_epi16(p23, 2));
+                    __m512i p47 = _mm512_or_si512(p45, _mm512_slli_epi16(p67, 2));
+                    __m512i vp = _mm512_or_si512(p03, _mm512_slli_epi16(p47, 4));
+                    hapla_scatter64_avx512(out + t, vp, j);
+                } else {
+                    for (int u = 0; u < 64; u++) {
+                        Py_ssize_t k = t + u;
+                        uint8_t vals[8] = {
+                            r0[k], r1[k], r2[k], r3[k], r4[k], r5[k], r6[k], r7[k]
+                        };
+                        uint64_t xw = 0, mw = 0;
+                        for (int b = 0; b < 8; b++) {
+                            if (vals[b] <= 1u) xw |= (uint64_t)vals[b] << b;
+                            else if (vals[b] == 255u) {
+                                mw |= 1ULL << b;
+                                if (miss_flag != NULL) miss_flag[k] = 1;
+                            } else bad = 1;
+                        }
+                        out[k] |= xw << j;
+                        if (mask_out != NULL) mask_out[k] |= mw << j;
+                    }
+                }
+            }
+            for (; t < T; t++) {
+                uint8_t vals[8] = {
+                    r0[t], r1[t], r2[t], r3[t], r4[t], r5[t], r6[t], r7[t]
+                };
+                uint64_t xw = 0, mw = 0;
+                for (int b = 0; b < 8; b++) {
+                    if (vals[b] <= 1u) xw |= (uint64_t)vals[b] << b;
+                    else if (vals[b] == 255u) {
+                        mw |= 1ULL << b;
+                        if (miss_flag != NULL) miss_flag[t] = 1;
+                    } else bad = 1;
+                }
+                out[t] |= xw << j;
+                if (mask_out != NULL) mask_out[t] |= mw << j;
+            }
+        }
+        for (; j < bits; j++) {
+            const uint8_t *__restrict rj = G + (j_beg + j) * H + h0;
+            for (Py_ssize_t t = 0; t < T; t++) {
+                uint8_t v = rj[t];
+                if (v <= 1u) out[t] |= (uint64_t)v << j;
+                else if (v == 255u) {
+                    if (mask_out != NULL) mask_out[t] |= 1ULL << j;
+                    if (miss_flag != NULL) miss_flag[t] = 1;
+                } else bad = 1;
+            }
+        }
+        return bad;
+    }
     #endif
-        for (; i < U; i++) {
-            if (d[i] > mx) mx = d[i];
+
+    #if HAPLA_AVX2
+    HAPLA_TARGET_AVX2
+    static int hapla_pack_word_complete_avx2(
+        const uint8_t *__restrict G, Py_ssize_t H, Py_ssize_t j_beg, Py_ssize_t bits,
+        Py_ssize_t h0, Py_ssize_t T, uint64_t *__restrict out
+    ) {
+        uint8_t bad = 0;
+        if (bits < 8) memset(out, 0, (size_t)T * sizeof(uint64_t));
+        Py_ssize_t j = 0;
+        __m256i vbad = _mm256_setzero_si256();
+        const __m256i vfe = _mm256_set1_epi8((char)0xFEu);
+        for (; j + 8 <= bits; j += 8) {
+            const uint8_t *__restrict r0 = G + (j_beg + j + 0) * H + h0;
+            const uint8_t *__restrict r1 = G + (j_beg + j + 1) * H + h0;
+            const uint8_t *__restrict r2 = G + (j_beg + j + 2) * H + h0;
+            const uint8_t *__restrict r3 = G + (j_beg + j + 3) * H + h0;
+            const uint8_t *__restrict r4 = G + (j_beg + j + 4) * H + h0;
+            const uint8_t *__restrict r5 = G + (j_beg + j + 5) * H + h0;
+            const uint8_t *__restrict r6 = G + (j_beg + j + 6) * H + h0;
+            const uint8_t *__restrict r7 = G + (j_beg + j + 7) * H + h0;
+            Py_ssize_t t = 0;
+            for (; t + 32 <= T; t += 32) {
+                __m256i a0 = _mm256_loadu_si256((const __m256i *)(r0 + t));
+                __m256i a1 = _mm256_loadu_si256((const __m256i *)(r1 + t));
+                __m256i a2 = _mm256_loadu_si256((const __m256i *)(r2 + t));
+                __m256i a3 = _mm256_loadu_si256((const __m256i *)(r3 + t));
+                __m256i a4 = _mm256_loadu_si256((const __m256i *)(r4 + t));
+                __m256i a5 = _mm256_loadu_si256((const __m256i *)(r5 + t));
+                __m256i a6 = _mm256_loadu_si256((const __m256i *)(r6 + t));
+                __m256i a7 = _mm256_loadu_si256((const __m256i *)(r7 + t));
+                __m256i any = _mm256_or_si256(
+                    _mm256_or_si256(_mm256_or_si256(a0, a1), _mm256_or_si256(a2, a3)),
+                    _mm256_or_si256(_mm256_or_si256(a4, a5), _mm256_or_si256(a6, a7))
+                );
+                vbad = _mm256_or_si256(vbad, _mm256_and_si256(any, vfe));
+                __m256i p01 = _mm256_or_si256(a0, _mm256_add_epi8(a1, a1));
+                __m256i p23 = _mm256_or_si256(a2, _mm256_add_epi8(a3, a3));
+                __m256i p45 = _mm256_or_si256(a4, _mm256_add_epi8(a5, a5));
+                __m256i p67 = _mm256_or_si256(a6, _mm256_add_epi8(a7, a7));
+                __m256i p03 = _mm256_or_si256(p01, _mm256_slli_epi16(p23, 2));
+                __m256i p47 = _mm256_or_si256(p45, _mm256_slli_epi16(p67, 2));
+                __m256i vp = _mm256_or_si256(p03, _mm256_slli_epi16(p47, 4));
+                uint8_t tmp[32];
+                _mm256_storeu_si256((__m256i *)tmp, vp);
+                if (j == 0) {
+                    for (int u = 0; u < 32; u++) out[t + u] = (uint64_t)tmp[u];
+                } else {
+                    for (int u = 0; u < 32; u++) out[t + u] |= (uint64_t)tmp[u] << j;
+                }
+            }
+            for (; t < T; t++) {
+                uint8_t b0 = r0[t], b1 = r1[t], b2 = r2[t], b3 = r3[t];
+                uint8_t b4 = r4[t], b5 = r5[t], b6 = r6[t], b7 = r7[t];
+                bad |= (uint8_t)((b0 | b1 | b2 | b3 | b4 | b5 | b6 | b7) & 0xFEu);
+                uint64_t byte_val = (uint64_t)(
+                    (b0 & 1u) | ((b1 & 1u) << 1) | ((b2 & 1u) << 2) | ((b3 & 1u) << 3) |
+                    ((b4 & 1u) << 4) | ((b5 & 1u) << 5) | ((b6 & 1u) << 6) | ((b7 & 1u) << 7)
+                );
+                if (j == 0) out[t] = byte_val;
+                else out[t] |= byte_val << j;
+            }
         }
-        return mx;
+        for (; j < bits; j++) {
+            const uint8_t *__restrict rj = G + (j_beg + j) * H + h0;
+            for (Py_ssize_t t = 0; t < T; t++) {
+                uint8_t v = rj[t];
+                bad |= (uint8_t)(v & 0xFEu);
+                out[t] |= (uint64_t)(v & 1u) << j;
+            }
+        }
+        if (_mm256_movemask_epi8(_mm256_cmpeq_epi8(vbad, _mm256_setzero_si256())) != -1) bad = 1;
+        return bad != 0;
+    }
+
+    HAPLA_TARGET_AVX2
+    static int hapla_pack_b16_u16_avx2(
+        const uint8_t *__restrict G, Py_ssize_t H, uint16_t *__restrict out
+    ) {
+        const uint8_t *__restrict r0 = G + 0 * H, *__restrict r1 = G + 1 * H;
+        const uint8_t *__restrict r2 = G + 2 * H, *__restrict r3 = G + 3 * H;
+        const uint8_t *__restrict r4 = G + 4 * H, *__restrict r5 = G + 5 * H;
+        const uint8_t *__restrict r6 = G + 6 * H, *__restrict r7 = G + 7 * H;
+        const uint8_t *__restrict r8 = G + 8 * H, *__restrict r9 = G + 9 * H;
+        const uint8_t *__restrict ra = G + 10 * H, *__restrict rb = G + 11 * H;
+        const uint8_t *__restrict rc = G + 12 * H, *__restrict rd = G + 13 * H;
+        const uint8_t *__restrict re = G + 14 * H, *__restrict rf = G + 15 * H;
+        __m256i vbad = _mm256_setzero_si256();
+        const __m256i vfe = _mm256_set1_epi8((char)0xFEu);
+        Py_ssize_t h = 0;
+        for (; h + 32 <= H; h += 32) {
+            __m256i a0 = _mm256_loadu_si256((const __m256i *)(r0 + h));
+            __m256i a1 = _mm256_loadu_si256((const __m256i *)(r1 + h));
+            __m256i a2 = _mm256_loadu_si256((const __m256i *)(r2 + h));
+            __m256i a3 = _mm256_loadu_si256((const __m256i *)(r3 + h));
+            __m256i a4 = _mm256_loadu_si256((const __m256i *)(r4 + h));
+            __m256i a5 = _mm256_loadu_si256((const __m256i *)(r5 + h));
+            __m256i a6 = _mm256_loadu_si256((const __m256i *)(r6 + h));
+            __m256i a7 = _mm256_loadu_si256((const __m256i *)(r7 + h));
+            __m256i any0 = _mm256_or_si256(
+                _mm256_or_si256(_mm256_or_si256(a0, a1), _mm256_or_si256(a2, a3)),
+                _mm256_or_si256(_mm256_or_si256(a4, a5), _mm256_or_si256(a6, a7))
+            );
+            __m256i lo = _mm256_or_si256(
+                _mm256_or_si256(
+                    _mm256_or_si256(a0, _mm256_add_epi8(a1, a1)),
+                    _mm256_slli_epi16(_mm256_or_si256(a2, _mm256_add_epi8(a3, a3)), 2)
+                ),
+                _mm256_slli_epi16(
+                    _mm256_or_si256(
+                        _mm256_or_si256(a4, _mm256_add_epi8(a5, a5)),
+                        _mm256_slli_epi16(_mm256_or_si256(a6, _mm256_add_epi8(a7, a7)), 2)
+                    ),
+                    4
+                )
+            );
+            __m256i b0 = _mm256_loadu_si256((const __m256i *)(r8 + h));
+            __m256i b1 = _mm256_loadu_si256((const __m256i *)(r9 + h));
+            __m256i b2 = _mm256_loadu_si256((const __m256i *)(ra + h));
+            __m256i b3 = _mm256_loadu_si256((const __m256i *)(rb + h));
+            __m256i b4 = _mm256_loadu_si256((const __m256i *)(rc + h));
+            __m256i b5 = _mm256_loadu_si256((const __m256i *)(rd + h));
+            __m256i b6 = _mm256_loadu_si256((const __m256i *)(re + h));
+            __m256i b7 = _mm256_loadu_si256((const __m256i *)(rf + h));
+            __m256i any1 = _mm256_or_si256(
+                _mm256_or_si256(_mm256_or_si256(b0, b1), _mm256_or_si256(b2, b3)),
+                _mm256_or_si256(_mm256_or_si256(b4, b5), _mm256_or_si256(b6, b7))
+            );
+            vbad = _mm256_or_si256(vbad, _mm256_and_si256(_mm256_or_si256(any0, any1), vfe));
+            __m256i hi = _mm256_or_si256(
+                _mm256_or_si256(
+                    _mm256_or_si256(b0, _mm256_add_epi8(b1, b1)),
+                    _mm256_slli_epi16(_mm256_or_si256(b2, _mm256_add_epi8(b3, b3)), 2)
+                ),
+                _mm256_slli_epi16(
+                    _mm256_or_si256(
+                        _mm256_or_si256(b4, _mm256_add_epi8(b5, b5)),
+                        _mm256_slli_epi16(_mm256_or_si256(b6, _mm256_add_epi8(b7, b7)), 2)
+                    ),
+                    4
+                )
+            );
+            __m256i u_lo = _mm256_unpacklo_epi8(lo, hi);
+            __m256i u_hi = _mm256_unpackhi_epi8(lo, hi);
+            _mm256_storeu_si256((__m256i *)(out + h), _mm256_permute2x128_si256(u_lo, u_hi, 0x20));
+            _mm256_storeu_si256((__m256i *)(out + h + 16), _mm256_permute2x128_si256(u_lo, u_hi, 0x31));
+        }
+        uint8_t bad = (_mm256_movemask_epi8(_mm256_cmpeq_epi8(vbad, _mm256_setzero_si256())) != -1);
+        for (; h < H; h++) {
+            uint16_t v = 0;
+            uint8_t any = 0;
+            for (int b = 0; b < 16; b++) {
+                uint8_t x = G[(Py_ssize_t)b * H + h];
+                any |= x;
+                v |= (uint16_t)(x & 1u) << b;
+            }
+            bad |= (uint8_t)((any & 0xFEu) != 0);
+            out[h] = v;
+        }
+        return bad != 0;
+    }
+
+    HAPLA_TARGET_AVX2
+    static int hapla_pack_word_missing_avx2(
+        const uint8_t *__restrict G, Py_ssize_t H, Py_ssize_t j_beg, Py_ssize_t bits,
+        Py_ssize_t h0, Py_ssize_t T, uint64_t *__restrict out,
+        uint64_t *__restrict mask_out, uint8_t *__restrict miss_flag
+    ) {
+        int bad = 0;
+        memset(out, 0, (size_t)T * sizeof(uint64_t));
+        if (mask_out != NULL) memset(mask_out, 0, (size_t)T * sizeof(uint64_t));
+        const __m256i vfe = _mm256_set1_epi8((char)0xFEu);
+        const __m256i zero = _mm256_setzero_si256();
+        Py_ssize_t j = 0;
+        for (; j + 8 <= bits; j += 8) {
+            const uint8_t *__restrict r0 = G + (j_beg + j + 0) * H + h0;
+            const uint8_t *__restrict r1 = G + (j_beg + j + 1) * H + h0;
+            const uint8_t *__restrict r2 = G + (j_beg + j + 2) * H + h0;
+            const uint8_t *__restrict r3 = G + (j_beg + j + 3) * H + h0;
+            const uint8_t *__restrict r4 = G + (j_beg + j + 4) * H + h0;
+            const uint8_t *__restrict r5 = G + (j_beg + j + 5) * H + h0;
+            const uint8_t *__restrict r6 = G + (j_beg + j + 6) * H + h0;
+            const uint8_t *__restrict r7 = G + (j_beg + j + 7) * H + h0;
+            Py_ssize_t t = 0;
+            for (; t + 32 <= T; t += 32) {
+                __m256i a0 = _mm256_loadu_si256((const __m256i *)(r0 + t));
+                __m256i a1 = _mm256_loadu_si256((const __m256i *)(r1 + t));
+                __m256i a2 = _mm256_loadu_si256((const __m256i *)(r2 + t));
+                __m256i a3 = _mm256_loadu_si256((const __m256i *)(r3 + t));
+                __m256i a4 = _mm256_loadu_si256((const __m256i *)(r4 + t));
+                __m256i a5 = _mm256_loadu_si256((const __m256i *)(r5 + t));
+                __m256i a6 = _mm256_loadu_si256((const __m256i *)(r6 + t));
+                __m256i a7 = _mm256_loadu_si256((const __m256i *)(r7 + t));
+                __m256i any = _mm256_or_si256(
+                    _mm256_or_si256(_mm256_or_si256(a0, a1), _mm256_or_si256(a2, a3)),
+                    _mm256_or_si256(_mm256_or_si256(a4, a5), _mm256_or_si256(a6, a7))
+                );
+                if (__builtin_expect(
+                    _mm256_movemask_epi8(_mm256_cmpeq_epi8(_mm256_and_si256(any, vfe), zero)) == -1, 1
+                )) {
+                    __m256i p01 = _mm256_or_si256(a0, _mm256_add_epi8(a1, a1));
+                    __m256i p23 = _mm256_or_si256(a2, _mm256_add_epi8(a3, a3));
+                    __m256i p45 = _mm256_or_si256(a4, _mm256_add_epi8(a5, a5));
+                    __m256i p67 = _mm256_or_si256(a6, _mm256_add_epi8(a7, a7));
+                    __m256i p03 = _mm256_or_si256(p01, _mm256_slli_epi16(p23, 2));
+                    __m256i p47 = _mm256_or_si256(p45, _mm256_slli_epi16(p67, 2));
+                    __m256i vp = _mm256_or_si256(p03, _mm256_slli_epi16(p47, 4));
+                    uint8_t tmp[32];
+                    _mm256_storeu_si256((__m256i *)tmp, vp);
+                    for (int u = 0; u < 32; u++) out[t + u] |= (uint64_t)tmp[u] << j;
+                } else {
+                    for (int u = 0; u < 32; u++) {
+                        Py_ssize_t k = t + u;
+                        uint8_t vals[8] = {
+                            r0[k], r1[k], r2[k], r3[k], r4[k], r5[k], r6[k], r7[k]
+                        };
+                        uint64_t xw = 0, mw = 0;
+                        for (int b = 0; b < 8; b++) {
+                            if (vals[b] <= 1u) xw |= (uint64_t)vals[b] << b;
+                            else if (vals[b] == 255u) {
+                                mw |= 1ULL << b;
+                                if (miss_flag != NULL) miss_flag[k] = 1;
+                            } else bad = 1;
+                        }
+                        out[k] |= xw << j;
+                        if (mask_out != NULL) mask_out[k] |= mw << j;
+                    }
+                }
+            }
+            for (; t < T; t++) {
+                uint8_t vals[8] = {
+                    r0[t], r1[t], r2[t], r3[t], r4[t], r5[t], r6[t], r7[t]
+                };
+                uint64_t xw = 0, mw = 0;
+                for (int b = 0; b < 8; b++) {
+                    if (vals[b] <= 1u) xw |= (uint64_t)vals[b] << b;
+                    else if (vals[b] == 255u) {
+                        mw |= 1ULL << b;
+                        if (miss_flag != NULL) miss_flag[t] = 1;
+                    } else bad = 1;
+                }
+                out[t] |= xw << j;
+                if (mask_out != NULL) mask_out[t] |= mw << j;
+            }
+        }
+        for (; j < bits; j++) {
+            const uint8_t *__restrict rj = G + (j_beg + j) * H + h0;
+            for (Py_ssize_t t = 0; t < T; t++) {
+                uint8_t v = rj[t];
+                if (v <= 1u) out[t] |= (uint64_t)v << j;
+                else if (v == 255u) {
+                    if (mask_out != NULL) mask_out[t] |= 1ULL << j;
+                    if (miss_flag != NULL) miss_flag[t] = 1;
+                } else bad = 1;
+            }
+        }
+        return bad;
+    }
+    #endif
+
+    static inline int hapla_pack_b16_u16(
+        const uint8_t *__restrict G, Py_ssize_t H, uint16_t *__restrict out
+    ) {
+        #if HAPLA_AVX512
+        if (hapla_has_avx512() && H >= 64) return hapla_pack_b16_u16_avx512(G, H, out);
+        #endif
+        #if HAPLA_AVX2
+        if (hapla_has_avx2()) return hapla_pack_b16_u16_avx2(G, H, out);
+        #endif
+        (void)G; (void)H; (void)out;
+        return 0;
     }
 
     static inline int hapla_pack_word_complete(
-        const uint8_t *__restrict G,
-        Py_ssize_t H,
-        Py_ssize_t j_beg,
-        Py_ssize_t bits,
-        Py_ssize_t h0,
-        Py_ssize_t T,
-        uint64_t *__restrict out
+        const uint8_t *__restrict G, Py_ssize_t H, Py_ssize_t j_beg, Py_ssize_t bits,
+        Py_ssize_t h0, Py_ssize_t T, uint64_t *__restrict out
     ) {
+        #if HAPLA_AVX512
+        if (hapla_has_avx512() && T >= 64 && bits >= 8) {
+            return hapla_pack_word_complete_avx512(G, H, j_beg, bits, h0, T, out);
+        }
+        #endif
+        #if HAPLA_AVX2
+        if (hapla_has_avx2() && T >= 32 && bits >= 8) {
+            return hapla_pack_word_complete_avx2(G, H, j_beg, bits, h0, T, out);
+        }
+        #endif
         uint8_t bad = 0;
-        memset(out, 0, (size_t)T * sizeof(uint64_t));
+        if (bits < 8) memset(out, 0, (size_t)T * sizeof(uint64_t));
         Py_ssize_t j = 0;
         #if HAPLA_NEON
         uint8x16_t vbad = vdupq_n_u8(0);
@@ -2026,7 +2099,6 @@ cdef extern from *:
         #elif HAPLA_SSE2
         __m128i vbad = _mm_setzero_si128();
         const __m128i vfe = _mm_set1_epi8((char)0xFEu);
-        const __m128i v01 = _mm_set1_epi8(1);
         #endif
         for (; j + 8 <= bits; j += 8) {
             const uint8_t *__restrict r0 = G + (j_beg + j + 0) * H + h0;
@@ -2049,15 +2121,15 @@ cdef extern from *:
                     vorrq_u8(vorrq_u8(a4, a5), vorrq_u8(a6, a7))
                 );
                 vbad = vorrq_u8(vbad, vandq_u8(any, vfe));
-                uint8x16_t p01 = vsliq_n_u8(a0, a1, 1);
-                uint8x16_t p23 = vsliq_n_u8(a2, a3, 1);
-                uint8x16_t p45 = vsliq_n_u8(a4, a5, 1);
-                uint8x16_t p67 = vsliq_n_u8(a6, a7, 1);
+                uint8x16_t p01 = vsliq_n_u8(a0, a1, 1), p23 = vsliq_n_u8(a2, a3, 1);
+                uint8x16_t p45 = vsliq_n_u8(a4, a5, 1), p67 = vsliq_n_u8(a6, a7, 1);
                 uint8x16_t vp = vsliq_n_u8(vsliq_n_u8(p01, p23, 2), vsliq_n_u8(p45, p67, 2), 4);
                 uint8_t tmp[16];
                 vst1q_u8(tmp, vp);
-                for (int u = 0; u < 16; u++) {
-                    out[t + u] |= (uint64_t)tmp[u] << j;
+                if (j == 0) {
+                    for (int u = 0; u < 16; u++) out[t + u] = (uint64_t)tmp[u];
+                } else {
+                    for (int u = 0; u < 16; u++) out[t + u] |= (uint64_t)tmp[u] << j;
                 }
             }
             #elif HAPLA_SSE2
@@ -2075,10 +2147,6 @@ cdef extern from *:
                     _mm_or_si128(_mm_or_si128(a4, a5), _mm_or_si128(a6, a7))
                 );
                 vbad = _mm_or_si128(vbad, _mm_and_si128(any, vfe));
-                a0 = _mm_and_si128(a0, v01); a1 = _mm_and_si128(a1, v01);
-                a2 = _mm_and_si128(a2, v01); a3 = _mm_and_si128(a3, v01);
-                a4 = _mm_and_si128(a4, v01); a5 = _mm_and_si128(a5, v01);
-                a6 = _mm_and_si128(a6, v01); a7 = _mm_and_si128(a7, v01);
                 __m128i p01 = _mm_or_si128(a0, _mm_add_epi8(a1, a1));
                 __m128i p23 = _mm_or_si128(a2, _mm_add_epi8(a3, a3));
                 __m128i p45 = _mm_or_si128(a4, _mm_add_epi8(a5, a5));
@@ -2088,8 +2156,10 @@ cdef extern from *:
                 __m128i vp = _mm_or_si128(p03, _mm_slli_epi16(p47, 4));
                 uint8_t tmp[16];
                 _mm_storeu_si128((__m128i *)tmp, vp);
-                for (int u = 0; u < 16; u++) {
-                    out[t + u] |= (uint64_t)tmp[u] << j;
+                if (j == 0) {
+                    for (int u = 0; u < 16; u++) out[t + u] = (uint64_t)tmp[u];
+                } else {
+                    for (int u = 0; u < 16; u++) out[t + u] |= (uint64_t)tmp[u] << j;
                 }
             }
             #endif
@@ -2101,7 +2171,8 @@ cdef extern from *:
                     (b0 & 1u) | ((b1 & 1u) << 1) | ((b2 & 1u) << 2) | ((b3 & 1u) << 3) |
                     ((b4 & 1u) << 4) | ((b5 & 1u) << 5) | ((b6 & 1u) << 6) | ((b7 & 1u) << 7)
                 );
-                out[t] |= byte_val << j;
+                if (j == 0) out[t] = byte_val;
+                else out[t] |= byte_val << j;
             }
         }
         for (; j < bits; j++) {
@@ -2121,21 +2192,23 @@ cdef extern from *:
     }
 
     static inline int hapla_pack_word_missing(
-        const uint8_t *__restrict G,
-        Py_ssize_t H,
-        Py_ssize_t j_beg,
-        Py_ssize_t bits,
-        Py_ssize_t h0,
-        Py_ssize_t T,
-        uint64_t *__restrict out,
-        uint64_t *__restrict mask_out,
-        uint8_t *__restrict miss_flag
+        const uint8_t *__restrict G, Py_ssize_t H, Py_ssize_t j_beg, Py_ssize_t bits,
+        Py_ssize_t h0, Py_ssize_t T, uint64_t *__restrict out,
+        uint64_t *__restrict mask_out, uint8_t *__restrict miss_flag
     ) {
+        #if HAPLA_AVX512
+        if (hapla_has_avx512() && T >= 64 && bits >= 8) {
+            return hapla_pack_word_missing_avx512(G, H, j_beg, bits, h0, T, out, mask_out, miss_flag);
+        }
+        #endif
+        #if HAPLA_AVX2
+        if (hapla_has_avx2() && T >= 32 && bits >= 8) {
+            return hapla_pack_word_missing_avx2(G, H, j_beg, bits, h0, T, out, mask_out, miss_flag);
+        }
+        #endif
         int bad = 0;
         memset(out, 0, (size_t)T * sizeof(uint64_t));
-        if (mask_out != NULL) {
-            memset(mask_out, 0, (size_t)T * sizeof(uint64_t));
-        }
+        if (mask_out != NULL) memset(mask_out, 0, (size_t)T * sizeof(uint64_t));
         Py_ssize_t j = 0;
         for (; j + 8 <= bits; j += 8) {
             const uint8_t *__restrict r0 = G + (j_beg + j + 0) * H + h0;
@@ -2160,10 +2233,11 @@ cdef extern from *:
             if (hi_any) {
                 uint64_t clear_mask = ~(0xFFULL << j);
                 for (Py_ssize_t t = 0; t < T; t++) {
-                    uint8_t b0 = r0[t], b1 = r1[t], b2 = r2[t], b3 = r3[t];
-                    uint8_t b4 = r4[t], b5 = r5[t], b6 = r6[t], b7 = r7[t];
-                    if ((b0 | b1 | b2 | b3 | b4 | b5 | b6 | b7) & 0xFEu) {
-                        uint8_t vals[8] = {b0, b1, b2, b3, b4, b5, b6, b7};
+                    uint8_t vals[8] = {
+                        r0[t], r1[t], r2[t], r3[t], r4[t], r5[t], r6[t], r7[t]
+                    };
+                    if ((vals[0] | vals[1] | vals[2] | vals[3]
+                       | vals[4] | vals[5] | vals[6] | vals[7]) & 0xFEu) {
                         uint64_t xw = 0, mw = 0;
                         for (int u = 0; u < 8; u++) {
                             if (vals[u] <= 1u) {
@@ -2209,23 +2283,15 @@ cdef extern from *:
     }
 
     static inline void hapla_lik_accum(
-        double *__restrict acc,
-        const uint8_t *__restrict r_row,
-        Py_ssize_t K,
-        double o_j,
-        double z_j
+        double *__restrict acc, const uint8_t *__restrict r_row,
+        Py_ssize_t K, double o_j, double z_j
     ) {
-        for (Py_ssize_t a = 0; a < K; a++) {
-            acc[a] += r_row[a] ? o_j : z_j;
-        }
+        for (Py_ssize_t a = 0; a < K; a++) acc[a] += r_row[a] ? o_j : z_j;
     }
 
     static inline int hapla_pack_medians(
-        const uint8_t *__restrict medians,
-        Py_ssize_t K,
-        Py_ssize_t B,
-        Py_ssize_t Q,
-        uint64_t *__restrict R
+        const uint8_t *__restrict medians, Py_ssize_t K, Py_ssize_t B,
+        Py_ssize_t Q, uint64_t *__restrict R
     ) {
         if (K <= 0) return 0;
         uint8_t bad = 0;
@@ -2235,18 +2301,15 @@ cdef extern from *:
             uint64_t *__restrict dst = R + k * Q;
             for (Py_ssize_t q = 0; q < Q; q++) {
                 Py_ssize_t j_beg = q << 6;
-                Py_ssize_t bits = B - j_beg;
-                if (bits > 64) bits = 64;
+                Py_ssize_t bits = B - j_beg > 64 ? 64 : B - j_beg;
                 uint64_t word = 0;
                 Py_ssize_t j = 0;
                 for (; j + 8 <= bits; j += 8) {
                     const uint8_t *p = row + j_beg + j;
-                    uint8_t b0 = p[0], b1 = p[1], b2 = p[2], b3 = p[3];
-                    uint8_t b4 = p[4], b5 = p[5], b6 = p[6], b7 = p[7];
-                    bad |= (uint8_t)((b0 | b1 | b2 | b3 | b4 | b5 | b6 | b7) & 0xFEu);
+                    bad |= (uint8_t)((p[0] | p[1] | p[2] | p[3] | p[4] | p[5] | p[6] | p[7]) & 0xFEu);
                     uint64_t bv = (uint64_t)(
-                        (b0 & 1u) | ((b1 & 1u) << 1) | ((b2 & 1u) << 2) | ((b3 & 1u) << 3) |
-                        ((b4 & 1u) << 4) | ((b5 & 1u) << 5) | ((b6 & 1u) << 6) | ((b7 & 1u) << 7)
+                        (p[0] & 1u) | ((p[1] & 1u) << 1) | ((p[2] & 1u) << 2) | ((p[3] & 1u) << 3) |
+                        ((p[4] & 1u) << 4) | ((p[5] & 1u) << 5) | ((p[6] & 1u) << 6) | ((p[7] & 1u) << 7)
                     );
                     word |= bv << j;
                 }
@@ -2261,360 +2324,348 @@ cdef extern from *:
         return bad != 0;
     }
 
+    typedef struct {
+        uint64_t key;
+        uint32_t gv;
+        uint32_t pad;
+    } hapla_slot64_t;
+
+    typedef struct {
+        uint32_t gv;
+        uint32_t idx;
+    } hapla_slot32_t;
+
+    #if HAPLA_AVX512_POPCNT
+    HAPLA_TARGET_AVX512_POPCNT
+    static void hapla_best4_avx512(
+        const uint64_t *__restrict X, const uint32_t *__restrict m_idx, Py_ssize_t n_m,
+        const uint64_t *__restrict R, int K, Py_ssize_t Q, uint32_t B, uint8_t *__restrict out_dst
+    ) {
+        uint64_t init = ((uint64_t)(B + 1) << 8) | 255u;
+        const __m512i zero = _mm512_setzero_si512();
+        const Py_ssize_t Q8 = Q & ~(Py_ssize_t)7;
+        const __mmask8 tm = (Q > Q8) ? (__mmask8)((1u << (unsigned)(Q - Q8)) - 1u) : 0;
+        Py_ssize_t t = 0;
+        for (; t + 4 <= n_m; t += 4) {
+            const uint64_t *__restrict p0 = X + (Py_ssize_t)m_idx[t + 0] * Q;
+            const uint64_t *__restrict p1 = X + (Py_ssize_t)m_idx[t + 1] * Q;
+            const uint64_t *__restrict p2 = X + (Py_ssize_t)m_idx[t + 2] * Q;
+            const uint64_t *__restrict p3 = X + (Py_ssize_t)m_idx[t + 3] * Q;
+            uint64_t b0 = init, b1 = init, b2 = init, b3 = init;
+            for (int k = 0; k < K; k++) {
+                const uint64_t *__restrict rk = R + (Py_ssize_t)k * Q;
+                uint64_t ik = (uint64_t)(255u - (uint32_t)k);
+                __m512i s0 = zero, s1 = zero, s2 = zero, s3 = zero;
+                for (Py_ssize_t q = 0; q < Q8; q += 8) {
+                    __m512i vr = _mm512_loadu_si512((const void *)(rk + q));
+                    s0 = _mm512_add_epi64(s0, _mm512_popcnt_epi64(_mm512_xor_si512(_mm512_loadu_si512((const void *)(p0 + q)), vr)));
+                    s1 = _mm512_add_epi64(s1, _mm512_popcnt_epi64(_mm512_xor_si512(_mm512_loadu_si512((const void *)(p1 + q)), vr)));
+                    s2 = _mm512_add_epi64(s2, _mm512_popcnt_epi64(_mm512_xor_si512(_mm512_loadu_si512((const void *)(p2 + q)), vr)));
+                    s3 = _mm512_add_epi64(s3, _mm512_popcnt_epi64(_mm512_xor_si512(_mm512_loadu_si512((const void *)(p3 + q)), vr)));
+                }
+                if (tm) {
+                    __m512i vr = _mm512_maskz_loadu_epi64(tm, rk + Q8);
+                    s0 = _mm512_add_epi64(s0, _mm512_popcnt_epi64(_mm512_xor_si512(_mm512_maskz_loadu_epi64(tm, p0 + Q8), vr)));
+                    s1 = _mm512_add_epi64(s1, _mm512_popcnt_epi64(_mm512_xor_si512(_mm512_maskz_loadu_epi64(tm, p1 + Q8), vr)));
+                    s2 = _mm512_add_epi64(s2, _mm512_popcnt_epi64(_mm512_xor_si512(_mm512_maskz_loadu_epi64(tm, p2 + Q8), vr)));
+                    s3 = _mm512_add_epi64(s3, _mm512_popcnt_epi64(_mm512_xor_si512(_mm512_maskz_loadu_epi64(tm, p3 + Q8), vr)));
+                }
+                uint64_t c0 = ((uint64_t)hapla_hsum_u64_avx512(s0) << 8) | ik;
+                uint64_t c1 = ((uint64_t)hapla_hsum_u64_avx512(s1) << 8) | ik;
+                uint64_t c2 = ((uint64_t)hapla_hsum_u64_avx512(s2) << 8) | ik;
+                uint64_t c3 = ((uint64_t)hapla_hsum_u64_avx512(s3) << 8) | ik;
+                if (c0 < b0) b0 = c0;
+                if (c1 < b1) b1 = c1;
+                if (c2 < b2) b2 = c2;
+                if (c3 < b3) b3 = c3;
+            }
+            out_dst[t + 0] = (uint8_t)(255u - (b0 & 255u));
+            out_dst[t + 1] = (uint8_t)(255u - (b1 & 255u));
+            out_dst[t + 2] = (uint8_t)(255u - (b2 & 255u));
+            out_dst[t + 3] = (uint8_t)(255u - (b3 & 255u));
+        }
+        for (; t < n_m; t++) {
+            const uint64_t *__restrict p0 = X + (Py_ssize_t)m_idx[t] * Q;
+            uint64_t b0 = init;
+            for (int k = 0; k < K; k++) {
+                uint32_t d0 = hapla_dist_words_avx512(p0, R + (Py_ssize_t)k * Q, Q);
+                uint64_t c0 = ((uint64_t)d0 << 8) | (uint64_t)(255u - (uint32_t)k);
+                if (c0 < b0) b0 = c0;
+            }
+            out_dst[t] = (uint8_t)(255u - (b0 & 255u));
+        }
+    }
+    #endif
+
+    #if HAPLA_AVX2 && HAPLA_POPCNT
+    #if !(HAPLA_AVX2_NATIVE && HAPLA_POPCNT_NATIVE)
+    __attribute__((target("avx2,popcnt"), noinline))
+    #endif
+    static void hapla_best4_avx2(
+        const uint64_t *__restrict X, const uint32_t *__restrict m_idx, Py_ssize_t n_m,
+        const uint64_t *__restrict R, int K, Py_ssize_t Q, uint32_t B, uint8_t *__restrict out_dst
+    ) {
+        uint64_t init = ((uint64_t)(B + 1) << 8) | 255u;
+        const __m256i lut = _mm256_setr_epi8(
+            0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4,
+            0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4
+        );
+        const __m256i low_mask = _mm256_set1_epi8(0x0F);
+        const __m256i zero = _mm256_setzero_si256();
+        Py_ssize_t t = 0;
+        for (; t + 4 <= n_m; t += 4) {
+            const uint64_t *__restrict p0 = X + (Py_ssize_t)m_idx[t + 0] * Q;
+            const uint64_t *__restrict p1 = X + (Py_ssize_t)m_idx[t + 1] * Q;
+            const uint64_t *__restrict p2 = X + (Py_ssize_t)m_idx[t + 2] * Q;
+            const uint64_t *__restrict p3 = X + (Py_ssize_t)m_idx[t + 3] * Q;
+            uint64_t b0 = init, b1 = init, b2 = init, b3 = init;
+            for (int k = 0; k < K; k++) {
+                const uint64_t *__restrict rk = R + (Py_ssize_t)k * Q;
+                uint64_t ik = (uint64_t)(255u - (uint32_t)k);
+                __m256i s0 = zero, s1 = zero, s2 = zero, s3 = zero;
+                Py_ssize_t q = 0;
+                while (q + 4 <= Q) {
+                    Py_ssize_t q_end = q + 112 < Q ? q + 112 : Q;
+                    __m256i a0 = zero, a1 = zero, a2 = zero, a3 = zero;
+                    for (; q + 4 <= q_end; q += 4) {
+                        __m256i vr = _mm256_loadu_si256((const __m256i *)(rk + q));
+                        __m256i x0 = _mm256_xor_si256(_mm256_loadu_si256((const __m256i *)(p0 + q)), vr);
+                        __m256i x1 = _mm256_xor_si256(_mm256_loadu_si256((const __m256i *)(p1 + q)), vr);
+                        __m256i x2 = _mm256_xor_si256(_mm256_loadu_si256((const __m256i *)(p2 + q)), vr);
+                        __m256i x3 = _mm256_xor_si256(_mm256_loadu_si256((const __m256i *)(p3 + q)), vr);
+                        a0 = _mm256_add_epi8(a0, _mm256_add_epi8(
+                            _mm256_shuffle_epi8(lut, _mm256_and_si256(x0, low_mask)),
+                            _mm256_shuffle_epi8(lut, _mm256_and_si256(_mm256_srli_epi16(x0, 4), low_mask))
+                        ));
+                        a1 = _mm256_add_epi8(a1, _mm256_add_epi8(
+                            _mm256_shuffle_epi8(lut, _mm256_and_si256(x1, low_mask)),
+                            _mm256_shuffle_epi8(lut, _mm256_and_si256(_mm256_srli_epi16(x1, 4), low_mask))
+                        ));
+                        a2 = _mm256_add_epi8(a2, _mm256_add_epi8(
+                            _mm256_shuffle_epi8(lut, _mm256_and_si256(x2, low_mask)),
+                            _mm256_shuffle_epi8(lut, _mm256_and_si256(_mm256_srli_epi16(x2, 4), low_mask))
+                        ));
+                        a3 = _mm256_add_epi8(a3, _mm256_add_epi8(
+                            _mm256_shuffle_epi8(lut, _mm256_and_si256(x3, low_mask)),
+                            _mm256_shuffle_epi8(lut, _mm256_and_si256(_mm256_srli_epi16(x3, 4), low_mask))
+                        ));
+                    }
+                    s0 = _mm256_add_epi64(s0, _mm256_sad_epu8(a0, zero));
+                    s1 = _mm256_add_epi64(s1, _mm256_sad_epu8(a1, zero));
+                    s2 = _mm256_add_epi64(s2, _mm256_sad_epu8(a2, zero));
+                    s3 = _mm256_add_epi64(s3, _mm256_sad_epu8(a3, zero));
+                }
+                __m128i t0 = _mm_add_epi64(_mm256_castsi256_si128(s0), _mm256_extracti128_si256(s0, 1));
+                __m128i t1 = _mm_add_epi64(_mm256_castsi256_si128(s1), _mm256_extracti128_si256(s1, 1));
+                __m128i t2 = _mm_add_epi64(_mm256_castsi256_si128(s2), _mm256_extracti128_si256(s2, 1));
+                __m128i t3 = _mm_add_epi64(_mm256_castsi256_si128(s3), _mm256_extracti128_si256(s3, 1));
+                uint32_t d0 = (uint32_t)_mm_cvtsi128_si32(_mm_add_epi64(t0, _mm_unpackhi_epi64(t0, t0)));
+                uint32_t d1 = (uint32_t)_mm_cvtsi128_si32(_mm_add_epi64(t1, _mm_unpackhi_epi64(t1, t1)));
+                uint32_t d2 = (uint32_t)_mm_cvtsi128_si32(_mm_add_epi64(t2, _mm_unpackhi_epi64(t2, t2)));
+                uint32_t d3 = (uint32_t)_mm_cvtsi128_si32(_mm_add_epi64(t3, _mm_unpackhi_epi64(t3, t3)));
+                for (; q < Q; q++) {
+                    uint64_t rv = rk[q];
+                    d0 += (unsigned)__builtin_popcountll(p0[q] ^ rv);
+                    d1 += (unsigned)__builtin_popcountll(p1[q] ^ rv);
+                    d2 += (unsigned)__builtin_popcountll(p2[q] ^ rv);
+                    d3 += (unsigned)__builtin_popcountll(p3[q] ^ rv);
+                }
+                uint64_t c0 = ((uint64_t)d0 << 8) | ik, c1 = ((uint64_t)d1 << 8) | ik;
+                uint64_t c2 = ((uint64_t)d2 << 8) | ik, c3 = ((uint64_t)d3 << 8) | ik;
+                if (c0 < b0) b0 = c0;
+                if (c1 < b1) b1 = c1;
+                if (c2 < b2) b2 = c2;
+                if (c3 < b3) b3 = c3;
+            }
+            out_dst[t + 0] = (uint8_t)(255u - (b0 & 255u));
+            out_dst[t + 1] = (uint8_t)(255u - (b1 & 255u));
+            out_dst[t + 2] = (uint8_t)(255u - (b2 & 255u));
+            out_dst[t + 3] = (uint8_t)(255u - (b3 & 255u));
+        }
+        for (; t < n_m; t++) {
+            const uint64_t *__restrict p0 = X + (Py_ssize_t)m_idx[t] * Q;
+            uint64_t b0 = init;
+            for (int k = 0; k < K; k++) {
+                const uint64_t *__restrict rk = R + (Py_ssize_t)k * Q;
+                uint32_t d0 = 0;
+                for (Py_ssize_t q = 0; q < Q; q++) d0 += (unsigned)__builtin_popcountll(p0[q] ^ rk[q]);
+                uint64_t c0 = ((uint64_t)d0 << 8) | (uint64_t)(255u - (uint32_t)k);
+                if (c0 < b0) b0 = c0;
+            }
+            out_dst[t] = (uint8_t)(255u - (b0 & 255u));
+        }
+    }
+    #endif
+
+    #if HAPLA_POPCNT
+    HAPLA_TARGET_POPCNT
+    static void hapla_best4_popcnt(
+        const uint64_t *__restrict X, const uint32_t *__restrict m_idx, Py_ssize_t n_m,
+        const uint64_t *__restrict R, int K, Py_ssize_t Q, uint32_t B, uint8_t *__restrict out_dst
+    ) {
+        uint64_t init = ((uint64_t)(B + 1) << 8) | 255u;
+        Py_ssize_t t = 0;
+        if (Q == 2) {
+            for (; t + 4 <= n_m; t += 4) {
+                const uint64_t *p0 = X + (Py_ssize_t)m_idx[t + 0] * 2;
+                const uint64_t *p1 = X + (Py_ssize_t)m_idx[t + 1] * 2;
+                const uint64_t *p2 = X + (Py_ssize_t)m_idx[t + 2] * 2;
+                const uint64_t *p3 = X + (Py_ssize_t)m_idx[t + 3] * 2;
+                uint64_t x00 = p0[0], x01 = p0[1], x10 = p1[0], x11 = p1[1];
+                uint64_t x20 = p2[0], x21 = p2[1], x30 = p3[0], x31 = p3[1];
+                uint64_t b0 = init, b1 = init, b2 = init, b3 = init;
+                for (int k = 0; k < K; k++) {
+                    uint64_t r0 = R[2 * k], r1 = R[2 * k + 1];
+                    uint64_t ik = (uint64_t)(255u - (uint32_t)k);
+                    uint64_t c0 = ((uint64_t)(__builtin_popcountll(x00 ^ r0) + __builtin_popcountll(x01 ^ r1)) << 8) | ik;
+                    uint64_t c1 = ((uint64_t)(__builtin_popcountll(x10 ^ r0) + __builtin_popcountll(x11 ^ r1)) << 8) | ik;
+                    uint64_t c2 = ((uint64_t)(__builtin_popcountll(x20 ^ r0) + __builtin_popcountll(x21 ^ r1)) << 8) | ik;
+                    uint64_t c3 = ((uint64_t)(__builtin_popcountll(x30 ^ r0) + __builtin_popcountll(x31 ^ r1)) << 8) | ik;
+                    if (c0 < b0) b0 = c0;
+                    if (c1 < b1) b1 = c1;
+                    if (c2 < b2) b2 = c2;
+                    if (c3 < b3) b3 = c3;
+                }
+                out_dst[t + 0] = (uint8_t)(255u - (b0 & 255u));
+                out_dst[t + 1] = (uint8_t)(255u - (b1 & 255u));
+                out_dst[t + 2] = (uint8_t)(255u - (b2 & 255u));
+                out_dst[t + 3] = (uint8_t)(255u - (b3 & 255u));
+            }
+        } else if (Q == 3) {
+            for (; t + 4 <= n_m; t += 4) {
+                const uint64_t *p0 = X + (Py_ssize_t)m_idx[t + 0] * 3;
+                const uint64_t *p1 = X + (Py_ssize_t)m_idx[t + 1] * 3;
+                const uint64_t *p2 = X + (Py_ssize_t)m_idx[t + 2] * 3;
+                const uint64_t *p3 = X + (Py_ssize_t)m_idx[t + 3] * 3;
+                uint64_t b0 = init, b1 = init, b2 = init, b3 = init;
+                for (int k = 0; k < K; k++) {
+                    const uint64_t *rk = R + (Py_ssize_t)k * 3;
+                    uint64_t r0 = rk[0], r1 = rk[1], r2 = rk[2];
+                    uint64_t ik = (uint64_t)(255u - (uint32_t)k);
+                    uint64_t c0 = ((uint64_t)(__builtin_popcountll(p0[0] ^ r0) + __builtin_popcountll(p0[1] ^ r1) + __builtin_popcountll(p0[2] ^ r2)) << 8) | ik;
+                    uint64_t c1 = ((uint64_t)(__builtin_popcountll(p1[0] ^ r0) + __builtin_popcountll(p1[1] ^ r1) + __builtin_popcountll(p1[2] ^ r2)) << 8) | ik;
+                    uint64_t c2 = ((uint64_t)(__builtin_popcountll(p2[0] ^ r0) + __builtin_popcountll(p2[1] ^ r1) + __builtin_popcountll(p2[2] ^ r2)) << 8) | ik;
+                    uint64_t c3 = ((uint64_t)(__builtin_popcountll(p3[0] ^ r0) + __builtin_popcountll(p3[1] ^ r1) + __builtin_popcountll(p3[2] ^ r2)) << 8) | ik;
+                    if (c0 < b0) b0 = c0;
+                    if (c1 < b1) b1 = c1;
+                    if (c2 < b2) b2 = c2;
+                    if (c3 < b3) b3 = c3;
+                }
+                out_dst[t + 0] = (uint8_t)(255u - (b0 & 255u));
+                out_dst[t + 1] = (uint8_t)(255u - (b1 & 255u));
+                out_dst[t + 2] = (uint8_t)(255u - (b2 & 255u));
+                out_dst[t + 3] = (uint8_t)(255u - (b3 & 255u));
+            }
+        }
+        for (; t < n_m; t++) {
+            const uint64_t *p0 = X + (Py_ssize_t)m_idx[t] * Q;
+            uint64_t b0 = init;
+            for (int k = 0; k < K; k++) {
+                const uint64_t *rk = R + (Py_ssize_t)k * Q;
+                uint32_t d0 = 0;
+                for (Py_ssize_t q = 0; q < Q; q++) d0 += (unsigned)__builtin_popcountll(p0[q] ^ rk[q]);
+                uint64_t c0 = ((uint64_t)d0 << 8) | (uint64_t)(255u - (uint32_t)k);
+                if (c0 < b0) b0 = c0;
+            }
+            out_dst[t] = (uint8_t)(255u - (b0 & 255u));
+        }
+    }
+    #endif
+
+    static Py_ssize_t hapla_predict_direct_b16_u16(
+        const uint16_t *__restrict X16, const uint64_t *__restrict R,
+        const uint8_t *__restrict act_idx, int K, Py_ssize_t H, uint32_t B,
+        uint16_t *__restrict dir_gv, uint8_t cur_gen, uint8_t *__restrict labels
+    ) {
+        uint32_t best_d;
+        uint16_t gen_hi = (uint16_t)cur_gen << 8;
+        for (int k = 0; k < K; k++) {
+            dir_gv[R[k]] = gen_hi | (uint16_t)k;
+        }
+        for (Py_ssize_t h = 0; h < H; h++) {
+            uint16_t key = X16[h];
+            uint16_t gv = dir_gv[key];
+            if (__builtin_expect((uint8_t)(gv >> 8) == cur_gen, 1)) {
+                labels[h] = (uint8_t)(gv & 0xFFu);
+            } else {
+                uint64_t word = (uint64_t)key;
+                uint8_t dst = hapla_best_center(&word, 0, R, NULL, act_idx, K, 1, B, &best_d);
+                dir_gv[key] = gen_hi | (uint16_t)dst;
+                labels[h] = dst;
+            }
+        }
+        return 0;
+    }
+
     static Py_ssize_t hapla_predict_direct_b16(
-        const uint64_t *__restrict X,
-        const uint8_t *__restrict miss,
-        const uint64_t *__restrict R,
-        const uint8_t *__restrict act_idx,
-        int K,
-        Py_ssize_t H,
-        uint32_t B,
-        uint16_t *__restrict dir_gen,
-        uint8_t *__restrict dir_val,
-        uint16_t cur_gen,
-        uint8_t *__restrict labels
+        const uint64_t *__restrict X, const uint8_t *__restrict miss,
+        const uint64_t *__restrict R, const uint8_t *__restrict act_idx,
+        int K, Py_ssize_t H, uint32_t B, uint16_t *__restrict dir_gv,
+        uint8_t cur_gen, uint8_t *__restrict labels
     ) {
         uint32_t best_d;
         Py_ssize_t n_miss = 0;
+        uint16_t gen_hi = (uint16_t)cur_gen << 8;
         for (int k = 0; k < K; k++) {
-            uint64_t rk = R[k];
-            dir_gen[rk] = cur_gen;
-            dir_val[rk] = (uint8_t)k;
+            dir_gv[R[k]] = gen_hi | (uint16_t)k;
         }
-        if (miss == NULL) {
-            for (Py_ssize_t h = 0; h < H; h++) {
-                uint64_t key = X[h];
-                if (dir_gen[key] != cur_gen) {
-                    dir_val[key] = hapla_best_q1(key, R, act_idx, K, B, &best_d);
-                    dir_gen[key] = cur_gen;
-                }
-                labels[h] = dir_val[key];
-            }
-        } else {
-            for (Py_ssize_t h = 0; h < H; h++) {
-                if (miss[h]) {
-                    labels[h] = 255;
-                    n_miss++;
-                    continue;
-                }
-                uint64_t key = X[h];
-                if (dir_gen[key] != cur_gen) {
-                    dir_val[key] = hapla_best_q1(key, R, act_idx, K, B, &best_d);
-                    dir_gen[key] = cur_gen;
-                }
-                labels[h] = dir_val[key];
+        for (Py_ssize_t h = 0; h < H; h++) {
+            if (miss != NULL && miss[h]) { labels[h] = 255; n_miss++; continue; }
+            uint64_t key = X[h];
+            uint16_t gv = dir_gv[key];
+            if (__builtin_expect((uint8_t)(gv >> 8) == cur_gen, 1)) {
+                labels[h] = (uint8_t)(gv & 0xFFu);
+            } else {
+                uint8_t dst = hapla_best_center(&key, 0, R, NULL, act_idx, K, 1, B, &best_d);
+                dir_gv[key] = gen_hi | (uint16_t)dst;
+                labels[h] = dst;
             }
         }
         return n_miss;
     }
 
     static Py_ssize_t hapla_predict_hashed_q1(
-        const uint64_t *__restrict X,
-        const uint8_t *__restrict miss,
-        const uint64_t *__restrict R,
-        const uint8_t *__restrict act_idx,
-        int K,
-        Py_ssize_t H,
-        uint32_t B,
-        uint32_t *__restrict ht_gv,
-        uint64_t *__restrict ht_key,
-        uint32_t cur_gen,
-        uint8_t *__restrict labels
+        const uint64_t *__restrict X, const uint8_t *__restrict miss,
+        const uint64_t *__restrict R, const uint8_t *__restrict act_idx,
+        int K, Py_ssize_t H, uint32_t B, hapla_slot64_t *__restrict ht,
+        uint32_t cur_gen, uint8_t *__restrict labels
     ) {
         Py_ssize_t used = 0, n_miss = 0;
         uint32_t best_d, gen_hi = cur_gen << 8;
         for (int k = 0; k < K; k++) {
             uint64_t word = R[k];
-            Py_ssize_t key = (Py_ssize_t)(((word ^ (word >> 32)) * 11400714819323198485ULL) >> 50);
-            int probe = 0;
-            while (probe < 32) {
-                uint32_t gv = ht_gv[key];
+            uint32_t key = (uint32_t)(((word ^ (word >> 32)) * 11400714819323198485ULL) >> 52);
+            for (int probe = 0; probe < 32; probe++) {
+                uint32_t gv = ht[key].gv;
                 if ((gv >> 8) != cur_gen) {
-                    ht_gv[key] = gen_hi | (uint32_t)k;
-                    ht_key[key] = word;
-                    used++;
-                    break;
+                    ht[key].gv = gen_hi | (uint32_t)k; ht[key].key = word; used++; break;
                 }
-                if (ht_key[key] == word) {
-                    ht_gv[key] = gen_hi | (uint32_t)k;
-                    break;
-                }
-                key = (key + 1) & 16383;
-                probe++;
-            }
-        }
-        if (miss == NULL) {
-            for (Py_ssize_t h = 0; h < H; h++) {
-                uint64_t word = X[h];
-                Py_ssize_t key = (Py_ssize_t)(
-                    ((word ^ (word >> 32)) * 11400714819323198485ULL) >> 50
-                );
-                int probe = 0;
-                int found = 0;
-                uint8_t dst = 0;
-                while (probe < 32) {
-                    uint32_t gv = ht_gv[key];
-                    if ((gv >> 8) != cur_gen) break;
-                    if (ht_key[key] == word) {
-                        dst = (uint8_t)(gv & 0xFFu);
-                        found = 1;
-                        break;
-                    }
-                    key = (key + 1) & 16383;
-                    probe++;
-                }
-                if (!found) {
-                    dst = hapla_best_q1(word, R, act_idx, K, B, &best_d);
-                    if (probe < 32 && (ht_gv[key] >> 8) != cur_gen && used < 8192) {
-                        ht_gv[key] = gen_hi | (uint32_t)dst;
-                        ht_key[key] = word;
-                        used++;
-                    }
-                }
-                labels[h] = dst;
-            }
-        } else {
-            for (Py_ssize_t h = 0; h < H; h++) {
-                if (miss[h]) {
-                    labels[h] = 255;
-                    n_miss++;
-                    continue;
-                }
-                uint64_t word = X[h];
-                Py_ssize_t key = (Py_ssize_t)(
-                    ((word ^ (word >> 32)) * 11400714819323198485ULL) >> 50
-                );
-                int probe = 0;
-                int found = 0;
-                uint8_t dst = 0;
-                while (probe < 32) {
-                    uint32_t gv = ht_gv[key];
-                    if ((gv >> 8) != cur_gen) break;
-                    if (ht_key[key] == word) {
-                        dst = (uint8_t)(gv & 0xFFu);
-                        found = 1;
-                        break;
-                    }
-                    key = (key + 1) & 16383;
-                    probe++;
-                }
-                if (!found) {
-                    dst = hapla_best_q1(word, R, act_idx, K, B, &best_d);
-                    if (probe < 32 && (ht_gv[key] >> 8) != cur_gen && used < 8192) {
-                        ht_gv[key] = gen_hi | (uint32_t)dst;
-                        ht_key[key] = word;
-                        used++;
-                    }
-                }
-                labels[h] = dst;
-            }
-        }
-        return n_miss;
-    }
-
-    static Py_ssize_t hapla_predict_hashed_q2(
-        const uint64_t *__restrict X,
-        const uint8_t *__restrict miss,
-        const uint64_t *__restrict R,
-        const uint8_t *__restrict act_idx,
-        int K,
-        Py_ssize_t H,
-        uint32_t B,
-        uint32_t *__restrict ht_gv,
-        uint32_t *__restrict ht_idx,
-        uint32_t cur_gen,
-        uint8_t *__restrict labels
-    ) {
-        Py_ssize_t used = 0, n_miss = 0;
-        uint32_t best_d, gen_hi = cur_gen << 8;
-        for (int k = 0; k < K; k++) {
-            uint64_t w0 = R[(Py_ssize_t)k * 2], w1 = R[(Py_ssize_t)k * 2 + 1];
-            uint64_t mix = (w0 ^ (w0 >> 32)) ^ (w1 * 0x9E3779B97F4A7C15ULL);
-            Py_ssize_t key = (Py_ssize_t)(((mix ^ (mix >> 32)) * 11400714819323198485ULL) >> 50);
-            int probe = 0;
-            while (probe < 32) {
-                uint32_t gv = ht_gv[key];
-                if ((gv >> 8) != cur_gen) {
-                    ht_gv[key] = gen_hi | (uint32_t)k;
-                    ht_idx[key] = 0x80000000u | (uint32_t)k;
-                    used++;
-                    break;
-                }
-                const uint64_t *rp = R + (Py_ssize_t)(ht_idx[key] & 0xFFu) * 2;
-                if (rp[0] == w0 && rp[1] == w1) {
-                    ht_gv[key] = gen_hi | (uint32_t)k;
-                    ht_idx[key] = 0x80000000u | (uint32_t)k;
-                    break;
-                }
-                key = (key + 1) & 16383;
-                probe++;
-            }
-        }
-        if (miss == NULL) {
-            for (Py_ssize_t h = 0; h < H; h++) {
-                const uint64_t *xh = X + h * 2;
-                uint64_t w0 = xh[0], w1 = xh[1];
-                uint64_t mix = (w0 ^ (w0 >> 32)) ^ (w1 * 0x9E3779B97F4A7C15ULL);
-                Py_ssize_t key = (Py_ssize_t)(
-                    ((mix ^ (mix >> 32)) * 11400714819323198485ULL) >> 50
-                );
-                int probe = 0;
-                int found = 0;
-                uint8_t dst = 0;
-                while (probe < 32) {
-                    uint32_t gv = ht_gv[key];
-                    if ((gv >> 8) != cur_gen) break;
-                    uint32_t idx = ht_idx[key];
-                    const uint64_t *xp = (idx & 0x80000000u)
-                        ? (R + (Py_ssize_t)(idx & 0xFFu) * 2)
-                        : (X + (Py_ssize_t)idx * 2);
-                    if (xp[0] == w0 && xp[1] == w1) {
-                        dst = (uint8_t)(gv & 0xFFu);
-                        found = 1;
-                        break;
-                    }
-                    key = (key + 1) & 16383;
-                    probe++;
-                }
-                if (!found) {
-                    dst = hapla_best_q2(xh, R, act_idx, K, B, &best_d);
-                    if (probe < 32 && (ht_gv[key] >> 8) != cur_gen && used < 8192) {
-                        ht_gv[key] = gen_hi | (uint32_t)dst;
-                        ht_idx[key] = (uint32_t)h;
-                        used++;
-                    }
-                }
-                labels[h] = dst;
-            }
-        } else {
-            for (Py_ssize_t h = 0; h < H; h++) {
-                if (miss[h]) {
-                    labels[h] = 255;
-                    n_miss++;
-                    continue;
-                }
-                const uint64_t *xh = X + h * 2;
-                uint64_t w0 = xh[0], w1 = xh[1];
-                uint64_t mix = (w0 ^ (w0 >> 32)) ^ (w1 * 0x9E3779B97F4A7C15ULL);
-                Py_ssize_t key = (Py_ssize_t)(
-                    ((mix ^ (mix >> 32)) * 11400714819323198485ULL) >> 50
-                );
-                int probe = 0;
-                int found = 0;
-                uint8_t dst = 0;
-                while (probe < 32) {
-                    uint32_t gv = ht_gv[key];
-                    if ((gv >> 8) != cur_gen) break;
-                    uint32_t idx = ht_idx[key];
-                    const uint64_t *xp = (idx & 0x80000000u)
-                        ? (R + (Py_ssize_t)(idx & 0xFFu) * 2)
-                        : (X + (Py_ssize_t)idx * 2);
-                    if (xp[0] == w0 && xp[1] == w1) {
-                        dst = (uint8_t)(gv & 0xFFu);
-                        found = 1;
-                        break;
-                    }
-                    key = (key + 1) & 16383;
-                    probe++;
-                }
-                if (!found) {
-                    dst = hapla_best_q2(xh, R, act_idx, K, B, &best_d);
-                    if (probe < 32 && (ht_gv[key] >> 8) != cur_gen && used < 8192) {
-                        ht_gv[key] = gen_hi | (uint32_t)dst;
-                        ht_idx[key] = (uint32_t)h;
-                        used++;
-                    }
-                }
-                labels[h] = dst;
-            }
-        }
-        return n_miss;
-    }
-
-    static Py_ssize_t hapla_predict_hashed_multi(
-        const uint64_t *__restrict X,
-        const uint8_t *__restrict miss,
-        const uint64_t *__restrict R,
-        const uint32_t *__restrict pop_R,
-        const uint8_t *__restrict act_idx,
-        int K,
-        Py_ssize_t H,
-        Py_ssize_t Q,
-        uint32_t B,
-        uint32_t *__restrict ht_gv,
-        uint32_t *__restrict ht_idx,
-        uint32_t cur_gen,
-        uint8_t *__restrict labels
-    ) {
-        Py_ssize_t used = 0, n_miss = 0;
-        uint32_t best_d, gen_hi = cur_gen << 8;
-        size_t row_bytes = (size_t)Q * sizeof(uint64_t);
-        for (int k = 0; k < K; k++) {
-            const uint64_t *rk = R + (Py_ssize_t)k * Q;
-            uint64_t hv = 1469598103934665603ULL;
-            for (Py_ssize_t q = 0; q < Q; q++) {
-                hv = (hv ^ rk[q]) * 1099511628211ULL;
-            }
-            Py_ssize_t key = (Py_ssize_t)(((hv ^ (hv >> 32)) * 11400714819323198485ULL) >> 50);
-            int probe = 0;
-            while (probe < 32) {
-                uint32_t gv = ht_gv[key];
-                if ((gv >> 8) != cur_gen) {
-                    ht_gv[key] = gen_hi | (uint32_t)k;
-                    ht_idx[key] = 0x80000000u | (uint32_t)k;
-                    used++;
-                    break;
-                }
-                const uint64_t *rp = R + (Py_ssize_t)(ht_idx[key] & 0xFFu) * Q;
-                if (memcmp(rp, rk, row_bytes) == 0) {
-                    ht_gv[key] = gen_hi | (uint32_t)k;
-                    ht_idx[key] = 0x80000000u | (uint32_t)k;
-                    break;
-                }
-                key = (key + 1) & 16383;
-                probe++;
+                if (ht[key].key == word) { ht[key].gv = gen_hi | (uint32_t)k; break; }
+                key = (key + 1u) & 4095u;
             }
         }
         for (Py_ssize_t h = 0; h < H; h++) {
-            if (miss != NULL && miss[h]) {
-                labels[h] = 255;
-                n_miss++;
+            if (miss != NULL && miss[h]) { labels[h] = 255; n_miss++; continue; }
+            uint64_t word = X[h];
+            uint32_t key = (uint32_t)(((word ^ (word >> 32)) * 11400714819323198485ULL) >> 52);
+            uint32_t gv0 = ht[key].gv;
+            if (__builtin_expect((gv0 >> 8) == cur_gen && ht[key].key == word, 1)) {
+                labels[h] = (uint8_t)(gv0 & 0xFFu);
                 continue;
             }
-            const uint64_t *xh = X + h * Q;
-            uint64_t hv = 1469598103934665603ULL;
-            for (Py_ssize_t q = 0; q < Q; q++) {
-                hv = (hv ^ xh[q]) * 1099511628211ULL;
-            }
-            Py_ssize_t key = (Py_ssize_t)(((hv ^ (hv >> 32)) * 11400714819323198485ULL) >> 50);
-            int probe = 0;
-            int found = 0;
+            int probe = 0, found = 0;
             uint8_t dst = 0;
             while (probe < 32) {
-                uint32_t gv = ht_gv[key];
+                uint32_t gv = ht[key].gv;
                 if ((gv >> 8) != cur_gen) break;
-                uint32_t idx = ht_idx[key];
-                const uint64_t *xp = (idx & 0x80000000u)
-                    ? (R + (Py_ssize_t)(idx & 0xFFu) * Q)
-                    : (X + (Py_ssize_t)idx * Q);
-                if (memcmp(xp, xh, row_bytes) == 0) {
-                    dst = (uint8_t)(gv & 0xFFu);
-                    found = 1;
-                    break;
-                }
-                key = (key + 1) & 16383;
+                if (ht[key].key == word) { dst = (uint8_t)(gv & 0xFFu); found = 1; break; }
+                key = (key + 1u) & 4095u;
                 probe++;
             }
             if (!found) {
-                uint32_t px = 0;
-                if (Q > 16) {
-                    hapla_pop_rows(xh, &px, 1, Q);
-                }
-                dst = hapla_best_multi(xh, px, R, pop_R, act_idx, K, Q, B, &best_d);
-                if (probe < 32 && (ht_gv[key] >> 8) != cur_gen && used < 8192) {
-                    ht_gv[key] = gen_hi | (uint32_t)dst;
-                    ht_idx[key] = (uint32_t)h;
-                    used++;
+                dst = hapla_best_center(&word, 0, R, NULL, act_idx, K, 1, B, &best_d);
+                if (probe < 32 && (ht[key].gv >> 8) != cur_gen && used < 2048) {
+                    ht[key].gv = gen_hi | (uint32_t)dst; ht[key].key = word; used++;
                 }
             }
             labels[h] = dst;
@@ -2622,80 +2673,227 @@ cdef extern from *:
         return n_miss;
     }
 
-    static Py_ssize_t hapla_predict_scan(
-        const uint64_t *__restrict X,
-        const uint8_t *__restrict miss,
-        const uint64_t *__restrict R,
-        const uint32_t *__restrict pop_R,
-        const uint8_t *__restrict act_idx,
-        int K,
-        Py_ssize_t H,
-        Py_ssize_t Q,
-        uint32_t B,
-        uint8_t *__restrict labels
+    static Py_ssize_t hapla_predict_hashed_multi(
+        const uint64_t *__restrict X, const uint8_t *__restrict miss,
+        const uint64_t *__restrict R, const uint32_t *__restrict pop_R,
+        const uint8_t *__restrict act_idx, int K, Py_ssize_t H, Py_ssize_t Q, uint32_t B,
+        hapla_slot32_t *__restrict ht, uint32_t *__restrict miss_h,
+        uint32_t *__restrict dup_h, uint32_t *__restrict dup_u, uint8_t *__restrict miss_dst,
+        uint32_t cur_gen, uint8_t *__restrict labels
     ) {
-        uint32_t best_d;
-        Py_ssize_t n_miss = 0;
-        if (Q == 1) {
-            for (Py_ssize_t h = 0; h < H; h++) {
-                if (miss != NULL && miss[h]) { labels[h] = 255; n_miss++; continue; }
-                labels[h] = hapla_best_q1(X[h], R, act_idx, K, B, &best_d);
+        Py_ssize_t used = 0, n_miss = 0, n_miss_u = 0, n_dup = 0;
+        uint32_t best_d, gen_hi = cur_gen << 8;
+        size_t row_bytes = (size_t)Q * sizeof(uint64_t);
+        for (int k = 0; k < K; k++) {
+            const uint64_t *rk = R + (Py_ssize_t)k * Q;
+            uint64_t hv = rk[0];
+            for (Py_ssize_t q = 1; q < Q; q++) hv = (hv ^ rk[q]) * 11400714819323198485ULL;
+            uint32_t key = (uint32_t)(((hv ^ (hv >> 32)) * 11400714819323198485ULL) >> 50);
+            for (int probe = 0; probe < 32; probe++) {
+                uint32_t gv = ht[key].gv;
+                if ((gv >> 8) != cur_gen) {
+                    ht[key].gv = gen_hi | (uint32_t)k;
+                    ht[key].idx = 0x80000000u | (uint32_t)k;
+                    used++;
+                    break;
+                }
+                const uint64_t *rp = R + (Py_ssize_t)(ht[key].idx & 0xFFu) * Q;
+                int eq = (Q == 2) ? (rp[0] == rk[0] && rp[1] == rk[1])
+                                  : (memcmp(rp, rk, row_bytes) == 0);
+                if (eq) {
+                    ht[key].gv = gen_hi | (uint32_t)k;
+                    ht[key].idx = 0x80000000u | (uint32_t)k;
+                    break;
+                }
+                key = (key + 1u) & 16383u;
             }
-        } else if (Q == 2) {
-            for (Py_ssize_t h = 0; h < H; h++) {
-                if (miss != NULL && miss[h]) { labels[h] = 255; n_miss++; continue; }
-                labels[h] = hapla_best_q2(X + h * 2, R, act_idx, K, B, &best_d);
+        }
+        for (Py_ssize_t h = 0; h < H; h++) {
+            if (miss != NULL && miss[h]) { labels[h] = 255; n_miss++; continue; }
+            const uint64_t *xh = X + h * Q;
+            uint64_t hv = xh[0];
+            for (Py_ssize_t q = 1; q < Q; q++) hv = (hv ^ xh[q]) * 11400714819323198485ULL;
+            uint32_t key = (uint32_t)(((hv ^ (hv >> 32)) * 11400714819323198485ULL) >> 50);
+            int probe = 0, found = 0;
+            while (probe < 32) {
+                uint32_t gv = ht[key].gv;
+                if ((gv >> 8) != cur_gen) break;
+                uint32_t idx = ht[key].idx;
+                const uint64_t *xp = (idx & 0x80000000u)
+                    ? (R + (Py_ssize_t)(idx & 0xFFu) * Q)
+                    : (X + (Py_ssize_t)miss_h[idx] * Q);
+                int eq = (Q == 2) ? (xp[0] == xh[0] && xp[1] == xh[1])
+                                  : (memcmp(xp, xh, row_bytes) == 0);
+                if (eq) {
+                    if (idx & 0x80000000u) {
+                        labels[h] = (uint8_t)(gv & 0xFFu);
+                    } else {
+                        dup_h[n_dup] = (uint32_t)h;
+                        dup_u[n_dup++] = idx;
+                    }
+                    found = 1;
+                    break;
+                }
+                key = (key + 1u) & 16383u;
+                probe++;
             }
-        } else {
-            for (Py_ssize_t h = 0; h < H; h++) {
-                if (miss != NULL && miss[h]) { labels[h] = 255; n_miss++; continue; }
-                const uint64_t *xh = X + h * Q;
-                uint32_t px = 0;
-                if (Q > 16) hapla_pop_rows(xh, &px, 1, Q);
-                labels[h] = hapla_best_multi(xh, px, R, pop_R, act_idx, K, Q, B, &best_d);
+            if (!found) {
+                uint32_t u = (uint32_t)n_miss_u++;
+                miss_h[u] = (uint32_t)h;
+                if (probe < 32 && (ht[key].gv >> 8) != cur_gen && used < 8192) {
+                    ht[key].gv = gen_hi;
+                    ht[key].idx = u;
+                    used++;
+                }
             }
+        }
+        if (n_miss_u > 0) {
+            #if HAPLA_AVX512_POPCNT
+            if (Q >= 4 && hapla_has_avx512_popcnt()) {
+                hapla_best4_avx512(X, miss_h, n_miss_u, R, K, Q, B, miss_dst);
+            } else
+            #endif
+            #if HAPLA_AVX2 && HAPLA_POPCNT
+            if (Q >= 4 && hapla_has_avx2() && hapla_has_popcnt()) {
+                hapla_best4_avx2(X, miss_h, n_miss_u, R, K, Q, B, miss_dst);
+            } else
+            #endif
+            #if HAPLA_POPCNT
+            if ((Q == 2 || Q == 3) && hapla_has_popcnt()) {
+                hapla_best4_popcnt(X, miss_h, n_miss_u, R, K, Q, B, miss_dst);
+            } else
+            #endif
+            {
+                for (Py_ssize_t u = 0; u < n_miss_u; u++) {
+                    const uint64_t *xh = X + (Py_ssize_t)miss_h[u] * Q;
+                    uint32_t px = 0;
+                    if (Q > 16) hapla_pop_rows(xh, &px, 1, Q);
+                    miss_dst[u] = hapla_best_center(xh, px, R, pop_R, act_idx, K, Q, B, &best_d);
+                }
+            }
+            for (Py_ssize_t u = 0; u < n_miss_u; u++) labels[miss_h[u]] = miss_dst[u];
+            for (Py_ssize_t d = 0; d < n_dup; d++) labels[dup_h[d]] = miss_dst[dup_u[d]];
         }
         return n_miss;
     }
+
+    static Py_ssize_t hapla_predict_scan(
+        const uint64_t *__restrict X, const uint8_t *__restrict miss,
+        const uint64_t *__restrict R, const uint32_t *__restrict pop_R,
+        const uint8_t *__restrict act_idx, int K, Py_ssize_t H, Py_ssize_t Q,
+        uint32_t B, uint8_t *__restrict labels
+    ) {
+        uint32_t best_d;
+        Py_ssize_t n_miss = 0;
+        for (Py_ssize_t h = 0; h < H; h++) {
+            if (miss != NULL && miss[h]) { labels[h] = 255; n_miss++; continue; }
+            const uint64_t *xh = X + h * Q;
+            uint32_t px = 0;
+            if (Q > 16) hapla_pop_rows(xh, &px, 1, Q);
+            labels[h] = hapla_best_center(xh, px, R, pop_R, act_idx, K, Q, B, &best_d);
+        }
+        return n_miss;
+    }
+
+    static const char HAPLA_PKD_DIG2[201] =
+        "0001020304050607080910111213141516171819"
+        "2021222324252627282930313233343536373839"
+        "4041424344454647484950515253545556575859"
+        "6061626364656667686970717273747576777879"
+        "8081828384858687888990919293949596979899";
+
+    static inline char *hapla_put_u64(char *dst, uint64_t v) {
+        char tmp[24];
+        char *p = tmp + sizeof(tmp);
+        while (v >= 100ULL) {
+            uint64_t q = v / 100ULL;
+            unsigned r = (unsigned)(v - q * 100ULL);
+            p -= 2;
+            memcpy(p, HAPLA_PKD_DIG2 + 2 * r, 2);
+            v = q;
+        }
+        if (v >= 10ULL) {
+            p -= 2;
+            memcpy(p, HAPLA_PKD_DIG2 + 2 * (unsigned)v, 2);
+        } else {
+            *--p = (char)('0' + (unsigned)v);
+        }
+        size_t n = (size_t)((tmp + sizeof(tmp)) - p);
+        memcpy(dst, p, n);
+        return dst + n;
+    }
+
+    static inline size_t hapla_fmt_bim_win(
+        char *dst, const char *chrom, size_t clen, int64_t w, int64_t B, int64_t beg, int K
+    ) {
+        char pre[128], suf[64];
+        char *pp = pre;
+        memcpy(pp, chrom, clen); pp += clen;
+        *pp++ = '\t';
+        memcpy(pp, chrom, clen); pp += clen;
+        *pp++ = '_'; *pp++ = 'W';
+        pp = hapla_put_u64(pp, (uint64_t)w);
+        *pp++ = '_'; *pp++ = 'K';
+        size_t plen = (size_t)(pp - pre);
+
+        char *sp = suf;
+        *sp++ = '_'; *sp++ = 'B';
+        sp = hapla_put_u64(sp, (uint64_t)B);
+        memcpy(sp, "\t0\t", 3); sp += 3;
+        sp = hapla_put_u64(sp, (uint64_t)beg);
+        memcpy(sp, "\tK\t0\n", 5); sp += 5;
+        size_t slen = (size_t)(sp - suf);
+
+        char *out = dst;
+        for (int k = 1; k <= K; k++) {
+            memcpy(out, pre, plen); out += plen;
+            if (k < 10) {
+                *out++ = (char)('0' + k);
+            } else if (k < 100) {
+                memcpy(out, HAPLA_PKD_DIG2 + 2 * k, 2); out += 2;
+            } else {
+                out = hapla_put_u64(out, (uint64_t)k);
+            }
+            memcpy(out, suf, slen); out += slen;
+        }
+        return (size_t)(out - dst);
+    }
     """
-    void hapla_init_cpu() noexcept nogil
+    ctypedef struct hapla_slot64_t:
+        u64 key
+        u32 gv
+        u32 pad
+    ctypedef struct hapla_slot32_t:
+        u32 gv
+        u32 idx
     unsigned hapla_popcount(unsigned long long) noexcept nogil
     unsigned hapla_ctz(unsigned long long) noexcept nogil
-    u8 hapla_best_q1(u64, const u64*, const u8*, int, u32, u32*) noexcept nogil
-    u8 hapla_best_q2(const u64*, const u64*, const u8*, int, u32, u32*) noexcept nogil
-    u8 hapla_best_multi(
+    void hapla_pop_rows(const u64*, u32*, Py_ssize_t, Py_ssize_t) noexcept nogil
+    u8 hapla_best_center(
         const u64*, u32, const u64*, const u32*, const u8*, int, Py_ssize_t, u32, u32*
     ) noexcept nogil
+    void hapla_best_batch(
+        const u64*, const u32*, Py_ssize_t, const u64*, const u8*, int, u32, u32*, u8*
+    ) noexcept nogil
+    Py_ssize_t hapla_scan_chg(
+        const u64*, const u32*, u32*, const u8*, const u64*, const u32*, const u8*,
+        int, int, u32*, u8*, Py_ssize_t, Py_ssize_t
+    ) noexcept nogil
+    void hapla_update_dcc(
+        const u64*, const u64*, const u64*, const u8*, int, const u8*, int, const u8*, int,
+        u32*, Py_ssize_t
+    ) noexcept nogil
+    Py_ssize_t hapla_shifted_pass1(
+        const u64*, const u64*, u32*, const u32*, u32, int64_t, Py_ssize_t, u32*, u32*, u32*
+    ) noexcept nogil
     void hapla_best_tri(
-        const u64*, const u32*, const u32*, Py_ssize_t, const u64*, const u64*,
+        const u64*, const u32*, const u32*, Py_ssize_t, const u64*, const u32*, const u64*,
         const u8*, int, int, Py_ssize_t, u32, u32*, u8*
     ) noexcept nogil
-    Py_ssize_t hapla_scan_chg1_q1(
-        const u64*, u32*, const u8*, u32*, Py_ssize_t, u64, u8, int
-    ) noexcept nogil
-    Py_ssize_t hapla_scan_chg_q1(
-        const u64*, u32*, const u8*, const u64*, const u8*, int, u32*, u8*, Py_ssize_t
-    ) noexcept nogil
-    Py_ssize_t hapla_scan_chg1_q2(
-        const u64*, u32*, const u8*, const u64*, u8, int, u32*, Py_ssize_t
-    ) noexcept nogil
-    Py_ssize_t hapla_scan_chg_q2(
-        const u64*, u32*, const u8*, const u64*, const u8*, int, u32*, u8*, Py_ssize_t
-    ) noexcept nogil
-    Py_ssize_t hapla_scan_chg1_multi(
-        const u64*, const u32*, u32*, const u8*, const u64*, u32, u8, int, u32*,
-        Py_ssize_t, Py_ssize_t
-    ) noexcept nogil
-    Py_ssize_t hapla_scan_chg_multi(
-        const u64*, const u32*, u32*, const u8*, const u64*, const u32*, const u8*,
-        int, u32*, u8*, Py_ssize_t, Py_ssize_t
-    ) noexcept nogil
     Py_ssize_t hapla_scan_chg_tri(
-        const u64*, u32*, const u32*, const u32*, const u64*, const u64*, const u8*,
+        const u64*, u32*, const u32*, const u32*, const u32*, const u64*, const u8*,
         int, const u8*, int, u32*, u32*, u8*, Py_ssize_t
     ) noexcept nogil
-    u32 hapla_dist_words(const u64*, const u64*, Py_ssize_t) noexcept nogil
-    void hapla_pop_rows(const u64*, u32*, Py_ssize_t, Py_ssize_t) noexcept nogil
     u64 hapla_median_word(const u32*, Py_ssize_t, u32) noexcept nogil
     Py_ssize_t hapla_furthest(
         const u64*, const u32*, const u32*, Py_ssize_t, Py_ssize_t, u32
@@ -2704,34 +2902,69 @@ cdef extern from *:
     int hapla_pack_word_complete(
         const u8*, Py_ssize_t, Py_ssize_t, Py_ssize_t, Py_ssize_t, Py_ssize_t, u64*
     ) noexcept nogil
+    int hapla_pack_b16_u16(const u8*, Py_ssize_t, uint16_t*) noexcept nogil
     int hapla_pack_word_missing(
         const u8*, Py_ssize_t, Py_ssize_t, Py_ssize_t, Py_ssize_t, Py_ssize_t,
         u64*, u64*, u8*
     ) noexcept nogil
     void hapla_lik_accum(double*, const u8*, Py_ssize_t, double, double) noexcept nogil
     int hapla_pack_medians(const u8*, Py_ssize_t, Py_ssize_t, Py_ssize_t, u64*) noexcept nogil
+    Py_ssize_t hapla_predict_direct_b16_u16(
+        const uint16_t*, const u64*, const u8*, int, Py_ssize_t, u32, uint16_t*, u8, u8*
+    ) noexcept nogil
     Py_ssize_t hapla_predict_direct_b16(
         const u64*, const u8*, const u64*, const u8*, int, Py_ssize_t, u32,
-        uint16_t*, u8*, uint16_t, u8*
+        uint16_t*, u8, u8*
     ) noexcept nogil
     Py_ssize_t hapla_predict_hashed_q1(
         const u64*, const u8*, const u64*, const u8*, int, Py_ssize_t, u32,
-        u32*, u64*, u32, u8*
-    ) noexcept nogil
-    Py_ssize_t hapla_predict_hashed_q2(
-        const u64*, const u8*, const u64*, const u8*, int, Py_ssize_t, u32,
-        u32*, u32*, u32, u8*
+        hapla_slot64_t*, u32, u8*
     ) noexcept nogil
     Py_ssize_t hapla_predict_hashed_multi(
         const u64*, const u8*, const u64*, const u32*, const u8*, int, Py_ssize_t,
-        Py_ssize_t, u32, u32*, u32*, u32, u8*
+        Py_ssize_t, u32, hapla_slot32_t*, u32*, u32*, u32*, u8*, u32, u8*
     ) noexcept nogil
     Py_ssize_t hapla_predict_scan(
         const u64*, const u8*, const u64*, const u32*, const u8*, int, Py_ssize_t,
         Py_ssize_t, u32, u8*
     ) noexcept nogil
+    size_t hapla_fmt_bim_win(
+        char*, const char*, size_t, int64_t, int64_t, int64_t, int
+    ) noexcept nogil
 
-hapla_init_cpu()
+hapla_simd_caps()
+
+
+##### Workspaces
+
+
+### Grow one native buffer on demand without losing the previous pointer on OOM
+cdef inline int _grow(void** ptr, Py_ssize_t* cap, Py_ssize_t need, size_t elem) noexcept nogil:
+    cdef void* p
+    if need <= cap[0]:
+        return 0
+    p = realloc(ptr[0], <size_t>need * elem)
+    if p == NULL:
+        return -1
+    ptr[0] = p
+    cap[0] = need
+    return 0
+
+
+### Compact adaptive candidate stored inside the per-worker nogil arena
+ctypedef struct AdaptiveNode:
+    double cost
+    u64 lost
+    Py_ssize_t beg
+    Py_ssize_t end
+    Py_ssize_t H_obs
+    Py_ssize_t u8_off
+    Py_ssize_t u32_off
+    Py_ssize_t u64_off
+    int K
+    int mode
+    bint capped
+    bint exact
 
 
 ### Grow-only native workspace reused across windows on one worker thread
@@ -2740,7 +2973,7 @@ cdef class ClusterScratch:
         u32* inverse
         Py_ssize_t cap_H
         u64* X
-        Py_ssize_t cap_X_words
+        Py_ssize_t cap_X
         u32* w
         u8* z
         u32* d
@@ -2764,25 +2997,41 @@ cdef class ClusterScratch:
         u64* R_act
         u64* R_chg
         Py_ssize_t cap_Q
+        u32* D_cc
         u64* tile_x
-        Py_ssize_t cap_tile_words
+        Py_ssize_t cap_tile
 
-        # Root-block cache for adaptive hierarchical deduplication
+        # Root-block cache and nogil arena for adaptive partitioning
         u64* root_X
         Py_ssize_t cap_root_X
         u32* root_w
+        u32* root_to_child
         Py_ssize_t cap_root_U
         u32* root_inv
         Py_ssize_t cap_root_H
         u32* miss_idx
+        u32* miss_to_child
+        Py_ssize_t cap_miss
         u64* miss_X
         u64* miss_M
-        Py_ssize_t cap_miss
         Py_ssize_t cap_miss_words
-        u32* root_to_child
-        Py_ssize_t cap_r2c
-        u32* miss_to_child
-        Py_ssize_t cap_m2c
+        AdaptiveNode* an_nodes
+        Py_ssize_t cap_an_nodes
+        Py_ssize_t an_n
+        u8* an_u8
+        Py_ssize_t cap_an_u8
+        Py_ssize_t an_u8_n
+        u32* an_u32
+        Py_ssize_t cap_an_u32
+        Py_ssize_t an_u32_n
+        u64* an_u64
+        Py_ssize_t cap_an_u64
+        Py_ssize_t an_u64_n
+
+        # Reusable Python-visible export buffers for zero-allocation batch hashing
+        object exp_R
+        object exp_C
+        object exp_n
 
     ### Initialize workspace pointers
     def __cinit__(self):
@@ -2806,15 +3055,23 @@ cdef class ClusterScratch:
         self.R_old = NULL
         self.R_act = NULL
         self.R_chg = NULL
+        self.D_cc = NULL
         self.tile_x = NULL
         self.root_X = NULL
         self.root_w = NULL
+        self.root_to_child = NULL
         self.root_inv = NULL
         self.miss_idx = NULL
+        self.miss_to_child = NULL
         self.miss_X = NULL
         self.miss_M = NULL
-        self.root_to_child = NULL
-        self.miss_to_child = NULL
+        self.an_nodes = NULL
+        self.an_u8 = NULL
+        self.an_u32 = NULL
+        self.an_u64 = NULL
+        self.exp_R = np.empty(0, dtype=np.uint8)
+        self.exp_C = np.empty(0, dtype=np.uint64)
+        self.exp_n = np.empty(256, dtype=np.uint64)
 
     ### Release workspace buffers
     def __dealloc__(self):
@@ -2838,203 +3095,177 @@ cdef class ClusterScratch:
         free(self.R_old)
         free(self.R_act)
         free(self.R_chg)
+        free(self.D_cc)
         free(self.tile_x)
         free(self.root_X)
         free(self.root_w)
+        free(self.root_to_child)
         free(self.root_inv)
         free(self.miss_idx)
+        free(self.miss_to_child)
         free(self.miss_X)
         free(self.miss_M)
-        free(self.root_to_child)
-        free(self.miss_to_child)
+        free(self.an_nodes)
+        free(self.an_u8)
+        free(self.an_u32)
+        free(self.an_u64)
 
-    ### Ensure haplotype inverse-map buffer capacity
-    cdef int ensureH(self, Py_ssize_t H) noexcept nogil:
-        cdef void* p
-        if H <= self.cap_H:
-            return 0
-        p = realloc(self.inverse, <size_t>H * sizeof(u32))
-        if p == NULL:
-            return -1
-        self.inverse = <u32*>p
-        self.cap_H = H
-        return 0
-
-    ### Ensure hash-table slot buffer capacity
-    cdef int ensureHT(self, Py_ssize_t cap) noexcept nogil:
-        cdef void* p
-        if cap <= self.cap_ht:
-            return 0
-        p = realloc(self.ht_slots, <size_t>cap * sizeof(u32))
-        if p == NULL:
-            return -1
-        self.ht_slots = <u32*>p
-        self.cap_ht = cap
-        return 0
-
-    ### Ensure unique-pattern buffer capacity
-    cdef int ensureUniqueCap(self, Py_ssize_t cap_u, Py_ssize_t Q) noexcept nogil:
-        cdef void* p
-        cdef Py_ssize_t need_words = cap_u * Q
+    ### Ensure unique-pattern buffer capacities
+    cdef int ensureUnique(self, Py_ssize_t cap_u, Py_ssize_t Q) noexcept nogil:
+        cdef Py_ssize_t c
         if cap_u > self.cap_U:
-            p = realloc(self.w, <size_t>cap_u * sizeof(u32))
-            if p == NULL:
+            c = self.cap_U
+            if _grow(<void**>&self.w, &c, cap_u, sizeof(u32)) < 0:
                 return -1
-            self.w = <u32*>p
-            p = realloc(self.z, <size_t>cap_u * sizeof(u8))
-            if p == NULL:
+            c = self.cap_U
+            if _grow(<void**>&self.z, &c, cap_u, sizeof(u8)) < 0:
                 return -1
-            self.z = <u8*>p
-            p = realloc(self.d, <size_t>cap_u * sizeof(u32))
-            if p == NULL:
+            c = self.cap_U
+            if _grow(<void**>&self.d, &c, cap_u, sizeof(u32)) < 0:
                 return -1
-            self.d = <u32*>p
-            p = realloc(self.pop_X, <size_t>cap_u * sizeof(u32))
-            if p == NULL:
+            c = self.cap_U
+            if _grow(<void**>&self.pop_X, &c, cap_u, sizeof(u32)) < 0:
                 return -1
-            self.pop_X = <u32*>p
-            p = realloc(self.prev_u, <size_t>cap_u * sizeof(u32))
-            if p == NULL:
+            c = self.cap_U
+            if _grow(<void**>&self.prev_u, &c, cap_u, sizeof(u32)) < 0:
                 return -1
-            self.prev_u = <u32*>p
-            p = realloc(self.next_u, <size_t>cap_u * sizeof(u32))
-            if p == NULL:
+            c = self.cap_U
+            if _grow(<void**>&self.next_u, &c, cap_u, sizeof(u32)) < 0:
                 return -1
-            self.next_u = <u32*>p
-            p = realloc(self.hit_idx, <size_t>cap_u * sizeof(u32))
-            if p == NULL:
+            c = self.cap_U
+            if _grow(<void**>&self.hit_idx, &c, cap_u, sizeof(u32)) < 0:
                 return -1
-            self.hit_idx = <u32*>p
-            p = realloc(self.tmp_d0, <size_t>cap_u * sizeof(u32))
-            if p == NULL:
+            c = self.cap_U
+            if _grow(<void**>&self.tmp_d0, &c, cap_u, sizeof(u32)) < 0:
                 return -1
-            self.tmp_d0 = <u32*>p
-            p = realloc(self.hit_dst, <size_t>cap_u * sizeof(u8))
-            if p == NULL:
+            c = self.cap_U
+            if _grow(<void**>&self.hit_dst, &c, cap_u, sizeof(u8)) < 0:
                 return -1
-            self.hit_dst = <u8*>p
-            p = realloc(self.u_to_label, <size_t>cap_u * sizeof(u8))
-            if p == NULL:
+            c = self.cap_U
+            if _grow(<void**>&self.u_to_label, &c, cap_u, sizeof(u8)) < 0:
                 return -1
-            self.u_to_label = <u8*>p
             self.cap_U = cap_u
-        if need_words > self.cap_X_words:
-            p = realloc(self.X, <size_t>need_words * sizeof(u64))
-            if p == NULL:
-                return -1
-            self.X = <u64*>p
-            self.cap_X_words = need_words
-        return 0
+        return _grow(<void**>&self.X, &self.cap_X, cap_u * Q, sizeof(u64))
 
-    ### Ensure variant and word-stride buffer capacity
+    ### Ensure per-window variant, word-stride, and center-distance capacities
     cdef int ensureBQ(self, Py_ssize_t B, Py_ssize_t Q, int K_max) noexcept nogil:
-        cdef void* p
-        cdef Py_ssize_t need_cb = <Py_ssize_t>K_max * B
-        if need_cb > self.cap_CB:
-            p = realloc(self.C, <size_t>need_cb * sizeof(u32))
-            if p == NULL:
+        cdef Py_ssize_t c
+        if self.D_cc == NULL:
+            self.D_cc = <u32*>malloc(<size_t>(256 * 256) * sizeof(u32))
+            if self.D_cc == NULL:
                 return -1
-            self.C = <u32*>p
-            self.cap_CB = need_cb
-        if B > self.cap_B:
-            p = realloc(self.sums, <size_t>B * sizeof(u32))
-            if p == NULL:
-                return -1
-            self.sums = <u32*>p
-            self.cap_B = B
+        if (
+            _grow(<void**>&self.C, &self.cap_CB, <Py_ssize_t>K_max * B, sizeof(u32)) < 0
+            or _grow(<void**>&self.sums, &self.cap_B, B, sizeof(u32)) < 0
+        ):
+            return -1
         if Q > self.cap_Q:
-            p = realloc(self.flip, <size_t>Q * sizeof(u64))
-            if p == NULL:
+            c = self.cap_Q
+            if _grow(<void**>&self.flip, &c, Q, sizeof(u64)) < 0:
                 return -1
-            self.flip = <u64*>p
-            p = realloc(self.R, <size_t>(256 * Q) * sizeof(u64))
-            if p == NULL:
+            c = self.cap_Q * 256
+            if _grow(<void**>&self.R, &c, Q * 256, sizeof(u64)) < 0:
                 return -1
-            self.R = <u64*>p
-            p = realloc(self.R_old, <size_t>(256 * Q) * sizeof(u64))
-            if p == NULL:
+            c = self.cap_Q * 256
+            if _grow(<void**>&self.R_old, &c, Q * 256, sizeof(u64)) < 0:
                 return -1
-            self.R_old = <u64*>p
-            p = realloc(self.R_act, <size_t>(256 * Q) * sizeof(u64))
-            if p == NULL:
+            c = self.cap_Q * 256
+            if _grow(<void**>&self.R_act, &c, Q * 256, sizeof(u64)) < 0:
                 return -1
-            self.R_act = <u64*>p
-            p = realloc(self.R_chg, <size_t>(256 * Q) * sizeof(u64))
-            if p == NULL:
+            c = self.cap_Q * 256
+            if _grow(<void**>&self.R_chg, &c, Q * 256, sizeof(u64)) < 0:
                 return -1
-            self.R_chg = <u64*>p
             self.cap_Q = Q
         return 0
 
-    ### Ensure packing tile buffer capacity
-    cdef int ensureTile(self, Py_ssize_t words_needed) noexcept nogil:
-        cdef void* p
-        if words_needed <= self.cap_tile_words:
-            return 0
-        p = realloc(self.tile_x, <size_t>words_needed * sizeof(u64))
-        if p == NULL:
-            return -1
-        self.tile_x = <u64*>p
-        self.cap_tile_words = words_needed
-        return 0
-
-    ### Ensure root-block cache buffer capacity
+    ### Ensure adaptive root-block cache capacities
     cdef int ensureRoot(self, Py_ssize_t H, Py_ssize_t U_root, Py_ssize_t Q) noexcept nogil:
-        cdef void* p
-        cdef Py_ssize_t need_words = U_root * Q
-        if H > self.cap_root_H:
-            p = realloc(self.root_inv, <size_t>H * sizeof(u32))
-            if p == NULL:
-                return -1
-            self.root_inv = <u32*>p
-            self.cap_root_H = H
+        cdef Py_ssize_t c
+        if _grow(<void**>&self.root_inv, &self.cap_root_H, H, sizeof(u32)) < 0:
+            return -1
         if U_root > self.cap_root_U:
-            p = realloc(self.root_w, <size_t>U_root * sizeof(u32))
-            if p == NULL:
+            c = self.cap_root_U
+            if _grow(<void**>&self.root_w, &c, U_root, sizeof(u32)) < 0:
                 return -1
-            self.root_w = <u32*>p
+            c = self.cap_root_U
+            if _grow(<void**>&self.root_to_child, &c, U_root, sizeof(u32)) < 0:
+                return -1
             self.cap_root_U = U_root
-        if need_words > self.cap_root_X:
-            p = realloc(self.root_X, <size_t>need_words * sizeof(u64))
-            if p == NULL:
+        return _grow(<void**>&self.root_X, &self.cap_root_X, U_root * Q, sizeof(u64))
+
+    ### Ensure adaptive missing-haplotype cache capacities
+    cdef int ensureMiss(self, Py_ssize_t cap_m, Py_ssize_t Q) noexcept nogil:
+        cdef Py_ssize_t c
+        if cap_m > self.cap_miss:
+            c = self.cap_miss
+            if _grow(<void**>&self.miss_idx, &c, cap_m, sizeof(u32)) < 0:
                 return -1
-            self.root_X = <u64*>p
-            self.cap_root_X = need_words
-        if U_root > self.cap_r2c:
-            p = realloc(self.root_to_child, <size_t>U_root * sizeof(u32))
-            if p == NULL:
+            c = self.cap_miss
+            if _grow(<void**>&self.miss_to_child, &c, cap_m, sizeof(u32)) < 0:
                 return -1
-            self.root_to_child = <u32*>p
-            self.cap_r2c = U_root
+            self.cap_miss = cap_m
+        if cap_m * Q > self.cap_miss_words:
+            c = self.cap_miss_words
+            if _grow(<void**>&self.miss_X, &c, cap_m * Q, sizeof(u64)) < 0:
+                return -1
+            c = self.cap_miss_words
+            if _grow(<void**>&self.miss_M, &c, cap_m * Q, sizeof(u64)) < 0:
+                return -1
+            self.cap_miss_words = cap_m * Q
         return 0
 
-    ### Ensure missing-haplotype cache buffer capacity
-    cdef int ensureMiss(self, Py_ssize_t cap_m, Py_ssize_t Q) noexcept nogil:
-        cdef void* p
-        cdef Py_ssize_t need_words = cap_m * Q
-        if cap_m > self.cap_miss:
-            p = realloc(self.miss_idx, <size_t>cap_m * sizeof(u32))
-            if p == NULL:
+    ### Ensure adaptive nogil arena capacities with geometric growth
+    cdef int ensureArena(
+        self, Py_ssize_t add_n, Py_ssize_t add_u8, Py_ssize_t add_u32, Py_ssize_t add_u64
+    ) noexcept nogil:
+        cdef Py_ssize_t need
+        need = self.an_n + add_n
+        if need > self.cap_an_nodes:
+            if _grow(
+                <void**>&self.an_nodes,
+                &self.cap_an_nodes,
+                max(need, max(<Py_ssize_t>32, self.cap_an_nodes << 1)),
+                sizeof(AdaptiveNode),
+            ) < 0:
                 return -1
-            self.miss_idx = <u32*>p
-            self.cap_miss = cap_m
-        if need_words > self.cap_miss_words:
-            p = realloc(self.miss_X, <size_t>need_words * sizeof(u64))
-            if p == NULL:
+        need = self.an_u8_n + add_u8
+        if need > self.cap_an_u8:
+            if _grow(
+                <void**>&self.an_u8,
+                &self.cap_an_u8,
+                max(need, max(<Py_ssize_t>4096, self.cap_an_u8 << 1)),
+                sizeof(u8),
+            ) < 0:
                 return -1
-            self.miss_X = <u64*>p
-            p = realloc(self.miss_M, <size_t>need_words * sizeof(u64))
-            if p == NULL:
+        need = self.an_u32_n + add_u32
+        if need > self.cap_an_u32:
+            if _grow(
+                <void**>&self.an_u32,
+                &self.cap_an_u32,
+                max(need, max(<Py_ssize_t>4096, self.cap_an_u32 << 1)),
+                sizeof(u32),
+            ) < 0:
                 return -1
-            self.miss_M = <u64*>p
-            self.cap_miss_words = need_words
-        if cap_m > self.cap_m2c:
-            p = realloc(self.miss_to_child, <size_t>cap_m * sizeof(u32))
-            if p == NULL:
+        need = self.an_u64_n + add_u64
+        if need > self.cap_an_u64:
+            if _grow(
+                <void**>&self.an_u64,
+                &self.cap_an_u64,
+                max(need, max(<Py_ssize_t>1024, self.cap_an_u64 << 1)),
+                sizeof(u64),
+            ) < 0:
                 return -1
-            self.miss_to_child = <u32*>p
-            self.cap_m2c = cap_m
         return 0
+
+    ### Ensure reusable Python-visible export buffers for pooled batch fitting
+    cdef void ensureExport(self, Py_ssize_t KB):
+        if len(self.exp_R) < KB:
+            cap = max(KB, 4096)
+            self.exp_R = np.empty(cap, dtype=np.uint8)
+            self.exp_C = np.empty(cap, dtype=np.uint64)
+
+
+##### Hashing and Bit-Slicing Helpers
 
 
 ### Mix one 64-bit haplotype word into a power-of-two table slot
@@ -3071,21 +3302,20 @@ cdef inline bint precedes(const u64* a, const u64* b, Py_ssize_t Q) noexcept nog
     return False
 
 
-### Sort up to 255 exact patterns in canonical reversed-SNP order without radix buckets
+### Sort up to 255 exact patterns in canonical reversed-SNP order
 cdef void sortSmallPatterns(const u64* X, u32* order, Py_ssize_t U, Py_ssize_t Q) noexcept nogil:
     cdef:
-        Py_ssize_t i, j, gap
+        Py_ssize_t i, j, gap = 1
         u32 key
         u64 key_w
     for i in range(U):
         order[i] = <u32>i
     if U <= 1:
         return
-    if Q == 1:
-        gap = 1
-        while gap < U // 3:
-            gap = gap * 3 + 1
-        while gap >= 1:
+    while gap < U // 3:
+        gap = gap * 3 + 1
+    while gap >= 1:
+        if Q == 1:
             for i in range(gap, U):
                 key = order[i]
                 key_w = X[key]
@@ -3094,12 +3324,7 @@ cdef void sortSmallPatterns(const u64* X, u32* order, Py_ssize_t U, Py_ssize_t Q
                     order[j] = order[j - gap]
                     j -= gap
                 order[j] = key
-            gap //= 3
-    else:
-        gap = 1
-        while gap < U // 3:
-            gap = gap * 3 + 1
-        while gap >= 1:
+        else:
             for i in range(gap, U):
                 key = order[i]
                 j = i
@@ -3109,7 +3334,40 @@ cdef void sortSmallPatterns(const u64* X, u32* order, Py_ssize_t U, Py_ssize_t Q
                     order[j] = order[j - gap]
                     j -= gap
                 order[j] = key
-            gap //= 3
+        gap //= 3
+
+
+### Initialize direct or open-addressing hash table for deduplication
+cdef inline int initDedupTable(
+    ClusterScratch sc,
+    Py_ssize_t B,
+    Py_ssize_t Q,
+    Py_ssize_t hint,
+    bint direct,
+    Py_ssize_t* ht_cap_p,
+    int* ht_shift_p,
+) noexcept nogil:
+    cdef Py_ssize_t ht_cap
+    if direct:
+        ht_cap = <Py_ssize_t>1 << B
+        if _grow(<void**>&sc.ht_slots, &sc.cap_ht, ht_cap, sizeof(u32)) < 0:
+            return -1
+        if sc.ensureUnique(ht_cap, 1) < 0:
+            return -1
+        ht_cap_p[0] = ht_cap
+        ht_shift_p[0] = 0
+    else:
+        ht_cap = 256
+        while ht_cap < 4096 and ht_cap < hint:
+            ht_cap <<= 1
+        if _grow(<void**>&sc.ht_slots, &sc.cap_ht, ht_cap, sizeof(u32)) < 0:
+            return -1
+        if sc.ensureUnique(ht_cap >> 1, Q) < 0:
+            return -1
+        ht_cap_p[0] = ht_cap
+        ht_shift_p[0] = hashShift(ht_cap)
+    memset(sc.ht_slots, 0xFF, <size_t>ht_cap * sizeof(u32))
+    return 0
 
 
 ### Grow open-addressing hash table and rehash existing U patterns
@@ -3121,51 +3379,52 @@ cdef int growHashTable(
     int* ht_shift_p,
 ) noexcept nogil:
     cdef:
-        Py_ssize_t new_cap = ht_cap_p[0] << 1
-        Py_ssize_t mask = new_cap - 1, slot, u
+        Py_ssize_t new_cap = ht_cap_p[0] << 1, mask = new_cap - 1, slot, u
         int new_shift = hashShift(new_cap)
         u32* slots
         u64* X
-    if sc.ensureHT(new_cap) < 0:
+    if _grow(<void**>&sc.ht_slots, &sc.cap_ht, new_cap, sizeof(u32)) < 0:
         return -1
-    if sc.ensureUniqueCap(new_cap >> 1, Q) < 0:
+    if sc.ensureUnique(new_cap >> 1, Q) < 0:
         return -1
     slots = sc.ht_slots
     X = sc.X
     memset(slots, 0xFF, <size_t>new_cap * sizeof(u32))
-    if Q == 1:
-        for u in range(U):
-            slot = hashWord(X[u], new_shift)
-            while slots[slot] != EMPTY:
-                slot = (slot + 1) & mask
-            slots[slot] = <u32>u
-    else:
-        for u in range(U):
-            slot = hashWords(X + u * Q, Q, new_shift)
-            while slots[slot] != EMPTY:
-                slot = (slot + 1) & mask
-            slots[slot] = <u32>u
+    for u in range(U):
+        slot = hashWord(X[u], new_shift) if Q == 1 else hashWords(X + u * Q, Q, new_shift)
+        while slots[slot] != EMPTY:
+            slot = (slot + 1) & mask
+        slots[slot] = <u32>u
     ht_cap_p[0] = new_cap
     ht_shift_p[0] = new_shift
     return 0
 
 
+### Insert one short pattern (B <= 10) into the direct-mapped unique table
+cdef inline u32 insertDirect(
+    ClusterScratch sc, u32* slots, u64 word, u32 weight, Py_ssize_t* U_p
+) noexcept nogil:
+    cdef u32 u = slots[word]
+    if u == EMPTY:
+        u = <u32>U_p[0]
+        sc.X[u] = word
+        sc.w[u] = weight
+        slots[word] = u
+        U_p[0] += 1
+    else:
+        sc.w[u] += weight
+    return u
+
+
 ### Insert one single-word pattern into open-addressing hash table
 cdef inline Py_ssize_t insertQ1(
-    ClusterScratch sc,
-    u64 word,
-    u32 weight,
-    Py_ssize_t* U_p,
-    Py_ssize_t* ht_cap_p,
-    int* ht_shift_p,
+    ClusterScratch sc, u64 word, u32 weight, Py_ssize_t* U_p, Py_ssize_t* ht_cap_p, int* ht_shift_p
 ) noexcept nogil:
     cdef:
-        Py_ssize_t mask = ht_cap_p[0] - 1
-        Py_ssize_t slot = hashWord(word, ht_shift_p[0])
+        Py_ssize_t mask = ht_cap_p[0] - 1, slot = hashWord(word, ht_shift_p[0]), U
         u32* slots = sc.ht_slots
         u64* X = sc.X
         u32 u
-        Py_ssize_t U
     while True:
         u = slots[slot]
         if u == EMPTY:
@@ -3201,13 +3460,11 @@ cdef inline Py_ssize_t insertMulti(
     int* ht_shift_p,
 ) noexcept nogil:
     cdef:
-        Py_ssize_t mask = ht_cap_p[0] - 1
-        Py_ssize_t slot = hashWords(words, Q, ht_shift_p[0]), q
+        Py_ssize_t mask = ht_cap_p[0] - 1, slot = hashWords(words, Q, ht_shift_p[0]), q, U
         u32* slots = sc.ht_slots
         u64* X = sc.X
         u64* cand
         u32 u
-        Py_ssize_t U
         bint eq
     while True:
         u = slots[slot]
@@ -3239,7 +3496,17 @@ cdef inline Py_ssize_t insertMulti(
         slot = (slot + 1) & mask
 
 
-### Extract a bit interval [offset, offset + B) from a packed multiword row
+### Extract one single-word bit slice from a packed row
+cdef inline u64 sliceOneWord(
+    const u64* src_row, Py_ssize_t src_Q, Py_ssize_t start, int shift, u64 tail
+) noexcept nogil:
+    cdef u64 word = src_row[start] >> shift
+    if shift and start + 1 < src_Q:
+        word |= src_row[start + 1] << (64 - shift)
+    return word & tail
+
+
+### Extract a multiword bit interval [offset, offset + B) from a packed row
 cdef inline void sliceWords(
     const u64* src_row,
     Py_ssize_t src_Q,
@@ -3261,12 +3528,7 @@ cdef inline void sliceWords(
 
 ### Check whether a bit interval in a packed missing mask has any set bit
 cdef inline bint maskHasAny(
-    const u64* mask_row,
-    Py_ssize_t src_Q,
-    Py_ssize_t start,
-    int shift,
-    u64 tail,
-    Py_ssize_t Q,
+    const u64* mask_row, Py_ssize_t src_Q, Py_ssize_t start, int shift, u64 tail, Py_ssize_t Q
 ) noexcept nogil:
     cdef:
         Py_ssize_t q
@@ -3284,12 +3546,7 @@ cdef inline bint maskHasAny(
 
 ### Count missing bits in a bit interval of a packed missing mask
 cdef inline u32 maskCount(
-    const u64* mask_row,
-    Py_ssize_t src_Q,
-    Py_ssize_t start,
-    int shift,
-    u64 tail,
-    Py_ssize_t Q,
+    const u64* mask_row, Py_ssize_t src_Q, Py_ssize_t start, int shift, u64 tail, Py_ssize_t Q
 ) noexcept nogil:
     cdef:
         Py_ssize_t q
@@ -3323,32 +3580,24 @@ def packWindow(const u8[:, ::1] G, bint missing):
         u64* x_ptr = &X[0, 0]
         u64* m_ptr = &M[0, 0] if missing else NULL
     with nogil:
-        if Q == 1:
-            for h0 in range(0, H, 1024):
-                T = min(1024, H - h0)
+        for h0 in range(0, H, 1024):
+            T = min(1024, H - h0)
+            if Q == 1:
                 if missing:
-                    if hapla_pack_word_missing(g_ptr, H, 0, B, h0, T, x_ptr + h0, m_ptr + h0, NULL):
-                        bad = True
+                    bad |= hapla_pack_word_missing(g_ptr, H, 0, B, h0, T, x_ptr + h0, m_ptr + h0, NULL)
                 else:
-                    if hapla_pack_word_complete(g_ptr, H, 0, B, h0, T, x_ptr + h0):
-                        bad = True
-        else:
-            for h0 in range(0, H, 1024):
-                T = min(1024, H - h0)
+                    bad |= hapla_pack_word_complete(g_ptr, H, 0, B, h0, T, x_ptr + h0)
+            else:
                 for q in range(Q):
                     j_beg = q << 6
                     bits = min(64, B - j_beg)
                     if missing:
-                        if hapla_pack_word_missing(
-                            g_ptr, H, j_beg, bits, h0, T, tmp_x, tmp_m, NULL
-                        ):
-                            bad = True
+                        bad |= hapla_pack_word_missing(g_ptr, H, j_beg, bits, h0, T, tmp_x, tmp_m, NULL)
                         for t in range(T):
                             x_ptr[(h0 + t) * Q + q] = tmp_x[t]
                             m_ptr[(h0 + t) * Q + q] = tmp_m[t]
                     else:
-                        if hapla_pack_word_complete(g_ptr, H, j_beg, bits, h0, T, tmp_x):
-                            bad = True
+                        bad |= hapla_pack_word_complete(g_ptr, H, j_beg, bits, h0, T, tmp_x)
                         for t in range(T):
                             x_ptr[(h0 + t) * Q + q] = tmp_x[t]
     if bad:
@@ -3386,39 +3635,12 @@ def observedWindow(const u64[:, ::1] M, Py_ssize_t beg, Py_ssize_t end):
     return count
 
 
+##### Clustering Core
+
+
 ### Move allele counts only at set bits of a canonical packed haplotype
-cdef inline void moveCountsQ1(
-    u64 value,
-    u32* C,
-    u32* n,
-    int old,
-    int dst,
-    u32 weight,
-    Py_ssize_t B,
-) noexcept nogil:
-    cdef:
-        u32* c_old = C + <Py_ssize_t>old * B
-        u32* c_dst = C + <Py_ssize_t>dst * B
-        unsigned j
-    n[old] -= weight
-    n[dst] += weight
-    while value:
-        j = hapla_ctz(value)
-        c_old[j] -= weight
-        c_dst[j] += weight
-        value &= value - 1
-
-
-### Move allele counts only at set bits of a multiword packed haplotype
-cdef inline void moveCountsMulti(
-    const u64* x,
-    u32* C,
-    u32* n,
-    int old,
-    int dst,
-    u32 weight,
-    Py_ssize_t B,
-    Py_ssize_t Q,
+cdef inline void moveCounts(
+    const u64* x, u32* C, u32* n, int old, int dst, u32 weight, Py_ssize_t B, Py_ssize_t Q
 ) noexcept nogil:
     cdef:
         u32* c_old = C + <Py_ssize_t>old * B
@@ -3427,36 +3649,36 @@ cdef inline void moveCountsMulti(
         u64 value
     n[old] -= weight
     n[dst] += weight
-    for q in range(Q):
-        value = x[q]
-        base = q << 6
+    if Q == 1:
+        value = x[0]
         while value:
-            j = base + hapla_ctz(value)
+            j = hapla_ctz(value)
             c_old[j] -= weight
             c_dst[j] += weight
             value &= value - 1
+    else:
+        for q in range(Q):
+            value = x[q]
+            base = q << 6
+            while value:
+                j = base + hapla_ctz(value)
+                c_old[j] -= weight
+                c_dst[j] += weight
+                value &= value - 1
 
 
 ### Move one unique pattern between doubly-linked cluster membership lists
 cdef inline void listMove(
-    u32 i,
-    u8 old,
-    u8 dst,
-    u32* head,
-    u32* prev_u,
-    u32* next_u,
+    u32 i, u8 old, u8 dst, u32* head, u32* prev_u, u32* next_u
 ) noexcept nogil:
     cdef:
-        u32 p = prev_u[i]
-        u32 nx = next_u[i]
-        u32 dh
+        u32 p = prev_u[i], nx = next_u[i], dh = head[dst]
     if p != EMPTY:
         next_u[p] = nx
     else:
         head[old] = nx
     if nx != EMPTY:
         prev_u[nx] = p
-    dh = head[dst]
     prev_u[i] = EMPTY
     next_u[i] = dh
     if dh != EMPTY:
@@ -3464,13 +3686,31 @@ cdef inline void listMove(
     head[dst] = i
 
 
-### Move one pattern between clusters, updating counts, radius, and intrusive list
-cdef inline void _applyMove(
+### Record a cluster whose allele counts moved since the last median update
+cdef inline void markDirty(u8 k, u8* moved, u8* dirty, int* n_dirty) noexcept nogil:
+    if not moved[k]:
+        moved[k] = 1
+        dirty[n_dirty[0]] = k
+        n_dirty[0] += 1
+
+
+### Record a cluster that was born, shifted median, or deactivated since the last assignSplit
+cdef inline void markEvent(u8 k, u8* ev_mark, u8* ev_list, int* n_ev) noexcept nogil:
+    if not ev_mark[k]:
+        ev_mark[k] = 1
+        ev_list[n_ev[0]] = k
+        n_ev[0] += 1
+
+
+### Move one pattern between clusters, updating counts, radius, dirty list, and intrusive list
+cdef inline void applyMove(
     const u64* X,
     u32* C,
     u32* n,
     const u32* w,
     u8* moved,
+    u8* dirty,
+    int* n_dirty,
     u8* z,
     const u32* d_vec,
     u32* rad,
@@ -3478,23 +3718,21 @@ cdef inline void _applyMove(
     u32* prev_u,
     u32* next_u,
     Py_ssize_t i,
-    int old,
-    int dst,
+    u8 old,
+    u8 dst,
     Py_ssize_t B,
     Py_ssize_t Q,
 ) noexcept nogil:
-    if Q == 1:
-        moveCountsQ1(X[i], C, n, old, dst, w[i], B)
-    else:
-        moveCountsMulti(X + i * Q, C, n, old, dst, w[i], B, Q)
-    moved[old] = moved[dst] = 1
+    moveCounts(X + i * Q, C, n, old, dst, w[i], B, Q)
+    markDirty(old, moved, dirty, n_dirty)
+    markDirty(dst, moved, dirty, n_dirty)
     z[i] = dst
     if d_vec[i] > rad[dst]:
         rad[dst] = d_vec[i]
     listMove(<u32>i, old, dst, head, prev_u, next_u)
 
 
-### Split triangle-inequality Pass 1 & Pass 2 with compact active medians
+### Split triangle-inequality Pass 1 & Pass 2 backed by O(events) incremental active/changed lists
 cdef void assignSplit(
     ClusterScratch sc,
     Py_ssize_t U,
@@ -3504,28 +3742,37 @@ cdef void assignSplit(
     u8* active,
     u8* a_old,
     u8* moved,
+    u8* dirty,
+    int* n_dirty,
+    u8* ev_mark,
+    u8* ev_list,
+    int* n_ev,
+    u8* act_idx,
+    u8* act_pos,
+    u32* pop_R_act,
+    int* n_act_p,
     u32* head,
     u32* pop_R,
     u32* rad,
     int slots,
 ) noexcept nogil:
     cdef:
-        u8[256] act_idx
         u8[256] c_idx
-        u32[256] pop_R_act
         u32[256] pop_R_chg
         u8[256] shifted_k
         u8[256] deact_k
-        int k, n_act = 0, changed = 0, n_shifted = 0, n_deact = 0
+        int e, ev_cnt = n_ev[0], k, a, pos, last_pos, n_act = n_act_p[0]
+        int changed = 0, n_shifted = 0, n_deact = 0
         Py_ssize_t q, cnt, n_hit = 0, idx, i
-        u32 cur, best = 0, d_new, rmax
-        u8 dst, k0, ck, dk
+        u32 rmax = 0
+        int64_t lim, bound
+        u8 dst, ck, dk, ac, last_k
         bint diff
-        u64 rk0
         u64* R = sc.R
         u64* R_old = sc.R_old
         u64* R_act = sc.R_act
         u64* R_chg = sc.R_chg
+        u32* D_cc = sc.D_cc
         u64* X = sc.X
         u32* w = sc.w
         u8* z = sc.z
@@ -3538,250 +3785,249 @@ cdef void assignSplit(
         u8* hit_dst = sc.hit_dst
         u32* C = sc.C
 
-    # Build compact active and dirty tables; retain R_old[dk] for deactivated clusters
-    for k in range(slots):
+    if ev_cnt == 0:
+        return
+    n_ev[0] = 0
+
+    # Update active/changed/deactivated sets strictly over events since the previous pass
+    for e in range(ev_cnt):
+        k = ev_list[e]
+        ev_mark[k] = 0
         if active[k]:
-            act_idx[n_act] = <u8>k
-            if Q == 1:
-                R_act[n_act] = R[k]
-                diff = R[k] != R_old[k]
-                R_old[k] = R[k]
-            else:
-                memcpy(
-                    R_act + <Py_ssize_t>n_act * Q,
-                    R + <Py_ssize_t>k * Q,
-                    <size_t>Q * sizeof(u64),
-                )
-                if Q > 16:
-                    pop_R_act[n_act] = pop_R[k]
-                diff = False
-                for q in range(Q):
-                    if R[k * Q + q] != R_old[k * Q + q]:
-                        diff = True
-                        R_old[k * Q + q] = R[k * Q + q]
-            n_act += 1
-            if not a_old[k] or diff:
-                c_idx[changed] = <u8>k
+            if not a_old[k]:
+                a_old[k] = 1
+                pos = n_act
+                act_idx[pos] = <u8>k
+                act_pos[k] = <u8>pos
+                n_act += 1
                 if Q == 1:
+                    R_act[pos] = R[k]
+                    R_old[k] = R[k]
                     R_chg[changed] = R[k]
                 else:
+                    memcpy(R_act + <Py_ssize_t>pos * Q, R + <Py_ssize_t>k * Q, <size_t>Q * sizeof(u64))
+                    memcpy(R_old + <Py_ssize_t>k * Q, R + <Py_ssize_t>k * Q, <size_t>Q * sizeof(u64))
                     memcpy(
-                        R_chg + <Py_ssize_t>changed * Q,
-                        R + <Py_ssize_t>k * Q,
-                        <size_t>Q * sizeof(u64),
+                        R_chg + <Py_ssize_t>changed * Q, R + <Py_ssize_t>k * Q, <size_t>Q * sizeof(u64)
                     )
                     if Q > 16:
+                        pop_R_act[pos] = pop_R[k]
                         pop_R_chg[changed] = pop_R[k]
+                c_idx[changed] = <u8>k
                 changed += 1
-                if a_old[k]:
+            else:
+                if Q == 1:
+                    diff = R[k] != R_old[k]
+                    if diff:
+                        pos = act_pos[k]
+                        R_act[pos] = R[k]
+                        R_old[k] = R[k]
+                        R_chg[changed] = R[k]
+                else:
+                    diff = False
+                    for q in range(Q):
+                        if R[k * Q + q] != R_old[k * Q + q]:
+                            diff = True
+                            R_old[k * Q + q] = R[k * Q + q]
+                    if diff:
+                        pos = act_pos[k]
+                        memcpy(
+                            R_act + <Py_ssize_t>pos * Q, R + <Py_ssize_t>k * Q, <size_t>Q * sizeof(u64)
+                        )
+                        memcpy(
+                            R_chg + <Py_ssize_t>changed * Q, R + <Py_ssize_t>k * Q, <size_t>Q * sizeof(u64)
+                        )
+                        if Q > 16:
+                            pop_R_act[pos] = pop_R[k]
+                            pop_R_chg[changed] = pop_R[k]
+                if diff:
+                    c_idx[changed] = <u8>k
+                    changed += 1
                     shifted_k[n_shifted] = <u8>k
                     n_shifted += 1
         elif a_old[k]:
+            a_old[k] = 0
+            pos = act_pos[k]
+            last_pos = n_act - 1
+            n_act = last_pos
+            if pos != last_pos:
+                last_k = act_idx[last_pos]
+                act_idx[pos] = last_k
+                act_pos[last_k] = <u8>pos
+                if Q == 1:
+                    R_act[pos] = R_act[last_pos]
+                else:
+                    memcpy(
+                        R_act + <Py_ssize_t>pos * Q,
+                        R_act + <Py_ssize_t>last_pos * Q,
+                        <size_t>Q * sizeof(u64),
+                    )
+                    if Q > 16:
+                        pop_R_act[pos] = pop_R_act[last_pos]
             deact_k[n_deact] = <u8>k
             n_deact += 1
-        a_old[k] = active[k]
+    n_act_p[0] = n_act
 
-    # Reassign shifted clusters via monotone filter and triangle inequality
+    if Q > 1 and changed > 0:
+        hapla_update_dcc(
+            R_act, R_chg, R_old, act_idx, n_act, c_idx, changed, deact_k, n_deact, D_cc, Q
+        )
+
+    # Pass 1a: reassign shifted clusters using Elkan half-distance skip (Q > 1) and triangle bounds
     for k in range(n_shifted):
         ck = shifted_k[k]
-        cur = head[ck]
-        cnt = 0
-        rmax = 0
-        if Q == 1:
-            rk0 = R[ck]
-            while cur != EMPTY:
-                d_new = hapla_dist_words(&X[cur], &rk0, 1)
-                if d_new <= d_vec[cur]:
-                    d_vec[cur] = d_new
-                    if d_new > rmax:
-                        rmax = d_new
-                else:
-                    hit_idx[cnt] = cur
-                    tmp_d0[cnt] = d_new
-                    cnt += 1
-                cur = next_u[cur]
+        if head[ck] == EMPTY:
+            rad[ck] = 0
+            continue
+        if Q > 1:
+            lim = <int64_t>0x7FFFFFFF
+            for a in range(n_act):
+                ac = act_idx[a]
+                if ac != ck:
+                    bound = <int64_t>D_cc[<Py_ssize_t>ck * 256 + ac] - (1 if ac > ck else 0)
+                    if bound < lim:
+                        lim = bound
         else:
-            while cur != EMPTY:
-                d_new = hapla_dist_words(X + <Py_ssize_t>cur * Q, R + <Py_ssize_t>ck * Q, Q)
-                if d_new <= d_vec[cur]:
-                    d_vec[cur] = d_new
-                    if d_new > rmax:
-                        rmax = d_new
-                else:
-                    hit_idx[cnt] = cur
-                    tmp_d0[cnt] = d_new
-                    cnt += 1
-                cur = next_u[cur]
+            lim = -1
+        cnt = hapla_shifted_pass1(
+            X, R + <Py_ssize_t>ck * Q, d_vec, next_u, head[ck], lim, Q, hit_idx, tmp_d0, &rmax
+        )
         rad[ck] = rmax
         if cnt:
-            if n_act >= 24 and cnt >= 8:
+            if Q > 1:
                 hapla_best_tri(
-                    X, hit_idx, tmp_d0, cnt, R + <Py_ssize_t>ck * Q,
+                    X, hit_idx, tmp_d0, cnt, NULL, D_cc + <Py_ssize_t>ck * 256,
                     R_act, act_idx, n_act, ck, Q, <u32>B, d_vec, hit_dst,
                 )
-            elif Q == 1:
-                for idx in range(cnt):
-                    i = hit_idx[idx]
-                    hit_dst[idx] = hapla_best_q1(X[i], R_act, act_idx, n_act, <u32>B, &best)
-                    d_vec[i] = best
-            elif Q == 2:
-                for idx in range(cnt):
-                    i = hit_idx[idx]
-                    hit_dst[idx] = hapla_best_q2(X + i * 2, R_act, act_idx, n_act, <u32>B, &best)
-                    d_vec[i] = best
+            elif n_act >= 24 and cnt >= 8:
+                hapla_best_tri(
+                    X, hit_idx, tmp_d0, cnt, R + <Py_ssize_t>ck * Q, NULL,
+                    R_act, act_idx, n_act, ck, Q, <u32>B, d_vec, hit_dst,
+                )
             else:
-                for idx in range(cnt):
-                    i = hit_idx[idx]
-                    hit_dst[idx] = hapla_best_multi(
-                        X + i * Q, pop_X[i] if Q > 16 else 0, R_act, pop_R_act,
-                        act_idx, n_act, Q, <u32>B, &best,
-                    )
-                    d_vec[i] = best
+                hapla_best_batch(X, hit_idx, cnt, R_act, act_idx, n_act, <u32>B, d_vec, hit_dst)
             for idx in range(cnt):
                 i = hit_idx[idx]
                 dst = hit_dst[idx]
                 if d_vec[i] > rad[dst]:
                     rad[dst] = d_vec[i]
                 if dst != ck:
-                    _applyMove(
-                        X, C, n, w, moved, z, d_vec, rad, head, prev_u, next_u, i, ck, dst, B, Q
+                    applyMove(
+                        X, C, n, w, moved, dirty, n_dirty, z, d_vec, rad, head, prev_u, next_u,
+                        i, ck, dst, B, Q,
                     )
 
-    # Reassign deactivated clusters using their prior centers
+    # Pass 1b: reassign deactivated clusters using cached D_cc (Q > 1) or stack bounds
     for k in range(n_deact):
         dk = deact_k[k]
-        cur = head[dk]
         cnt = 0
-        while cur != EMPTY:
-            hit_idx[cnt] = cur
-            tmp_d0[cnt] = d_vec[cur]
+        i = head[dk]
+        while i != EMPTY:
+            hit_idx[cnt] = <u32>i
+            tmp_d0[cnt] = d_vec[i]
             cnt += 1
-            cur = next_u[cur]
+            i = next_u[i]
         rad[dk] = 0
         if cnt:
-            if n_act >= 24 and cnt >= 8:
+            if Q > 1:
                 hapla_best_tri(
-                    X, hit_idx, tmp_d0, cnt, R_old + <Py_ssize_t>dk * Q,
+                    X, hit_idx, tmp_d0, cnt, NULL, D_cc + <Py_ssize_t>dk * 256,
                     R_act, act_idx, n_act, -1, Q, <u32>B, d_vec, hit_dst,
                 )
-            elif Q == 1:
-                for idx in range(cnt):
-                    i = hit_idx[idx]
-                    hit_dst[idx] = hapla_best_q1(X[i], R_act, act_idx, n_act, <u32>B, &best)
-                    d_vec[i] = best
-            elif Q == 2:
-                for idx in range(cnt):
-                    i = hit_idx[idx]
-                    hit_dst[idx] = hapla_best_q2(X + i * 2, R_act, act_idx, n_act, <u32>B, &best)
-                    d_vec[i] = best
+            elif n_act >= 24 and cnt >= 8:
+                hapla_best_tri(
+                    X, hit_idx, tmp_d0, cnt, R_old + <Py_ssize_t>dk * Q, NULL,
+                    R_act, act_idx, n_act, -1, Q, <u32>B, d_vec, hit_dst,
+                )
             else:
-                for idx in range(cnt):
-                    i = hit_idx[idx]
-                    hit_dst[idx] = hapla_best_multi(
-                        X + i * Q, pop_X[i] if Q > 16 else 0, R_act, pop_R_act,
-                        act_idx, n_act, Q, <u32>B, &best,
-                    )
-                    d_vec[i] = best
+                hapla_best_batch(X, hit_idx, cnt, R_act, act_idx, n_act, <u32>B, d_vec, hit_dst)
             for idx in range(cnt):
                 i = hit_idx[idx]
-                _applyMove(
-                    X, C, n, w, moved, z, d_vec, rad, head, prev_u, next_u, i, dk, hit_dst[idx],
-                    B, Q,
+                applyMove(
+                    X, C, n, w, moved, dirty, n_dirty, z, d_vec, rad, head, prev_u, next_u,
+                    i, dk, hit_dst[idx], B, Q,
                 )
 
-    # Scan unique patterns against changed centers
+    # Pass 2: use D_cc triangle pruning for multiword windows (Q > 1), contiguous scan for Q == 1
     if changed == 0:
         return
-    if Q > 16 and n_act >= 16:
+    if Q > 1 and n_act >= 16:
         n_hit = hapla_scan_chg_tri(
-            X, d_vec, head, next_u, R, R_chg, act_idx, n_act, c_idx, changed, rad,
+            X, d_vec, head, next_u, D_cc, R_chg, act_idx, n_act, c_idx, changed, rad,
             hit_idx, hit_dst, Q,
         )
-        for idx in range(n_hit):
-            i = hit_idx[idx]
-            _applyMove(
-                X, C, n, w, moved, z, d_vec, rad, head, prev_u, next_u, i, z[i], hit_dst[idx], B, Q
-            )
-        return
-
-    if changed == 1:
-        k0 = c_idx[0]
-        if Q == 1:
-            n_hit = hapla_scan_chg1_q1(X, d_vec, z, hit_idx, U, R_chg[0], k0, k0 == slots - 1)
-        elif Q == 2:
-            n_hit = hapla_scan_chg1_q2(X, d_vec, z, R_chg, k0, k0 == slots - 1, hit_idx, U)
-        else:
-            n_hit = hapla_scan_chg1_multi(
-                X, pop_X, d_vec, z, R_chg, pop_R_chg[0] if Q > 16 else 0,
-                k0, k0 == slots - 1, hit_idx, U, Q,
-            )
-        for idx in range(n_hit):
-            i = hit_idx[idx]
-            _applyMove(X, C, n, w, moved, z, d_vec, rad, head, prev_u, next_u, i, z[i], k0, B, Q)
     else:
-        if Q == 1:
-            n_hit = hapla_scan_chg_q1(X, d_vec, z, R_chg, c_idx, changed, hit_idx, hit_dst, U)
-        elif Q == 2:
-            n_hit = hapla_scan_chg_q2(X, d_vec, z, R_chg, c_idx, changed, hit_idx, hit_dst, U)
-        else:
-            n_hit = hapla_scan_chg_multi(
-                X, pop_X, d_vec, z, R_chg, pop_R_chg, c_idx, changed, hit_idx, hit_dst, U, Q
-            )
-        for idx in range(n_hit):
-            i = hit_idx[idx]
-            _applyMove(
-                X, C, n, w, moved, z, d_vec, rad, head, prev_u, next_u, i, z[i], hit_dst[idx], B, Q
-            )
+        n_hit = hapla_scan_chg(
+            X, pop_X, d_vec, z, R_chg, pop_R_chg, c_idx, changed,
+            changed == 1 and c_idx[0] == slots - 1, hit_idx, hit_dst, U, Q,
+        )
+    for idx in range(n_hit):
+        i = hit_idx[idx]
+        applyMove(
+            X, C, n, w, moved, dirty, n_dirty, z, d_vec, rad, head, prev_u, next_u,
+            i, z[i], hit_dst[idx], B, Q,
+        )
 
 
-### Update medians branchlessly only where counts moved, and retire empty clusters
+### Update medians branchlessly strictly over dirty clusters and emit change events
 cdef bint updateMedians(
     u64* R,
     const u32* C,
     const u32* n,
     u8* active,
     u8* moved,
+    u8* dirty,
+    int* n_dirty,
+    u8* ev_mark,
+    u8* ev_list,
+    int* n_ev,
     u32* pop_R,
-    int slots,
     Py_ssize_t B,
     Py_ssize_t Q,
 ) noexcept nogil:
     cdef:
-        int k
+        int idx, cnt = n_dirty[0], k
         Py_ssize_t q, stop, base
         u32 half, psum
         u64 word
         const u32* crow
-        bint changed = False
-    for k in range(slots):
-        if not moved[k]:
-            continue
+        bint changed = False, k_changed
+    n_dirty[0] = 0
+    for idx in range(cnt):
+        k = dirty[idx]
         moved[k] = 0
-        if active[k] and n[k] == 0:
+        if not active[k]:
+            continue
+        if n[k] == 0:
             active[k] = 0
+            markEvent(<u8>k, ev_mark, ev_list, n_ev)
             changed = True
             continue
-        if active[k]:
-            half = n[k] >> 1
-            crow = C + <Py_ssize_t>k * B
-            if Q == 1:
-                word = hapla_median_word(crow, B, half)
-                if R[k] != word:
-                    R[k] = word
-                    changed = True
-            else:
-                psum = 0
-                for q in range(Q):
-                    base = q << 6
-                    stop = min(B, base + 64)
-                    word = hapla_median_word(crow + base, stop - base, half)
-                    if R[k * Q + q] != word:
-                        R[k * Q + q] = word
-                        changed = True
-                    if Q > 16 and word:
-                        psum += hapla_popcount(word)
-                if Q > 16:
-                    pop_R[k] = psum
+        half = n[k] >> 1
+        crow = C + <Py_ssize_t>k * B
+        if Q == 1:
+            word = hapla_median_word(crow, B, half)
+            if R[k] != word:
+                R[k] = word
+                markEvent(<u8>k, ev_mark, ev_list, n_ev)
+                changed = True
+        else:
+            psum = 0
+            k_changed = False
+            for q in range(Q):
+                base = q << 6
+                stop = min(B, base + 64)
+                word = hapla_median_word(crow + base, stop - base, half)
+                if R[k * Q + q] != word:
+                    R[k * Q + q] = word
+                    k_changed = True
+                if Q > 16 and word:
+                    psum += hapla_popcount(word)
+            if Q > 16:
+                pop_R[k] = psum
+            if k_changed:
+                markEvent(<u8>k, ev_mark, ev_list, n_ev)
+                changed = True
     return changed
 
 
@@ -3795,6 +4041,15 @@ cdef bint pruneFast(
     u8* active,
     u8* a_old,
     u8* moved,
+    u8* dirty,
+    int* n_dirty,
+    u8* ev_mark,
+    u8* ev_list,
+    int* n_ev,
+    u8* act_idx,
+    u8* act_pos,
+    u32* pop_R_act,
+    int* n_act_p,
     u32* head,
     u32* pop_R,
     u32* rad,
@@ -3803,24 +4058,38 @@ cdef bint pruneFast(
     u32 minimum,
 ) noexcept nogil:
     cdef:
-        int k, small
-        u32 low
+        int a, k, small, na
+        u32 low, nk
         bint changed
-    small, low = -1, <u32>0xFFFFFFFF
-    for k in range(slots):
-        if active[k] and n[k] <= low:
-            small, low = k, n[k]
+    small, low = -1, EMPTY
+    na = n_act_p[0]
+    for a in range(na):
+        k = act_idx[a]
+        if active[k]:
+            nk = n[k]
+            if nk < low or (nk == low and k > small):
+                small, low = k, nk
     if low >= minimum:
         return True
     for _ in range(limit):
         if low < minimum:
             active[small] = 0
-        assignSplit(sc, U, B, Q, n, active, a_old, moved, head, pop_R, rad, slots)
-        changed = updateMedians(sc.R, sc.C, n, active, moved, pop_R, slots, B, Q)
-        small, low = -1, <u32>0xFFFFFFFF
-        for k in range(slots):
-            if active[k] and n[k] <= low:
-                small, low = k, n[k]
+            markEvent(<u8>small, ev_mark, ev_list, n_ev)
+        assignSplit(
+            sc, U, B, Q, n, active, a_old, moved, dirty, n_dirty, ev_mark, ev_list, n_ev,
+            act_idx, act_pos, pop_R_act, n_act_p, head, pop_R, rad, slots,
+        )
+        changed = updateMedians(
+            sc.R, sc.C, n, active, moved, dirty, n_dirty, ev_mark, ev_list, n_ev, pop_R, B, Q
+        )
+        small, low = -1, EMPTY
+        na = n_act_p[0]
+        for a in range(na):
+            k = act_idx[a]
+            if active[k]:
+                nk = n[k]
+                if nk < low or (nk == low and k > small):
+                    small, low = k, nk
         if not changed and low >= minimum:
             return True
     return False
@@ -3848,8 +4117,8 @@ cdef int clusterUnique(
 ) noexcept nogil:
     cdef:
         Py_ssize_t i, j, q, cand, base
-        int k, slot, it, K = 0
-        u32 n_low = <u32>0xFFFFFFFF, wi
+        int k, slot, it, K = 0, n_dirty = 0, n_ev = 0, n_act = 1
+        u32 n_low = EMPTY, wi
         u64 word
         bint recode = False, born, changed, done = False, capped = False
         u64* X = sc.X
@@ -3869,6 +4138,12 @@ cdef int clusterUnique(
         u8[256] active
         u8[256] a_old
         u8[256] moved
+        u8[256] dirty
+        u8[256] ev_mark
+        u8[256] ev_list
+        u8[256] act_idx
+        u8[256] act_pos
+        u32[256] pop_R_act
         u32[256] head
         u32[256] pop_R
         u32[256] rad
@@ -3876,7 +4151,6 @@ cdef int clusterUnique(
         u32[256] order_small
         u8 old_c
 
-    # Single-pattern window
     if U == 1:
         out_kept[0] = 0
         out_n[0] = <u64>H_obs
@@ -3890,20 +4164,16 @@ cdef int clusterUnique(
     # Compute allele counts across unique patterns and orient major alleles to 0
     memset(sums, 0, <size_t>B * sizeof(u32))
     memset(flip, 0, <size_t>Q * sizeof(u64))
-    if Q == 1:
-        for i in range(U):
-            wi = w[i]
-            if wi < n_low:
-                n_low = wi
+    for i in range(U):
+        wi = w[i]
+        if wi < n_low:
+            n_low = wi
+        if Q == 1:
             word = X[i]
             while word:
                 sums[hapla_ctz(word)] += wi
                 word &= word - 1
-    else:
-        for i in range(U):
-            wi = w[i]
-            if wi < n_low:
-                n_low = wi
+        else:
             for q in range(Q):
                 word = X[i * Q + q]
                 base = q << 6
@@ -3948,16 +4218,21 @@ cdef int clusterUnique(
     memset(active, 0, <size_t>K_max)
     memset(a_old, 0, <size_t>K_max)
     memset(moved, 0, <size_t>K_max)
+    memset(ev_mark, 0, <size_t>K_max)
     memset(head, 0xFF, <size_t>K_max * sizeof(u32))
     memset(pop_R, 0, <size_t>K_max * sizeof(u32))
     memset(rad, 0, <size_t>K_max * sizeof(u32))
     memset(R, 0, <size_t>Q * sizeof(u64))
     memset(R_old, 0, <size_t>Q * sizeof(u64))
+    memset(sc.R_act, 0, <size_t>Q * sizeof(u64))
     memcpy(C, sums, <size_t>B * sizeof(u32))
+    sc.D_cc[0] = 0
 
     slot = 1
-    active[0] = 1
-    a_old[0] = 1
+    active[0] = a_old[0] = 1
+    act_idx[0] = 0
+    act_pos[0] = 0
+    pop_R_act[0] = 0
     n[0] = <u32>H_obs
 
     # Iteration 0: R[0] == 0 so d_vec[i] == popcount(X[i])
@@ -3976,37 +4251,40 @@ cdef int clusterUnique(
     # Growth loop
     for it in range(n_iter):
         if it > 0:
-            assignSplit(sc, U, B, Q, n, active, a_old, moved, head, pop_R, rad, slot)
+            assignSplit(
+                sc, U, B, Q, n, active, a_old, moved, dirty, &n_dirty, ev_mark, ev_list, &n_ev,
+                act_idx, act_pos, pop_R_act, &n_act, head, pop_R, rad, slot,
+            )
         cand = -1
         if slot < K_max:
             cand = hapla_furthest(X, w, d_vec, U, Q, d_lim)
-        elif not capped:
-            if hapla_max_u32(d_vec, U) >= d_lim:
-                capped = True
+        elif not capped and hapla_max_u32(d_vec, U) >= d_lim:
+            capped = True
         born = cand >= 0
         if born:
             old_c = z[cand]
             memset(C + <Py_ssize_t>slot * B, 0, <size_t>B * sizeof(u32))
+            moveCounts(X + cand * Q, C, n, old_c, slot, w[cand], B, Q)
             if Q == 1:
-                moveCountsQ1(X[cand], C, n, old_c, slot, w[cand], B)
                 R[slot] = X[cand]
                 R_old[slot] = 0
             else:
-                moveCountsMulti(X + cand * Q, C, n, old_c, slot, w[cand], B, Q)
                 memcpy(R + <Py_ssize_t>slot * Q, X + cand * Q, <size_t>Q * sizeof(u64))
                 memset(R_old + <Py_ssize_t>slot * Q, 0, <size_t>Q * sizeof(u64))
                 if Q > 16:
                     pop_R[slot] = pop_X[cand]
-            moved[old_c] = 1
-            moved[slot] = 0
+            markDirty(old_c, moved, dirty, &n_dirty)
             z[cand] = <u8>slot
             d_vec[cand] = 0
             rad[slot] = 0
             listMove(<u32>cand, old_c, <u8>slot, head, prev_u, next_u)
             active[slot] = 1
             a_old[slot] = 0
+            markEvent(<u8>slot, ev_mark, ev_list, &n_ev)
             slot += 1
-        changed = updateMedians(R, C, n, active, moved, pop_R, slot, B, Q)
+        changed = updateMedians(
+            R, C, n, active, moved, dirty, &n_dirty, ev_mark, ev_list, &n_ev, pop_R, B, Q
+        )
         if not born and not changed:
             done = True
             break
@@ -4014,10 +4292,12 @@ cdef int clusterUnique(
         return 1
 
     # Pruning loop
-    if not pruneFast(sc, U, B, Q, n, active, a_old, moved, head, pop_R, rad, slot, n_iter, n_min):
+    if not pruneFast(
+        sc, U, B, Q, n, active, a_old, moved, dirty, &n_dirty, ev_mark, ev_list, &n_ev,
+        act_idx, act_pos, pop_R_act, &n_act, head, pop_R, rad, slot, n_iter, n_min,
+    ):
         return 2
 
-    # Export kept cluster indices, sizes, and unique-pattern label map
     for k in range(slot):
         if active[k]:
             out_kept[K] = <u8>k
@@ -4085,7 +4365,31 @@ cdef void exportClusterOutput(
                         C_out[i * B + j] = <u64>sc.C[<Py_ssize_t>k * B + j]
 
 
-### Deduplicate G directly into sc using fused L1-tiled bit-packing and hashing
+### Expand per-pattern labels into haplotype output buffer
+cdef inline void expandLabels(
+    ClusterScratch sc, Py_ssize_t H, Py_ssize_t H_obs, int K, u8* labels_ptr
+) noexcept nogil:
+    cdef:
+        Py_ssize_t h
+        u32 inv
+        u32* inverse = sc.inverse
+        u8* u_to_label = sc.u_to_label
+    if H_obs == H:
+        if K == 1:
+            memset(labels_ptr, 0, <size_t>H)
+        else:
+            for h in range(H):
+                labels_ptr[h] = u_to_label[inverse[h]]
+    else:
+        for h in range(H):
+            inv = inverse[h]
+            labels_ptr[h] = 255 if inv == EMPTY else u_to_label[inv]
+
+
+##### Direct and Pre-Packed Deduplication
+
+
+### Deduplicate G directly into sc using L1-tiled bit-packing and hashing
 cdef int packAndDedupDirect(
     ClusterScratch sc,
     const u8* g_ptr,
@@ -4099,82 +4403,20 @@ cdef int packAndDedupDirect(
 ) noexcept nogil:
     cdef:
         Py_ssize_t h0, T, t, h, q, j_beg, bits, U = 0, H_obs = 0, first = -1
-        Py_ssize_t ht_cap, tile_T
-        int ht_shift
+        Py_ssize_t ht_cap = 0, tile_T, u
+        int ht_shift = 0, bad = 0
         bint direct = (B <= 10)
         u64[1024] tile_q1
         u8[1024] tile_miss
         u64* tile_x
         u32* inverse
         u32* slots
-        u64 word
-        Py_ssize_t u
-        int bad = 0
-    if sc.ensureH(H) < 0:
+    if _grow(<void**>&sc.inverse, &sc.cap_H, H, sizeof(u32)) < 0:
+        return -1
+    if initDedupTable(sc, B, Q, H, direct, &ht_cap, &ht_shift) < 0:
         return -1
     inverse = sc.inverse
-
-    if direct:
-        ht_cap = <Py_ssize_t>1 << B
-        if sc.ensureHT(ht_cap) < 0 or sc.ensureUniqueCap(ht_cap, 1) < 0:
-            return -1
-        slots = sc.ht_slots
-        memset(slots, 0xFF, <size_t>ht_cap * sizeof(u32))
-        for h0 in range(0, H, 1024):
-            T = min(1024, H - h0)
-            if missing:
-                memset(tile_miss, 0, <size_t>T)
-                bad |= hapla_pack_word_missing(g_ptr, H, 0, B, h0, T, tile_q1, NULL, tile_miss)
-                for t in range(T):
-                    h = h0 + t
-                    if tile_miss[t]:
-                        inverse[h] = EMPTY
-                    else:
-                        if first < 0:
-                            first = h
-                        H_obs += 1
-                        word = tile_q1[t]
-                        u = slots[word]
-                        if u == EMPTY:
-                            sc.X[U] = word
-                            sc.w[U] = 1
-                            slots[word] = <u32>U
-                            inverse[h] = <u32>U
-                            U += 1
-                        else:
-                            sc.w[u] += 1
-                            inverse[h] = <u32>u
-            else:
-                bad |= hapla_pack_word_complete(g_ptr, H, 0, B, h0, T, tile_q1)
-                if first < 0:
-                    first = 0
-                H_obs += T
-                for t in range(T):
-                    word = tile_q1[t]
-                    u = slots[word]
-                    if u == EMPTY:
-                        sc.X[U] = word
-                        sc.w[U] = 1
-                        slots[word] = <u32>U
-                        inverse[h0 + t] = <u32>U
-                        U += 1
-                    else:
-                        sc.w[u] += 1
-                        inverse[h0 + t] = <u32>u
-        if bad:
-            return -2
-        out_U[0] = U
-        out_H_obs[0] = H_obs
-        out_first[0] = first
-        return 0
-
-    ht_cap = 512
-    while ht_cap < 4096 and ht_cap < H:
-        ht_cap <<= 1
-    ht_shift = hashShift(ht_cap)
-    if sc.ensureHT(ht_cap) < 0 or sc.ensureUniqueCap(ht_cap >> 1, Q) < 0:
-        return -1
-    memset(sc.ht_slots, 0xFF, <size_t>ht_cap * sizeof(u32))
+    slots = sc.ht_slots
 
     if Q == 1:
         for h0 in range(0, H, 1024):
@@ -4182,31 +4424,46 @@ cdef int packAndDedupDirect(
             if missing:
                 memset(tile_miss, 0, <size_t>T)
                 bad |= hapla_pack_word_missing(g_ptr, H, 0, B, h0, T, tile_q1, NULL, tile_miss)
-                for t in range(T):
-                    h = h0 + t
-                    if tile_miss[t]:
-                        inverse[h] = EMPTY
-                    else:
-                        if first < 0:
-                            first = h
-                        H_obs += 1
-                        u = insertQ1(sc, tile_q1[t], 1, &U, &ht_cap, &ht_shift)
-                        if u < 0:
-                            return -1
-                        inverse[h] = <u32>u
+                if direct:
+                    for t in range(T):
+                        h = h0 + t
+                        if tile_miss[t]:
+                            inverse[h] = EMPTY
+                        else:
+                            if first < 0:
+                                first = h
+                            H_obs += 1
+                            inverse[h] = insertDirect(sc, slots, tile_q1[t], 1, &U)
+                else:
+                    for t in range(T):
+                        h = h0 + t
+                        if tile_miss[t]:
+                            inverse[h] = EMPTY
+                        else:
+                            if first < 0:
+                                first = h
+                            H_obs += 1
+                            u = insertQ1(sc, tile_q1[t], 1, &U, &ht_cap, &ht_shift)
+                            if u < 0:
+                                return -1
+                            inverse[h] = <u32>u
             else:
                 bad |= hapla_pack_word_complete(g_ptr, H, 0, B, h0, T, tile_q1)
                 if first < 0:
                     first = 0
                 H_obs += T
-                for t in range(T):
-                    u = insertQ1(sc, tile_q1[t], 1, &U, &ht_cap, &ht_shift)
-                    if u < 0:
-                        return -1
-                    inverse[h0 + t] = <u32>u
+                if direct:
+                    for t in range(T):
+                        inverse[h0 + t] = insertDirect(sc, slots, tile_q1[t], 1, &U)
+                else:
+                    for t in range(T):
+                        u = insertQ1(sc, tile_q1[t], 1, &U, &ht_cap, &ht_shift)
+                        if u < 0:
+                            return -1
+                        inverse[h0 + t] = <u32>u
     else:
         tile_T = max(16, min(1024, 4096 // Q))
-        if sc.ensureTile(tile_T * Q) < 0:
+        if _grow(<void**>&sc.tile_x, &sc.cap_tile, tile_T * Q, sizeof(u64)) < 0:
             return -1
         tile_x = sc.tile_x
         h0 = 0
@@ -4214,41 +4471,29 @@ cdef int packAndDedupDirect(
             T = min(tile_T, H - h0)
             if missing:
                 memset(tile_miss, 0, <size_t>T)
-                for q in range(Q):
-                    j_beg = q << 6
-                    bits = min(64, B - j_beg)
+            for q in range(Q):
+                j_beg = q << 6
+                bits = min(64, B - j_beg)
+                if missing:
                     bad |= hapla_pack_word_missing(
                         g_ptr, H, j_beg, bits, h0, T, tile_q1, NULL, tile_miss
                     )
-                    for t in range(T):
-                        tile_x[t * Q + q] = tile_q1[t]
-                for t in range(T):
-                    h = h0 + t
-                    if tile_miss[t]:
-                        inverse[h] = EMPTY
-                    else:
-                        if first < 0:
-                            first = h
-                        H_obs += 1
-                        u = insertMulti(sc, tile_x + t * Q, Q, 1, &U, &ht_cap, &ht_shift)
-                        if u < 0:
-                            return -1
-                        inverse[h] = <u32>u
-            else:
-                for q in range(Q):
-                    j_beg = q << 6
-                    bits = min(64, B - j_beg)
+                else:
                     bad |= hapla_pack_word_complete(g_ptr, H, j_beg, bits, h0, T, tile_q1)
-                    for t in range(T):
-                        tile_x[t * Q + q] = tile_q1[t]
-                if first < 0:
-                    first = 0
-                H_obs += T
                 for t in range(T):
-                    u = insertMulti(sc, tile_x + t * Q, Q, 1, &U, &ht_cap, &ht_shift)
-                    if u < 0:
-                        return -1
-                    inverse[h0 + t] = <u32>u
+                    tile_x[t * Q + q] = tile_q1[t]
+            for t in range(T):
+                h = h0 + t
+                if missing and tile_miss[t]:
+                    inverse[h] = EMPTY
+                    continue
+                if first < 0:
+                    first = h
+                H_obs += 1
+                u = insertMulti(sc, tile_x + t * Q, Q, 1, &U, &ht_cap, &ht_shift)
+                if u < 0:
+                    return -1
+                inverse[h] = <u32>u
             h0 += tile_T
     if bad:
         return -2
@@ -4258,23 +4503,7 @@ cdef int packAndDedupDirect(
     return 0
 
 
-### Insert one short pattern (B <= 10) into the direct-mapped unique table
-cdef inline u32 _insertDirect(
-    ClusterScratch sc, u32* slots, u64 word, u32 weight, Py_ssize_t* U_ptr
-) noexcept nogil:
-    cdef u32 u = slots[word]
-    if u == EMPTY:
-        u = <u32>U_ptr[0]
-        sc.X[u] = word
-        sc.w[u] = weight
-        slots[word] = u
-        U_ptr[0] += 1
-    else:
-        sc.w[u] += weight
-    return u
-
-
-### Deduplicate a bit slice [offset, offset + B) from pre-packed (src, mask) on the fly
+### Deduplicate a bit slice [offset, offset + B) from pre-packed (src, mask)
 cdef int dedupFromPacked(
     ClusterScratch sc,
     const u64* src_ptr,
@@ -4290,112 +4519,51 @@ cdef int dedupFromPacked(
     Py_ssize_t* out_first,
 ) noexcept nogil:
     cdef:
-        Py_ssize_t h, start = offset >> 6, U = 0, H_obs = 0, first = -1
-        int shift = <int>(offset & 63), ht_shift
+        Py_ssize_t h, start = offset >> 6, U = 0, H_obs = 0, first = -1, ht_cap = 0, u
+        int shift = <int>(offset & 63), ht_shift = 0
         u64 tail = (<u64>1 << (B & 63)) - 1 if B & 63 else <u64>-1
-        u64 word, mword
-        Py_ssize_t ht_cap, u
+        u64 word
         bint direct = (B <= 10)
         u32* inverse
         u32* slots
-        u64* tmp_w
-    if sc.ensureH(H) < 0:
+        u64* tmp_w = NULL
+    if _grow(<void**>&sc.inverse, &sc.cap_H, H, sizeof(u32)) < 0:
         return -1
-    inverse = sc.inverse
-
-    if direct:
-        ht_cap = <Py_ssize_t>1 << B
-        if sc.ensureHT(ht_cap) < 0 or sc.ensureUniqueCap(ht_cap, 1) < 0:
-            return -1
-        slots = sc.ht_slots
-        memset(slots, 0xFF, <size_t>ht_cap * sizeof(u32))
-        if src_Q == 1:
-            for h in range(H):
-                if missing and ((mask_ptr[h] >> shift) & tail):
-                    inverse[h] = EMPTY
-                    continue
-                if first < 0:
-                    first = h
-                H_obs += 1
-                word = (src_ptr[h] >> shift) & tail
-                inverse[h] = _insertDirect(sc, slots, word, 1, &U)
-        else:
-            for h in range(H):
-                if missing and maskHasAny(mask_ptr + h * src_Q, src_Q, start, shift, tail, 1):
-                    inverse[h] = EMPTY
-                    continue
-                if first < 0:
-                    first = h
-                H_obs += 1
-                word = src_ptr[h * src_Q + start] >> shift
-                if shift and start + 1 < src_Q:
-                    word |= src_ptr[h * src_Q + start + 1] << (64 - shift)
-                word &= tail
-                inverse[h] = _insertDirect(sc, slots, word, 1, &U)
-        out_U[0] = U
-        out_H_obs[0] = H_obs
-        out_first[0] = first
-        return 0
-
-    ht_cap = 512
-    while ht_cap < 4096 and ht_cap < H:
-        ht_cap <<= 1
-    ht_shift = hashShift(ht_cap)
-    if sc.ensureHT(ht_cap) < 0 or sc.ensureUniqueCap(ht_cap >> 1, Q) < 0:
+    if initDedupTable(sc, B, Q, H, direct, &ht_cap, &ht_shift) < 0:
         return -1
-    memset(sc.ht_slots, 0xFF, <size_t>ht_cap * sizeof(u32))
-
-    if Q == 1 and src_Q == 1:
-        if missing:
-            for h in range(H):
-                mword = (mask_ptr[h] >> shift) & tail
-                if mword:
-                    inverse[h] = EMPTY
-                    continue
-                if first < 0:
-                    first = h
-                H_obs += 1
-                word = (src_ptr[h] >> shift) & tail
-                u = insertQ1(sc, word, 1, &U, &ht_cap, &ht_shift)
-                if u < 0:
-                    return -1
-                inverse[h] = <u32>u
-        else:
-            first = 0
-            H_obs = H
-            for h in range(H):
-                word = (src_ptr[h] >> shift) & tail
-                u = insertQ1(sc, word, 1, &U, &ht_cap, &ht_shift)
-                if u < 0:
-                    return -1
-                inverse[h] = <u32>u
-    elif Q == 1:
-        for h in range(H):
-            if missing and maskHasAny(mask_ptr + h * src_Q, src_Q, start, shift, tail, 1):
-                inverse[h] = EMPTY
-                continue
-            if first < 0:
-                first = h
-            H_obs += 1
-            word = src_ptr[h * src_Q + start] >> shift
-            if shift and start + 1 < src_Q:
-                word |= src_ptr[h * src_Q + start + 1] << (64 - shift)
-            word &= tail
-            u = insertQ1(sc, word, 1, &U, &ht_cap, &ht_shift)
-            if u < 0:
-                return -1
-            inverse[h] = <u32>u
-    else:
-        if sc.ensureTile(Q) < 0:
+    if Q > 1:
+        if _grow(<void**>&sc.tile_x, &sc.cap_tile, Q, sizeof(u64)) < 0:
             return -1
         tmp_w = sc.tile_x
-        for h in range(H):
-            if missing and maskHasAny(mask_ptr + h * src_Q, src_Q, start, shift, tail, Q):
+    inverse = sc.inverse
+    slots = sc.ht_slots
+
+    for h in range(H):
+        if missing:
+            if src_Q == 1:
+                if (mask_ptr[h] >> shift) & tail:
+                    inverse[h] = EMPTY
+                    continue
+            elif maskHasAny(mask_ptr + h * src_Q, src_Q, start, shift, tail, Q):
                 inverse[h] = EMPTY
                 continue
-            if first < 0:
-                first = h
-            H_obs += 1
+        if first < 0:
+            first = h
+        H_obs += 1
+        if Q == 1:
+            word = (
+                (src_ptr[h] >> shift) & tail
+                if src_Q == 1
+                else sliceOneWord(src_ptr + h * src_Q, src_Q, start, shift, tail)
+            )
+            if direct:
+                inverse[h] = insertDirect(sc, slots, word, 1, &U)
+            else:
+                u = insertQ1(sc, word, 1, &U, &ht_cap, &ht_shift)
+                if u < 0:
+                    return -1
+                inverse[h] = <u32>u
+        else:
             sliceWords(src_ptr + h * src_Q, src_Q, start, shift, tail, Q, tmp_w)
             u = insertMulti(sc, tmp_w, Q, 1, &U, &ht_cap, &ht_shift)
             if u < 0:
@@ -4408,7 +4576,7 @@ cdef int dedupFromPacked(
 
 
 ### Validate shared window dimensions and clustering hyperparameters
-cdef int _validateClusterParams(
+cdef int validateClusterParams(
     Py_ssize_t B,
     Py_ssize_t H,
     double alpha,
@@ -4435,6 +4603,68 @@ cdef int _validateClusterParams(
     return 0
 
 
+### Run one window fit fully nogil, leaving export state ready in sc
+cdef int fitCoreNogil(
+    ClusterScratch sc,
+    const u8* g_ptr,
+    Py_ssize_t B,
+    Py_ssize_t H,
+    bint missing,
+    const u64* src_ptr,
+    const u64* mask_ptr,
+    Py_ssize_t src_Q,
+    Py_ssize_t offset,
+    double alpha,
+    double min_freq,
+    u64 min_mac_u,
+    int K_max,
+    int max_iter,
+    u8* labels_ptr,
+    u8* out_kept,
+    u64* out_n,
+    int* out_K,
+    int* out_mode,
+    Py_ssize_t* out_H_obs,
+    bint* out_capped,
+    bint* out_exact,
+) noexcept nogil:
+    cdef:
+        Py_ssize_t Q = (B + 63) >> 6, U = 0, H_obs = 0, first = -1
+        int status
+        u32 d_lim, n_min
+        u64 freq_min
+    if src_ptr != NULL:
+        status = dedupFromPacked(
+            sc, src_ptr, mask_ptr, src_Q, H, B, Q, offset, missing, &U, &H_obs, &first
+        )
+    else:
+        status = packAndDedupDirect(sc, g_ptr, B, H, Q, missing, &U, &H_obs, &first)
+    if status < 0:
+        return status
+    out_H_obs[0] = H_obs
+    if H_obs == 0:
+        memset(labels_ptr, 255, <size_t>H)
+        out_K[0] = 0
+        out_mode[0] = 0
+        out_capped[0] = False
+        out_exact[0] = False
+        return 0
+    if min_mac_u > <u64>H_obs:
+        return -3
+    freq_min = <u64>ceil(<double>H_obs * min_freq)
+    n_min = <u32>(min_mac_u if min_mac_u >= freq_min else freq_min)
+    d_lim = <u32>max(<u64>1, <u64>ceil(alpha * <double>B))
+    if sc.ensureBQ(B, Q, K_max) < 0:
+        return -1
+    status = clusterUnique(
+        sc, U, B, Q, H_obs, g_ptr + first, H, d_lim, n_min, K_max, max_iter,
+        out_kept, out_n, out_K, out_mode, out_capped, out_exact,
+    )
+    if status == 0:
+        expandLabels(sc, H, H_obs, out_K[0], labels_ptr)
+    return status
+
+
 ### Deduplicate observed haplotypes, grow medians, and prune to convergence
 def fitWindow(
     const u8[:, ::1] G,
@@ -4450,20 +4680,21 @@ def fitWindow(
 ):
     cdef:
         Py_ssize_t B = G.shape[0], H = G.shape[1], Q = (B + 63) >> 6
-        Py_ssize_t U = 0, H_obs = 0, first = -1, h, stop, src_Q
+        Py_ssize_t H_obs = 0, stop, src_Q = 0
         int K = 0, mode = 0, status = 0, max_iter
-        u32 d_lim, n_min, inv
-        u8[256] out_kept_buf
-        u64[256] out_n_buf
-        bint capped = False, exact = False, full
+        u64 min_mac_u
+        u8[256] out_kept
+        u64[256] out_n
+        bint capped = False, exact = False
         const u64[:, ::1] src, mask
         const u64* src_ptr = NULL
         const u64* mask_ptr = NULL
         const u8* g_ptr = &G[0, 0] if B > 0 and H > 0 else NULL
         ClusterScratch sc = ClusterScratch() if scratch is None else scratch
 
-    _validateClusterParams(B, H, alpha, min_freq, min_mac, K_max, n_iter)
+    validateClusterParams(B, H, alpha, min_freq, min_mac, K_max, n_iter)
     max_iter = int(n_iter)
+    min_mac_u = <u64>(H + 1) if min_mac > H else <u64>int(min_mac)
 
     if packed is not None:
         src, mask, stop = packed
@@ -4479,79 +4710,22 @@ def fitWindow(
         src_ptr = &src[0, 0]
         if missing:
             mask_ptr = &mask[0, 0]
-        with nogil:
-            status = dedupFromPacked(
-                sc, src_ptr, mask_ptr, src_Q, H, B, Q, offset, missing, &U, &H_obs, &first
-            )
-    else:
-        with nogil:
-            status = packAndDedupDirect(sc, g_ptr, B, H, Q, missing, &U, &H_obs, &first)
 
+    cdef u8[::1] labels = np.empty(H, dtype=np.uint8)
+    with nogil:
+        status = fitCoreNogil(
+            sc, g_ptr, B, H, missing, src_ptr, mask_ptr, src_Q, offset,
+            alpha, min_freq, min_mac_u, K_max, max_iter, &labels[0],
+            out_kept, out_n, &K, &mode, &H_obs, &capped, &exact,
+        )
     if status == -1:
         raise MemoryError("Cannot allocate clustering workspace")
     if status == -2:
         raise ValueError(
             "Expected binary GT (or 255 for missing). Complete-data flag must be valid"
         )
-
-    if H_obs == 0:
-        return dict(
-            labels=np.full(H, 255, dtype=np.uint8),
-            medians=np.empty((0, B), dtype=np.uint8),
-            counts=np.empty((0, B), dtype=np.uint64),
-            sizes=np.empty(0, dtype=np.uint64),
-            stats=dict(missing=H, K=0, capped=False, exact=False),
-        )
-    if min_mac > H_obs:
+    if status == -3:
         raise ValueError("Minimum cluster count exceeds the observed haplotypes in this window")
-    n_min = <u32>max(int(min_mac), math.ceil(H_obs * min_freq))
-    d_lim = <u32>max(1, math.ceil(alpha * B))
-
-    cdef:
-        u8[::1] labels = np.empty(H, dtype=np.uint8)
-        u8* labels_ptr = &labels[0]
-        u32* inverse
-        u8* u_to_label
-    with nogil:
-        if sc.ensureBQ(B, Q, K_max) < 0:
-            status = -1
-        else:
-            status = clusterUnique(
-                sc,
-                U,
-                B,
-                Q,
-                H_obs,
-                g_ptr + first,
-                H,
-                d_lim,
-                n_min,
-                K_max,
-                max_iter,
-                out_kept_buf,
-                out_n_buf,
-                &K,
-                &mode,
-                &capped,
-                &exact,
-            )
-            if status == 0:
-                full = H_obs == H
-                inverse = sc.inverse
-                u_to_label = sc.u_to_label
-                if full:
-                    if K == 1:
-                        memset(labels_ptr, 0, <size_t>H)
-                    else:
-                        for h in range(H):
-                            labels_ptr[h] = u_to_label[inverse[h]]
-                else:
-                    for h in range(H):
-                        inv = inverse[h]
-                        labels_ptr[h] = 255 if inv == EMPTY else u_to_label[inv]
-
-    if status == -1:
-        raise MemoryError("Cannot allocate clustering workspace")
     if status == 1:
         raise RuntimeError(f"Growth did not converge within {n_iter} iterations")
     if status == 2:
@@ -4563,11 +4737,8 @@ def fitWindow(
         u64[::1] n_out = np.empty(K, dtype=np.uint64)
     if K > 0:
         with nogil:
-            exportClusterOutput(
-                sc, B, Q, K, mode, out_kept_buf, out_n_buf, &R_out[0, 0], &C_out[0, 0]
-            )
-            memcpy(&n_out[0], out_n_buf, <size_t>K * sizeof(u64))
-
+            exportClusterOutput(sc, B, Q, K, mode, out_kept, out_n, &R_out[0, 0], &C_out[0, 0])
+            memcpy(&n_out[0], out_n, <size_t>K * sizeof(u64))
     return dict(
         labels=np.asarray(labels),
         medians=np.asarray(R_out),
@@ -4575,6 +4746,75 @@ def fitWindow(
         sizes=np.asarray(n_out),
         stats=dict(missing=H - H_obs, K=K, capped=bool(capped), exact=bool(exact)),
     )
+
+
+### Fit one window into a caller label row and reusable scratch export views
+def fitWindowInto(
+    const u8[:, ::1] G,
+    u8[::1] out_labels,
+    double alpha = 0,
+    double min_freq = 0.001,
+    min_mac=5,
+    int K_max = 255,
+    n_iter=1000,
+    bint missing = True,
+    ClusterScratch scratch = None,
+):
+    cdef:
+        Py_ssize_t B = G.shape[0], H = G.shape[1], Q = (B + 63) >> 6, H_obs = 0
+        int K = 0, mode = 0, status = 0, max_iter
+        u64 min_mac_u
+        u8[256] out_kept
+        u64[256] out_n
+        bint capped = False, exact = False
+        ClusterScratch sc = ClusterScratch() if scratch is None else scratch
+        u8[::1] R_buf
+        u64[::1] C_buf
+        u64[::1] n_buf
+    validateClusterParams(B, H, alpha, min_freq, min_mac, K_max, n_iter)
+    if out_labels.shape[0] != H:
+        raise ValueError("Output label row length differs from haplotype count")
+    max_iter = int(n_iter)
+    min_mac_u = <u64>(H + 1) if min_mac > H else <u64>int(min_mac)
+    with nogil:
+        status = fitCoreNogil(
+            sc, &G[0, 0], B, H, missing, NULL, NULL, 0, 0,
+            alpha, min_freq, min_mac_u, K_max, max_iter, &out_labels[0],
+            out_kept, out_n, &K, &mode, &H_obs, &capped, &exact,
+        )
+    if status == -1:
+        raise MemoryError("Cannot allocate clustering workspace")
+    if status == -2:
+        raise ValueError(
+            "Expected binary GT (or 255 for missing). Complete-data flag must be valid"
+        )
+    if status == -3:
+        raise ValueError("Minimum cluster count exceeds the observed haplotypes in this window")
+    if status == 1:
+        raise RuntimeError(f"Growth did not converge within {n_iter} iterations")
+    if status == 2:
+        raise RuntimeError(f"Pruning did not converge within {n_iter} iterations")
+
+    sc.ensureExport(<Py_ssize_t>K * B)
+    R_buf = sc.exp_R
+    C_buf = sc.exp_C
+    n_buf = sc.exp_n
+    if K > 0:
+        with nogil:
+            exportClusterOutput(sc, B, Q, K, mode, out_kept, out_n, &R_buf[0], &C_buf[0])
+            memcpy(&n_buf[0], out_n, <size_t>K * sizeof(u64))
+    return (
+        K,
+        H - H_obs,
+        bool(capped),
+        bool(exact),
+        sc.exp_R[: K * B].reshape(K, B),
+        sc.exp_C[: K * B].reshape(K, B),
+        sc.exp_n[:K],
+    )
+
+
+##### Adaptive MDL Window Selection
 
 
 ### Encode a positive integer with an Elias gamma code
@@ -4605,13 +4845,7 @@ cdef inline double chooseBits(u64 n, u64 k) noexcept nogil:
 
 ### Compute MDL code length directly from fitted cluster summary arrays
 cdef inline double codeLengthFromCounts(
-    Py_ssize_t B,
-    Py_ssize_t K,
-    u64 total,
-    u64 lost,
-    const u8* R,
-    const u64* C,
-    const u64* n,
+    Py_ssize_t B, Py_ssize_t K, u64 total, u64 lost, const u8* R, const u64* C, const u64* n
 ) noexcept nogil:
     cdef:
         Py_ssize_t k, j
@@ -4710,13 +4944,7 @@ def windowCost(
         raise ValueError("Invalid cluster labels, medians, counts, or incomplete GT")
     with nogil:
         bits = codeLengthFromCounts(
-            B,
-            K,
-            total,
-            lost,
-            &R[0, 0] if K else NULL,
-            &C[0, 0] if K else NULL,
-            &n[0] if K else NULL,
+            B, K, total, lost, &R[0, 0] if K else NULL, &C[0, 0] if K else NULL, &n[0] if K else NULL
         )
     return bits, lost
 
@@ -4735,30 +4963,19 @@ cdef int buildAdaptiveRoot(
 ) noexcept nogil:
     cdef:
         Py_ssize_t h0, T, t, h, q, j_beg, bits, U = 0, H_miss = 0, first_c = -1
-        Py_ssize_t ht_cap, tile_T, u, miss_cap
-        int ht_shift, bad = 0
+        Py_ssize_t ht_cap = 0, tile_T, u, miss_cap = 0
+        int ht_shift = 0, bad = 0
         u64[1024] tile_q1
         u64[1024] tile_m1
         u8[1024] tile_miss
-        u64* tile_x
+        u64* tile_x = NULL
         u64* tile_m = NULL
         u32* root_inv
-        u64* miss_X
-        u64* miss_M
-
     if sc.ensureRoot(H, min(H, 1024), Q_root) < 0:
         return -1
-    root_inv = sc.root_inv
-
-    ht_cap = 512
-    while ht_cap < 4096 and ht_cap < H:
-        ht_cap <<= 1
-    ht_shift = hashShift(ht_cap)
-    if sc.ensureHT(ht_cap) < 0 or sc.ensureUniqueCap(ht_cap >> 1, Q_root) < 0:
+    if initDedupTable(sc, B_root, Q_root, H, False, &ht_cap, &ht_shift) < 0:
         return -1
-    memset(sc.ht_slots, 0xFF, <size_t>ht_cap * sizeof(u32))
-
-    miss_cap = 0
+    root_inv = sc.root_inv
     if missing:
         miss_cap = min(H, 64)
         if sc.ensureMiss(miss_cap, Q_root) < 0:
@@ -4772,37 +4989,30 @@ cdef int buildAdaptiveRoot(
                 bad |= hapla_pack_word_missing(
                     g_ptr, H, 0, B_root, h0, T, tile_q1, tile_m1, tile_miss
                 )
-                for t in range(T):
-                    h = h0 + t
-                    if tile_miss[t]:
-                        root_inv[h] = EMPTY
-                        if H_miss >= miss_cap:
-                            miss_cap = max(64, miss_cap << 1)
-                            if sc.ensureMiss(miss_cap, 1) < 0:
-                                return -1
-                        sc.miss_idx[H_miss] = <u32>h
-                        sc.miss_X[H_miss] = tile_q1[t]
-                        sc.miss_M[H_miss] = tile_m1[t]
-                        H_miss += 1
-                    else:
-                        if first_c < 0:
-                            first_c = h
-                        u = insertQ1(sc, tile_q1[t], 1, &U, &ht_cap, &ht_shift)
-                        if u < 0:
-                            return -1
-                        root_inv[h] = <u32>u
             else:
                 bad |= hapla_pack_word_complete(g_ptr, H, 0, B_root, h0, T, tile_q1)
-                if first_c < 0:
-                    first_c = 0
-                for t in range(T):
+            for t in range(T):
+                h = h0 + t
+                if missing and tile_miss[t]:
+                    root_inv[h] = EMPTY
+                    if H_miss >= miss_cap:
+                        miss_cap = max(<Py_ssize_t>64, miss_cap << 1)
+                        if sc.ensureMiss(miss_cap, 1) < 0:
+                            return -1
+                    sc.miss_idx[H_miss] = <u32>h
+                    sc.miss_X[H_miss] = tile_q1[t]
+                    sc.miss_M[H_miss] = tile_m1[t]
+                    H_miss += 1
+                else:
+                    if first_c < 0:
+                        first_c = h
                     u = insertQ1(sc, tile_q1[t], 1, &U, &ht_cap, &ht_shift)
                     if u < 0:
                         return -1
-                    root_inv[h0 + t] = <u32>u
+                    root_inv[h] = <u32>u
     else:
         tile_T = max(16, min(1024, 4096 // Q_root))
-        if sc.ensureTile(tile_T * Q_root * (2 if missing else 1)) < 0:
+        if _grow(<void**>&sc.tile_x, &sc.cap_tile, tile_T * Q_root * (2 if missing else 1), sizeof(u64)) < 0:
             return -1
         tile_x = sc.tile_x
         if missing:
@@ -4812,64 +5022,43 @@ cdef int buildAdaptiveRoot(
             T = min(tile_T, H - h0)
             if missing:
                 memset(tile_miss, 0, <size_t>T)
-                for q in range(Q_root):
-                    j_beg = q << 6
-                    bits = min(64, B_root - j_beg)
+            for q in range(Q_root):
+                j_beg = q << 6
+                bits = min(64, B_root - j_beg)
+                if missing:
                     bad |= hapla_pack_word_missing(
                         g_ptr, H, j_beg, bits, h0, T, tile_q1, tile_m1, tile_miss
                     )
                     for t in range(T):
                         tile_x[t * Q_root + q] = tile_q1[t]
                         tile_m[t * Q_root + q] = tile_m1[t]
-                for t in range(T):
-                    h = h0 + t
-                    if tile_miss[t]:
-                        root_inv[h] = EMPTY
-                        if H_miss >= miss_cap:
-                            miss_cap = max(64, miss_cap << 1)
-                            if sc.ensureMiss(miss_cap, Q_root) < 0:
-                                return -1
-                        sc.miss_idx[H_miss] = <u32>h
-                        miss_X = sc.miss_X
-                        miss_M = sc.miss_M
-                        memcpy(
-                            miss_X + H_miss * Q_root,
-                            tile_x + t * Q_root,
-                            <size_t>Q_root * sizeof(u64),
-                        )
-                        memcpy(
-                            miss_M + H_miss * Q_root,
-                            tile_m + t * Q_root,
-                            <size_t>Q_root * sizeof(u64),
-                        )
-                        H_miss += 1
-                    else:
-                        if first_c < 0:
-                            first_c = h
-                        u = insertMulti(sc, tile_x + t * Q_root, Q_root, 1, &U, &ht_cap, &ht_shift)
-                        if u < 0:
-                            return -1
-                        root_inv[h] = <u32>u
-            else:
-                for q in range(Q_root):
-                    j_beg = q << 6
-                    bits = min(64, B_root - j_beg)
+                else:
                     bad |= hapla_pack_word_complete(g_ptr, H, j_beg, bits, h0, T, tile_q1)
                     for t in range(T):
                         tile_x[t * Q_root + q] = tile_q1[t]
-                if first_c < 0:
-                    first_c = 0
-                for t in range(T):
+            for t in range(T):
+                h = h0 + t
+                if missing and tile_miss[t]:
+                    root_inv[h] = EMPTY
+                    if H_miss >= miss_cap:
+                        miss_cap = max(<Py_ssize_t>64, miss_cap << 1)
+                        if sc.ensureMiss(miss_cap, Q_root) < 0:
+                            return -1
+                    sc.miss_idx[H_miss] = <u32>h
+                    memcpy(sc.miss_X + H_miss * Q_root, tile_x + t * Q_root, <size_t>Q_root * sizeof(u64))
+                    memcpy(sc.miss_M + H_miss * Q_root, tile_m + t * Q_root, <size_t>Q_root * sizeof(u64))
+                    H_miss += 1
+                else:
+                    if first_c < 0:
+                        first_c = h
                     u = insertMulti(sc, tile_x + t * Q_root, Q_root, 1, &U, &ht_cap, &ht_shift)
                     if u < 0:
                         return -1
-                    root_inv[h0 + t] = <u32>u
+                    root_inv[h] = <u32>u
             h0 += tile_T
-
     if bad:
         return -2
-
-    if sc.ensureRoot(H, max(1, U), Q_root) < 0:
+    if sc.ensureRoot(H, max(<Py_ssize_t>1, U), Q_root) < 0:
         return -1
     if U > 0:
         memcpy(sc.root_X, sc.X, <size_t>(U * Q_root) * sizeof(u64))
@@ -4928,10 +5117,12 @@ cdef inline double codeLengthFromCluster(
     return bits
 
 
-### Fit one adaptive child [beg, end) from the deduplicated root block without expanding labels
-cdef object fitAdaptiveChild(
+### Fit one adaptive interval [beg, end) purely nogil and push compact state onto sc's arena
+### Returns: 1 feasible (pushed), 0 infeasible, -1 OOM, -2 growth limit, -3 prune limit
+cdef int fitAdaptiveNode(
     ClusterScratch sc,
     const u8* g_ptr,
+    Py_ssize_t B_root,
     Py_ssize_t H,
     Py_ssize_t Q_root,
     Py_ssize_t U_root,
@@ -4944,281 +5135,414 @@ cdef object fitAdaptiveChild(
     u64 min_mac,
     int K_max,
     int n_iter,
-):
+    double* out_cost,
+    u64* out_lost,
+    bint* out_stop_early,
+) noexcept nogil:
     cdef:
         Py_ssize_t B = end - beg, Q = (B + 63) >> 6, start = beg >> 6
-        int shift = <int>(beg & 63), ht_shift, K = 0, mode = 0, status = 0
+        int shift = <int>(beg & 63), ht_shift = 0, K = 0, mode = 0, status = 0, k
         u64 tail = (<u64>1 << (B & 63)) - 1 if B & 63 else <u64>-1
-        Py_ssize_t U = 0, H_obs = 0, first = first_complete, u, m, ht_cap, cu
-        u64 word, mword, lost = 0
-        u8[256] out_kept_buf
-        u64[256] out_n_buf
+        Py_ssize_t U = 0, H_obs = 0, first = first_complete, u, m, q, i, ht_cap = 0, cu
+        u64 word, mword, lost = 0, freq_min
+        u8[256] out_kept
+        u64[256] out_n
         u32 d_lim, n_min, mc
-        bint capped = False, exact = False, direct = (B <= 10)
+        bint capped = False, exact = False, direct = (B <= 10), is_root = (beg == 0 and end == B_root)
         u32* slots
-        u64* tmp_w
-        double cost = 0.0
-        u8[::1] r_lbl
-        u8[::1] m_lbl
-        u8* r_lbl_ptr = NULL
-        u8* m_lbl_ptr = NULL
-        u8[:, ::1] R_out
-        u64[:, ::1] C_out
-        u64[::1] n_out
+        u64* tmp_w = NULL
+        double cost
+        Py_ssize_t need_u8, need_u32, need_u64, u8_off, u32_off, u64_off
+        u8* dst_u8
+        u32* dst_u32
+        u64* dst_u64
+        AdaptiveNode* node
 
-    with nogil:
-        if U_root + H_miss == 0:
-            H_obs = 0
-        else:
-            if direct:
-                ht_cap = <Py_ssize_t>1 << B
-                if sc.ensureHT(ht_cap) < 0 or sc.ensureUniqueCap(ht_cap, 1) < 0:
-                    status = -1
-                else:
-                    slots = sc.ht_slots
-                    memset(slots, 0xFF, <size_t>ht_cap * sizeof(u32))
-                    if Q_root == 1:
-                        for u in range(U_root):
-                            word = (sc.root_X[u] >> shift) & tail
-                            H_obs += sc.root_w[u]
-                            sc.root_to_child[u] = _insertDirect(sc, slots, word, sc.root_w[u], &U)
-                        for m in range(H_miss):
-                            mword = (sc.miss_M[m] >> shift) & tail
-                            if mword:
-                                sc.miss_to_child[m] = EMPTY
-                                lost += <u64>B - hapla_popcount(mword)
-                            else:
-                                if first < 0 or sc.miss_idx[m] < first:
-                                    first = sc.miss_idx[m]
-                                H_obs += 1
-                                word = (sc.miss_X[m] >> shift) & tail
-                                sc.miss_to_child[m] = _insertDirect(sc, slots, word, 1, &U)
-                    else:
-                        for u in range(U_root):
-                            word = sc.root_X[u * Q_root + start] >> shift
-                            if shift and start + 1 < Q_root:
-                                word |= sc.root_X[u * Q_root + start + 1] << (64 - shift)
-                            word &= tail
-                            H_obs += sc.root_w[u]
-                            sc.root_to_child[u] = _insertDirect(sc, slots, word, sc.root_w[u], &U)
-                        for m in range(H_miss):
-                            mc = maskCount(sc.miss_M + m * Q_root, Q_root, start, shift, tail, 1)
-                            if mc:
-                                sc.miss_to_child[m] = EMPTY
-                                lost += <u64>(B - mc)
-                            else:
-                                if first < 0 or sc.miss_idx[m] < first:
-                                    first = sc.miss_idx[m]
-                                H_obs += 1
-                                word = sc.miss_X[m * Q_root + start] >> shift
-                                if shift and start + 1 < Q_root:
-                                    word |= sc.miss_X[m * Q_root + start + 1] << (64 - shift)
-                                word &= tail
-                                sc.miss_to_child[m] = _insertDirect(sc, slots, word, 1, &U)
+    out_stop_early[0] = False
+    if is_root:
+        U = U_root
+        H_obs = H - H_miss
+        if U > 0:
+            if sc.ensureUnique(U, Q_root) < 0:
+                return -1
+            memcpy(sc.X, sc.root_X, <size_t>(U * Q_root) * sizeof(u64))
+            memcpy(sc.w, sc.root_w, <size_t>U * sizeof(u32))
+        for m in range(H_miss):
+            if Q_root == 1:
+                lost += <u64>B - hapla_popcount(sc.miss_M[m])
             else:
-                ht_cap = 256
-                while ht_cap < 4096 and ht_cap < (U_root + H_miss) * 2:
-                    ht_cap <<= 1
-                ht_shift = hashShift(ht_cap)
-                if sc.ensureHT(ht_cap) < 0 or sc.ensureUniqueCap(ht_cap >> 1, Q) < 0:
-                    status = -1
+                mc = maskCount(sc.miss_M + m * Q_root, Q_root, 0, 0, tail, Q)
+                lost += <u64>(B - mc)
+    elif U_root + H_miss > 0:
+        if initDedupTable(sc, B, Q, (U_root + H_miss) * 2, direct, &ht_cap, &ht_shift) < 0:
+            return -1
+        if Q > 1:
+            if _grow(<void**>&sc.tile_x, &sc.cap_tile, Q, sizeof(u64)) < 0:
+                return -1
+            tmp_w = sc.tile_x
+        slots = sc.ht_slots
+
+        if Q == 1 and Q_root == 1:
+            if direct:
+                for u in range(U_root):
+                    word = (sc.root_X[u] >> shift) & tail
+                    H_obs += sc.root_w[u]
+                    sc.root_to_child[u] = insertDirect(sc, slots, word, sc.root_w[u], &U)
+            else:
+                for u in range(U_root):
+                    word = (sc.root_X[u] >> shift) & tail
+                    H_obs += sc.root_w[u]
+                    cu = insertQ1(sc, word, sc.root_w[u], &U, &ht_cap, &ht_shift)
+                    if cu < 0:
+                        return -1
+                    sc.root_to_child[u] = <u32>cu
+        elif Q == 1:
+            for u in range(U_root):
+                word = sliceOneWord(sc.root_X + u * Q_root, Q_root, start, shift, tail)
+                H_obs += sc.root_w[u]
+                if direct:
+                    sc.root_to_child[u] = insertDirect(sc, slots, word, sc.root_w[u], &U)
                 else:
-                    memset(sc.ht_slots, 0xFF, <size_t>ht_cap * sizeof(u32))
-                    if Q == 1 and Q_root == 1:
-                        for u in range(U_root):
-                            word = (sc.root_X[u] >> shift) & tail
-                            H_obs += sc.root_w[u]
-                            cu = insertQ1(sc, word, sc.root_w[u], &U, &ht_cap, &ht_shift)
-                            if cu < 0:
-                                status = -1
-                                break
-                            sc.root_to_child[u] = <u32>cu
-                        if status == 0:
-                            for m in range(H_miss):
-                                mword = (sc.miss_M[m] >> shift) & tail
-                                if mword:
-                                    sc.miss_to_child[m] = EMPTY
-                                    lost += <u64>B - hapla_popcount(mword)
-                                else:
-                                    if first < 0 or sc.miss_idx[m] < first:
-                                        first = sc.miss_idx[m]
-                                    H_obs += 1
-                                    word = (sc.miss_X[m] >> shift) & tail
-                                    cu = insertQ1(sc, word, 1, &U, &ht_cap, &ht_shift)
-                                    if cu < 0:
-                                        status = -1
-                                        break
-                                    sc.miss_to_child[m] = <u32>cu
-                    elif Q == 1:
-                        for u in range(U_root):
-                            word = sc.root_X[u * Q_root + start] >> shift
-                            if shift and start + 1 < Q_root:
-                                word |= sc.root_X[u * Q_root + start + 1] << (64 - shift)
-                            word &= tail
-                            H_obs += sc.root_w[u]
-                            cu = insertQ1(sc, word, sc.root_w[u], &U, &ht_cap, &ht_shift)
-                            if cu < 0:
-                                status = -1
-                                break
-                            sc.root_to_child[u] = <u32>cu
-                        if status == 0:
-                            for m in range(H_miss):
-                                mc = maskCount(
-                                    sc.miss_M + m * Q_root, Q_root, start, shift, tail, 1
-                                )
-                                if mc:
-                                    sc.miss_to_child[m] = EMPTY
-                                    lost += <u64>(B - mc)
-                                else:
-                                    if first < 0 or sc.miss_idx[m] < first:
-                                        first = sc.miss_idx[m]
-                                    H_obs += 1
-                                    word = sc.miss_X[m * Q_root + start] >> shift
-                                    if shift and start + 1 < Q_root:
-                                        word |= sc.miss_X[m * Q_root + start + 1] << (64 - shift)
-                                    word &= tail
-                                    cu = insertQ1(sc, word, 1, &U, &ht_cap, &ht_shift)
-                                    if cu < 0:
-                                        status = -1
-                                        break
-                                    sc.miss_to_child[m] = <u32>cu
-                    else:
-                        if sc.ensureTile(Q) < 0:
-                            status = -1
-                        else:
-                            tmp_w = sc.tile_x
-                            for u in range(U_root):
-                                sliceWords(
-                                    sc.root_X + u * Q_root, Q_root, start, shift, tail, Q, tmp_w
-                                )
-                                H_obs += sc.root_w[u]
-                                cu = insertMulti(sc, tmp_w, Q, sc.root_w[u], &U, &ht_cap, &ht_shift)
-                                if cu < 0:
-                                    status = -1
-                                    break
-                                sc.root_to_child[u] = <u32>cu
-                            if status == 0:
-                                for m in range(H_miss):
-                                    mc = maskCount(
-                                        sc.miss_M + m * Q_root, Q_root, start, shift, tail, Q
-                                    )
-                                    if mc:
-                                        sc.miss_to_child[m] = EMPTY
-                                        lost += <u64>(B - mc)
-                                    else:
-                                        if first < 0 or sc.miss_idx[m] < first:
-                                            first = sc.miss_idx[m]
-                                        H_obs += 1
-                                        sliceWords(
-                                            sc.miss_X + m * Q_root,
-                                            Q_root,
-                                            start,
-                                            shift,
-                                            tail,
-                                            Q,
-                                            tmp_w,
-                                        )
-                                        cu = insertMulti(sc, tmp_w, Q, 1, &U, &ht_cap, &ht_shift)
-                                        if cu < 0:
-                                            status = -1
-                                            break
-                                        sc.miss_to_child[m] = <u32>cu
-    if status == -1:
-        raise MemoryError("Cannot allocate adaptive workspace")
+                    cu = insertQ1(sc, word, sc.root_w[u], &U, &ht_cap, &ht_shift)
+                    if cu < 0:
+                        return -1
+                    sc.root_to_child[u] = <u32>cu
+        else:
+            for u in range(U_root):
+                sliceWords(sc.root_X + u * Q_root, Q_root, start, shift, tail, Q, tmp_w)
+                H_obs += sc.root_w[u]
+                cu = insertMulti(sc, tmp_w, Q, sc.root_w[u], &U, &ht_cap, &ht_shift)
+                if cu < 0:
+                    return -1
+                sc.root_to_child[u] = <u32>cu
+
+        for m in range(H_miss):
+            if Q_root == 1:
+                mword = (sc.miss_M[m] >> shift) & tail
+                if mword:
+                    sc.miss_to_child[m] = EMPTY
+                    lost += <u64>B - hapla_popcount(mword)
+                    continue
+            else:
+                mc = maskCount(sc.miss_M + m * Q_root, Q_root, start, shift, tail, Q)
+                if mc:
+                    sc.miss_to_child[m] = EMPTY
+                    lost += <u64>(B - mc)
+                    continue
+            if first < 0 or sc.miss_idx[m] < first:
+                first = sc.miss_idx[m]
+            H_obs += 1
+            if Q == 1:
+                word = (
+                    (sc.miss_X[m] >> shift) & tail
+                    if Q_root == 1
+                    else sliceOneWord(sc.miss_X + m * Q_root, Q_root, start, shift, tail)
+                )
+                if direct:
+                    sc.miss_to_child[m] = insertDirect(sc, slots, word, 1, &U)
+                else:
+                    cu = insertQ1(sc, word, 1, &U, &ht_cap, &ht_shift)
+                    if cu < 0:
+                        return -1
+                    sc.miss_to_child[m] = <u32>cu
+            else:
+                sliceWords(sc.miss_X + m * Q_root, Q_root, start, shift, tail, Q, tmp_w)
+                cu = insertMulti(sc, tmp_w, Q, 1, &U, &ht_cap, &ht_shift)
+                if cu < 0:
+                    return -1
+                sc.miss_to_child[m] = <u32>cu
 
     if 0 < H_obs and <u64>H_obs < min_mac:
-        return None
+        return 0
 
     if H_obs == 0:
         cost = codeLengthFromCounts(B, 0, 0, lost, NULL, NULL, NULL)
-        return (
-            cost,
-            int(lost),
-            beg,
-            end,
-            None,
-            None,
-            np.empty((0, B), dtype=np.uint8),
-            np.empty((0, B), dtype=np.uint64),
-            np.empty(0, dtype=np.uint64),
-            dict(missing=H, K=0, capped=False, exact=False),
-        )
+        if sc.ensureArena(1, 0, 0, 0) < 0:
+            return -1
+        node = &sc.an_nodes[sc.an_n]
+        sc.an_n += 1
+        node.cost = cost
+        node.lost = lost
+        node.beg = beg
+        node.end = end
+        node.H_obs = 0
+        node.u8_off = sc.an_u8_n
+        node.u32_off = sc.an_u32_n
+        node.u64_off = sc.an_u64_n
+        node.K = 0
+        node.mode = 0
+        node.capped = False
+        node.exact = False
+        out_cost[0] = cost
+        out_lost[0] = lost
+        return 1
 
-    n_min = <u32>max(int(min_mac), math.ceil(H_obs * min_freq))
-    d_lim = <u32>max(1, math.ceil(alpha * B))
-
-    r_lbl = np.empty(U_root, dtype=np.uint8)
-    m_lbl = np.empty(H_miss, dtype=np.uint8)
-    if U_root > 0:
-        r_lbl_ptr = &r_lbl[0]
-    if H_miss > 0:
-        m_lbl_ptr = &m_lbl[0]
-
-    with nogil:
-        if sc.ensureBQ(B, Q, K_max) < 0:
-            status = -1
-        else:
-            status = clusterUnique(
-                sc,
-                U,
-                B,
-                Q,
-                H_obs,
-                g_ptr + beg * H + first,
-                H,
-                d_lim,
-                n_min,
-                K_max,
-                n_iter,
-                out_kept_buf,
-                out_n_buf,
-                &K,
-                &mode,
-                &capped,
-                &exact,
-            )
-            if status == 0:
-                cost = codeLengthFromCluster(
-                    sc, B, Q, K, mode, <u64>H_obs, lost, out_kept_buf, out_n_buf
-                )
-                for u in range(U_root):
-                    r_lbl_ptr[u] = sc.u_to_label[sc.root_to_child[u]]
-                for m in range(H_miss):
-                    cu = sc.miss_to_child[m]
-                    m_lbl_ptr[m] = 255 if cu == EMPTY else sc.u_to_label[cu]
-
-    if status == -1:
-        raise MemoryError("Cannot allocate adaptive workspace")
-    if status == 1:
-        raise RuntimeError(f"Growth did not converge within {n_iter} iterations")
-    if status == 2:
-        raise RuntimeError(f"Pruning did not converge within {n_iter} iterations")
-
-    R_out = np.empty((K, B), dtype=np.uint8)
-    C_out = np.empty((K, B), dtype=np.uint64)
-    n_out = np.empty(K, dtype=np.uint64)
-    if K > 0:
-        with nogil:
-            exportClusterOutput(
-                sc, B, Q, K, mode, out_kept_buf, out_n_buf, &R_out[0, 0], &C_out[0, 0]
-            )
-            memcpy(&n_out[0], out_n_buf, <size_t>K * sizeof(u64))
-
-    return (
-        cost,
-        int(lost),
-        beg,
-        end,
-        np.asarray(r_lbl),
-        np.asarray(m_lbl),
-        np.asarray(R_out),
-        np.asarray(C_out),
-        np.asarray(n_out),
-        dict(missing=H - H_obs, K=K, capped=bool(capped), exact=bool(exact)),
+    freq_min = <u64>ceil(<double>H_obs * min_freq)
+    n_min = <u32>(min_mac if min_mac >= freq_min else freq_min)
+    d_lim = <u32>max(<u64>1, <u64>ceil(alpha * <double>B))
+    if sc.ensureBQ(B, Q, K_max) < 0:
+        return -1
+    status = clusterUnique(
+        sc, U, B, Q, H_obs, g_ptr + beg * H + first, H, d_lim, n_min, K_max, n_iter,
+        out_kept, out_n, &K, &mode, &capped, &exact,
     )
+    if status == 1:
+        return -2
+    if status == 2:
+        return -3
+
+    cost = codeLengthFromCluster(sc, B, Q, K, mode, <u64>H_obs, lost, out_kept, out_n)
+    need_u8 = U_root + H_miss
+    need_u32 = K + (<Py_ssize_t>K * B if mode == 2 else 0)
+    need_u64 = (<Py_ssize_t>K * Q) + (Q if mode == 2 else 0)
+    if sc.ensureArena(1, need_u8, need_u32, need_u64) < 0:
+        return -1
+
+    u8_off = sc.an_u8_n
+    u32_off = sc.an_u32_n
+    u64_off = sc.an_u64_n
+    dst_u8 = sc.an_u8 + u8_off
+    dst_u32 = sc.an_u32 + u32_off
+    dst_u64 = sc.an_u64 + u64_off
+    if is_root:
+        if U_root > 0:
+            memcpy(dst_u8, sc.u_to_label, <size_t>U_root)
+        if H_miss > 0:
+            memset(dst_u8 + U_root, 255, <size_t>H_miss)
+    else:
+        for u in range(U_root):
+            dst_u8[u] = sc.u_to_label[sc.root_to_child[u]]
+        for m in range(H_miss):
+            cu = sc.miss_to_child[m]
+            dst_u8[U_root + m] = 255 if cu == EMPTY else sc.u_to_label[cu]
+
+    for i in range(K):
+        dst_u32[i] = <u32>out_n[i]
+    if mode == 0:
+        memcpy(dst_u64, sc.X, <size_t>Q * sizeof(u64))
+    elif mode == 1:
+        for i in range(K):
+            k = out_kept[i]
+            for q in range(Q):
+                dst_u64[i * Q + q] = sc.X[<Py_ssize_t>k * Q + q] ^ sc.flip[q]
+    else:
+        memcpy(dst_u64, sc.flip, <size_t>Q * sizeof(u64))
+        for i in range(K):
+            k = out_kept[i]
+            for q in range(Q):
+                dst_u64[Q + i * Q + q] = sc.R[<Py_ssize_t>k * Q + q] ^ sc.flip[q]
+            memcpy(dst_u32 + K + i * B, sc.C + <Py_ssize_t>k * B, <size_t>B * sizeof(u32))
+
+    node = &sc.an_nodes[sc.an_n]
+    sc.an_n += 1
+    sc.an_u8_n += need_u8
+    sc.an_u32_n += need_u32
+    sc.an_u64_n += need_u64
+    node.cost = cost
+    node.lost = lost
+    node.beg = beg
+    node.end = end
+    node.H_obs = H_obs
+    node.u8_off = u8_off
+    node.u32_off = u32_off
+    node.u64_off = u64_off
+    node.K = K
+    node.mode = mode
+    node.capped = capped
+    node.exact = exact
+    out_cost[0] = cost
+    out_lost[0] = lost
+    out_stop_early[0] = (H_obs == H and exact and K == 1)
+    return 1
 
 
-### Select optimal adaptive partition with root-level deduplication and deferred label expansion
+### Recursively select the minimum-MDL binary partition purely nogil
+cdef int solveAdaptiveNogil(
+    ClusterScratch sc,
+    const u8* g_ptr,
+    Py_ssize_t B_root,
+    Py_ssize_t H,
+    Py_ssize_t Q_root,
+    Py_ssize_t U_root,
+    Py_ssize_t H_miss,
+    Py_ssize_t first_complete,
+    Py_ssize_t beg,
+    Py_ssize_t end,
+    Py_ssize_t minimum,
+    double alpha,
+    double min_freq,
+    u64 min_mac,
+    int K_max,
+    int n_iter,
+    double* out_cost,
+    u64* out_lost,
+    Py_ssize_t* fits,
+) noexcept nogil:
+    cdef:
+        Py_ssize_t B = end - beg, mid
+        Py_ssize_t mark_n = sc.an_n, mark_u8 = sc.an_u8_n
+        Py_ssize_t mark_u32 = sc.an_u32_n, mark_u64 = sc.an_u64_n
+        Py_ssize_t child_n, child_u8, child_u32, child_u64
+        Py_ssize_t cnt_n, cnt_u8, cnt_u32, cnt_u64, du8, du32, du64, i
+        int p_ok, l_ok, r_ok
+        double p_cost = 0.0, lc = 0.0, rc = 0.0
+        u64 p_lost = 0, ll = 0, rl = 0
+        bint stop_early = False
+
+    p_ok = fitAdaptiveNode(
+        sc, g_ptr, B_root, H, Q_root, U_root, H_miss, first_complete, beg, end,
+        alpha, min_freq, min_mac, K_max, n_iter, &p_cost, &p_lost, &stop_early,
+    )
+    if p_ok < 0:
+        return p_ok
+    if p_ok == 1:
+        fits[0] += 1
+        if stop_early:
+            out_cost[0] = p_cost
+            out_lost[0] = p_lost
+            return 1
+
+    child_n = sc.an_n
+    child_u8 = sc.an_u8_n
+    child_u32 = sc.an_u32_n
+    child_u64 = sc.an_u64_n
+
+    if B >= 2 * minimum:
+        mid = beg + (B >> 1)
+        l_ok = solveAdaptiveNogil(
+            sc, g_ptr, B_root, H, Q_root, U_root, H_miss, first_complete, beg, mid,
+            minimum, alpha, min_freq, min_mac, K_max, n_iter, &lc, &ll, fits,
+        )
+        if l_ok < 0:
+            return l_ok
+        r_ok = solveAdaptiveNogil(
+            sc, g_ptr, B_root, H, Q_root, U_root, H_miss, first_complete, mid, end,
+            minimum, alpha, min_freq, min_mac, K_max, n_iter, &rc, &rl, fits,
+        )
+        if r_ok < 0:
+            return r_ok
+        if l_ok == 1 and r_ok == 1 and (
+            p_ok == 0 or p_cost > lc + rc or (p_cost == lc + rc and p_lost > ll + rl)
+        ):
+            if child_n > mark_n:
+                cnt_n = sc.an_n - child_n
+                cnt_u8 = sc.an_u8_n - child_u8
+                cnt_u32 = sc.an_u32_n - child_u32
+                cnt_u64 = sc.an_u64_n - child_u64
+                du8 = child_u8 - mark_u8
+                du32 = child_u32 - mark_u32
+                du64 = child_u64 - mark_u64
+                memmove(sc.an_nodes + mark_n, sc.an_nodes + child_n, <size_t>cnt_n * sizeof(AdaptiveNode))
+                if cnt_u8 > 0 and du8 > 0:
+                    memmove(sc.an_u8 + mark_u8, sc.an_u8 + child_u8, <size_t>cnt_u8)
+                if cnt_u32 > 0 and du32 > 0:
+                    memmove(sc.an_u32 + mark_u32, sc.an_u32 + child_u32, <size_t>cnt_u32 * sizeof(u32))
+                if cnt_u64 > 0 and du64 > 0:
+                    memmove(sc.an_u64 + mark_u64, sc.an_u64 + child_u64, <size_t>cnt_u64 * sizeof(u64))
+                for i in range(mark_n, mark_n + cnt_n):
+                    sc.an_nodes[i].u8_off -= du8
+                    sc.an_nodes[i].u32_off -= du32
+                    sc.an_nodes[i].u64_off -= du64
+                sc.an_n = mark_n + cnt_n
+                sc.an_u8_n = mark_u8 + cnt_u8
+                sc.an_u32_n = mark_u32 + cnt_u32
+                sc.an_u64_n = mark_u64 + cnt_u64
+            out_cost[0] = lc + rc
+            out_lost[0] = ll + rl
+            return 1
+        sc.an_n = child_n
+        sc.an_u8_n = child_u8
+        sc.an_u32_n = child_u32
+        sc.an_u64_n = child_u64
+
+    if p_ok == 1:
+        out_cost[0] = p_cost
+        out_lost[0] = p_lost
+        return 1
+    sc.an_n = mark_n
+    sc.an_u8_n = mark_u8
+    sc.an_u32_n = mark_u32
+    sc.an_u64_n = mark_u64
+    return 0
+
+
+### Expand one winning adaptive arena node into caller label, median, count, and size buffers
+cdef inline void exportAdaptiveNode(
+    ClusterScratch sc,
+    const AdaptiveNode* node,
+    Py_ssize_t H,
+    Py_ssize_t U_root,
+    Py_ssize_t H_miss,
+    u8* labels_ptr,
+    u8* R_out,
+    u64* C_out,
+    u64* n_out,
+) noexcept nogil:
+    cdef:
+        Py_ssize_t h, m, B = node.end - node.beg, Q = (B + 63) >> 6, i, q, base, stop, j
+        int K = node.K, mode = node.mode
+        u32 inv, val
+        u64 ni, word, fw
+        const u8* r_ptr
+        const u8* m_ptr
+        const u32* src_u32
+        const u32* src_C
+        const u64* src_u64
+        const u64* src_R
+    if node.H_obs == 0:
+        memset(labels_ptr, 255, <size_t>H)
+        return
+    if node.H_obs == H and K == 1:
+        memset(labels_ptr, 0, <size_t>H)
+    else:
+        r_ptr = sc.an_u8 + node.u8_off
+        m_ptr = r_ptr + U_root
+        if H_miss == 0:
+            for h in range(H):
+                labels_ptr[h] = r_ptr[sc.root_inv[h]]
+        else:
+            for h in range(H):
+                inv = sc.root_inv[h]
+                if inv != EMPTY:
+                    labels_ptr[h] = r_ptr[inv]
+            for m in range(H_miss):
+                labels_ptr[sc.miss_idx[m]] = m_ptr[m]
+    if K == 0:
+        return
+    src_u32 = sc.an_u32 + node.u32_off
+    src_u64 = sc.an_u64 + node.u64_off
+    for i in range(K):
+        n_out[i] = <u64>src_u32[i]
+    if mode < 2:
+        for i in range(K):
+            ni = n_out[i]
+            for q in range(Q):
+                base = q << 6
+                stop = min(B, base + 64)
+                word = src_u64[i * Q + q]
+                for j in range(base, stop):
+                    val = <u32>((word >> (j - base)) & 1)
+                    R_out[i * B + j] = <u8>val
+                    C_out[i * B + j] = ni if val else 0
+    else:
+        src_R = src_u64 + Q
+        src_C = src_u32 + K
+        for i in range(K):
+            ni = n_out[i]
+            for q in range(Q):
+                base = q << 6
+                stop = min(B, base + 64)
+                word = src_R[i * Q + q]
+                fw = src_u64[q]
+                for j in range(base, stop):
+                    R_out[i * B + j] = <u8>((word >> (j - base)) & 1)
+                    if (fw >> (j - base)) & 1:
+                        C_out[i * B + j] = ni - <u64>src_C[i * B + j]
+                    else:
+                        C_out[i * B + j] = <u64>src_C[i * B + j]
+
+
+### Select optimal adaptive partition purely nogil with deferred label and median unpacking
 def adaptiveCluster(
     meta,
     const u8[:, ::1] G,
@@ -5234,112 +5558,93 @@ def adaptiveCluster(
 ):
     cdef:
         Py_ssize_t B_root = G.shape[0], H = G.shape[1], Q_root = (B_root + 63) >> 6
-        Py_ssize_t U_root = 0, H_miss = 0, first_c = -1, h, m, beg_i, end_i
-        int status = 0, max_iter
+        Py_ssize_t U_root = 0, H_miss = 0, first_c = -1, fits = 0, idx, B
+        int build_status = 0, solve_status = 0, max_iter, K
+        u64 min_mac_u, total_lost = 0
+        double total_cost = 0.0
         ClusterScratch sc = ClusterScratch() if scratch is None else scratch
         const u8* g_ptr = &G[0, 0] if B_root > 0 and H > 0 else NULL
+        AdaptiveNode* node
         u8[::1] labels
-        const u8[::1] r_lbl
-        const u8[::1] m_lbl
-        u8* labels_ptr
-        const u8* r_ptr
-        const u8* m_ptr
-        u32* root_inv
-        u32* miss_idx
-        u32 inv
-    _validateClusterParams(B_root, H, alpha, min_freq, min_mac, K_max, n_iter)
+        u8[:, ::1] R_out
+        u64[:, ::1] C_out
+        u64[::1] n_out
+
+    validateClusterParams(B_root, H, alpha, min_freq, min_mac, K_max, n_iter)
     max_iter = int(n_iter)
     if minimum < 1 or len(pos) != B_root:
         raise ValueError("Adaptive bounds require positive minimum and matching variant positions")
+    min_mac_u = <u64>(H + 1) if min_mac > H else <u64>int(min_mac)
 
     with nogil:
-        status = buildAdaptiveRoot(
+        sc.an_n = 0
+        sc.an_u8_n = 0
+        sc.an_u32_n = 0
+        sc.an_u64_n = 0
+        build_status = buildAdaptiveRoot(
             sc, g_ptr, B_root, H, Q_root, missing, &U_root, &H_miss, &first_c
         )
-    if status == -1:
+        if build_status == 0:
+            solve_status = solveAdaptiveNogil(
+                sc, g_ptr, B_root, H, Q_root, U_root, H_miss, first_c, 0, B_root,
+                minimum, alpha, min_freq, min_mac_u, K_max, max_iter,
+                &total_cost, &total_lost, &fits,
+            )
+
+    if build_status == -1 or solve_status == -1:
         raise MemoryError("Cannot allocate adaptive workspace")
-    if status == -2:
+    if build_status == -2:
         raise ValueError(
             "Expected binary GT (or 255 for missing). Complete-data flag must be valid"
         )
-
-    cdef u64 min_mac_u = <u64>(H + 1) if min_mac > H else <u64>int(min_mac)
-    fits = 0
-
-    # Recursively partition adaptive interval
-    def solve(Py_ssize_t beg, Py_ssize_t end):
-        nonlocal fits
-        cdef Py_ssize_t B = end - beg, mid
-        cand = fitAdaptiveChild(
-            sc, g_ptr, H, Q_root, U_root, H_miss, first_c, beg, end,
-            alpha, min_freq, min_mac_u, K_max, max_iter,
-        )
-        cost = lost = float("inf")
-        if cand is not None:
-            fits += 1
-            cost, lost = cand[0], cand[1]
-            info = cand[9]
-            if info["missing"] == 0 and info["exact"] and info["K"] == 1:
-                return cost, lost, [cand]
-        if B >= 2 * minimum:
-            mid = beg + (B >> 1)
-            lc, ll, left = solve(beg, mid)
-            rc, rl, right = solve(mid, end)
-            if left and right and (cand is None or (cost, lost) > (lc + rc, ll + rl)):
-                return lc + rc, ll + rl, left + right
-        return cost, lost, [cand] if cand is not None else []
-
-    total_cost, total_lost, chosen = solve(0, B_root)
-    if not chosen:
+    if solve_status == -2:
+        raise RuntimeError(f"Growth did not converge within {n_iter} iterations")
+    if solve_status == -3:
+        raise RuntimeError(f"Pruning did not converge within {n_iter} iterations")
+    if solve_status == 0:
         raise ValueError("Minimum cluster count exceeds the observed haplotypes in this window")
 
     results = []
-    root_inv = sc.root_inv
-    miss_idx = sc.miss_idx
-    for item in chosen:
-        _, _, beg, end, r_arr, m_arr, R_out, C_out, n_out, info = item
-        beg_i = beg
-        end_i = end
-        if r_arr is None:
-            labels_np = np.full(H, 255, dtype=np.uint8)
-        elif info["missing"] == 0 and info["K"] == 1:
-            labels_np = np.zeros(H, dtype=np.uint8)
-        else:
-            labels = np.empty(H, dtype=np.uint8)
-            labels_ptr = &labels[0]
-            r_lbl = r_arr
-            m_lbl = m_arr
-            r_ptr = &r_lbl[0] if U_root > 0 else NULL
-            m_ptr = &m_lbl[0] if H_miss > 0 else NULL
-            with nogil:
-                if H_miss == 0:
-                    for h in range(H):
-                        labels_ptr[h] = r_ptr[root_inv[h]]
-                else:
-                    for h in range(H):
-                        inv = root_inv[h]
-                        if inv != EMPTY:
-                            labels_ptr[h] = r_ptr[inv]
-                    for m in range(H_miss):
-                        labels_ptr[miss_idx[m]] = m_ptr[m]
-            labels_np = np.asarray(labels)
+    for idx in range(sc.an_n):
+        node = &sc.an_nodes[idx]
+        B = node.end - node.beg
+        K = node.K
+        labels = np.empty(H, dtype=np.uint8)
+        R_out = np.empty((K, B), dtype=np.uint8)
+        C_out = np.empty((K, B), dtype=np.uint64)
+        n_out = np.empty(K, dtype=np.uint64)
+        with nogil:
+            exportAdaptiveNode(
+                sc, node, H, U_root, H_miss, &labels[0],
+                &R_out[0, 0] if K > 0 else NULL,
+                &C_out[0, 0] if K > 0 else NULL,
+                &n_out[0] if K > 0 else NULL,
+            )
         results.append(
             dict(
-                labels=labels_np,
-                medians=R_out,
-                counts=C_out,
-                sizes=n_out,
-                stats=info,
+                labels=np.asarray(labels),
+                medians=np.asarray(R_out),
+                counts=np.asarray(C_out),
+                sizes=np.asarray(n_out),
+                stats=dict(
+                    missing=H - node.H_obs,
+                    K=K,
+                    capped=bool(node.capped),
+                    exact=bool(node.exact),
+                ),
                 window=(
-                    meta[0] + beg_i,
+                    meta[0] + node.beg,
                     meta[1],
-                    int(pos[beg_i]),
-                    int(pos[end_i - 1]),
-                    end_i - beg_i,
+                    int(pos[node.beg]),
+                    int(pos[node.end - 1]),
+                    B,
                 ),
             )
         )
-    return total_cost, total_lost, results, fits
+    return total_cost, int(total_lost), results, int(fits)
+
+
+##### Soft Likelihoods, PLINK Export, and Prediction
 
 
 ### Score medians under clipped within-cluster allele frequencies (exact j-order sum)
@@ -5403,20 +5708,14 @@ def likelihoods(const u8[:, ::1] R, const u64[:, ::1] C, const u64[::1] n):
                     c_val = C[b, j]
                     minor = c_val if c_val <= nb - c_val else nb - c_val
                     if minor == 0:
-                        l_min = LOG_1E5
-                        l_max = LOG_1M1E5
+                        l_min, l_max = LOG_1E5, LOG_1M1E5
                     else:
                         p = <double>minor / <double>nb
                         if p <= 1e-5:
-                            l_min = LOG_1E5
-                            l_max = LOG_1M1E5
+                            l_min, l_max = LOG_1E5, LOG_1M1E5
                         else:
-                            l_min = log(p)
-                            l_max = log(1.0 - p)
-                    if c_val > half:
-                        o_j, z_j = l_max, l_min
-                    else:
-                        o_j, z_j = l_min, l_max
+                            l_min, l_max = log(p), log(1.0 - p)
+                    o_j, z_j = (l_max, l_min) if c_val > half else (l_min, l_max)
                     hapla_lik_accum(acc, rt + j * K, K, o_j, z_j)
                 for a in range(K):
                     result[a, b] = <float>acc[a]
@@ -5429,7 +5728,7 @@ def likelihoods(const u8[:, ::1] R, const u64[:, ::1] C, const u64[::1] n):
 
 
 ### Encode diploid cluster dosages into a caller-provided SNP-major PLINK buffer
-cdef void _plinkEncode(
+cdef void plinkEncode(
     const u8* lbl_ptr,
     Py_ssize_t N,
     int K,
@@ -5439,7 +5738,7 @@ cdef void _plinkEncode(
 ) noexcept nogil:
     cdef:
         Py_ssize_t i, k, bi
-        u8 a, b, code, byte_val, tail
+        u8 a, b, eq, code, byte_val, tail
         int sh, rem
     if not any_miss:
         memset(res_ptr, 0xFF, <size_t>K * <size_t>row_bytes)
@@ -5453,11 +5752,9 @@ cdef void _plinkEncode(
             b = lbl_ptr[2 * i + 1]
             bi = i >> 2
             sh = <int>((i & 3) << 1)
-            if a == b:
-                res_ptr[<Py_ssize_t>a * row_bytes + bi] ^= <u8>(3 << sh)
-            else:
-                res_ptr[<Py_ssize_t>a * row_bytes + bi] ^= <u8>(1 << sh)
-                res_ptr[<Py_ssize_t>b * row_bytes + bi] ^= <u8>(1 << sh)
+            eq = <u8>(a == b)
+            res_ptr[<Py_ssize_t>a * row_bytes + bi] ^= <u8>((1u + (eq << 1)) << sh)
+            res_ptr[<Py_ssize_t>b * row_bytes + bi] ^= <u8>((1u - eq) << sh)
         return
 
     i = 0
@@ -5479,21 +5776,17 @@ cdef void _plinkEncode(
             sh += 2
             i += 1
         res_ptr[bi] = byte_val
-
     for k in range(1, K):
         memcpy(res_ptr + k * row_bytes, res_ptr, <size_t>row_bytes)
-
     for i in range(N):
         a = lbl_ptr[2 * i]
         b = lbl_ptr[2 * i + 1]
         if a != 255 and b != 255:
             bi = i >> 2
             sh = <int>((i & 3) << 1)
-            if a == b:
-                res_ptr[<Py_ssize_t>a * row_bytes + bi] ^= <u8>(3 << sh)
-            else:
-                res_ptr[<Py_ssize_t>a * row_bytes + bi] ^= <u8>(1 << sh)
-                res_ptr[<Py_ssize_t>b * row_bytes + bi] ^= <u8>(1 << sh)
+            eq = <u8>(a == b)
+            res_ptr[<Py_ssize_t>a * row_bytes + bi] ^= <u8>((1u + (eq << 1)) << sh)
+            res_ptr[<Py_ssize_t>b * row_bytes + bi] ^= <u8>((1u - eq) << sh)
 
 
 ### Encode diploid cluster dosages as SNP-major PLINK rows in O(N + K*N/4)
@@ -5529,7 +5822,7 @@ def plinkWindowInto(const u8[::1] labels, int K, u8[:, ::1] out, bint missing = 
                     bad = True
                     break
         if not bad and K > 0 and row_bytes > 0:
-            _plinkEncode(&labels[0], N, K, row_bytes, any_miss, &out[0, 0])
+            plinkEncode(&labels[0], N, K, row_bytes, any_miss, &out[0, 0])
     if bad:
         raise ValueError("Invalid haplotype cluster assignment")
 
@@ -5540,18 +5833,22 @@ cdef class PredictScratch:
         u64* X
         u64* R
         u8* miss
-        uint16_t* dir_gen
-        u8* dir_val
-        u32* ht_gv
-        u64* ht_key
-        u32* ht_idx
+        uint16_t* dir_gv
+        hapla_slot64_t* ht64
+        hapla_slot32_t* ht32
+        u32* miss_h
+        u32* dup_h
+        u32* dup_u
+        u8* miss_dst
         u32[256] pop_R
         u8[256] act_idx
         Py_ssize_t cap_x
         Py_ssize_t cap_r
         Py_ssize_t cap_h
-        uint16_t cur_dir_gen
-        u32 cur_ht_gen
+        Py_ssize_t cap_m
+        u8 cur_dir_gen
+        u32 cur_ht64_gen
+        u32 cur_ht32_gen
 
     ### Initialize prediction scratch pointers and cluster index map
     def __cinit__(self):
@@ -5559,16 +5856,13 @@ cdef class PredictScratch:
         self.X = NULL
         self.R = NULL
         self.miss = NULL
-        self.dir_gen = NULL
-        self.dir_val = NULL
-        self.ht_gv = NULL
-        self.ht_key = NULL
-        self.ht_idx = NULL
-        self.cap_x = 0
-        self.cap_r = 0
-        self.cap_h = 0
-        self.cur_dir_gen = 0
-        self.cur_ht_gen = 0
+        self.dir_gv = NULL
+        self.ht64 = NULL
+        self.ht32 = NULL
+        self.miss_h = NULL
+        self.dup_h = NULL
+        self.dup_u = NULL
+        self.miss_dst = NULL
         for k in range(256):
             self.act_idx[k] = <u8>k
 
@@ -5577,87 +5871,82 @@ cdef class PredictScratch:
         free(self.X)
         free(self.R)
         free(self.miss)
-        free(self.dir_gen)
-        free(self.dir_val)
-        free(self.ht_gv)
-        free(self.ht_key)
-        free(self.ht_idx)
+        free(self.dir_gv)
+        free(self.ht64)
+        free(self.ht32)
+        free(self.miss_h)
+        free(self.dup_h)
+        free(self.dup_u)
+        free(self.miss_dst)
 
     ### Ensure packed haplotype, median, and missing-flag capacities
     cdef int ensure(
-        self,
-        Py_ssize_t x_words,
-        Py_ssize_t r_words,
-        Py_ssize_t H,
-        bint need_miss,
+        self, Py_ssize_t x_words, Py_ssize_t r_words, Py_ssize_t H, bint need_miss
     ) noexcept nogil:
-        cdef void* p
-        if x_words > self.cap_x:
-            p = realloc(self.X, <size_t>x_words * sizeof(u64))
-            if p == NULL:
-                return -1
-            self.X = <u64*>p
-            self.cap_x = x_words
-        if r_words > self.cap_r:
-            p = realloc(self.R, <size_t>r_words * sizeof(u64))
-            if p == NULL:
-                return -1
-            self.R = <u64*>p
-            self.cap_r = r_words
-        if need_miss and H > self.cap_h:
-            p = realloc(self.miss, <size_t>H)
-            if p == NULL:
-                return -1
-            self.miss = <u8*>p
-            self.cap_h = H
+        if _grow(<void**>&self.X, &self.cap_x, x_words, sizeof(u64)) < 0:
+            return -1
+        if _grow(<void**>&self.R, &self.cap_r, r_words, sizeof(u64)) < 0:
+            return -1
+        if need_miss and _grow(<void**>&self.miss, &self.cap_h, H, sizeof(u8)) < 0:
+            return -1
         return 0
 
     ### Allocate 16-bit direct-mapped lookup table on first use
     cdef int ensureDirect(self) noexcept nogil:
-        if self.dir_gen == NULL:
-            self.dir_gen = <uint16_t*>malloc(65536 * sizeof(uint16_t))
-            self.dir_val = <u8*>malloc(65536)
-            if self.dir_gen == NULL or self.dir_val == NULL:
-                free(self.dir_gen)
-                free(self.dir_val)
-                self.dir_gen = NULL
-                self.dir_val = NULL
+        if self.dir_gv == NULL:
+            self.dir_gv = <uint16_t*>malloc(65536 * sizeof(uint16_t))
+            if self.dir_gv == NULL:
                 return -1
-            memset(self.dir_gen, 0, 65536 * sizeof(uint16_t))
+            memset(self.dir_gv, 0, 65536 * sizeof(uint16_t))
             self.cur_dir_gen = 0
         return 0
 
-    ### Allocate single-word hash lookup table on first use
-    cdef int ensureHashQ1(self) noexcept nogil:
-        if self.ht_gv == NULL:
-            self.ht_gv = <u32*>malloc(16384 * sizeof(u32))
-            if self.ht_gv == NULL:
+    ### Allocate Q==1 4096-slot interleaved hash table on first use
+    cdef int ensureHash64(self) noexcept nogil:
+        if self.ht64 == NULL:
+            self.ht64 = <hapla_slot64_t*>malloc(4096 * sizeof(hapla_slot64_t))
+            if self.ht64 == NULL:
                 return -1
-            memset(self.ht_gv, 0, 16384 * sizeof(u32))
-            self.cur_ht_gen = 0
-        if self.ht_key == NULL:
-            self.ht_key = <u64*>malloc(16384 * sizeof(u64))
-            if self.ht_key == NULL:
-                return -1
+            memset(self.ht64, 0, 4096 * sizeof(hapla_slot64_t))
+            self.cur_ht64_gen = 0
         return 0
 
-    ### Allocate multiword hash lookup table on first use
-    cdef int ensureHashMulti(self) noexcept nogil:
-        if self.ht_gv == NULL:
-            self.ht_gv = <u32*>malloc(16384 * sizeof(u32))
-            if self.ht_gv == NULL:
+    ### Allocate Q>=2 16384-slot interleaved hash table and miss buffers on first use
+    cdef int ensureHashMulti(self, Py_ssize_t H) noexcept nogil:
+        cdef:
+            void* p0
+            void* p1
+            void* p2
+            void* p3
+        if self.ht32 == NULL:
+            self.ht32 = <hapla_slot32_t*>malloc(16384 * sizeof(hapla_slot32_t))
+            if self.ht32 == NULL:
                 return -1
-            memset(self.ht_gv, 0, 16384 * sizeof(u32))
-            self.cur_ht_gen = 0
-        if self.ht_idx == NULL:
-            self.ht_idx = <u32*>malloc(16384 * sizeof(u32))
-            if self.ht_idx == NULL:
+            memset(self.ht32, 0, 16384 * sizeof(hapla_slot32_t))
+            self.cur_ht32_gen = 0
+        if H > self.cap_m:
+            p0 = realloc(self.miss_h, <size_t>H * sizeof(u32))
+            if p0 == NULL:
                 return -1
+            self.miss_h = <u32*>p0
+            p1 = realloc(self.dup_h, <size_t>H * sizeof(u32))
+            if p1 == NULL:
+                return -1
+            self.dup_h = <u32*>p1
+            p2 = realloc(self.dup_u, <size_t>H * sizeof(u32))
+            if p2 == NULL:
+                return -1
+            self.dup_u = <u32*>p2
+            p3 = realloc(self.miss_dst, <size_t>H * sizeof(u8))
+            if p3 == NULL:
+                return -1
+            self.miss_dst = <u8*>p3
+            self.cap_m = H
         return 0
 
 
 ### Core GIL-free nearest-median prediction into a preallocated label buffer
-cdef Py_ssize_t _predictInto(
+cdef Py_ssize_t predictInto(
     const u8* g_ptr,
     const u8* m_ptr,
     Py_ssize_t B,
@@ -5672,6 +5961,7 @@ cdef Py_ssize_t _predictInto(
     cdef:
         Py_ssize_t Q = (B + 63) >> 6, h0, T, q, j_beg, bits, t, n_miss = 0
         int bad = 0, mem_err = 0
+        bint fast_b16 = False
         u64[64] tile_x
         u8* miss_ptr = NULL
         u64* x_ptr
@@ -5682,46 +5972,41 @@ cdef Py_ssize_t _predictInto(
         return 0
     x_ptr = sc.X
     r_ptr = sc.R
-    if missing:
-        miss_ptr = sc.miss
-        memset(miss_ptr, 0, <size_t>H)
-    if Q == 1:
-        h0 = 0
-        while h0 < H:
-            T = min(<Py_ssize_t>64, H - h0)
-            if missing:
-                if hapla_pack_word_missing(g_ptr, H, 0, B, h0, T, x_ptr + h0, NULL, miss_ptr + h0):
-                    bad = 1
-                    break
-            else:
-                if hapla_pack_word_complete(g_ptr, H, 0, B, h0, T, x_ptr + h0):
-                    bad = 1
-                    break
-            h0 += T
+    if not missing and B == 16 and H >= 64 and K >= 2 and hapla_has_avx2():
+        bad = hapla_pack_b16_u16(g_ptr, H, <uint16_t*>x_ptr)
+        fast_b16 = True
     else:
+        if missing:
+            miss_ptr = sc.miss
+            memset(miss_ptr, 0, <size_t>H)
         h0 = 0
         while h0 < H and not bad:
             T = min(<Py_ssize_t>64, H - h0)
-            for q in range(Q):
-                j_beg = q << 6
-                bits = min(<Py_ssize_t>64, B - j_beg)
+            if Q == 1:
                 if missing:
-                    if hapla_pack_word_missing(
-                        g_ptr, H, j_beg, bits, h0, T, tile_x, NULL, miss_ptr + h0
-                    ):
-                        bad = 1
-                        break
+                    bad = hapla_pack_word_missing(
+                        g_ptr, H, 0, B, h0, T, x_ptr + h0, NULL, miss_ptr + h0
+                    )
                 else:
-                    if hapla_pack_word_complete(g_ptr, H, j_beg, bits, h0, T, tile_x):
-                        bad = 1
+                    bad = hapla_pack_word_complete(g_ptr, H, 0, B, h0, T, x_ptr + h0)
+            else:
+                for q in range(Q):
+                    j_beg = q << 6
+                    bits = min(<Py_ssize_t>64, B - j_beg)
+                    if missing:
+                        bad = hapla_pack_word_missing(
+                            g_ptr, H, j_beg, bits, h0, T, tile_x, NULL, miss_ptr + h0
+                        )
+                    else:
+                        bad = hapla_pack_word_complete(g_ptr, H, j_beg, bits, h0, T, tile_x)
+                    if bad:
                         break
-                for t in range(T):
-                    x_ptr[(h0 + t) * Q + q] = tile_x[t]
+                    for t in range(T):
+                        x_ptr[(h0 + t) * Q + q] = tile_x[t]
             h0 += T
 
     if not bad and K > 0:
-        if hapla_pack_medians(m_ptr, K, B, Q, r_ptr):
-            bad = 1
+        bad = hapla_pack_medians(m_ptr, K, B, Q, r_ptr)
 
     if not bad:
         if K == 0:
@@ -5741,47 +6026,48 @@ cdef Py_ssize_t _predictInto(
             if sc.ensureDirect() != 0:
                 mem_err = 1
             else:
-                sc.cur_dir_gen = <uint16_t>(sc.cur_dir_gen + 1)
+                sc.cur_dir_gen = <u8>(sc.cur_dir_gen + 1)
                 if sc.cur_dir_gen == 0:
-                    memset(sc.dir_gen, 0, 65536 * sizeof(uint16_t))
+                    memset(sc.dir_gv, 0, 65536 * sizeof(uint16_t))
                     sc.cur_dir_gen = 1
-                n_miss = hapla_predict_direct_b16(
-                    x_ptr, miss_ptr, r_ptr, sc.act_idx, <int>K, H, <u32>B,
-                    sc.dir_gen, sc.dir_val, sc.cur_dir_gen, lbl_ptr,
-                )
+                if fast_b16:
+                    n_miss = hapla_predict_direct_b16_u16(
+                        <const uint16_t*>x_ptr, r_ptr, sc.act_idx, <int>K, H, <u32>B,
+                        sc.dir_gv, sc.cur_dir_gen, lbl_ptr,
+                    )
+                else:
+                    n_miss = hapla_predict_direct_b16(
+                        x_ptr, miss_ptr, r_ptr, sc.act_idx, <int>K, H, <u32>B,
+                        sc.dir_gv, sc.cur_dir_gen, lbl_ptr,
+                    )
         elif H >= 64 and H < <Py_ssize_t>0x7FFFFFFF and K >= 4:
             if Q == 1:
-                if sc.ensureHashQ1() != 0:
+                if sc.ensureHash64() != 0:
                     mem_err = 1
                 else:
-                    sc.cur_ht_gen = (sc.cur_ht_gen + 1) & 0xFFFFFFu
-                    if sc.cur_ht_gen == 0:
-                        memset(sc.ht_gv, 0, 16384 * sizeof(u32))
-                        sc.cur_ht_gen = 1
+                    sc.cur_ht64_gen = (sc.cur_ht64_gen + 1) & 0xFFFFFFu
+                    if sc.cur_ht64_gen == 0:
+                        memset(sc.ht64, 0, 4096 * sizeof(hapla_slot64_t))
+                        sc.cur_ht64_gen = 1
                     n_miss = hapla_predict_hashed_q1(
                         x_ptr, miss_ptr, r_ptr, sc.act_idx, <int>K, H, <u32>B,
-                        sc.ht_gv, sc.ht_key, sc.cur_ht_gen, lbl_ptr,
+                        sc.ht64, sc.cur_ht64_gen, lbl_ptr,
                     )
             else:
-                if sc.ensureHashMulti() != 0:
+                if sc.ensureHashMulti(H) != 0:
                     mem_err = 1
                 else:
-                    sc.cur_ht_gen = (sc.cur_ht_gen + 1) & 0xFFFFFFu
-                    if sc.cur_ht_gen == 0:
-                        memset(sc.ht_gv, 0, 16384 * sizeof(u32))
-                        sc.cur_ht_gen = 1
-                    if Q == 2:
-                        n_miss = hapla_predict_hashed_q2(
-                            x_ptr, miss_ptr, r_ptr, sc.act_idx, <int>K, H, <u32>B,
-                            sc.ht_gv, sc.ht_idx, sc.cur_ht_gen, lbl_ptr,
-                        )
-                    else:
-                        if Q > 16:
-                            hapla_pop_rows(r_ptr, sc.pop_R, K, Q)
-                        n_miss = hapla_predict_hashed_multi(
-                            x_ptr, miss_ptr, r_ptr, sc.pop_R, sc.act_idx, <int>K, H, Q, <u32>B,
-                            sc.ht_gv, sc.ht_idx, sc.cur_ht_gen, lbl_ptr,
-                        )
+                    sc.cur_ht32_gen = (sc.cur_ht32_gen + 1) & 0xFFFFFFu
+                    if sc.cur_ht32_gen == 0:
+                        memset(sc.ht32, 0, 16384 * sizeof(hapla_slot32_t))
+                        sc.cur_ht32_gen = 1
+                    if Q > 16:
+                        hapla_pop_rows(r_ptr, sc.pop_R, K, Q)
+                    n_miss = hapla_predict_hashed_multi(
+                        x_ptr, miss_ptr, r_ptr, sc.pop_R, sc.act_idx, <int>K, H, Q, <u32>B,
+                        sc.ht32, sc.miss_h, sc.dup_h, sc.dup_u, sc.miss_dst,
+                        sc.cur_ht32_gen, lbl_ptr,
+                    )
         else:
             if Q > 16:
                 hapla_pop_rows(r_ptr, sc.pop_R, K, Q)
@@ -5812,9 +6098,132 @@ def predictWindow(
         raise ValueError("Invalid prediction genotype/median dimensions")
     sc = scratch if scratch is not None else PredictScratch()
     with nogil:
-        n_miss = _predictInto(g_ptr, m_ptr, B, H, K, missing, sc, &out[0], &bad, &mem_err)
+        n_miss = predictInto(g_ptr, m_ptr, B, H, K, missing, sc, &out[0], &bad, &mem_err)
     if mem_err:
         raise MemoryError("Cannot allocate prediction scratch buffers")
     if bad:
         raise ValueError("Prediction requires binary medians and binary or missing GT")
     return n_miss
+
+
+### Predict an entire batch of windows and optional PLINK dosages in one nogil call
+def predictBatchInto(
+    const u8[:, ::1] block,
+    const u8[::1] R_arr,
+    const int64_t[::1] s0s,
+    const int64_t[::1] s1s,
+    const int32_t[::1] Ks,
+    const int64_t[::1] offs,
+    const u8[::1] miss_flags,
+    u8[:, ::1] z_buf,
+    u8[:, ::1] bed_buf = None,
+    PredictScratch scratch = None,
+):
+    cdef:
+        Py_ssize_t W_b = s0s.shape[0], M = block.shape[0], H = block.shape[1], N = H >> 1
+        Py_ssize_t R_len = R_arr.shape[0], row_bytes = (N + 3) >> 2
+        Py_ssize_t i, s0, s1, B, off, k_off = 0, total_miss = 0, win_miss
+        int K, bad = 0, mem_err = 0
+        bint do_plink = bed_buf is not None
+        bint has_mf = miss_flags is not None
+        const u8* blk_ptr = &block[0, 0] if M > 0 and H > 0 else NULL
+        const u8* r_base = &R_arr[0] if R_len > 0 else NULL
+        const u8* mf_ptr = &miss_flags[0] if has_mf and W_b > 0 else NULL
+        u8* z_base = &z_buf[0, 0] if W_b > 0 and H > 0 else NULL
+        u8* bed_base = &bed_buf[0, 0] if do_plink and bed_buf.shape[0] > 0 and row_bytes > 0 else NULL
+        PredictScratch sc
+    if (
+        s1s.shape[0] != W_b or Ks.shape[0] != W_b or offs.shape[0] != W_b
+        or z_buf.shape[0] != W_b or z_buf.shape[1] != H
+        or (has_mf and miss_flags.shape[0] != W_b)
+        or (do_plink and (H % 2 or bed_buf.shape[1] != row_bytes))
+    ):
+        raise ValueError("Invalid batch prediction dimensions")
+    for i in range(W_b):
+        s0, s1, K, off = s0s[i], s1s[i], Ks[i], offs[i]
+        B = s1 - s0
+        if (
+            s0 < 0 or B < 1 or B >= 2**32 - 1 or s1 > M or K < 0 or K > 255
+            or off < 0 or off + <Py_ssize_t>K * B > R_len
+        ):
+            raise ValueError("Invalid batch window bounds or median slice")
+        k_off += K
+    if do_plink and bed_buf.shape[0] != k_off:
+        raise ValueError("PLINK batch buffer rows do not match total clusters")
+    if W_b == 0 or H == 0:
+        return 0
+    sc = scratch if scratch is not None else PredictScratch()
+    k_off = 0
+    with nogil:
+        for i in range(W_b):
+            s0, s1, K, off = s0s[i], s1s[i], Ks[i], offs[i]
+            B = s1 - s0
+            win_miss = predictInto(
+                blk_ptr + s0 * H,
+                r_base + off if K > 0 else NULL,
+                B,
+                H,
+                K,
+                mf_ptr[i] != 0 if has_mf else False,
+                sc,
+                z_base + i * H,
+                &bad,
+                &mem_err,
+            )
+            if mem_err or bad:
+                break
+            total_miss += win_miss
+            if do_plink and K > 0 and row_bytes > 0:
+                plinkEncode(
+                    z_base + i * H, N, K, row_bytes, win_miss > 0, bed_base + k_off * row_bytes
+                )
+                k_off += K
+    if mem_err:
+        raise MemoryError("Cannot allocate prediction scratch buffers")
+    if bad:
+        raise ValueError("Prediction requires binary medians and binary or missing GT")
+    return total_miss
+
+
+### Format PLINK .bim rows for a whole batch directly in C
+def formatBimBatch(specs, Py_ssize_t w_start):
+    cdef:
+        Py_ssize_t i, W_b = len(specs), total_K = 0, cap = 0, used = 0, clen
+        int K
+        int64_t beg, B
+        bytes cb
+        char* buf = NULL
+        list cbytes = []
+    for i in range(W_b):
+        meta = specs[i][0]
+        K = specs[i][3]
+        if K > 0:
+            cb = meta[1].encode("utf-8")
+            clen = len(cb)
+            if clen > 48:
+                # Rare huge contig name falls back to Python
+                parts = []
+                for j, sp in enumerate(specs):
+                    _, chrom, b0, _, bw = sp[0]
+                    kj = sp[3]
+                    if kj:
+                        pre = f"{chrom}\t{chrom}_W{w_start + j}_K"
+                        suf = f"_B{bw}\t0\t{b0}\tK\t0\n"
+                        parts.append("".join([f"{pre}{k}{suf}" for k in range(1, kj + 1)]))
+                return "".join(parts) if parts else None
+            cbytes.append((cb, meta[2], meta[4], K, w_start + i))
+            cap += <Py_ssize_t>K * (2 * clen + 80)
+            total_K += K
+    if total_K == 0:
+        return None
+    buf = <char*>malloc(<size_t>cap)
+    if buf == NULL:
+        raise MemoryError("Cannot allocate BIM formatting buffer")
+    try:
+        for cb, beg, B, K, w_idx in cbytes:
+            used += <Py_ssize_t>hapla_fmt_bim_win(
+                buf + used, <const char*>cb, <size_t>len(cb), w_idx, B, beg, K
+            )
+        return PyUnicode_FromStringAndSize(buf, used)
+    finally:
+        free(buf)

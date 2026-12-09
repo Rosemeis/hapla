@@ -38,23 +38,63 @@ def configureThreads(n, blas=None):
     os.environ.pop("MKL_DOMAIN_NUM_THREADS", None)
 
 
-### Limit OpenBLAS without changing the native OpenMP team
+### Limit OpenBLAS, MKL, or Apple Accelerate without changing the native OpenMP team
 def blasThreads(n):
-    from ctypes import CDLL, c_int
+    from ctypes import CDLL, POINTER, byref, c_int
 
-    from numpy.linalg import _umath_linalg
+    n = max(1, int(n))
+    libs = []
+    try:
+        from numpy.linalg import _umath_linalg
 
-    lib = CDLL(_umath_linalg.__file__)
-    for name in (
-        "openblas_set_num_threads",
-        "openblas_set_num_threads64_",
-        "scipy_openblas_set_num_threads",
-        "scipy_openblas_set_num_threads64_",
-    ):
-        fn = getattr(lib, name, None)
+        path = getattr(_umath_linalg, "__file__", None)
+        if path:
+            libs.append(CDLL(path))
+    except (ImportError, AttributeError, OSError, TypeError):
+        pass
+    if sys.platform != "win32":
+        try:
+            libs.append(CDLL(None))
+        except OSError:
+            pass
+    for lib in libs:
+        for name in (
+            "openblas_set_num_threads",
+            "openblas_set_num_threads64_",
+            "scipy_openblas_set_num_threads",
+            "scipy_openblas_set_num_threads64_",
+        ):
+            fn = getattr(lib, name, None)
+            if fn is not None:
+                fn.argtypes, fn.restype = [c_int], None
+                fn(n)
+        fn = getattr(lib, "MKL_Set_Dynamic", None)
+        if fn is not None:
+            fn.argtypes, fn.restype = [c_int], None
+            fn(0)
+        else:
+            fn = getattr(lib, "mkl_set_dynamic", None)
+            if fn is not None:
+                fn.argtypes, fn.restype = [POINTER(c_int)], None
+                fn(byref(c_int(0)))
+        fn = getattr(lib, "MKL_Set_Num_Threads", None)
         if fn is not None:
             fn.argtypes, fn.restype = [c_int], None
             fn(n)
+        else:
+            fn = getattr(lib, "mkl_set_num_threads", None)
+            if fn is not None:
+                fn.argtypes, fn.restype = [POINTER(c_int)], None
+                fn(byref(c_int(n)))
+    if sys.platform == "darwin":
+        try:
+            acc = CDLL("/System/Library/Frameworks/Accelerate.framework/Accelerate")
+            fn = getattr(acc, "BLASSetThreading", None)
+            if fn is not None:
+                fn.argtypes, fn.restype = [c_int], c_int
+                fn(1 if n == 1 else 0)
+        except OSError:
+            pass
 
 
 ### Divide the CPU budget between input, decompression, and window workers

@@ -252,31 +252,49 @@ def centerSVD(Z, p_vec, c_vec, W, K, chunk, power, rng, obs=None, weights=None):
     sums = Q.sum(axis=0)
     for z, c, s, o in struct.blocks(data, chunk):
         struct_cy.leftProduct(z, c, p[s], a[s], Q, sums, A[s], o)
-    U, S, R = np.linalg.svd(A, full_matrices=False)
-    rank = np.count_nonzero(S > np.finfo(float).eps * max(M, N) * S[0])
-    if rank < D:
-        raise ValueError("Insufficient variation for SVD initialization. Use --random-init")
-    U = U[:, :D]
+    # Thin Gram eigendecomposition with exact SVD fallback for near-rank-deficient inputs
+    vals, vecs = np.linalg.eigh(A.T @ A)
+    vals, vecs = vals[::-1], vecs[:, ::-1]
+    if np.isfinite(vals[0]) and vals[0] > 0.0 and vals[D - 1] > 1e-10 * vals[0]:
+        S = np.sqrt(vals[:D])
+        rank = np.count_nonzero(S > np.finfo(float).eps * max(M, N) * S[0])
+        if rank < D:
+            raise ValueError("Insufficient variation for SVD initialization. Use --random-init")
+        U = A @ (vecs[:, :D] / S)
+        R_T = vecs[:, :D]
+    else:
+        U, S, R = np.linalg.svd(A, full_matrices=False)
+        rank = np.count_nonzero(S > np.finfo(float).eps * max(M, N) * S[0])
+        if rank < D:
+            raise ValueError("Insufficient variation for SVD initialization. Use --random-init")
+        U, S, R_T = U[:, :D], S[:D], R[:D].T
     if weights is not None:
         U /= a[:, None]
     return (
         np.ascontiguousarray(U, dtype=np.float32),
-        S[:D].astype(np.float32),
-        np.ascontiguousarray(Q @ R[:D].T, dtype=np.float32),
+        S.astype(np.float32),
+        np.ascontiguousarray(Q @ R_T, dtype=np.float32),
     )
 
 
 ### Update Q from P, or both parameters after initialization
 def alsStep(Y, V, p_vec, k_vec, c_vec, Q, P=None, weights=None):
+    p32 = np.ascontiguousarray(p_vec, dtype=np.float32)
+    w32 = None if weights is None else np.ascontiguousarray(weights, dtype=np.float32)
     if Q is not None:
         pinv_q = np.linalg.pinv(np.dot(Q.T, Q))
-        P = np.dot(Y, np.dot(np.dot(V.T, Q), pinv_q), out=P)
-        admix_cy.projectP(P, k_vec, c_vec, p_vec, np.dot(np.sum(Q, axis=0), pinv_q))
-    W_P = P if weights is None else P * weights.astype(P.dtype, copy=False)[:, None]
-    pinv_p = np.linalg.pinv(np.dot(P.T, W_P))
-    Q = np.dot(V, np.dot(np.dot(Y.T, W_P), pinv_p))
+        M1 = np.ascontiguousarray(np.dot(np.dot(V.T, Q), pinv_q), dtype=np.float32)
+        M1 *= 0.5
+        shift = np.ascontiguousarray(np.dot(np.sum(Q, axis=0), pinv_q), dtype=np.float32)
+        if P is None:
+            P = np.empty((Y.shape[0], Q.shape[1]), dtype=np.float32)
+    else:
+        M1 = shift = None
+    PtP, YtP, pP = admix_cy.alsStepP(Y, P, k_vec, c_vec, p32, M1, shift, w32)
+    pinv_p = np.linalg.pinv(PtP)
+    Q = np.dot(V, np.dot(YtP, pinv_p))
     Q *= 0.5
-    Q += np.dot(np.dot(p_vec.astype(W_P.dtype, copy=False), W_P), pinv_p)
+    Q += np.dot(pP, pinv_p)
     admix_cy.projectQ(Q)
     return P, Q
 

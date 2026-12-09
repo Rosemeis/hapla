@@ -2,6 +2,8 @@
 
 __author__ = "Jonas Meisner"
 
+import sys
+from collections import deque
 from contextlib import ExitStack
 from copy import copy
 from functools import partial
@@ -11,7 +13,6 @@ from threading import local
 from time import perf_counter
 
 from hapla.runtime import (
-    batches,
     batchSize,
     checkOutputs,
     commitOutputs,
@@ -27,6 +28,7 @@ from hapla.runtime import (
 )
 
 _WORKER = local()
+_LITTLE = sys.byteorder == "little"
 
 
 ### Reuse one native clustering workspace per worker thread
@@ -37,6 +39,16 @@ def workerScratch():
 
         sc = _WORKER.scratch = packed_cy.ClusterScratch()
     return sc
+
+
+### Reuse one PLINK dosage staging buffer per worker thread
+def workerBed(row_bytes):
+    buf = getattr(_WORKER, "bed", None)
+    if buf is None or buf.shape[1] != row_bytes:
+        import numpy as np
+
+        buf = _WORKER.bed = np.empty((255, row_bytes), dtype=np.uint8)
+    return buf
 
 
 ### Validate clustering and input limits before allocating buffers
@@ -152,45 +164,339 @@ def adaptiveFit(meta, G, missing, opt, minimum, pos, scratch=None):
     return cost, lost, out, fits
 
 
-### Fit independent windows and discard scratch arrays before returning results
-def fitBatch(batch, opt, medians, missing, minimum=None, plink=False):
+### Acquire a reusable array from a thread-safe pool with at least rows leading entries
+def _acquireBuf(pool, rows, cols, dtype):
+    import numpy as np
+
+    buf = None
+    if pool is not None:
+        try:
+            buf = pool.pop()
+        except IndexError:
+            buf = None
+    if buf is None or buf.shape[0] < rows:
+        shape = (rows,) if cols is None else (rows, cols)
+        buf = np.empty(shape, dtype=dtype)
+    return buf
+
+
+### Copy arr[b0:b1] into a pooled buffer when parallel, or return a zero-copy view
+def _copySlice(arr, b0, b1, copy_block, pool):
+    import numpy as np
+
+    view = arr[b0:b1]
+    if not copy_block:
+        return view, None
+    if pool is None:
+        return view.copy(), None
+    cols = None if arr.ndim == 1 else arr.shape[1]
+    dst = _acquireBuf(pool, b1 - b0, cols, arr.dtype)
+    block = dst[: b1 - b0]
+    np.copyto(block, view)
+    return block, dst
+
+
+### Format PLINK .bim lines for one window's clusters
+def _formatBim(chrom, beg, B, K, w):
+    pre = f"{chrom}\t{chrom}_W{w}_K"
+    suf = f"_B{B}\t0\t{beg}\tK\t0\n"
+    return "".join([f"{pre}{k}{suf}" for k in range(1, K + 1)])
+
+
+### Pack contiguous fixed SNP windows into one shared slice per batch
+def fixedBatches(buf, size, step, tail, count, *, copy_block=True, pool=None):
+    import numpy as np
+
+    from hapla.windows import advanceBuffer, fillBuffer
+
+    step = size if step is None else step
+    chroms, pos_arr, rid_arr, miss_arr, G_arr = (
+        buf["chroms"],
+        buf["pos"],
+        buf["rid"],
+        buf["miss"],
+        buf["G"],
+    )
+    covered, w_num = 0, 1
+
+    while fillBuffer(buf, size):
+        b0 = b1 = cur = buf["beg"]
+        cur_idx, end, eof = buf["idx"], buf["end"], buf["eof"]
+        adv, w_start, specs = 0, w_num, []
+
+        while len(specs) < count and cur < end:
+            avail = end - cur
+            if specs and avail < size and not eof:
+                break
+            r0 = int(rid_arr[cur])
+            n_chr = (
+                avail
+                if int(rid_arr[end - 1]) == r0
+                else int(np.searchsorted(rid_arr[cur:end], r0, side="right"))
+            )
+            if n_chr >= size:
+                s0 = cur - b0
+                meta = (cur_idx, chroms[r0], int(pos_arr[cur]), int(pos_arr[cur + size - 1]), size)
+                specs.append((meta, s0, s0 + size))
+                b1 = max(b1, cur + size)
+                covered = cur_idx + size
+                cur += step
+                cur_idx += step
+                adv += step
+                w_num += 1
+            else:
+                if n_chr == avail and not eof:
+                    break
+                if tail == "include" and cur_idx + n_chr > covered:
+                    s0 = cur - b0
+                    meta = (
+                        cur_idx,
+                        chroms[r0],
+                        int(pos_arr[cur]),
+                        int(pos_arr[cur + n_chr - 1]),
+                        n_chr,
+                    )
+                    specs.append((meta, s0, s0 + n_chr))
+                    b1 = max(b1, cur + n_chr)
+                    w_num += 1
+                cur += n_chr
+                cur_idx += n_chr
+                adv += n_chr
+
+        if specs:
+            block, dst = _copySlice(G_arr, b0, b1, copy_block, pool)
+            miss_block = miss_arr[b0:b1]
+            miss_flags = (
+                [bool(miss_block[s0:s1].any()) for _, s0, s1 in specs]
+                if bool(miss_block.any())
+                else None
+            )
+            yield block.nbytes, w_start, block, dst, specs, miss_flags, None, None
+        advanceBuffer(buf, adv)
+
+
+### Pack contiguous adaptive search blocks into one shared slice per batch
+def adaptiveBatches(
+    buf, size, length, data, cm, count, *, copy_block=True, pool=None, pos_pool=None
+):
+    import numpy as np
+
+    from hapla.maps import chromosome
+    from hapla.windows import advanceBuffer, fillBuffer
+
+    chroms, pos_arr, rid_arr, miss_arr, G_arr = (
+        buf["chroms"],
+        buf["pos"],
+        buf["rid"],
+        buf["miss"],
+        buf["G"],
+    )
+    prev = None
+
+    while fillBuffer(buf, size):
+        b0 = cur = buf["beg"]
+        cur_idx, end, eof, specs = buf["idx"], buf["end"], buf["eof"], []
+
+        while len(specs) < count and cur < end:
+            avail = end - cur
+            if specs and avail < size and not eof:
+                break
+            r0 = int(rid_arr[cur])
+            n_chr = (
+                avail
+                if int(rid_arr[end - 1]) == r0
+                else int(np.searchsorted(rid_arr[cur:end], r0, side="right"))
+            )
+            n = min(size, n_chr)
+            pos_v = pos_arr[cur : cur + n]
+            n = int(np.searchsorted(pos_v, int(pos_v[0]) + length, side="right"))
+            if data is not None:
+                chrom = chromosome(chroms[r0])
+                if chrom not in data:
+                    raise ValueError(f"Chromosome {chrom} is absent from the genetic map")
+                if chrom != prev:
+                    # Interpolation otherwise copies the entire strided map for every block
+                    bp, cm_pos = (np.ascontiguousarray(data[chrom][:, i]) for i in (0, 1))
+                    prev = chrom
+                if pos_v[0] < bp[0] or pos_v[n - 1] > bp[-1]:
+                    raise ValueError(
+                        f"Variant coordinates on chromosome {chrom} exceed map coverage"
+                    )
+                x = np.interp(pos_v[:n], bp, cm_pos)
+                n = int(np.searchsorted(x, x[0] + cm, side="right"))
+            s0 = cur - b0
+            meta = (cur_idx, chroms[r0], int(pos_arr[cur]), int(pos_arr[cur + n - 1]), n)
+            specs.append((meta, s0, s0 + n))
+            cur += n
+            cur_idx += n
+
+        b1 = cur
+        block, dst = _copySlice(G_arr, b0, b1, copy_block, pool)
+        pos_block, pos_dst = _copySlice(pos_arr, b0, b1, copy_block, pos_pool)
+        miss_block = miss_arr[b0:b1]
+        miss_flags = (
+            [bool(miss_block[s0:s1].any()) for _, s0, s1 in specs]
+            if bool(miss_block.any())
+            else None
+        )
+        yield (
+            block.nbytes + pos_block.nbytes,
+            0,
+            block,
+            dst,
+            specs,
+            miss_flags,
+            pos_block,
+            pos_dst,
+        )
+        advanceBuffer(buf, b1 - b0)
+
+
+### Wrap single variable-width windows into the pooled batch tuple layout
+def singleBatches(windows):
+    for w_num, (meta, G, miss) in enumerate(windows, 1):
+        yield G.nbytes, w_num, G, None, [(meta, 0, meta[4])], [True] if miss else None, None, None
+
+
+### Fit a contiguous batch into pooled output buffers and formatted text chunks
+def fitBatch(
+    item,
+    opt,
+    medians,
+    missing,
+    minimum=None,
+    plink=False,
+    block_pool=None,
+    pos_pool=None,
+    z_pool=None,
+):
+    import numpy as np
+
     from hapla import packed_cy
 
+    _, w_start, block, dst, specs, miss_flags, pos_block, pos_dst = item
+    H = block.shape[1]
     sc = workerScratch()
-    out = []
-    for job in batch:
-        meta, G, miss = job[:3]
-        try:
-            if miss and missing == "error":
-                raise ValueError("Missing GT encountered with --missing error")
-            if minimum is None:
-                results = [packed_cy.fitWindow(G, missing=miss, scratch=sc, **opt)]
-                results[0]["window"] = meta
-            else:
-                _, _, results, fits = adaptiveFit(meta, G, miss, opt, minimum, job[3], scratch=sc)
-                results[0]["candidate_fits"] = fits
-        except (ValueError, RuntimeError) as err:
-            _, chrom, beg, end, _ = meta
-            cls = RuntimeError if isinstance(err, RuntimeError) else ValueError
-            raise cls(f"{chrom}:{beg}-{end}: {err}") from err
-        for res in results:
-            h = sha256(res["medians"])
-            h.update(res["counts"].astype("<u8", copy=False))
-            h.update(res["sizes"].astype("<u8", copy=False))
-            res["identity"] = h.digest()
-            if medians:
-                res["likelihoods"] = packed_cy.likelihoods(
-                    res["medians"], res["counts"], res["sizes"]
-                )
-            else:
-                del res["medians"]
-            if plink:
-                res["plink"] = packed_cy.plinkWindow(
-                    res["labels"], res["stats"]["K"], missing=res["stats"]["missing"] > 0
-                )
-            del res["counts"], res["sizes"]
-            out.append(res)
-    return out
+    bed_tmp = workerBed(((H >> 1) + 3) >> 2) if plink else None
+    win_parts, fit_key_buf = [], bytearray()
+    bcm_buf = bytearray() if medians else None
+    blk_buf = bytearray() if medians else None
+    wix_parts = [] if medians else None
+    bed_buf = bytearray() if plink else None
+    n_win = n_clus = n_miss = n_all_miss = n_cap = n_exact = n_fits = max_B = 0
+    min_B = 1 << 30
+    z_raw = None
+
+    try:
+        if minimum is None:
+            W_b = len(specs)
+            z_raw = _acquireBuf(z_pool, W_b, H, np.uint8) if z_pool is not None else None
+            z_buf = np.empty((W_b, H), dtype=np.uint8) if z_raw is None else z_raw[:W_b]
+            bim_parts = [] if plink else None
+            for i, (meta, s0, s1) in enumerate(specs):
+                idx, chrom, beg, end, B = meta
+                miss = False if miss_flags is None else miss_flags[i]
+                try:
+                    if miss and missing == "error":
+                        raise ValueError("Missing GT encountered with --missing error")
+                    K, win_miss, capped, exact, R, C, sizes = packed_cy.fitWindowInto(
+                        block[s0:s1], z_buf[i], missing=miss, scratch=sc, **opt
+                    )
+                except (ValueError, RuntimeError) as err:
+                    cls = RuntimeError if isinstance(err, RuntimeError) else ValueError
+                    raise cls(f"{chrom}:{beg}-{end}: {err}") from err
+                h = sha256(R)
+                h.update(C if _LITTLE else C.astype("<u8", copy=False))
+                h.update(sizes if _LITTLE else sizes.astype("<u8", copy=False))
+                fit_key_buf += int(idx).to_bytes(8, "little")
+                fit_key_buf += h.digest()
+                n_win += 1
+                n_clus += K
+                n_miss += win_miss
+                n_all_miss += K == 0
+                n_cap += capped
+                n_exact += exact
+                win_parts.append(f"{chrom}\t{beg}\t{end}\t{end - beg}\t{B}\t{K}\n")
+                if medians:
+                    if K:
+                        bcm_buf += memoryview(R).cast("B")
+                        blk_buf += memoryview(packed_cy.likelihoods(R, C, sizes)).cast("B")
+                    wix_parts.append(f"{idx}\n")
+                if plink and K:
+                    packed_cy.plinkWindowInto(z_buf[i], K, bed_tmp[:K], missing=(win_miss > 0))
+                    bed_buf += memoryview(bed_tmp[:K]).cast("B")
+                    bim_parts.append(_formatBim(chrom, beg, B, K, w_start + i))
+            bim_data = "".join(bim_parts) if plink and bim_parts else None
+        else:
+            z_buf = bytearray()
+            bim_data = [] if plink else None
+            for i, (meta, s0, s1) in enumerate(specs):
+                miss = False if miss_flags is None else miss_flags[i]
+                try:
+                    if miss and missing == "error":
+                        raise ValueError("Missing GT encountered with --missing error")
+                    _, _, results, fits = adaptiveFit(
+                        meta, block[s0:s1], miss, opt, minimum, pos_block[s0:s1], scratch=sc
+                    )
+                except (ValueError, RuntimeError) as err:
+                    _, chrom, beg, end, _ = meta
+                    cls = RuntimeError if isinstance(err, RuntimeError) else ValueError
+                    raise cls(f"{chrom}:{beg}-{end}: {err}") from err
+                n_fits += fits
+                for res in results:
+                    idx, chrom, beg, end, B = res["window"]
+                    info = res["stats"]
+                    K, win_miss = info["K"], info["missing"]
+                    R, C, sizes = res["medians"], res["counts"], res["sizes"]
+                    h = sha256(R)
+                    h.update(C if _LITTLE else C.astype("<u8", copy=False))
+                    h.update(sizes if _LITTLE else sizes.astype("<u8", copy=False))
+                    fit_key_buf += int(idx).to_bytes(8, "little")
+                    fit_key_buf += h.digest()
+                    z_buf += memoryview(res["labels"]).cast("B")
+                    n_win += 1
+                    n_clus += K
+                    n_miss += win_miss
+                    n_all_miss += K == 0
+                    n_cap += info["capped"]
+                    n_exact += info["exact"]
+                    min_B, max_B = min(min_B, B), max(max_B, B)
+                    win_parts.append(f"{chrom}\t{beg}\t{end}\t{end - beg}\t{B}\t{K}\n")
+                    if medians:
+                        if K:
+                            bcm_buf += memoryview(R).cast("B")
+                            blk_buf += memoryview(packed_cy.likelihoods(R, C, sizes)).cast("B")
+                        wix_parts.append(f"{idx}\n")
+                    if plink:
+                        if K:
+                            packed_cy.plinkWindowInto(
+                                res["labels"], K, bed_tmp[:K], missing=(win_miss > 0)
+                            )
+                            bed_buf += memoryview(bed_tmp[:K]).cast("B")
+                        bim_data.append((chrom, beg, B, K))
+    finally:
+        if block_pool is not None and dst is not None:
+            block_pool.append(dst)
+        if pos_pool is not None and pos_dst is not None:
+            pos_pool.append(pos_dst)
+
+    counts = (n_win, n_clus, n_miss, n_all_miss, n_cap, n_exact, n_fits, min_B, max_B)
+    win_bytes = "".join(win_parts).encode("utf-8")
+    wix_bytes = "".join(wix_parts).encode("utf-8") if medians else None
+    return (
+        (
+            counts,
+            z_buf,
+            z_raw,
+            win_bytes,
+            fit_key_buf,
+            bcm_buf,
+            blk_buf,
+            wix_bytes,
+            bed_buf,
+            bim_data,
+        ),
+    )
 
 
 ### Validate paired inputs and run each file with the full thread budget
@@ -262,16 +568,9 @@ def main(args):
 
 ### Cluster bounded batches and publish one complete output set
 def clusterFile(args, nt, nio, data, inputs):
-    from hapla.formats import openOutputs, outputSuffixes, writeWindow
+    from hapla.formats import openOutputs, outputSuffixes
     from hapla.identity import writeIdentity
-    from hapla.windows import (
-        adaptiveWindows,
-        createBuffer,
-        fixedWindows,
-        physicalWindows,
-        predefinedWindows,
-        readStarts,
-    )
+    from hapla.windows import createBuffer, physicalWindows, predefinedWindows, readStarts
 
     # Prepare options and output statistics
     start = perf_counter()
@@ -295,6 +594,7 @@ def clusterFile(args, nt, nio, data, inputs):
     )
     if args.adaptive:
         stats.update(candidate_fits=0, smallest_window=args.max_size, largest_window=0)
+    par = args.threads > 1
     with ExitStack() as stack:
         src, stats["diagnostics"] = openReader(stack, args.vcf, nio)
         print(f"Samples: {len(src.samples):,}\nClustering windows.", flush=True)
@@ -302,8 +602,10 @@ def clusterFile(args, nt, nio, data, inputs):
         buf = createBuffer(src.readInto, src.samples, src.contigs, mem // 4)
 
         # Select window boundaries and leave room for all workers
+        block_pool = deque() if par else None
+        pos_pool = deque() if (par and args.adaptive) else None
+        z_pool = deque() if not args.adaptive else None
         if args.adaptive:
-            windows = adaptiveWindows(buf, args.max_size, args.max_length, data, args.max_cm)
             n = batchSize(
                 args.max_size * (2 * len(src.samples) + 8),
                 args.batch_windows,
@@ -311,15 +613,30 @@ def clusterFile(args, nt, nio, data, inputs):
                 mem // 2,
                 nt,
             )
+            jobs = adaptiveBatches(
+                buf,
+                args.max_size,
+                args.max_length,
+                data,
+                args.max_cm,
+                n,
+                copy_block=par,
+                pool=block_pool,
+                pos_pool=pos_pool,
+            )
         elif args.size is not None:
-            windows = fixedWindows(buf, args.size, args.step, args.tail)
             n = batchSize(
                 args.size * 2 * len(src.samples), args.batch_windows, mem // 4, mem // 2, nt
             )
+            jobs = fixedBatches(
+                buf, args.size, args.step, args.tail, n, copy_block=par, pool=block_pool
+            )
         elif args.length is not None:
-            windows, n = physicalWindows(buf, args.length), 1
+            n = 1
+            jobs = singleBatches(physicalWindows(buf, args.length, copy=par))
         else:
-            windows, n = predefinedWindows(buf, idx), 1
+            n = 1
+            jobs = singleBatches(predefinedWindows(buf, idx, copy=par))
         digests = {}
         with ExitStack() as io:
             files = openOutputs(io, out, src.samples, args.duplicate_fid, hashes=digests)
@@ -332,32 +649,61 @@ def clusterFile(args, nt, nio, data, inputs):
 
             buf["sites"] = sites
 
-            # Write in input order while other workers continue fitting
+            # Write pooled batches in input order while other workers continue fitting
             def write(res):
-                meta = res["window"]
-                fit_key.update(int(meta[0]).to_bytes(8, "little"))
-                fit_key.update(res["identity"])
-                info = res["stats"]
-                K = info["K"]
-                stats["windows"] += 1
-                stats["clusters"] += K
-                stats["missing_assignments"] += info["missing"]
-                stats["all_missing_windows"] += K == 0
-                stats["capped_windows"] += info["capped"]
-                stats["exact_windows"] += info["exact"]
+                (
+                    counts,
+                    z_buf,
+                    z_raw,
+                    win_bytes,
+                    fit_key_bytes,
+                    bcm_buf,
+                    blk_buf,
+                    wix_bytes,
+                    bed_buf,
+                    bim_data,
+                ) = res
+                n_win, n_clus, n_miss, n_all_miss, n_cap, n_exact, n_fits, min_B, max_B = counts
+                w0 = stats["windows"]
+                stats["windows"] = w0 + n_win
+                stats["clusters"] += n_clus
+                stats["missing_assignments"] += n_miss
+                stats["all_missing_windows"] += n_all_miss
+                stats["capped_windows"] += n_cap
+                stats["exact_windows"] += n_exact
                 if args.adaptive:
-                    stats["candidate_fits"] += res.get("candidate_fits", 0)
-                    stats["smallest_window"] = min(stats["smallest_window"], meta[4])
-                    stats["largest_window"] = max(stats["largest_window"], meta[4])
-                writeWindow(files, meta, res["labels"], K, stats["windows"], bed=res.get("plink"))
+                    stats["candidate_fits"] += n_fits
+                    stats["smallest_window"] = min(stats["smallest_window"], min_B)
+                    stats["largest_window"] = max(stats["largest_window"], max_B)
+                fit_key.update(fit_key_bytes)
+                files[".bca"].write(memoryview(z_buf).cast("B"))
+                if z_pool is not None and z_raw is not None:
+                    z_pool.append(z_raw)
+                files[".win"].write(win_bytes)
                 if args.medians:
-                    files[".bcm"].write(res["medians"])
-                    files[".blk"].write(res["likelihoods"])
-                    files[".wix"].write(f"{meta[0]}\n")
+                    if bcm_buf:
+                        files[".bcm"].write(bcm_buf)
+                    if blk_buf:
+                        files[".blk"].write(blk_buf)
+                    files[".wix"].write(wix_bytes)
+                if args.plink:
+                    if bed_buf:
+                        files[".bed"].write(bed_buf)
+                    if bim_data:
+                        if isinstance(bim_data, str):
+                            files[".bim"].write(bim_data)
+                        else:
+                            parts = [
+                                _formatBim(chrom, beg, B, K, w_idx)
+                                for w_idx, (chrom, beg, B, K) in enumerate(bim_data, w0 + 1)
+                                if K
+                            ]
+                            if parts:
+                                files[".bim"].write("".join(parts))
 
             try:
                 runBatches(
-                    batches(windows, n),
+                    jobs,
                     partial(
                         fitBatch,
                         opt=opt,
@@ -365,18 +711,26 @@ def clusterFile(args, nt, nio, data, inputs):
                         missing=args.missing,
                         minimum=args.min_size if args.adaptive else None,
                         plink=args.plink,
+                        block_pool=block_pool,
+                        pos_pool=pos_pool,
+                        z_pool=z_pool,
                     ),
                     write,
                     workers=nt,
-                    par=args.threads > 1,
+                    par=par,
                     b_buf=mem // 2,
-                    size_of=lambda batch: sum(
-                        job[1].nbytes + (job[3].nbytes if args.adaptive else 0) for job in batch
-                    ),
+                    size_of=lambda item: item[0],
                 )
             finally:
-                if args.threads == 1:
+                if block_pool is not None:
+                    block_pool.clear()
+                if pos_pool is not None:
+                    pos_pool.clear()
+                if z_pool is not None:
+                    z_pool.clear()
+                if not par:
                     _WORKER.scratch = None
+                    _WORKER.bed = None
         if not stats["windows"]:
             raise ValueError("No windows were produced. Check the input and window/tail settings")
         key = sha256(site_id.digest() + fit_key.digest() + digests[".win"].digest())

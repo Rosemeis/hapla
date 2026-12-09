@@ -34,9 +34,27 @@ def readIds(pth):
     return np.asarray(ids, dtype=np.str_)
 
 
+### Read a whitespace-delimited float64 matrix using the native parallel parser
+def readMatrix(pth, ndmin=2):
+    if ndmin not in (0, 1, 2):
+        raise ValueError(f"Illegal value of ndmin keyword: {ndmin}")
+    if hasattr(pth, "read") or str(pth).lower().endswith((".gz", ".bz2", ".xz", ".lzma")):
+        return np.loadtxt(pth, dtype=np.float64, ndmin=ndmin, encoding="utf-8-sig")
+    from hapla import struct_cy as cy
+
+    try:
+        raw = np.fromfile(pth, dtype=np.uint8)
+    except OSError:
+        with open(pth, "rb") as src:
+            raw = np.frombuffer(src.read(), dtype=np.uint8)
+    if raw.size >= 3 and raw[0] == 0xEF and raw[1] == 0xBB and raw[2] == 0xBF:
+        raw = raw[3:]
+    return cy.parseMatrix(raw, ndmin)
+
+
 ### Read and normalize one ancestry simplex per sample
 def readQ(pth, N, minimum=1, maximum=255):
-    Q = np.loadtxt(pth, ndmin=2)
+    Q = readMatrix(pth, ndmin=2)
     K = Q.shape[1]
     if (
         Q.shape[0] != N

@@ -93,6 +93,8 @@ def _probeFull(buf):
         if buf["sites"] is not None:
             buf["sites"](True)
         return None
+    if buf["sites"] is not None:
+        buf["sites"](False)
     buf["peek"] = peek
     return peek
 
@@ -113,8 +115,8 @@ def chromosomeEnd(buf):
     return int(np.searchsorted(rid, rid[0], side="right"))
 
 
-### Copy one job: ((index, chromosome, start, end, size), GT, missing)
-def takeWindow(buf, n):
+### Slice one job: ((index, chromosome, start, end, size), GT, missing)
+def takeWindow(buf, n, *, copy=True):
     beg, end = buf["beg"], buf["beg"] + n
     meta = (
         buf["idx"],
@@ -123,7 +125,8 @@ def takeWindow(buf, n):
         int(buf["pos"][end - 1]),
         n,
     )
-    return meta, buf["G"][beg:end].copy(), bool(np.any(buf["miss"][beg:end]))
+    G = buf["G"][beg:end].copy() if copy else buf["G"][beg:end]
+    return meta, G, bool(np.any(buf["miss"][beg:end]))
 
 
 ### Slide fixed SNP windows without crossing chromosome boundaries
@@ -143,7 +146,7 @@ def fixedWindows(buf, size, step=None, tail="include"):
 
 
 ### Extend each window through its physical endpoint
-def physicalWindows(buf, length):
+def physicalWindows(buf, length, *, copy=True):
     while fillBuffer(buf, 1):
         limit = int(buf["pos"][buf["beg"]]) + length
         while True:
@@ -160,7 +163,7 @@ def physicalWindows(buf, length):
                     break
                 raise ValueError("A window exceeds the input buffer. Increase --buffer-mb")
             fillBuffer(buf, buf["end"] - buf["beg"] + 1)
-        yield takeWindow(buf, n)
+        yield takeWindow(buf, n, copy=copy)
         advanceBuffer(buf, n)
 
 
@@ -213,7 +216,7 @@ def readStarts(pth):
 
 
 ### Apply explicit boundaries and extend the final window to EOF
-def predefinedWindows(buf, idx):
+def predefinedWindows(buf, idx, *, copy=True):
     for i, beg in enumerate(idx):
         if not fillBuffer(buf, 1):
             if i == len(idx) - 1 and beg == buf["idx"]:
@@ -240,5 +243,5 @@ def predefinedWindows(buf, idx):
             n = buf["end"] - buf["beg"]
         if chromosomeEnd(buf) < n:
             raise ValueError("A predefined window crosses a chromosome boundary")
-        yield takeWindow(buf, n)
+        yield takeWindow(buf, n, copy=copy)
         advanceBuffer(buf, n)

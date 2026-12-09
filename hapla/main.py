@@ -328,8 +328,9 @@ def main():
 
     # hapla local
     lai.description = (
-        "Local ancestry inference. By default, estimates the emission weight, dates one admixture "
-        "time and refits P/Q with regularized Baum-Welch before decoding."
+        "Local ancestry inference with a haploid HMM. By default, estimates an emission weight "
+        "for LD across windows, dates one admixture time, and refits P/Q with regularized "
+        "Baum-Welch before decoding."
     )
     lai.add_argument(
         "-e",
@@ -381,7 +382,9 @@ def main():
         help="Use a constant per-window multi-alpha ensemble instead of distance-scaled rates",
     )
     lai.add_argument(
-        "--medians", action="store_true", help="Utilize haplotype cluster probabilities"
+        "--medians",
+        action="store_true",
+        help="Use soft haplotype cluster probabilities from .blk (requires --fixed-model)",
     )
     lai.add_argument(
         "--viterbi", action="store_true", help="Perform Viterbi decoding for LAI inference (HMM)"
@@ -403,38 +406,22 @@ def main():
         "--prefix",
         default="chr",
         metavar="OUTPUT",
-        help="Prefix for multiple output path, P, and support files (chr)",
+        help="Prefix for multiple output path, P, and posterior files (chr)",
     )
     date = lai.add_mutually_exclusive_group()
     date.add_argument(
         "--dating",
         action="store_true",
         default=None,
-        help="Fit one admixture time (default without --time, --alpha, ensembles or --medians)",
+        help=(
+            "Fit one admixture time (default without --time, constant-alpha options, or --medians)"
+        ),
     )
     date.add_argument(
         "--time",
         type=float,
         metavar="FLOAT",
         help="Fixed admixture time per Morgan instead of dating (--map or 1 cM/Mb physical proxy)",
-    )
-    lai.add_argument(
-        "--time-min",
-        type=float,
-        metavar="FLOAT",
-        help="Minimum rate per Morgan in the distance-scaled ensemble (0.01)",
-    )
-    lai.add_argument(
-        "--time-max",
-        type=float,
-        metavar="FLOAT",
-        help="Maximum rate per Morgan in the distance-scaled ensemble (100)",
-    )
-    lai.add_argument(
-        "--time-num",
-        type=int,
-        metavar="INT",
-        help="Number of log-spaced rates in the distance-scaled ensemble (5)",
     )
     lai.add_argument(
         "--date-samples",
@@ -484,19 +471,19 @@ def main():
         help="P pseudocount mass per window and ancestry with --regularized (10)",
     )
     lai.add_argument(
-        "--emission-weight",
-        type=weight,
-        default=None,
-        metavar="FLOAT|auto",
-        help="Power on window emissions to offset correlated windows (auto; 1 with --alpha, "
-        "ensembles or --medians)",
-    )
-    lai.add_argument(
         "--q-prior",
         type=float,
         default=10,
         metavar="FLOAT",
         help="Q pseudocount mass per individual with --regularized (10)",
+    )
+    lai.add_argument(
+        "--emission-weight",
+        type=weight,
+        default=None,
+        metavar="FLOAT|auto",
+        help="Power on window emissions to offset correlated windows (auto; 1 with constant-alpha "
+        "options or --medians)",
     )
     lai.add_argument(
         "--alpha-min",
