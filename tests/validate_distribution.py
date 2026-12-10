@@ -40,9 +40,7 @@ def validate(path, bundled=False):
             raise ValueError("Wheel requires one metadata directory")
         info = info.pop()
         metadata = f"{info}/METADATA"
-        native = {
-            n for n in files if Path(n).parent == Path("hapla") and n.endswith((".so", ".pyd"))
-        }
+        native = {n for n in files if Path(n).parent == Path("hapla") and n.endswith(".so")}
         if sorted(Path(n).name.split(".")[0] for n in native) != sorted(NATIVE):
             raise ValueError("Wheel native extensions do not match the package")
         libs = {

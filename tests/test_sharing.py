@@ -577,3 +577,27 @@ class SharingTests(TemporaryTests):
         )
         self.assertEqual(used2, used)
         self.assertEqual(len(sc2[2]), 0)
+
+    def test_openmp_gram_block_is_bit_identical_across_threads_and_odd_sizes(self):
+        rng = np.random.default_rng(919)
+        for M, P, N in ((1, 1, 1), (7, 13, 37), (67, 101, 533)):
+            A = rng.standard_normal((M, N))
+            B = rng.standard_normal((P, N))
+            ref = ((A @ B.T) * 0.75).astype(np.float32)
+            out1 = np.full((M, P + 5), -99.0, dtype=np.float32)
+            out4 = np.full((M, P + 5), -99.0, dtype=np.float32)
+            cy.gramBlock(A, B, out1, 0.75, 3, -1, 1)
+            cy.gramBlock(A, B, out4, 0.75, 3, -1, 4)
+            np.testing.assert_array_equal(out1, out4)
+            np.testing.assert_allclose(out1[:, 3 : 3 + P], ref, rtol=1e-6, atol=1e-6)
+            # Lower-triangle diagonal mode leaves upper triangle untouched
+            d1 = np.full((M, M), -7.0, dtype=np.float32)
+            d4 = np.full((M, M), -7.0, dtype=np.float32)
+            cy.gramBlock(A, A, d1, 0.5, 0, 0, 1)
+            cy.gramBlock(A, A, d4, 0.5, 0, 0, 4)
+            np.testing.assert_array_equal(d1, d4)
+            tri = np.tril_indices(M)
+            np.testing.assert_allclose(
+                d1[tri], (((A @ A.T) * 0.5).astype(np.float32))[tri], rtol=1e-6, atol=1e-6
+            )
+            np.testing.assert_array_equal(d1[np.triu_indices(M, 1)], -7.0)

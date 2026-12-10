@@ -2,8 +2,6 @@
 
 __author__ = "Jonas Meisner"
 
-from concurrent.futures import ThreadPoolExecutor
-from contextlib import nullcontext
 from hashlib import sha256
 from pathlib import Path
 from resource import RLIMIT_NOFILE, getrlimit
@@ -13,7 +11,7 @@ import numpy as np
 
 from hapla import sharing_cy as cy
 from hapla.formats import readWindows
-from hapla.runtime import blasThreads, printTiming
+from hapla.runtime import printTiming
 
 
 ### Join chromosome runs across input files
@@ -279,19 +277,18 @@ def build(
     nt = min(threads, len(jobs))
     if limit > 0:
         nt = min(nt, max(1, (limit - 64) // bins))
-    nt_chr = max(1, threads // nt)
-
-    def match(job):
-        path, Z, info, cut, *_ = job
-        return cy.matches(
-            Z, cut, info, rank, min(matches, H - 2), bytes(path / "matches"), bins, nt_chr
-        )
-
-    if nt == 1:
-        runs = [match(job) for job in jobs]
+    cap = min(matches, H - 2)
+    use_pipe = nt == 1 or (
+        nt <= 4 and threads >= 2 * nt and H >= 256 and max(len(Z) for _, Z, *_ in jobs) >= 256
+    )
+    if use_pipe:
+        runs = [
+            cy.matches(Z, cut, info, rank, cap, bytes(path / "matches"), bins, threads)
+            for path, Z, info, cut, *_ in jobs
+        ]
     else:
-        with ThreadPoolExecutor(max_workers=nt) as pool:
-            runs = list(pool.map(match, jobs))
+        specs = [(Z, cut, info, bytes(path / "matches")) for path, Z, info, cut, *_ in jobs]
+        runs = cy.matchesBatch(specs, rank, cap, bins, nt)
     info = dict(
         chromosomes=len(jobs),
         index_threads=nt,
@@ -345,73 +342,44 @@ def moments(data):
     return mean, ss
 
 
-### Stream the full lower triangle using bounded BLAS tiles
+### Stream the full lower triangle using bounded OpenMP tiles
 def grm(path, data, mean, ss, tile=None, threads=1):
-    from collections import deque
-
     N = len(data[0][0]) - 1
-    auto_tile = tile is None
-    if auto_tile:
+    if tile is None:
         tile = max(1, min(128, 8 * 1024**2 // (8 * N)))
     tile = min(N, tile)
     scale = (N - 1) / ss
     neg = np.ascontiguousarray(0.0 - mean, dtype=np.float64)
+    use_par = threads > 1
+    buf = np.empty(tile * N, dtype=np.float32)
 
     # Expand the centered matrix once when it fits comfortably in 128 MiB
     if 8 * N * N <= 128 * 1024**2:
-        jobs = list(range(0, N, tile))
         X = np.empty((N, N), dtype=np.float64)
-        cy.rows(*data[0], 0, mean, X, neg)
-        nt = min(threads, len(jobs))
-
-        def gram(beg):
-            end = min(beg + tile, N)
-            T = ((X[beg:end] @ X[:end].T) * scale).astype("<f4")
-            n = cy.pack(T, beg)
-            return T.reshape(-1)[:n]
+        cy.rows(*data[0], 0, mean, X, neg, use_par)
+        with Path(path).open("wb") as dst:
+            for beg in range(0, N, tile):
+                end = min(beg + tile, N)
+                cur = buf[: (end - beg) * end].reshape(end - beg, end)
+                cy.gramBlock(X[beg:end], X[:end], cur, scale, 0, beg, threads)
+                n = cy.pack(cur, beg)
+                cur.reshape(-1)[:n].astype("<f4", copy=False).tofile(dst)
     else:
-        if auto_tile and threads > 1:
-            tile = max(1, min(tile, 128 * 1024**2 // (20 * threads * N)))
-        jobs = list(range(0, N, tile))
-        nt = min(threads, len(jobs), max(1, 128 * 1024**2 // (20 * tile * N)))
-        use_par = nt == 1
-
-        def gram(beg):
-            end = min(beg + tile, N)
-            A = np.empty((end - beg, N))
-            Y = np.empty((tile, N)) if beg > 0 else None
-            T = np.empty((len(A), end), dtype="<f4")
-            cy.rows(*data[0], beg, mean, A, neg, use_par)
-            for b in range(0, beg, tile):
-                cy.rows(*data[0], b, mean, Y, neg, use_par)
-                T[:, b : b + tile] = (A @ Y.T) * scale
-            T[:, beg:end] = (A @ A.T) * scale
-            n = cy.pack(T, beg)
-            return T.reshape(-1)[:n]
-
-    if nt > 1:
-        blasThreads(1)
-    with (
-        ThreadPoolExecutor(max_workers=nt, initializer=blasThreads, initargs=(1,))
-        if nt > 1
-        else nullcontext() as pool,
-        Path(path).open("wb") as dst,
-    ):
-        if pool is None:
-            for beg in jobs:
-                gram(beg).tofile(dst)
-        else:
-            pending = deque()
-            it = iter(jobs)
-            for _ in range(min(nt, len(jobs))):
-                pending.append(pool.submit(gram, next(it)))
-            while pending:
-                T = pending.popleft().result()
-                nxt = next(it, None)
-                if nxt is not None:
-                    pending.append(pool.submit(gram, nxt))
-                T.tofile(dst)
-                del T
+        A = np.empty((tile, N), dtype=np.float64)
+        Y = np.empty((tile, N), dtype=np.float64) if tile < N else None
+        with Path(path).open("wb") as dst:
+            for beg in range(0, N, tile):
+                end = min(beg + tile, N)
+                m = end - beg
+                Ai = A[:m]
+                cur = buf[: m * end].reshape(m, end)
+                cy.rows(*data[0], beg, mean, Ai, neg, use_par)
+                for b in range(0, beg, tile):
+                    cy.rows(*data[0], b, mean, Y, neg, use_par)
+                    cy.gramBlock(Ai, Y, cur, scale, b, -1, threads)
+                cy.gramBlock(Ai, Ai, cur, scale, beg, beg, threads)
+                n = cy.pack(cur, beg)
+                cur.reshape(-1)[:n].astype("<f4", copy=False).tofile(dst)
 
 
 ### Apply centered sharing or its transpose

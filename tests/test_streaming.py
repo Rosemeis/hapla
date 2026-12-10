@@ -504,6 +504,41 @@ class FormatAndPipelineTests(TemporaryTests):
                 self.root / f"local{missing}",
             )
             self.assertEqual(result.returncode, 0)
+            # --medians alone implies --fixed-model and matches explicit --fixed-model
+            result_imp = command(
+                "local",
+                "--clusters",
+                prefix,
+                "--qfile",
+                qfile,
+                "--pfile",
+                f"{admix}.K2.s1.P",
+                "--medians",
+                "--alpha",
+                10,
+                "--out",
+                self.root / f"local_imp{missing}",
+            )
+            self.assertEqual(result_imp.returncode, 0)
+            self.assertEqual(
+                Path(f"{self.root / f'local{missing}'}.path").read_bytes(),
+                Path(f"{self.root / f'local_imp{missing}'}.path").read_bytes(),
+            )
+            result_time = command(
+                "local",
+                "--clusters",
+                prefix,
+                "--qfile",
+                qfile,
+                "--pfile",
+                f"{admix}.K2.s1.P",
+                "--medians",
+                "--time",
+                20,
+                "--out",
+                self.root / f"local_time{missing}",
+            )
+            self.assertEqual(result_time.returncode, 0)
 
     def test_prediction_preserves_partial_window_missingness(self):
         vcf, bcf = self.root / "ref.vcf", self.root / "ref.bcf"

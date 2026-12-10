@@ -2,16 +2,17 @@
 
 __author__ = "Thomas Bøggild"
 
-import os
+import queue
 import shutil
 import tempfile
-from concurrent.futures import ThreadPoolExecutor, as_completed
+import threading
 from contextlib import ExitStack
 from hashlib import sha256
 from pathlib import Path
 from time import perf_counter
 
 from hapla.runtime import (
+    blasThreads,
     commitOutputs,
     configureThreads,
     printDone,
@@ -58,26 +59,92 @@ def checkArgs(args):
         raise ValueError("BCF output requires --bcf-filelist")
     if bcf is not None and len(paths) != len(bcf):
         raise ValueError("Cluster and genotype file lists must have the same number of rows")
-    if not args.out or os.fspath(args.out).split(os.sep)[-1] in ("", ".", ".."):
+    if not args.out:
         raise ValueError("Output prefix must include a filename")
+    resolveOutput(args.out)
     return paths, lai, support, bcf
 
 
-### Run independent chromosome tasks serially or in a bounded thread pool
+### Run independent chromosome tasks serially or across worker threads including main
 def _runJobs(fn, items, workers):
-    if workers <= 1:
+    items = list(items)
+    if workers <= 1 or len(items) <= 1:
         for item in items:
             yield fn(item)
         return
-    with ThreadPoolExecutor(max_workers=workers) as pool:
-        futs = [pool.submit(fn, item) for item in items]
+    workers = min(workers, len(items))
+    lock = threading.Lock()
+    it = iter(items)
+    out = queue.Queue()
+    stop = threading.Event()
+    err = [None]
+    end = object()
+
+    def runOne():
+        with lock:
+            if stop.is_set():
+                return False, None
+            item = next(it, end)
+        if item is end:
+            return False, None
         try:
-            for fut in as_completed(futs):
-                yield fut.result()
-        except BaseException:
-            for fut in futs:
-                fut.cancel()
-            raise
+            res = fn(item)
+        except BaseException as exc:
+            with lock:
+                if err[0] is None:
+                    err[0] = exc
+            stop.set()
+            out.put((False, exc))
+            return False, None
+        if stop.is_set():
+            return False, None
+        return True, res
+
+    def worker():
+        while not stop.is_set():
+            ok, res = runOne()
+            if not ok:
+                return
+            out.put((True, res))
+
+    started = []
+    try:
+        for _ in range(workers - 1):
+            t = threading.Thread(target=worker, daemon=True)
+            t.start()
+            started.append(t)
+        done = 0
+        while not stop.is_set():
+            ok, res = runOne()
+            if not ok:
+                break
+            done += 1
+            yield res
+            while True:
+                try:
+                    qok, val = out.get_nowait()
+                except queue.Empty:
+                    break
+                if not qok:
+                    raise err[0] or val
+                if stop.is_set() and err[0] is not None:
+                    raise err[0]
+                done += 1
+                yield val
+        while done < len(items):
+            if stop.is_set() and err[0] is not None:
+                raise err[0]
+            qok, val = out.get()
+            if not qok:
+                raise err[0] or val
+            if stop.is_set() and err[0] is not None:
+                raise err[0]
+            done += 1
+            yield val
+    finally:
+        stop.set()
+        for t in started:
+            t.join()
 
 
 ### Mask unsupported calls and short tracts within each chromosome
@@ -110,9 +177,7 @@ def suffixes(paths):
 
 
 ### Stream expanded assignments through bounded window buffers and hash on write
-def writeClusters(
-    prefix, source, labels, path, selected, ids, rows, include_original, threads=1
-):
+def writeClusters(prefix, source, labels, path, selected, ids, rows, include_original, threads=1):
     import numpy as np
 
     from hapla.formats import MAGIC, HashingWriter
@@ -122,47 +187,17 @@ def writeClusters(
     W = len(rows)
     files = {s: Path(f"{prefix}{s}") for s in (".bca", ".ids", ".win", ".ref")}
     chunk = min(W, max(1, 8 * 1024**2 // (2 * len(ids))))
-    if threads <= 1 or W <= chunk:
-        ref = readIdentity(source, (".bca", ".ids", ".win"))
-        buf = np.empty((chunk, 2 * len(ids)), np.uint8)
-        with files[".bca"].open("wb", buffering=1024**2) as raw_dst:
-            dst = HashingWriter(raw_dst)
-            dst.write(MAGIC)
-            for beg in range(0, W, chunk):
-                end = min(W, beg + chunk)
-                out = buf[: end - beg]
-                expandDeconv(labels[beg:end], path, selected, out, beg, include_original, threads)
-                dst.write(memoryview(out).cast("B"))
-            bca_hash = dst.hexdigest()
-    else:
-        bufs = (
-            np.empty((chunk, 2 * len(ids)), np.uint8),
-            np.empty((chunk, 2 * len(ids)), np.uint8),
-        )
-        nt_exp = max(1, threads - 1)
-        h_obj = sha256(MAGIC)
-        with (
-            files[".bca"].open("wb", buffering=1024**2) as raw_dst,
-            ThreadPoolExecutor(max_workers=3) as pool,
-        ):
-            ref_fut = pool.submit(readIdentity, source, (".bca", ".ids", ".win"))
-            raw_dst.write(MAGIC)
-            wr_fut = h_fut = None
-            for idx, beg in enumerate(range(0, W, chunk)):
-                end = min(W, beg + chunk)
-                out = bufs[idx & 1][: end - beg]
-                expandDeconv(labels[beg:end], path, selected, out, beg, include_original, nt_exp)
-                if wr_fut is not None:
-                    wr_fut.result()
-                    h_fut.result()
-                mv = memoryview(out).cast("B")
-                wr_fut = pool.submit(raw_dst.write, mv)
-                h_fut = pool.submit(h_obj.update, mv)
-            if wr_fut is not None:
-                wr_fut.result()
-                h_fut.result()
-            ref = ref_fut.result()
-        bca_hash = h_obj.hexdigest()
+    ref = readIdentity(source, (".bca", ".ids", ".win"))
+    buf = np.empty((chunk, 2 * len(ids)), np.uint8)
+    with files[".bca"].open("wb", buffering=1024**2) as raw_dst:
+        dst = HashingWriter(raw_dst)
+        dst.write(MAGIC)
+        for beg in range(0, W, chunk):
+            end = min(W, beg + chunk)
+            out = buf[: end - beg]
+            expandDeconv(labels[beg:end], path, selected, out, beg, include_original, threads)
+            dst.write(memoryview(out).cast("B"))
+        bca_hash = dst.hexdigest()
     ids_bytes = "".join(f"{s}\n" for s in ids).encode("utf-8")
     files[".ids"].write_bytes(ids_bytes)
     shutil.copyfile(f"{source}.win", files[".win"])
@@ -194,6 +229,7 @@ def main(args):
     from hapla.formats import mapLabels, readMetadata
     from hapla.vcf_cy import BcfThreadPool, deconvWeights, writePathFile
 
+    blasThreads(1)
     paths, lai, support, bcf = checkArgs(args)
     start = perf_counter()
     printHeader("deconv", args)
@@ -209,11 +245,17 @@ def main(args):
         spill = len(paths) > 1 and total_path_bytes > _PATH_MEM_LIMIT
 
         filtered = [None] * len(paths)
-        max_chrom_bytes = max(2 * N * len(rows) * 2 for rows in meta)
-        p_workers = min(len(paths), args.threads)
-        if spill:
-            p_workers = max(1, min(p_workers, _PATH_MEM_LIMIT // max(1, max_chrom_bytes)))
-        nt_prep = max(1, args.threads // p_workers)
+        has_bcf = args.format in ("bcf", "both")
+        if has_bcf:
+            # Keep OpenMP uninitialized until BCF thread pools exit cleanly
+            max_chrom_bytes = max(2 * N * len(rows) * 2 for rows in meta)
+            p_workers = min(len(paths), args.threads)
+            if spill:
+                p_workers = max(1, min(p_workers, _PATH_MEM_LIMIT // max(1, max_chrom_bytes)))
+            nt_prep = 1
+        else:
+            p_workers = 1
+            nt_prep = args.threads
 
         def prepareChrom(j):
             rows = meta[j]
@@ -270,40 +312,18 @@ def main(args):
             args.bcf_filelist,
         ]
         out = stageOutputs(stack, base, sfxs, inputs, stale=stale)
-        if args.format in ("clusters", "both"):
-            out_ids = [*ids, *copy_ids] if args.include_original else copy_ids
-            c_workers = min(len(paths), args.threads)
-            nt_clu = max(1, args.threads // c_workers)
-
-            def writeClu(j):
-                prefix, rows, tag = paths[j], meta[j], tags[j]
-                writeClusters(
-                    out[f".{tag}.bca"].with_suffix(""),
-                    prefix,
-                    mapLabels(prefix, len(rows), N),
-                    _loadPath(filtered[j]),
-                    selected,
-                    out_ids,
-                    rows,
-                    args.include_original,
-                    nt_clu,
-                )
-
-            for _ in _runJobs(writeClu, range(len(paths)), c_workers):
-                pass
-            del out_ids
-            out[".filelist"].write_text(
-                "".join(f"{base}.{tag}\n" for tag in tags), encoding="utf-8"
-            )
-        if args.format in ("bcf", "both"):
-            workers = min(4, len(bcf), args.threads)
+        if has_bcf:
+            # Each attached BGZF stream adds one HTSlib dispatcher thread; dst deflate
+            # dominates src inflate, so only attach src when the pool is large (t >= 12)
+            if args.threads >= len(bcf) + (2 if len(bcf) == 1 else 3):
+                src_pool = args.threads >= 12
+                workers, pool_nt = 1, args.threads - (3 if src_pool else 2)
+            else:
+                src_pool = False
+                workers, pool_nt = min(len(bcf), args.threads), 0
             print(f"Writing {len(bcf):,} BCF outputs with {workers} workers.", flush=True)
             with ExitStack() as bcf_stack:
-                tpool = (
-                    bcf_stack.enter_context(BcfThreadPool(args.threads))
-                    if args.threads > 1
-                    else None
-                )
+                tpool = bcf_stack.enter_context(BcfThreadPool(pool_nt)) if pool_nt > 0 else None
 
                 def runBcf(j):
                     tag = tags[j]
@@ -319,6 +339,7 @@ def main(args):
                         ids,
                         meta[j],
                         tpool,
+                        src_pool,
                     )
                     return tag, dt
 
@@ -327,15 +348,28 @@ def main(args):
             out[".bcfs"].write_text(
                 "".join(f"{base}.{tag}.bcf\n" for tag in tags), encoding="utf-8"
             )
+        if args.format in ("clusters", "both"):
+            out_ids = [*ids, *copy_ids] if args.include_original else copy_ids
+            for j in range(len(paths)):
+                prefix, rows, tag = paths[j], meta[j], tags[j]
+                writeClusters(
+                    out[f".{tag}.bca"].with_suffix(""),
+                    prefix,
+                    mapLabels(prefix, len(rows), N),
+                    _loadPath(filtered[j]),
+                    selected,
+                    out_ids,
+                    rows,
+                    args.include_original,
+                    args.threads,
+                )
+            del out_ids
+            out[".filelist"].write_text(
+                "".join(f"{base}.{tag}\n" for tag in tags), encoding="utf-8"
+            )
         if args.save_filtered_paths:
-            s_workers = min(len(paths), args.threads)
-            nt_save = max(1, args.threads // s_workers)
-
-            def savePath(j):
-                writePathFile(out[f".{tags[j]}.path"], _loadPath(filtered[j]), nt_save)
-
-            for _ in _runJobs(savePath, range(len(tags)), s_workers):
-                pass
+            for j in range(len(tags)):
+                writePathFile(out[f".{tags[j]}.path"], _loadPath(filtered[j]), args.threads)
             out[".paths"].write_text(
                 "".join(f"{base}.{tag}.path\n" for tag in tags), encoding="utf-8"
             )

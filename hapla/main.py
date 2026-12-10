@@ -377,14 +377,9 @@ def main():
         help="Single constant transition rate per window (not distance-scaled)",
     )
     lai.add_argument(
-        "--alpha-ensemble",
-        action="store_true",
-        help="Use a constant per-window multi-alpha ensemble instead of distance-scaled rates",
-    )
-    lai.add_argument(
         "--medians",
         action="store_true",
-        help="Use soft haplotype cluster probabilities from .blk (requires --fixed-model)",
+        help="Use soft haplotype cluster probabilities from .blk (implies --fixed-model)",
     )
     lai.add_argument(
         "--viterbi", action="store_true", help="Perform Viterbi decoding for LAI inference (HMM)"
@@ -413,9 +408,7 @@ def main():
         "--dating",
         action="store_true",
         default=None,
-        help=(
-            "Fit one admixture time (default without --time, constant-alpha options, or --medians)"
-        ),
+        help="Fit one admixture time (default without --time, --alpha, or --medians)",
     )
     date.add_argument(
         "--time",
@@ -482,26 +475,8 @@ def main():
         type=weight,
         default=None,
         metavar="FLOAT|auto",
-        help="Power on window emissions to offset correlated windows (auto; 1 with constant-alpha "
-        "options or --medians)",
-    )
-    lai.add_argument(
-        "--alpha-min",
-        type=int,
-        metavar="INT",
-        help="Lowest negative-log10 alpha exponent in the constant-alpha ensemble (4)",
-    )
-    lai.add_argument(
-        "--alpha-max",
-        type=int,
-        metavar="INT",
-        help="Highest negative-log10 alpha exponent in the constant-alpha ensemble (9)",
-    )
-    lai.add_argument(
-        "--alpha-num",
-        type=int,
-        metavar="INT",
-        help="Number of alpha values in the constant-alpha ensemble (5)",
+        help="Power on window emissions to offset correlated windows (auto; 1 with --alpha or "
+        "--medians)",
     )
 
     # hapla deconv

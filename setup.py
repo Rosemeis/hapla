@@ -145,7 +145,9 @@ def htsFlags():
         if found is not None:
             return found
     else:
-        for prefix in (os.environ.get("CONDA_PREFIX"), sys.prefix):
+        for prefix in (os.environ.get("CONDA_PREFIX"), sys.prefix, sys.base_prefix):
+            if not prefix or os.path.abspath(prefix) == "/usr":
+                continue
             found = fromPrefix(prefix)
             if found is not None:
                 return found
@@ -194,7 +196,10 @@ class BuildExt(build_ext):
                     break
 
         # Guard AVX-512 dispatch when compiling on older x86 toolchains
-        comp_arches = set(_archTokens(list(getattr(self.compiler, "compiler_so", ()) or ())))
+        comp_tokens = list(getattr(self.compiler, "compiler_so", ()) or ())
+        for var in ("ARCHFLAGS", "CFLAGS", "CPPFLAGS"):
+            comp_tokens.extend(shlex.split(os.environ.get(var, "")))
+        comp_arches = set(_archTokens(comp_tokens))
         has_x86 = (
             "x86_64" in comp_arches
             or _definesMacro(self.compiler, "__x86_64__")
@@ -363,7 +368,4 @@ def extensions():
     ]
 
 
-setup(
-    ext_modules=cythonize(extensions(), language_level=3),
-    cmdclass={"build_ext": BuildExt},
-)
+setup(ext_modules=cythonize(extensions(), language_level=3), cmdclass={"build_ext": BuildExt})

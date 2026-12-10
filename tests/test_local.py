@@ -100,7 +100,7 @@ class HMMCorrectness(unittest.TestCase):
         for i in range(2):
             exact, ll = denseHMM(E[i], Q[i], 0.1)
             np.testing.assert_allclose(G[i], exact, atol=2e-14)
-            self.assertAlmostEqual(L[i, 0], ll, places=12)
+            self.assertAlmostEqual(L[i], ll, places=12)
         self.assertTrue(np.all(cy.viterbi(E, Q, 0.1) < 255))
 
     def test_scaled_emission_cache_preserves_posteriors_counts_and_scores(self):
@@ -131,7 +131,7 @@ class HMMCorrectness(unittest.TestCase):
                     E = cy.emissions(Z, logs, c, use, K, beg, end)
                     cache = scaled, Z, c, use, beg
                     dist = np.r_[0, rng.uniform(0, 0.01, end - beg - 1)]
-                    for alpha, step in (([1e-7, 0.03, 1.0], None), ([100.0], dist)):
+                    for alpha, step in ((0.03, None), (100.0, dist)):
                         for score, resets in ((False, False), (False, True), (True, False)):
                             opts = dict(score=score, resets=resets, dist=step)
                             ref = cy.posterior(E, Q, alpha, **opts)
@@ -191,34 +191,38 @@ class HMMCorrectness(unittest.TestCase):
             selected = np.flatnonzero(np.all(states == D[0], axis=1))[0]
             self.assertAlmostEqual(scores[selected], scores.max(), places=12)
 
-    def test_ensemble_is_mean_of_complete_posteriors_and_resets(self):
+    def test_single_rate_validation_and_singleton_alpha(self):
         rng = np.random.default_rng(7)
         E = np.log(rng.uniform(0.01, 1, (4, 17, 3)))
         Q = rng.dirichlet(np.ones(3), 4)
-        alpha = np.array([1e-5, 0.02, 5.0])
-        G, C, L = cy.posterior(E, Q, alpha, resets=True)
-        parts = [cy.posterior(E, Q, a, resets=True) for a in alpha]
-        np.testing.assert_allclose(G, np.mean([p[0] for p in parts], axis=0), atol=2e-15)
-        np.testing.assert_allclose(C, np.mean([p[1] for p in parts], axis=0), atol=2e-15)
+        G, C, L = cy.posterior(E, Q, 0.03, resets=True)
+        Gs, Cs, Ls = cy.posterior(E, Q, [0.03], resets=True)
+        np.testing.assert_array_equal(G, Gs)
+        np.testing.assert_array_equal(C, Cs)
+        np.testing.assert_array_equal(L, Ls)
         np.testing.assert_allclose(G.sum(axis=2), 1, atol=2e-15)
-        np.testing.assert_allclose(L, np.column_stack([p[2][:, 0] for p in parts]), atol=1e-13)
-        D = cy.viterbi(E, Q, np.full(257, 0.03))
-        np.testing.assert_array_equal(D, cy.viterbi(E, Q, 0.03))
+        self.assertEqual(L.shape, (4,))
+        np.testing.assert_array_equal(cy.viterbi(E, Q, [0.03]), cy.viterbi(E, Q, 0.03))
+        for bad in ([1e-5, 0.02], [], 0.0, -0.1, np.nan, np.inf):
+            with self.assertRaisesRegex(ValueError, "single finite positive"):
+                cy.posterior(E, Q, bad)
+            with self.assertRaisesRegex(ValueError, "single finite positive"):
+                cy.viterbi(E, Q, bad)
 
-    def test_direct_decode_matches_mean_posterior(self):
+    def test_direct_decode_matches_posterior(self):
         rng = np.random.default_rng(31)
         E = np.log(rng.uniform(0.001, 1, (4, 23, 5)))
         Q = rng.dirichlet(np.ones(5), 4)
-        alpha = np.array([1e-9, 1e-5, 0.1])
-        G, _, L = cy.posterior(E, Q, alpha)
-        D, P, score = cy.posteriorDecode(E, Q, alpha, True)
-        np.testing.assert_array_equal(D, G.argmax(axis=2))
-        np.testing.assert_allclose(P, G.max(axis=2), rtol=0, atol=1e-15)
-        np.testing.assert_array_equal(score, L)
-        path, empty, score = cy.posteriorDecode(E, Q, alpha)
-        np.testing.assert_array_equal(path, D)
-        self.assertEqual(empty.size, 0)
-        np.testing.assert_array_equal(score, L)
+        for alpha in (1e-9, 1e-5, 0.1):
+            G, _, L = cy.posterior(E, Q, alpha)
+            D, P, score = cy.posteriorDecode(E, Q, alpha, True)
+            np.testing.assert_array_equal(D, G.argmax(axis=2))
+            np.testing.assert_allclose(P, G.max(axis=2), rtol=0, atol=1e-15)
+            np.testing.assert_array_equal(score, L)
+            path, empty, score = cy.posteriorDecode(E, Q, alpha)
+            np.testing.assert_array_equal(path, D)
+            self.assertEqual(empty.size, 0)
+            np.testing.assert_array_equal(score, L)
 
     def test_extreme_log_ranges_zero_priors_and_long_neutral_chains(self):
         cases = [
@@ -241,9 +245,10 @@ class HMMCorrectness(unittest.TestCase):
             np.testing.assert_array_equal(score, L)
         Q = np.array([[0.7, 0.2, 0.1], [1, 0, 0]])
         E = np.zeros((2, 10000, 3))
-        G, _, L = cy.posterior(E, Q, [1e-20, 0.1, 1000.0])
-        np.testing.assert_allclose(G, np.broadcast_to(Q[:, None], E.shape), atol=3e-14)
-        np.testing.assert_allclose(L, 0, atol=2e-10)
+        for alpha in (1e-20, 0.1, 1000.0):
+            G, _, L = cy.posterior(E, Q, alpha)
+            np.testing.assert_allclose(G, np.broadcast_to(Q[:, None], E.shape), atol=3e-14)
+            np.testing.assert_allclose(L, 0, atol=2e-10)
         with self.assertRaisesRegex(ValueError, "supported"):
             cy.posterior(np.full((1, 2, 2), -np.inf), np.array([[0.5, 0.5]]), 0.1)
         with self.assertRaisesRegex(ValueError, "supported"):
@@ -251,27 +256,26 @@ class HMMCorrectness(unittest.TestCase):
 
     def test_scaled_likelihood_accumulation_on_long_forced_paths(self):
         W = 1201
-        alpha = np.array([1e-125, 0.1])
-        for K in (5, 6):
-            q = np.arange(1, K + 1, dtype=float)
-            q /= q.sum()
-            path = np.arange(W) % K
-            shift = -np.arange(W) / 20
-            E = np.full((1, W, K), -np.inf)
-            E[0, np.arange(W), path] = shift
-            G, C, L = cy.posterior(E, q[None], alpha, resets=True)
-            exact = np.eye(K)[path]
-            ll = shift.sum() + np.log(q[path]).sum()
-            ll += (W - 1) * np.log(-np.expm1(-alpha))
-            np.testing.assert_allclose(G[0], exact, atol=2e-12)
-            np.testing.assert_allclose(C[0], exact.sum(axis=0), atol=2e-10)
-            np.testing.assert_allclose(L[0], ll, rtol=2e-14, atol=2e-9)
-            D, P, score = cy.posteriorDecode(E, q[None], alpha, confidence=True)
-            np.testing.assert_array_equal(D[0], path)
-            np.testing.assert_allclose(P, 1, atol=2e-12)
-            np.testing.assert_array_equal(score, L)
-            _, _, score = cy.posterior(E, q[None], alpha, score=True)
-            np.testing.assert_allclose(score, L, rtol=1e-14, atol=1e-14)
+        for alpha in (1e-125, 0.1):
+            for K in (5, 6):
+                q = np.arange(1, K + 1, dtype=float)
+                q /= q.sum()
+                path = np.arange(W) % K
+                shift = -np.arange(W) / 20
+                E = np.full((1, W, K), -np.inf)
+                E[0, np.arange(W), path] = shift
+                G, C, L = cy.posterior(E, q[None], alpha, resets=True)
+                exact = np.eye(K)[path]
+                ll = shift.sum() + np.log(q[path]).sum() + (W - 1) * np.log(-np.expm1(-alpha))
+                np.testing.assert_allclose(G[0], exact, atol=2e-12)
+                np.testing.assert_allclose(C[0], exact.sum(axis=0), atol=2e-10)
+                np.testing.assert_allclose(L[0], ll, rtol=2e-14, atol=2e-9)
+                D, P, score = cy.posteriorDecode(E, q[None], alpha, confidence=True)
+                np.testing.assert_array_equal(D[0], path)
+                np.testing.assert_allclose(P, 1, atol=2e-12)
+                np.testing.assert_array_equal(score, L)
+                _, _, score = cy.posterior(E, q[None], alpha, score=True)
+                np.testing.assert_allclose(score, L, rtol=1e-14, atol=1e-14)
 
     def test_soft_emissions_use_each_candidate_and_stable_likelihoods(self):
         P, c = np.array([0.9, 0.2, 0.1, 0.8]), np.array([0, 2], np.int64)
@@ -315,7 +319,7 @@ class HMMCorrectness(unittest.TestCase):
         Q = rng.dirichlet(np.ones(K), N)
         data, P, cp, cq = [], [], [], np.zeros_like(Q)
         ll = 0.0
-        alpha = np.array([0.01, 0.7])
+        alpha = 0.05
         n = 0
         for W, regions in ((3, [(0, 3)]), (4, [(0, 2), (2, 4)])):
             sizes = [2, 2, 2] if W == 3 else [2, 0, 255, 2]
@@ -340,13 +344,12 @@ class HMMCorrectness(unittest.TestCase):
                             for w in range(beg, end)
                         ]
                     )
-                    for a in alpha:
-                        G, C, L, _, _ = enumerateHMM(E, Q[h // 2], a)
-                        ll += L / len(alpha)
-                        cq[h // 2] += C / len(alpha)
-                        for w in range(beg, end):
-                            if use[w] and Z[w, h] != 255:
-                                count[c[w] + Z[w, h]] += G[w - beg] / len(alpha)
+                    G, C, L, _, _ = enumerateHMM(E, Q[h // 2], alpha)
+                    ll += L
+                    cq[h // 2] += C
+                    for w in range(beg, end):
+                        if use[w] and Z[w, h] != 255:
+                            count[c[w] + Z[w, h]] += G[w - beg]
             data.append((Z, c, use, regions, 2))
             P.append(p.ravel())
             cp.append(count)
@@ -395,7 +398,7 @@ class HMMCorrectness(unittest.TestCase):
                     for regions in ([(0, 19), (19, W)], [(0, W)])
                 ]
                 with redirect_stdout(StringIO()):
-                    pp, qq, info = refine(data, [P, P], Q, [0.01, 0.2], args)
+                    pp, qq, info = refine(data, [P, P], Q, 0.05, args)
                 actual = info["history"], info["stop"], info["iterations"]
                 if expected is None:
                     expected = pp, qq, actual
@@ -535,7 +538,7 @@ class HMMCorrectness(unittest.TestCase):
         np.testing.assert_array_equal(D, [[0] * 5, [1] * 5])
         np.testing.assert_array_equal(P, [[0, 1, 7, 8, 4], [5, 6, 2, 3, 9]])
 
-    def test_lazy_multi_alpha_compaction_viterbi_and_transpose_kernels(self):
+    def test_lazy_fb_compaction_viterbi_and_transpose_kernels(self):
         rng = np.random.default_rng(2026)
 
         # Verify cache-blocked transpose across prime and partial-tile dimensions
@@ -546,7 +549,7 @@ class HMMCorrectness(unittest.TestCase):
                 cy.transposeBatch(Z, beg, end, out)
                 np.testing.assert_array_equal(out, Z[:, beg:end].T)
 
-        # Verify lazy multi-alpha rescaling (<1e-50), active-state compaction, and direct decode
+        # Verify lazy rescaling (<1e-50), active-state compaction, and direct decode
         for K in (2, 5, 8, 9, 16):
             W = 140
             Q = rng.dirichlet(np.ones(K), 4)
@@ -554,8 +557,7 @@ class HMMCorrectness(unittest.TestCase):
             Q[1, 1::2] = 0
             Q[1] /= Q[1].sum()
             E = np.log(rng.uniform(0.01, 0.3, (4, W, K)))
-            for A in (1, 2, 3, 4, 5, 7):
-                alpha = np.logspace(-7, -2, A)
+            for alpha in (1e-7, 1e-4, 0.01):
                 G0, _, L0 = cy.posterior(E, Q, alpha)
                 G, C, L = cy.posterior(E, Q, alpha, resets=True)
                 _, _, S = cy.posterior(E, Q, alpha, score=True)
@@ -567,13 +569,11 @@ class HMMCorrectness(unittest.TestCase):
                 np.testing.assert_allclose(P, G0.max(axis=2), rtol=0, atol=1e-15)
                 np.testing.assert_allclose(G, G0, atol=2e-15)
                 for i in range(4):
-                    parts = [denseHMM(E[i], Q[i], a) for a in alpha]
-                    np.testing.assert_allclose(
-                        G[i], np.mean([p[0] for p in parts], axis=0), atol=1e-12
-                    )
-                    np.testing.assert_allclose(L[i], [p[1] for p in parts], rtol=1e-13, atol=1e-11)
+                    g_ref, ll_ref = denseHMM(E[i], Q[i], alpha)
+                    np.testing.assert_allclose(G[i], g_ref, atol=1e-12)
+                    np.testing.assert_allclose(L[i], ll_ref, rtol=1e-13, atol=1e-11)
 
-        # Verify multi-alpha lockstep Viterbi in decodeRegion matches dense viterbi across A and K
+        # Verify Viterbi in decodeRegion matches dense viterbi across rates and K
         for K in (1, 2, 5, 8, 12):
             W, N = 73, 6
             c = np.arange(0, 3 * W + 1, 3, dtype=np.int64)
@@ -587,8 +587,7 @@ class HMMCorrectness(unittest.TestCase):
             table = cy.emissionTable(P, c, K)
             E = cy.emissions(Z, table, c, use, K, 0, W)
             q = np.repeat(Q, 2, axis=0)
-            for A in (1, 2, 3, 4, 5, 7):
-                alpha = np.logspace(-8, -2, A)
+            for alpha in (1e-8, 1e-4, 0.01):
                 ref = cy.viterbi(E, q, alpha)
                 D = np.empty((N, W), np.uint8)
                 cy.decodeRegion(Z, table, None, Q, c, use, 0, W, alpha, None, True, D, None, None)
@@ -665,7 +664,7 @@ class LocalPipeline(TemporaryTests):
         return ref, Z, c, P, Q
 
     def test_thread_and_batch_invariance_in_fitting_and_decoding(self):
-        ref, _, _, _, _ = self.fixture(N=67, W=521)
+        ref, _, _, _, _ = self.fixture(N=91, W=521)
         rows = Path(f"{ref}.win").read_text().splitlines()
         rows[261:] = ["2" + r[1:] for r in rows[261:]]
         Path(f"{ref}.win").write_text("\n".join(rows) + "\n")
@@ -682,13 +681,13 @@ class LocalPipeline(TemporaryTests):
             "--tole",
             0,
         )
-        grid = ("--alpha-ensemble",)
+        const = ("--alpha", 0.05)
         for flags in (
             (),
-            (*grid, "--no-regularized"),
-            grid,
-            (*grid, "--fixed-model"),
-            (*grid, "--fixed-model", "--viterbi"),
+            (*const, "--no-regularized"),
+            const,
+            (*const, "--fixed-model"),
+            (*const, "--fixed-model", "--viterbi"),
         ):
             expected = None
             save = () if "--viterbi" in flags else ("--save-posteriors",)
@@ -708,10 +707,10 @@ class LocalPipeline(TemporaryTests):
                 suffixes = (".P", ".Q", ".ids", ".path") + ((".prob",) if save else ())
                 files = [Path(f"{out}{s}").read_bytes() for s in suffixes]
                 log = readLog(out)
-                keys = ("Mode", "Iterations", "Stop", "Mean log-like", "Log-like", "Generations")
+                keys = ("Mode", "Iterations", "Stop", "Log-like", "Generations")
                 score = {k: log.get(k) for k in keys}
                 if save:
-                    self.assertIsNotNone(score["Mean log-like"] or score["Log-like"])
+                    self.assertIsNotNone(score["Log-like"])
                 history = Path(f"{out}.log").read_text().partition("  History:\n")[2]
                 if "--fixed-model" not in flags:
                     self.assertTrue(history)
@@ -719,9 +718,9 @@ class LocalPipeline(TemporaryTests):
                 if expected is None:
                     expected = actual
                 self.assertEqual(actual, expected)
-                # The five-rate ensemble outgrows 1 MiB; one dated rate fits every haplotype
-                if threads in (1, 8) and flags and "--viterbi" not in flags:
-                    self.assertEqual(int(log["Batch haplotypes"]) == 134, threads == 1)
+                # 182 haplotypes with posteriors outgrows 1 MiB at 8 threads
+                if threads in (1, 8) and "--viterbi" not in flags:
+                    self.assertEqual(int(log["Batch haplotypes"]) == 182, threads == 1)
 
     def test_decode_likelihood_is_independent_of_batches(self):
         _, Z, c, P, Q = self.fixture()
@@ -739,7 +738,7 @@ class LocalPipeline(TemporaryTests):
                     np.ones(len(Z), np.uint8),
                     [(0, 6), (6, len(Z))],
                     size,
-                    [0.01, 0.2],
+                    0.05,
                     args,
                     path,
                     None if viterbi else prob,
@@ -749,7 +748,7 @@ class LocalPipeline(TemporaryTests):
                     expected = actual
                 self.assertEqual(actual, expected)
 
-    def test_mean_ensemble_bounded_batches_threads_and_single_filelist(self):
+    def test_constant_alpha_bounded_batches_threads_and_single_filelist(self):
         ref, Z, c, P, Q = self.fixture(W=1031)
         files, pfiles = self.root / "files", self.root / "pfiles"
         files.write_text(f"{ref}\n")
@@ -766,7 +765,8 @@ class LocalPipeline(TemporaryTests):
                 "--qfile",
                 f"{ref}.Q",
                 "--fixed-model",
-                "--alpha-ensemble",
+                "--alpha",
+                0.01,
                 "--threads",
                 threads,
                 "--buffer-mb",
@@ -780,7 +780,7 @@ class LocalPipeline(TemporaryTests):
             np.testing.assert_array_equal(a, b)
         table = cy.emissionTable(P.ravel(), c, 3)
         E = cy.emissions(Z.T.copy(), table, c, np.ones(len(Z), np.uint8), 3, 0, len(Z))
-        Ga, _, _ = cy.posterior(E, np.repeat(Q, 2, axis=0), np.logspace(-9, -4, 5))
+        Ga, _, _ = cy.posterior(E, np.repeat(Q, 2, axis=0), 0.01)
         np.testing.assert_array_equal(result[0][0], Ga.argmax(axis=2))
         np.testing.assert_allclose(result[0][1], Ga.max(axis=2), atol=5e-9)
 
@@ -807,7 +807,7 @@ class LocalPipeline(TemporaryTests):
         )
         d = np.full(len(Z), 1e-8)
         d[0] = 0.0
-        Gt, _, _ = cy.posterior(E, np.repeat(Q, 2, axis=0), [25.0], dist=d)
+        Gt, _, _ = cy.posterior(E, np.repeat(Q, 2, axis=0), 25.0, dist=d)
         np.testing.assert_array_equal(np.loadtxt(f"{out_t}.path"), Gt.argmax(axis=2))
         np.testing.assert_allclose(np.loadtxt(f"{out_t}.prob"), Gt.max(axis=2), atol=5e-9)
 
@@ -1012,7 +1012,14 @@ class LocalPipeline(TemporaryTests):
             ["--baum-welch"],
             ["--simple"],
             ["--loo"],
+            ["--medians", "--regularized"],
+            ["--medians", "--no-regularized"],
             ["--medians"],
+            ["--medians", "--fixed-model"],
+            ["--alpha-ensemble"],
+            ["--alpha-min", 4],
+            ["--alpha-max", 9],
+            ["--alpha-num", 5],
             ["--block", 2],
             ["--time-min", 1],
             ["--time-max", 10],
@@ -1129,16 +1136,20 @@ class LocalPipeline(TemporaryTests):
         with self.assertRaisesRegex(ValueError, "unique"):
             readMetadata(ref)
 
-    def test_batch_size_accounts_for_per_region_lockstep_and_native_bounds(self):
+    def test_batch_size_and_native_bounds(self):
         from hapla.local import batchSize
 
-        # Region 1 (32769*8 > 262144) uses b_max=1, while region 2 (32768*8) uses b_max=5
+        # Larger regions tighten the posterior decode batch size; Viterbi needs less scratch
         args = Namespace(
             viterbi=False, save_posteriors=False, fixed_model=True, threads=16, buffer_mb=128
         )
-        n_both = batchSize(200, 65537, [(0, 32769), (32769, 65537)], 8, 5, args, decode=True)
-        n_reg2 = batchSize(200, 65537, [(0, 32768)], 8, 5, args, decode=True)
-        self.assertLessEqual(n_both, n_reg2)
+        n_long = batchSize(200, 65537, [(0, 65537)], 8, args, decode=True)
+        n_split = batchSize(200, 65537, [(0, 32769), (32769, 65537)], 8, args, decode=True)
+        self.assertLessEqual(n_long, n_split)
+        args_v = Namespace(
+            viterbi=True, save_posteriors=False, fixed_model=True, threads=16, buffer_mb=128
+        )
+        self.assertGreaterEqual(batchSize(200, 65537, [(0, 65537)], 8, args_v, decode=True), n_long)
 
         # Direct native bounds validation on refineP
         with self.assertRaises(ValueError):
@@ -1175,14 +1186,7 @@ class LocalPipeline(TemporaryTests):
         P0 = np.tile(np.array([[0.01, 0.99], [0.99, 0.01]]), (W, 1)).ravel()
         Q0 = np.full((N_samp, K), 0.5)
         args0 = Namespace(regularized=False, p_prior=10.0, q_prior=10.0, iter=3, tole=0.0)
-        pp, qq, info = refine(
-            [(Z0, c0, use0, [(0, W)], 4)],
-            [P0],
-            Q0,
-            np.geomspace(0.01, 100.0, 5),
-            args0,
-            [np.zeros(W)],
-        )
+        pp, qq, info = refine([(Z0, c0, use0, [(0, W)], 4)], [P0], Q0, 10.0, args0, [np.zeros(W)])
         self.assertTrue(np.all(np.isfinite(pp[0])) and np.all(np.isfinite(qq)))
         self.assertTrue(np.all(np.diff([h["objective"] for h in info["history"]]) >= -1e-9))
 
@@ -1206,14 +1210,14 @@ class LocalPipeline(TemporaryTests):
             got = cy.mapScore(Zm, Pm.ravel(), cm, um, Qm, dm, 1.0)
             table = cy.emissionTable(Pm.ravel(), cm, K_m)
             E = cy.emissions(Zm, table, cm, um, K_m, 0, Wm)
-            ref_ll = cy.posterior(E, Qm, 1.0, score=True, dist=dm)[2][:, 0]
+            ref_ll = cy.posterior(E, Qm, 1.0, score=True, dist=dm)[2]
             np.testing.assert_allclose(got, ref_ll, rtol=1e-12, atol=1e-10)
             # Also verify min-subnormal distance with balanced Q
             Qb = np.full((1, K_m), 1.0 / K_m)
             ds = np.full(Wm, 5e-324)
             ds[0] = 0.0
             got_s = cy.mapScore(Zm, Pm.ravel(), cm, um, Qb, ds, 1.0)
-            ref_s = cy.posterior(E, Qb, 1.0, score=True, dist=ds)[2][:, 0]
+            ref_s = cy.posterior(E, Qb, 1.0, score=True, dist=ds)[2]
             np.testing.assert_allclose(got_s, ref_s, rtol=1e-12, atol=1e-10)
 
         # Empty --map "" must be rejected, and normalized .plist paths must resolve ".."

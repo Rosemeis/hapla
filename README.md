@@ -226,9 +226,8 @@ hapla local --clusters chr{1..22} \
   `--date-jackknife` for leave-one-chromosome-out uncertainty).
 - **Fixed time (`--time FLOAT`)**: single transition rate per Morgan instead of
   dating.
-- **Constant per-window rates**: `--alpha-ensemble` uses a constant per-window
-  multi-alpha grid (`--alpha-min` 4, `--alpha-max` 9, `--alpha-num` 5 for
-  `10^-9..10^-4`); `--alpha FLOAT` sets a single per-window rate.
+- **Constant per-window rate (`--alpha FLOAT`)**: single transition rate per
+  window without distance scaling.
 
 Genetic maps provide chromosome, position in bp, and cumulative cM, and must cover
 all cluster windows.
@@ -243,19 +242,19 @@ all cluster windows.
   spread individuals), calibrated in two steps (a pilot fit from weight `0.2` at
   20 generations when dating, then a full fit at `1/tau` whose refined model is
   reused for dating). `--emission-weight FLOAT` in `(0, 1]` fixes the weight; it
-  is 1 with constant-alpha options or `--medians`.
+  is 1 with `--alpha` or `--medians`.
 - **Model updates**: default runs regularized Baum–Welch P/Q refinement with
   Dirichlet priors toward input `P`/`Q` (`--p-prior` 10, `--q-prior` 10;
   `--iter` 10, `--tole` 1e-5); `--no-regularized` drops the priors;
-  `--fixed-model` decodes supplied `P`/`Q` without refinement (required when using
-  `--medians` soft cluster likelihoods from `.blk`). `--alpha-ensemble` with the
-  other defaults is the published model.
+  `--fixed-model` decodes supplied `P`/`Q` without refinement (implied by
+  `--medians` soft cluster likelihoods from `.blk`, which requires `--time` or
+  `--alpha`).
 - **Decoding & post-processing**: posterior decoding is the default; add
   `--save-posteriors` to write `.prob`, the posterior probability of each decoded
   call (named call support in options such as `deconv --min-call-support`). With
   the default estimated emission weight it was close to calibrated in simulations
-  (somewhat overconfident above 0.95); with an emission weight of one or a rate
-  ensemble it overstates certainty. `--viterbi` gives Viterbi paths. `--phase-correct [INT]`
+  (somewhat overconfident above 0.95); with an emission weight of one it
+  overstates certainty. `--viterbi` gives Viterbi paths. `--phase-correct [INT]`
   corrects reciprocal phase switches within a window distance (default `0`).
 - **Window filtering & memory**: filter windows by physical length with
   `--min-length`, `--max-length`, or `--quantile`; `--buffer-mb` (256) caps HMM

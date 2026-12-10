@@ -2278,63 +2278,476 @@ cdef extern from *:
     // Cache-tiled symmetric rank-2k, symmetric transpose, correlation, and MGS
     // -------------------------------------------------------------------------
 
-    static void hapla_add_sym_rank2k(
-        double* __restrict__ A,
-        const double* __restrict__ L,
-        const double* __restrict__ R,
-        Py_ssize_t N,
+    #if HAPLA_AVX512
+    HAPLA_TARGET_AVX512_INL
+    static inline HAPLA_ALWAYS_INLINE double hapla_r2k_hsum512(__m512d v) {
+        __m256d s = _mm256_add_pd(_mm512_castpd512_pd256(v), _mm512_extractf64x4_pd(v, 1));
+        __m128d t = _mm_add_pd(_mm256_castpd256_pd128(s), _mm256_extractf128_pd(s, 1));
+        return _mm_cvtsd_f64(_mm_add_sd(t, _mm_unpackhi_pd(t, t)));
+    }
+
+    HAPLA_TARGET_AVX512
+    static void hapla_r2k_gemm_avx512(
+        const double* P,
+        const double* Q,
+        double (* HAPLA_RESTRICT buf)[48],
+        Py_ssize_t ni,
+        Py_ssize_t nj,
         Py_ssize_t K
     ) {
+        Py_ssize_t k8 = K & ~((Py_ssize_t)7);
+        for (Py_ssize_t k0 = 0; k0 < k8; k0 += 512) {
+            Py_ssize_t k1 = (k0 + 512 < k8) ? (k0 + 512) : k8;
+            Py_ssize_t r = 0;
+            for (; r + 4 <= ni; r += 4) {
+                const double* p0 = P + (r + 0) * K;
+                const double* p1 = P + (r + 1) * K;
+                const double* p2 = P + (r + 2) * K;
+                const double* p3 = P + (r + 3) * K;
+                Py_ssize_t c = 0;
+                for (; c + 6 <= nj; c += 6) {
+                    const double* q0 = Q + (c + 0) * K;
+                    const double* q1 = Q + (c + 1) * K;
+                    const double* q2 = Q + (c + 2) * K;
+                    const double* q3 = Q + (c + 3) * K;
+                    const double* q4 = Q + (c + 4) * K;
+                    const double* q5 = Q + (c + 5) * K;
+                    __m512d s00 = _mm512_setzero_pd(), s01 = _mm512_setzero_pd();
+                    __m512d s02 = _mm512_setzero_pd(), s03 = _mm512_setzero_pd();
+                    __m512d s04 = _mm512_setzero_pd(), s05 = _mm512_setzero_pd();
+                    __m512d s10 = _mm512_setzero_pd(), s11 = _mm512_setzero_pd();
+                    __m512d s12 = _mm512_setzero_pd(), s13 = _mm512_setzero_pd();
+                    __m512d s14 = _mm512_setzero_pd(), s15 = _mm512_setzero_pd();
+                    __m512d s20 = _mm512_setzero_pd(), s21 = _mm512_setzero_pd();
+                    __m512d s22 = _mm512_setzero_pd(), s23 = _mm512_setzero_pd();
+                    __m512d s24 = _mm512_setzero_pd(), s25 = _mm512_setzero_pd();
+                    __m512d s30 = _mm512_setzero_pd(), s31 = _mm512_setzero_pd();
+                    __m512d s32 = _mm512_setzero_pd(), s33 = _mm512_setzero_pd();
+                    __m512d s34 = _mm512_setzero_pd(), s35 = _mm512_setzero_pd();
+                    for (Py_ssize_t k = k0; k < k1; k += 8) {
+                        __m512d b0 = _mm512_loadu_pd(q0 + k);
+                        __m512d b1 = _mm512_loadu_pd(q1 + k);
+                        __m512d b2 = _mm512_loadu_pd(q2 + k);
+                        __m512d b3 = _mm512_loadu_pd(q3 + k);
+                        __m512d b4 = _mm512_loadu_pd(q4 + k);
+                        __m512d b5 = _mm512_loadu_pd(q5 + k);
+                        __m512d a = _mm512_loadu_pd(p0 + k);
+                        s00 = _mm512_fmadd_pd(a, b0, s00); s01 = _mm512_fmadd_pd(a, b1, s01);
+                        s02 = _mm512_fmadd_pd(a, b2, s02); s03 = _mm512_fmadd_pd(a, b3, s03);
+                        s04 = _mm512_fmadd_pd(a, b4, s04); s05 = _mm512_fmadd_pd(a, b5, s05);
+                        a = _mm512_loadu_pd(p1 + k);
+                        s10 = _mm512_fmadd_pd(a, b0, s10); s11 = _mm512_fmadd_pd(a, b1, s11);
+                        s12 = _mm512_fmadd_pd(a, b2, s12); s13 = _mm512_fmadd_pd(a, b3, s13);
+                        s14 = _mm512_fmadd_pd(a, b4, s14); s15 = _mm512_fmadd_pd(a, b5, s15);
+                        a = _mm512_loadu_pd(p2 + k);
+                        s20 = _mm512_fmadd_pd(a, b0, s20); s21 = _mm512_fmadd_pd(a, b1, s21);
+                        s22 = _mm512_fmadd_pd(a, b2, s22); s23 = _mm512_fmadd_pd(a, b3, s23);
+                        s24 = _mm512_fmadd_pd(a, b4, s24); s25 = _mm512_fmadd_pd(a, b5, s25);
+                        a = _mm512_loadu_pd(p3 + k);
+                        s30 = _mm512_fmadd_pd(a, b0, s30); s31 = _mm512_fmadd_pd(a, b1, s31);
+                        s32 = _mm512_fmadd_pd(a, b2, s32); s33 = _mm512_fmadd_pd(a, b3, s33);
+                        s34 = _mm512_fmadd_pd(a, b4, s34); s35 = _mm512_fmadd_pd(a, b5, s35);
+                    }
+                    buf[r + 0][c + 0] += hapla_r2k_hsum512(s00);
+                    buf[r + 0][c + 1] += hapla_r2k_hsum512(s01);
+                    buf[r + 0][c + 2] += hapla_r2k_hsum512(s02);
+                    buf[r + 0][c + 3] += hapla_r2k_hsum512(s03);
+                    buf[r + 0][c + 4] += hapla_r2k_hsum512(s04);
+                    buf[r + 0][c + 5] += hapla_r2k_hsum512(s05);
+                    buf[r + 1][c + 0] += hapla_r2k_hsum512(s10);
+                    buf[r + 1][c + 1] += hapla_r2k_hsum512(s11);
+                    buf[r + 1][c + 2] += hapla_r2k_hsum512(s12);
+                    buf[r + 1][c + 3] += hapla_r2k_hsum512(s13);
+                    buf[r + 1][c + 4] += hapla_r2k_hsum512(s14);
+                    buf[r + 1][c + 5] += hapla_r2k_hsum512(s15);
+                    buf[r + 2][c + 0] += hapla_r2k_hsum512(s20);
+                    buf[r + 2][c + 1] += hapla_r2k_hsum512(s21);
+                    buf[r + 2][c + 2] += hapla_r2k_hsum512(s22);
+                    buf[r + 2][c + 3] += hapla_r2k_hsum512(s23);
+                    buf[r + 2][c + 4] += hapla_r2k_hsum512(s24);
+                    buf[r + 2][c + 5] += hapla_r2k_hsum512(s25);
+                    buf[r + 3][c + 0] += hapla_r2k_hsum512(s30);
+                    buf[r + 3][c + 1] += hapla_r2k_hsum512(s31);
+                    buf[r + 3][c + 2] += hapla_r2k_hsum512(s32);
+                    buf[r + 3][c + 3] += hapla_r2k_hsum512(s33);
+                    buf[r + 3][c + 4] += hapla_r2k_hsum512(s34);
+                    buf[r + 3][c + 5] += hapla_r2k_hsum512(s35);
+                }
+                for (; c < nj; c++) {
+                    const double* q0 = Q + c * K;
+                    __m512d s0 = _mm512_setzero_pd(), s1 = _mm512_setzero_pd();
+                    __m512d s2 = _mm512_setzero_pd(), s3 = _mm512_setzero_pd();
+                    for (Py_ssize_t k = k0; k < k1; k += 8) {
+                        __m512d b0 = _mm512_loadu_pd(q0 + k);
+                        s0 = _mm512_fmadd_pd(_mm512_loadu_pd(p0 + k), b0, s0);
+                        s1 = _mm512_fmadd_pd(_mm512_loadu_pd(p1 + k), b0, s1);
+                        s2 = _mm512_fmadd_pd(_mm512_loadu_pd(p2 + k), b0, s2);
+                        s3 = _mm512_fmadd_pd(_mm512_loadu_pd(p3 + k), b0, s3);
+                    }
+                    buf[r + 0][c] += hapla_r2k_hsum512(s0);
+                    buf[r + 1][c] += hapla_r2k_hsum512(s1);
+                    buf[r + 2][c] += hapla_r2k_hsum512(s2);
+                    buf[r + 3][c] += hapla_r2k_hsum512(s3);
+                }
+            }
+            for (; r < ni; r++) {
+                const double* p0 = P + r * K;
+                for (Py_ssize_t c = 0; c < nj; c++) {
+                    const double* q0 = Q + c * K;
+                    __m512d s = _mm512_setzero_pd();
+                    for (Py_ssize_t k = k0; k < k1; k += 8) {
+                        s = _mm512_fmadd_pd(_mm512_loadu_pd(p0 + k), _mm512_loadu_pd(q0 + k), s);
+                    }
+                    buf[r][c] += hapla_r2k_hsum512(s);
+                }
+            }
+        }
+        if (k8 < K) {
+            for (Py_ssize_t r = 0; r < ni; r++) {
+                const double* p0 = P + r * K;
+                for (Py_ssize_t c = 0; c < nj; c++) {
+                    const double* q0 = Q + c * K;
+                    double d = 0.0;
+                    for (Py_ssize_t k = k8; k < K; k++) d += p0[k] * q0[k];
+                    buf[r][c] += d;
+                }
+            }
+        }
+    }
+    #endif
+
+    #if HAPLA_AVX2_FMA
+    HAPLA_TARGET_AVX2_FMA_INL
+    static inline HAPLA_ALWAYS_INLINE double hapla_r2k_hsum256(__m256d v) {
+        __m128d t = _mm_add_pd(_mm256_castpd256_pd128(v), _mm256_extractf128_pd(v, 1));
+        return _mm_cvtsd_f64(_mm_add_sd(t, _mm_unpackhi_pd(t, t)));
+    }
+
+    HAPLA_TARGET_AVX2_FMA
+    static void hapla_r2k_gemm_avx2(
+        const double* P,
+        const double* Q,
+        double (* HAPLA_RESTRICT buf)[48],
+        Py_ssize_t ni,
+        Py_ssize_t nj,
+        Py_ssize_t K
+    ) {
+        Py_ssize_t k4 = K & ~((Py_ssize_t)3);
+        for (Py_ssize_t k0 = 0; k0 < k4; k0 += 512) {
+            Py_ssize_t k1 = (k0 + 512 < k4) ? (k0 + 512) : k4;
+            Py_ssize_t r = 0;
+            for (; r + 4 <= ni; r += 4) {
+                const double* p0 = P + (r + 0) * K;
+                const double* p1 = P + (r + 1) * K;
+                const double* p2 = P + (r + 2) * K;
+                const double* p3 = P + (r + 3) * K;
+                Py_ssize_t c = 0;
+                for (; c + 3 <= nj; c += 3) {
+                    const double* q0 = Q + (c + 0) * K;
+                    const double* q1 = Q + (c + 1) * K;
+                    const double* q2 = Q + (c + 2) * K;
+                    __m256d s00 = _mm256_setzero_pd(), s01 = _mm256_setzero_pd(), s02 = _mm256_setzero_pd();
+                    __m256d s10 = _mm256_setzero_pd(), s11 = _mm256_setzero_pd(), s12 = _mm256_setzero_pd();
+                    __m256d s20 = _mm256_setzero_pd(), s21 = _mm256_setzero_pd(), s22 = _mm256_setzero_pd();
+                    __m256d s30 = _mm256_setzero_pd(), s31 = _mm256_setzero_pd(), s32 = _mm256_setzero_pd();
+                    for (Py_ssize_t k = k0; k < k1; k += 4) {
+                        __m256d b0 = _mm256_loadu_pd(q0 + k);
+                        __m256d b1 = _mm256_loadu_pd(q1 + k);
+                        __m256d b2 = _mm256_loadu_pd(q2 + k);
+                        __m256d a = _mm256_loadu_pd(p0 + k);
+                        s00 = _mm256_fmadd_pd(a, b0, s00);
+                        s01 = _mm256_fmadd_pd(a, b1, s01);
+                        s02 = _mm256_fmadd_pd(a, b2, s02);
+                        a = _mm256_loadu_pd(p1 + k);
+                        s10 = _mm256_fmadd_pd(a, b0, s10);
+                        s11 = _mm256_fmadd_pd(a, b1, s11);
+                        s12 = _mm256_fmadd_pd(a, b2, s12);
+                        a = _mm256_loadu_pd(p2 + k);
+                        s20 = _mm256_fmadd_pd(a, b0, s20);
+                        s21 = _mm256_fmadd_pd(a, b1, s21);
+                        s22 = _mm256_fmadd_pd(a, b2, s22);
+                        a = _mm256_loadu_pd(p3 + k);
+                        s30 = _mm256_fmadd_pd(a, b0, s30);
+                        s31 = _mm256_fmadd_pd(a, b1, s31);
+                        s32 = _mm256_fmadd_pd(a, b2, s32);
+                    }
+                    buf[r + 0][c + 0] += hapla_r2k_hsum256(s00);
+                    buf[r + 0][c + 1] += hapla_r2k_hsum256(s01);
+                    buf[r + 0][c + 2] += hapla_r2k_hsum256(s02);
+                    buf[r + 1][c + 0] += hapla_r2k_hsum256(s10);
+                    buf[r + 1][c + 1] += hapla_r2k_hsum256(s11);
+                    buf[r + 1][c + 2] += hapla_r2k_hsum256(s12);
+                    buf[r + 2][c + 0] += hapla_r2k_hsum256(s20);
+                    buf[r + 2][c + 1] += hapla_r2k_hsum256(s21);
+                    buf[r + 2][c + 2] += hapla_r2k_hsum256(s22);
+                    buf[r + 3][c + 0] += hapla_r2k_hsum256(s30);
+                    buf[r + 3][c + 1] += hapla_r2k_hsum256(s31);
+                    buf[r + 3][c + 2] += hapla_r2k_hsum256(s32);
+                }
+                for (; c < nj; c++) {
+                    const double* q0 = Q + c * K;
+                    __m256d s0 = _mm256_setzero_pd(), s1 = _mm256_setzero_pd();
+                    __m256d s2 = _mm256_setzero_pd(), s3 = _mm256_setzero_pd();
+                    for (Py_ssize_t k = k0; k < k1; k += 4) {
+                        __m256d b0 = _mm256_loadu_pd(q0 + k);
+                        s0 = _mm256_fmadd_pd(_mm256_loadu_pd(p0 + k), b0, s0);
+                        s1 = _mm256_fmadd_pd(_mm256_loadu_pd(p1 + k), b0, s1);
+                        s2 = _mm256_fmadd_pd(_mm256_loadu_pd(p2 + k), b0, s2);
+                        s3 = _mm256_fmadd_pd(_mm256_loadu_pd(p3 + k), b0, s3);
+                    }
+                    buf[r + 0][c] += hapla_r2k_hsum256(s0);
+                    buf[r + 1][c] += hapla_r2k_hsum256(s1);
+                    buf[r + 2][c] += hapla_r2k_hsum256(s2);
+                    buf[r + 3][c] += hapla_r2k_hsum256(s3);
+                }
+            }
+            for (; r < ni; r++) {
+                const double* p0 = P + r * K;
+                for (Py_ssize_t c = 0; c < nj; c++) {
+                    const double* q0 = Q + c * K;
+                    __m256d s = _mm256_setzero_pd();
+                    for (Py_ssize_t k = k0; k < k1; k += 4) {
+                        s = _mm256_fmadd_pd(_mm256_loadu_pd(p0 + k), _mm256_loadu_pd(q0 + k), s);
+                    }
+                    buf[r][c] += hapla_r2k_hsum256(s);
+                }
+            }
+        }
+        if (k4 < K) {
+            for (Py_ssize_t r = 0; r < ni; r++) {
+                const double* p0 = P + r * K;
+                for (Py_ssize_t c = 0; c < nj; c++) {
+                    const double* q0 = Q + c * K;
+                    double d = 0.0;
+                    for (Py_ssize_t k = k4; k < K; k++) d += p0[k] * q0[k];
+                    buf[r][c] += d;
+                }
+            }
+        }
+    }
+    #endif
+
+    static inline void hapla_r2k_gemm(
+        const double* P,
+        const double* Q,
+        double (* HAPLA_RESTRICT buf)[48],
+        Py_ssize_t ni,
+        Py_ssize_t nj,
+        Py_ssize_t K,
+        int simd_lvl
+    ) {
+        #if HAPLA_AVX512
+        if (simd_lvl >= 2 && K >= 8) {
+            hapla_r2k_gemm_avx512(P, Q, buf, ni, nj, K);
+            return;
+        }
+        #endif
+        #if HAPLA_AVX2_FMA
+        if (simd_lvl >= 1 && K >= 4) {
+            hapla_r2k_gemm_avx2(P, Q, buf, ni, nj, K);
+            return;
+        }
+        #else
+        (void)simd_lvl;
+        #endif
+        #if HAPLA_NEON
+        Py_ssize_t k2 = K & ~((Py_ssize_t)1);
+        for (Py_ssize_t k0 = 0; k0 < k2; k0 += 512) {
+            Py_ssize_t k1 = (k0 + 512 < k2) ? (k0 + 512) : k2;
+            Py_ssize_t r = 0;
+            for (; r + 4 <= ni; r += 4) {
+                const double* p0 = P + (r + 0) * K;
+                const double* p1 = P + (r + 1) * K;
+                const double* p2 = P + (r + 2) * K;
+                const double* p3 = P + (r + 3) * K;
+                Py_ssize_t c = 0;
+                for (; c + 4 <= nj; c += 4) {
+                    const double* q0 = Q + (c + 0) * K;
+                    const double* q1 = Q + (c + 1) * K;
+                    const double* q2 = Q + (c + 2) * K;
+                    const double* q3 = Q + (c + 3) * K;
+                    float64x2_t z = vdupq_n_f64(0.0);
+                    float64x2_t s00 = z, s01 = z, s02 = z, s03 = z;
+                    float64x2_t s10 = z, s11 = z, s12 = z, s13 = z;
+                    float64x2_t s20 = z, s21 = z, s22 = z, s23 = z;
+                    float64x2_t s30 = z, s31 = z, s32 = z, s33 = z;
+                    for (Py_ssize_t k = k0; k < k1; k += 2) {
+                        float64x2_t b0 = vld1q_f64(q0 + k);
+                        float64x2_t b1 = vld1q_f64(q1 + k);
+                        float64x2_t b2 = vld1q_f64(q2 + k);
+                        float64x2_t b3 = vld1q_f64(q3 + k);
+                        float64x2_t a = vld1q_f64(p0 + k);
+                        s00 = vfmaq_f64(s00, a, b0); s01 = vfmaq_f64(s01, a, b1);
+                        s02 = vfmaq_f64(s02, a, b2); s03 = vfmaq_f64(s03, a, b3);
+                        a = vld1q_f64(p1 + k);
+                        s10 = vfmaq_f64(s10, a, b0); s11 = vfmaq_f64(s11, a, b1);
+                        s12 = vfmaq_f64(s12, a, b2); s13 = vfmaq_f64(s13, a, b3);
+                        a = vld1q_f64(p2 + k);
+                        s20 = vfmaq_f64(s20, a, b0); s21 = vfmaq_f64(s21, a, b1);
+                        s22 = vfmaq_f64(s22, a, b2); s23 = vfmaq_f64(s23, a, b3);
+                        a = vld1q_f64(p3 + k);
+                        s30 = vfmaq_f64(s30, a, b0); s31 = vfmaq_f64(s31, a, b1);
+                        s32 = vfmaq_f64(s32, a, b2); s33 = vfmaq_f64(s33, a, b3);
+                    }
+                    buf[r + 0][c + 0] += vaddvq_f64(s00); buf[r + 0][c + 1] += vaddvq_f64(s01);
+                    buf[r + 0][c + 2] += vaddvq_f64(s02); buf[r + 0][c + 3] += vaddvq_f64(s03);
+                    buf[r + 1][c + 0] += vaddvq_f64(s10); buf[r + 1][c + 1] += vaddvq_f64(s11);
+                    buf[r + 1][c + 2] += vaddvq_f64(s12); buf[r + 1][c + 3] += vaddvq_f64(s13);
+                    buf[r + 2][c + 0] += vaddvq_f64(s20); buf[r + 2][c + 1] += vaddvq_f64(s21);
+                    buf[r + 2][c + 2] += vaddvq_f64(s22); buf[r + 2][c + 3] += vaddvq_f64(s23);
+                    buf[r + 3][c + 0] += vaddvq_f64(s30); buf[r + 3][c + 1] += vaddvq_f64(s31);
+                    buf[r + 3][c + 2] += vaddvq_f64(s32); buf[r + 3][c + 3] += vaddvq_f64(s33);
+                }
+                for (; c < nj; c++) {
+                    const double* q0 = Q + c * K;
+                    float64x2_t z = vdupq_n_f64(0.0);
+                    float64x2_t s0 = z, s1 = z, s2 = z, s3 = z;
+                    for (Py_ssize_t k = k0; k < k1; k += 2) {
+                        float64x2_t b0 = vld1q_f64(q0 + k);
+                        s0 = vfmaq_f64(s0, vld1q_f64(p0 + k), b0);
+                        s1 = vfmaq_f64(s1, vld1q_f64(p1 + k), b0);
+                        s2 = vfmaq_f64(s2, vld1q_f64(p2 + k), b0);
+                        s3 = vfmaq_f64(s3, vld1q_f64(p3 + k), b0);
+                    }
+                    buf[r + 0][c] += vaddvq_f64(s0); buf[r + 1][c] += vaddvq_f64(s1);
+                    buf[r + 2][c] += vaddvq_f64(s2); buf[r + 3][c] += vaddvq_f64(s3);
+                }
+            }
+            for (; r < ni; r++) {
+                const double* p0 = P + r * K;
+                for (Py_ssize_t c = 0; c < nj; c++) {
+                    const double* q0 = Q + c * K;
+                    float64x2_t s = vdupq_n_f64(0.0);
+                    for (Py_ssize_t k = k0; k < k1; k += 2) {
+                        s = vfmaq_f64(s, vld1q_f64(p0 + k), vld1q_f64(q0 + k));
+                    }
+                    buf[r][c] += vaddvq_f64(s);
+                }
+            }
+        }
+        if (K & 1) {
+            for (Py_ssize_t r = 0; r < ni; r++) {
+                double pr = P[r * K + (K - 1)];
+                for (Py_ssize_t c = 0; c < nj; c++) buf[r][c] += pr * Q[c * K + (K - 1)];
+            }
+        }
+        #else
+        for (Py_ssize_t k0 = 0; k0 < K; k0 += 512) {
+            Py_ssize_t k1 = (k0 + 512 < K) ? (k0 + 512) : K;
+            Py_ssize_t r = 0;
+            for (; r + 4 <= ni; r += 4) {
+                const double* p0 = P + (r + 0) * K;
+                const double* p1 = P + (r + 1) * K;
+                const double* p2 = P + (r + 2) * K;
+                const double* p3 = P + (r + 3) * K;
+                Py_ssize_t c = 0;
+                for (; c + 4 <= nj; c += 4) {
+                    const double* q0 = Q + (c + 0) * K;
+                    const double* q1 = Q + (c + 1) * K;
+                    const double* q2 = Q + (c + 2) * K;
+                    const double* q3 = Q + (c + 3) * K;
+                    double s00 = buf[r + 0][c + 0], s01 = buf[r + 0][c + 1];
+                    double s02 = buf[r + 0][c + 2], s03 = buf[r + 0][c + 3];
+                    double s10 = buf[r + 1][c + 0], s11 = buf[r + 1][c + 1];
+                    double s12 = buf[r + 1][c + 2], s13 = buf[r + 1][c + 3];
+                    double s20 = buf[r + 2][c + 0], s21 = buf[r + 2][c + 1];
+                    double s22 = buf[r + 2][c + 2], s23 = buf[r + 2][c + 3];
+                    double s30 = buf[r + 3][c + 0], s31 = buf[r + 3][c + 1];
+                    double s32 = buf[r + 3][c + 2], s33 = buf[r + 3][c + 3];
+                    for (Py_ssize_t k = k0; k < k1; k++) {
+                        double a0 = p0[k], a1 = p1[k], a2 = p2[k], a3 = p3[k];
+                        double b0 = q0[k], b1 = q1[k], b2 = q2[k], b3 = q3[k];
+                        s00 += a0 * b0; s01 += a0 * b1; s02 += a0 * b2; s03 += a0 * b3;
+                        s10 += a1 * b0; s11 += a1 * b1; s12 += a1 * b2; s13 += a1 * b3;
+                        s20 += a2 * b0; s21 += a2 * b1; s22 += a2 * b2; s23 += a2 * b3;
+                        s30 += a3 * b0; s31 += a3 * b1; s32 += a3 * b2; s33 += a3 * b3;
+                    }
+                    buf[r + 0][c + 0] = s00; buf[r + 0][c + 1] = s01;
+                    buf[r + 0][c + 2] = s02; buf[r + 0][c + 3] = s03;
+                    buf[r + 1][c + 0] = s10; buf[r + 1][c + 1] = s11;
+                    buf[r + 1][c + 2] = s12; buf[r + 1][c + 3] = s13;
+                    buf[r + 2][c + 0] = s20; buf[r + 2][c + 1] = s21;
+                    buf[r + 2][c + 2] = s22; buf[r + 2][c + 3] = s23;
+                    buf[r + 3][c + 0] = s30; buf[r + 3][c + 1] = s31;
+                    buf[r + 3][c + 2] = s32; buf[r + 3][c + 3] = s33;
+                }
+                for (; c < nj; c++) {
+                    const double* q0 = Q + c * K;
+                    double s0 = buf[r + 0][c], s1 = buf[r + 1][c];
+                    double s2 = buf[r + 2][c], s3 = buf[r + 3][c];
+                    for (Py_ssize_t k = k0; k < k1; k++) {
+                        double b0 = q0[k];
+                        s0 += p0[k] * b0; s1 += p1[k] * b0;
+                        s2 += p2[k] * b0; s3 += p3[k] * b0;
+                    }
+                    buf[r + 0][c] = s0; buf[r + 1][c] = s1;
+                    buf[r + 2][c] = s2; buf[r + 3][c] = s3;
+                }
+            }
+            for (; r < ni; r++) {
+                const double* p0 = P + r * K;
+                for (Py_ssize_t c = 0; c < nj; c++) {
+                    const double* q0 = Q + c * K;
+                    double s = buf[r][c];
+                    for (Py_ssize_t k = k0; k < k1; k++) s += p0[k] * q0[k];
+                    buf[r][c] = s;
+                }
+            }
+        }
+        #endif
+    }
+
+    static void hapla_add_sym_rank2k(
+        double* HAPLA_RESTRICT A,
+        const double* L,
+        const double* R,
+        Py_ssize_t N,
+        Py_ssize_t K,
+        int simd_lvl
+    ) {
         if (N <= 0 || K <= 0) return;
-        Py_ssize_t nb = (N + 63) / 64;
-        int use_par = (N >= 256);
+        Py_ssize_t nb = (N + 47) / 48;
+        Py_ssize_t n_tiles = nb * (nb + 1) / 2;
+        int use_par = (n_tiles > 1 && (double)N * (double)N * (double)K >= 262144.0);
         (void)use_par;
         #pragma omp parallel for schedule(dynamic, 1) if (use_par)
-        for (Py_ssize_t bi = 0; bi < nb; bi++) {
-            double buf[64][64];
-            Py_ssize_t i0 = bi * 64;
-            Py_ssize_t ni = (N - i0 < 64) ? (N - i0) : 64;
-            // Diagonal tile
-            for (Py_ssize_t r = 0; r < ni; r++) {
-                const double* __restrict__ li = L + (i0 + r) * K;
-                const double* __restrict__ ri = R + (i0 + r) * K;
-                double d = 0.0;
-                for (Py_ssize_t k = 0; k < K; k++) d += li[k] * ri[k];
-                buf[r][r] = 2.0 * d;
-                for (Py_ssize_t c = r + 1; c < ni; c++) {
-                    const double* __restrict__ lj = L + (i0 + c) * K;
-                    const double* __restrict__ rj = R + (i0 + c) * K;
-                    double s = 0.0;
-                    for (Py_ssize_t k = 0; k < K; k++) s += li[k] * rj[k] + ri[k] * lj[k];
-                    buf[r][c] = s;
-                    buf[c][r] = s;
-                }
-            }
-            for (Py_ssize_t r = 0; r < ni; r++) {
-                double* __restrict__ ar = A + (i0 + r) * N + i0;
-                for (Py_ssize_t c = 0; c < ni; c++) ar[c] += buf[r][c];
-            }
-            // Off-diagonal upper tiles and their transposed lower counterparts
-            for (Py_ssize_t bj = bi + 1; bj < nb; bj++) {
-                Py_ssize_t j0 = bj * 64;
-                Py_ssize_t nj = (N - j0 < 64) ? (N - j0) : 64;
+        for (Py_ssize_t t = 0; t < n_tiles; t++) {
+            Py_ssize_t u = n_tiles - 1 - t;
+            Py_ssize_t rv = (Py_ssize_t)((sqrt(8.0 * (double)u + 1.0) - 1.0) * 0.5);
+            while ((rv + 1) * (rv + 2) / 2 <= u) rv++;
+            while (rv * (rv + 1) / 2 > u) rv--;
+            Py_ssize_t bi = nb - 1 - rv;
+            Py_ssize_t bj = bi + (u - rv * (rv + 1) / 2);
+            double buf[48][48];
+            Py_ssize_t i0 = bi * 48;
+            Py_ssize_t ni = (N - i0 < 48) ? (N - i0) : 48;
+            if (bi == bj) {
                 for (Py_ssize_t r = 0; r < ni; r++) {
-                    const double* __restrict__ li = L + (i0 + r) * K;
-                    const double* __restrict__ ri = R + (i0 + r) * K;
-                    for (Py_ssize_t c = 0; c < nj; c++) {
-                        const double* __restrict__ lj = L + (j0 + c) * K;
-                        const double* __restrict__ rj = R + (j0 + c) * K;
-                        double s = 0.0;
-                        for (Py_ssize_t k = 0; k < K; k++) s += li[k] * rj[k] + ri[k] * lj[k];
-                        buf[r][c] = s;
+                    for (Py_ssize_t c = 0; c < ni; c++) buf[r][c] = 0.0;
+                }
+                hapla_r2k_gemm(L + i0 * K, R + i0 * K, buf, ni, ni, K, simd_lvl);
+                for (Py_ssize_t r = 0; r < ni; r++) {
+                    A[(i0 + r) * N + (i0 + r)] += 2.0 * buf[r][r];
+                    for (Py_ssize_t c = r + 1; c < ni; c++) {
+                        double s = buf[r][c] + buf[c][r];
+                        A[(i0 + r) * N + (i0 + c)] += s;
+                        A[(i0 + c) * N + (i0 + r)] += s;
                     }
                 }
+            } else {
+                Py_ssize_t j0 = bj * 48;
+                Py_ssize_t nj = (N - j0 < 48) ? (N - j0) : 48;
                 for (Py_ssize_t r = 0; r < ni; r++) {
-                    double* __restrict__ ar = A + (i0 + r) * N + j0;
+                    for (Py_ssize_t c = 0; c < nj; c++) buf[r][c] = 0.0;
+                }
+                hapla_r2k_gemm(L + i0 * K, R + j0 * K, buf, ni, nj, K, simd_lvl);
+                hapla_r2k_gemm(R + i0 * K, L + j0 * K, buf, ni, nj, K, simd_lvl);
+                for (Py_ssize_t r = 0; r < ni; r++) {
+                    double* HAPLA_RESTRICT ar = A + (i0 + r) * N + j0;
                     for (Py_ssize_t c = 0; c < nj; c++) ar[c] += buf[r][c];
                 }
                 for (Py_ssize_t c = 0; c < nj; c++) {
-                    double* __restrict__ ac = A + (j0 + c) * N + i0;
+                    double* HAPLA_RESTRICT ac = A + (j0 + c) * N + i0;
                     for (Py_ssize_t r = 0; r < ni; r++) ac[r] += buf[r][c];
                 }
             }
@@ -2672,7 +3085,9 @@ cdef extern from *:
         const f64*, Py_ssize_t, Py_ssize_t,
         const f64*, f64*, f64*, f64*, int, int, int
     ) noexcept nogil
-    void hapla_add_sym_rank2k(f64*, const f64*, const f64*, Py_ssize_t, Py_ssize_t) noexcept nogil
+    void hapla_add_sym_rank2k(
+        f64*, const f64*, const f64*, Py_ssize_t, Py_ssize_t, int
+    ) noexcept nogil
     void hapla_add_sym_transpose(f64*, const f64*, Py_ssize_t) noexcept nogil
     void hapla_correlation(f64*, const f64*, Py_ssize_t) noexcept nogil
     int hapla_mgs2_qr(const f64*, Py_ssize_t, Py_ssize_t, f64*, f64*) noexcept nogil
@@ -2689,8 +3104,8 @@ def gramAccum(
 ):
     cdef:
         Py_ssize_t W = Z.shape[0], N = Z.shape[1] // 2
-        const u8* act_ptr = &active[0] if active is not None and W > 0 else NULL
-        const i64* obs_ptr = &obs[0] if obs is not None and W > 0 else NULL
+        const u8* act_ptr = NULL
+        const i64* obs_ptr = NULL
         int err = 0, use_avx512 = hapla_has_avx512(), use_avx2 = hapla_has_avx2()
     if Z.shape[1] % 2 or c.shape[0] != W + 1 or S.shape[0] != N or S.shape[1] != N:
         raise ValueError("Invalid Gram matrix dimensions")
@@ -2700,6 +3115,8 @@ def gramAccum(
         raise ValueError("Observed count length differs from window count")
     if W == 0 or N == 0:
         return
+    act_ptr = &active[0] if active is not None else NULL
+    obs_ptr = &obs[0] if obs is not None else NULL
     with nogil:
         err = hapla_gram_accum(
             &Z[0, 0], &c[0], act_ptr, obs_ptr, W, N, &S[0, 0], use_avx512, use_avx2
@@ -2722,9 +3139,9 @@ def evalWindows(
     cdef:
         Py_ssize_t W = Z.shape[0], n_win = win_idx.shape[0], N = Z.shape[1] // 2, R = U.shape[1]
         Py_ssize_t m, w, K
-        const f64* h_ptr = &h[0] if h is not None and N > 0 else NULL
-        f64* b_ptr = &B_acc[0, 0] if B_acc is not None and N > 0 and R > 0 else NULL
-        f64* ata_ptr = &ATA_acc[0, 0] if ATA_acc is not None and R > 0 else NULL
+        const f64* h_ptr = NULL
+        f64* b_ptr = NULL
+        f64* ata_ptr = NULL
         int err = 0
         int use_avx512 = hapla_has_avx512()
         int use_avx2 = hapla_has_avx2()
@@ -2740,6 +3157,9 @@ def evalWindows(
         raise ValueError("Gram projection buffer dimensions differ")
     if n_win == 0 or N == 0 or R == 0:
         return
+    h_ptr = &h[0] if h is not None else NULL
+    b_ptr = &B_acc[0, 0] if B_acc is not None else NULL
+    ata_ptr = &ATA_acc[0, 0] if ATA_acc is not None else NULL
     for m in range(n_win):
         w = win_idx[m]
         if w < 0 or w >= W:
@@ -2856,13 +3276,15 @@ def subsetLabels(
 
 ### Add L R' + R L' directly into symmetric matrix A without an N x N temporary
 def addSymRank2k(f64[:, ::1] A, const f64[:, ::1] L, const f64[:, ::1] R):
-    cdef Py_ssize_t N = A.shape[0], K = L.shape[1]
+    cdef:
+        Py_ssize_t N = A.shape[0], K = L.shape[1]
+        int simd_lvl = 2 if hapla_has_avx512() else (1 if hapla_has_avx2_fma() else 0)
     if A.shape[1] != N or L.shape[0] != N or R.shape[0] != N or R.shape[1] != K:
         raise ValueError("Symmetric rank-2k dimensions differ")
     if N == 0 or K == 0:
         return
     with nogil:
-        hapla_add_sym_rank2k(&A[0, 0], &L[0, 0], &R[0, 0], N, K)
+        hapla_add_sym_rank2k(&A[0, 0], &L[0, 0], &R[0, 0], N, K, simd_lvl)
 
 
 ### Add (tmp + tmp') in one parallel pass over symmetric matrix A
@@ -2877,23 +3299,29 @@ def addSymTranspose(f64[:, ::1] A, const f64[:, ::1] tmp):
 
 
 ### Convert each symmetric covariance entry once using saved standard deviations
-cpdef void correlation(f64[:, ::1] C, const f64[::1] d) noexcept nogil:
+def correlation(f64[:, ::1] C, const f64[::1] d):
     cdef Py_ssize_t N = C.shape[0]
+    if C.shape[1] != N or d.shape[0] != N:
+        raise ValueError("Correlation matrix dimensions differ")
     if N > 0:
-        hapla_correlation(&C[0, 0], &d[0], N)
+        with nogil:
+            hapla_correlation(&C[0, 0], &d[0], N)
 
 
 ### Stream bounded text blocks with optional subtraction to avoid another square matrix
 def writeMatrix(int fd, const f64[:, ::1] A, const f64[:, ::1] B = None):
     cdef:
         Py_ssize_t M = A.shape[0], N = A.shape[1]
-        const f64* a_ptr = &A[0, 0] if M > 0 and N > 0 else NULL
-        const f64* b_ptr = &B[0, 0] if B is not None and M > 0 and N > 0 else NULL
+        const f64* a_ptr = NULL
+        const f64* b_ptr = NULL
         int err = 0
     if N < 1:
         raise ValueError("Residual output requires nonempty rows")
     if B is not None and (B.shape[0] != M or B.shape[1] != N):
         raise ValueError("Correlation output dimensions differ")
+    if M > 0:
+        a_ptr = &A[0, 0]
+        b_ptr = &B[0, 0] if B is not None else NULL
     with nogil:
         err = hapla_write_matrix(fd, a_ptr, b_ptr, M, N)
     if err == -1:

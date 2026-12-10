@@ -117,47 +117,104 @@ def _tighten(xs, vals):
     return float(xs[lo]), float(xs[hi]), pts
 
 
+### Maximize one or more log-time curves in lockstep over [lo, hi]
+def _maximizeBatch(eval_batch, lo, hi, n):
+    def evaluate(xs):
+        vals = np.asarray(eval_batch(xs), dtype=np.float64)
+        if not np.isfinite(vals).all():
+            raise ValueError("Date likelihood is not finite")
+        return vals
+
+    grid = np.linspace(np.log(lo), np.log(hi), 17)
+    vals = evaluate(grid)
+    brackets, resolved = [None] * n, [None] * n
+    for j in range(n):
+        col = vals[:, j]
+        if np.ptp(col) <= 1e-6:
+            resolved[j] = (None, float(col[0]), "flat")
+        else:
+            brackets[j] = _tighten(grid, col)
+
+    # Two lockstep 8-point zooms shrink each bracket 25x (0.78 -> 0.031) in 2 passes
+    for _ in range(2):
+        subs, probes = [], []
+        for br in brackets:
+            if br is None or br[1] - br[0] <= 1e-3:
+                subs.append(None)
+                continue
+            sub = _zoomGrid(*br)
+            subs.append(sub)
+            probes.extend(float(x) for x in sub)
+        if probes:
+            evaluate(probes)
+        for j, sub in enumerate(subs):
+            if sub is not None:
+                brackets[j] = _tighten(sub, evaluate(sub)[:, j])
+
+    # Verify parabolic peak in one lockstep 3-point pass [u - 5e-4, u, u + 5e-4] (width 1e-3)
+    tris, probes = [], []
+    for br in brackets:
+        if br is not None and br[1] - br[0] > 1e-3 and len(br[2]) == 3:
+            (xa, fa), (xm, fm), (xb, fb) = br[2]
+            u = _parabolaVertex(xa, fa, xm, fm, xb, fb)
+            if u is not None and xa + 5e-4 < u < xb - 5e-4:
+                tri = [u - 5e-4, u, u + 5e-4]
+                tris.append(tri)
+                probes.extend(tri)
+                continue
+        tris.append(None)
+    if probes:
+        evaluate(probes)
+    opts = [None] * n
+    for j, br in enumerate(brackets):
+        if br is None:
+            continue
+        a, b, pts = br
+        tri = tris[j]
+        if tri is not None:
+            f_l, f_u, f_r = evaluate(tri)[:, j].tolist()
+            fm = pts[1][1]
+            if f_u >= max(fm, f_l, f_r) and f_u > f_l and f_u > f_r:
+                resolved[j] = (float(np.exp(tri[1])), f_u, "converged")
+                continue
+            cand = sorted(dict(pts + list(zip(tri, (f_l, f_u, f_r)))).items())
+            a, b, pts = _tighten([p[0] for p in cand], [p[1] for p in cand])
+        opts[j] = _Brent(a, b, pts, grid[0], grid[-1])
+
+    # Finish any unresolved or boundary curves with lockstep Brent
+    for _ in range(40):
+        step_pts = [(j, opt.proposal()) for j, opt in enumerate(opts) if opt is not None]
+        step_pts = [(j, u) for j, u in step_pts if u is not None]
+        if not step_pts:
+            break
+        svals = evaluate([u for _, u in step_pts])
+        for idx, (j, u) in enumerate(step_pts):
+            opts[j].update(u, float(svals[idx, j]))
+
+    return [resolved[j] if resolved[j] is not None else opts[j].result() for j in range(n)]
+
+
 ### Bracket the best grid value and refine in log generations
 def maximize(score, lo, hi, *, batch=None):
+    if batch is not None:
+        known = {}
+
+        def evalBatch(xs):
+            xs = [float(x) for x in xs]
+            miss = list(dict.fromkeys(x for x in xs if x not in known))
+            if miss:
+                for x, fx in zip(miss, batch(miss)):
+                    known[x] = float(fx)
+            return np.array([[known[x]] for x in xs], dtype=np.float64)
+
+        return _maximizeBatch(evalBatch, lo, hi, 1)[0]
     grid = np.linspace(np.log(lo), np.log(hi), 17)
-    vals = np.asarray(batch(grid) if batch is not None else [score(x) for x in grid], float)
+    vals = np.asarray([score(x) for x in grid], dtype=np.float64)
     if not np.isfinite(vals).all():
         raise ValueError("Date likelihood is not finite")
     if np.ptp(vals) <= 1e-6:
         return None, float(vals[0]), "flat"
     a, b, pts = _tighten(grid, vals)
-    if batch is not None:
-        known = {float(x): float(v) for x, v in zip(grid, vals)}
-        # Two lockstep 8-point zooms shrink the bracket 25x (0.78 -> 0.031) in 2 passes
-        for _ in range(2):
-            if b - a <= 1e-3:
-                break
-            sub = _zoomGrid(a, b, pts)
-            probe = [float(x) for x in sub if float(x) not in known]
-            if probe:
-                for x, fx in zip(probe, batch(probe)):
-                    known[x] = float(fx)
-            svals = np.array([known[float(x)] for x in sub])
-            if not np.isfinite(svals).all():
-                raise ValueError("Date likelihood is not finite")
-            a, b, pts = _tighten(sub, svals)
-        # Verify parabolic peak in one 3-point pass [u - 5e-4, u, u + 5e-4] (width 1e-3)
-        if b - a > 1e-3 and len(pts) == 3:
-            (xa, fa), (xm, fm), (xb, fb) = pts
-            u = _parabolaVertex(xa, fa, xm, fm, xb, fb)
-            if u is not None and xa + 5e-4 < u < xb - 5e-4:
-                tri = [u - 5e-4, u, u + 5e-4]
-                probe = [x for x in tri if x not in known]
-                if probe:
-                    for x, fx in zip(probe, batch(probe)):
-                        known[x] = float(fx)
-                f_l, f_u, f_r = known[tri[0]], known[tri[1]], known[tri[2]]
-                if not all(np.isfinite((f_l, f_u, f_r))):
-                    raise ValueError("Date likelihood is not finite")
-                if f_u >= max(fm, f_l, f_r) and f_u > f_l and f_u > f_r:
-                    return float(np.exp(u)), f_u, "converged"
-                cand = sorted(dict(pts + list(zip(tri, (f_l, f_u, f_r)))).items())
-                a, b, pts = _tighten([p[0] for p in cand], [p[1] for p in cand])
     opt = _Brent(a, b, pts, grid[0], grid[-1])
     for _ in range(40):
         u = opt.proposal()
@@ -223,15 +280,12 @@ def fit(data, P, Q, chroms, ids, dist, args, tmp):
                     cache[x] = row
             return [cache[x] for x in xs]
 
-        def scores(x):
-            return scoresBatch([x])[0]
-
-        t, ll, status = maximize(
-            lambda x: float(scores(x).sum()),
+        t, ll, status = _maximizeBatch(
+            lambda xs: np.array(scoresBatch(xs)).sum(axis=1, keepdims=True),
             args.date_min,
             args.date_max,
-            batch=lambda xs: [float(v.sum()) for v in scoresBatch(xs)],
-        )
+            1,
+        )[0]
         if t is None:
             raise ValueError(
                 "Admixture time is not identifiable from the selected samples and windows"
@@ -250,82 +304,14 @@ def fit(data, P, Q, chroms, ids, dist, args, tmp):
         )
         if args.date_jackknife:
             lap = perf_counter()
-            grid = np.linspace(np.log(args.date_min), np.log(args.date_max), 17)
-            gmat = np.array(scoresBatch(grid))
-            gsum = gmat.sum(axis=1)
-            brackets = []
-            for j in range(C):
-                vals = gsum - gmat[:, j]
-                brackets.append(None if np.ptp(vals) <= 1e-6 else _tighten(grid, vals))
-            # Two lockstep 8-point zooms across all C folds (mostly cache hits from main dating)
-            for _ in range(2):
-                subs, probes = [], []
-                for br in brackets:
-                    if br is None or br[1] - br[0] <= 1e-3:
-                        subs.append(None)
-                        continue
-                    sub = _zoomGrid(*br)
-                    subs.append(sub)
-                    probes.extend(float(x) for x in sub)
-                if probes:
-                    scoresBatch(probes)
-                for j, sub in enumerate(subs):
-                    if sub is not None:
-                        smat = np.array(scoresBatch(sub))
-                        brackets[j] = _tighten(sub, smat.sum(axis=1) - smat[:, j])
-            # Batch 3-point parabolic peak verification across all C folds in one pass
-            tris, probes = [], []
-            for br in brackets:
-                if br is not None and br[1] - br[0] > 1e-3 and len(br[2]) == 3:
-                    (xa, fa), (xm, fm), (xb, fb) = br[2]
-                    u = _parabolaVertex(xa, fa, xm, fm, xb, fb)
-                    if u is not None and xa + 5e-4 < u < xb - 5e-4:
-                        tri = [u - 5e-4, u, u + 5e-4]
-                        tris.append(tri)
-                        probes.extend(tri)
-                        continue
-                tris.append(None)
-            if probes:
-                scoresBatch(probes)
-            opts, resolved = [None] * C, [None] * C
-            for j, br in enumerate(brackets):
-                if br is None:
-                    continue
-                a, b, pts = br
-                tri = tris[j]
-                if tri is not None:
-                    tmat = np.array(scoresBatch(tri))
-                    f_l, f_u, f_r = (tmat.sum(axis=1) - tmat[:, j]).tolist()
-                    fm = pts[1][1]
-                    if f_u >= max(fm, f_l, f_r) and f_u > f_l and f_u > f_r:
-                        resolved[j] = (float(np.exp(tri[1])), "converged")
-                        continue
-                    cand = sorted(dict(pts + list(zip(tri, (f_l, f_u, f_r)))).items())
-                    a, b, pts = _tighten([p[0] for p in cand], [p[1] for p in cand])
-                opts[j] = _Brent(a, b, pts, grid[0], grid[-1])
-            # Finish any unresolved or boundary folds with lockstep Brent
-            for _ in range(40):
-                step_pts = [(j, opt.proposal()) for j, opt in enumerate(opts) if opt is not None]
-                step_pts = [(j, u) for j, u in step_pts if u is not None]
-                if not step_pts:
-                    break
-                scoresBatch([u for _, u in step_pts])
-                for j, u in step_pts:
-                    row = cache[float(u)]
-                    opts[j].update(u, float(row.sum() - row[j]))
-            dates, valid = [], status == "converged"
-            for j in range(C):
-                if resolved[j] is not None:
-                    tj, stop = resolved[j]
-                    dates.append(tj)
-                    valid &= stop == "converged"
-                elif opts[j] is None:
-                    dates.append(float("nan"))
-                    valid = False
-                else:
-                    tj, _, stop = opts[j].result()
-                    dates.append(tj)
-                    valid &= stop == "converged"
+
+            def looBatch(xs):
+                mat = np.array(scoresBatch(xs))
+                return mat.sum(axis=1, keepdims=True) - mat
+
+            res = _maximizeBatch(looBatch, args.date_min, args.date_max, C)
+            dates = [float("nan") if r[0] is None else r[0] for r in res]
+            valid = status == "converged" and all(r[2] == "converged" for r in res)
             info["jackknife_dates"] = dates
             info["jackknife_status"] = "complete" if valid else "unresolved"
             if valid:

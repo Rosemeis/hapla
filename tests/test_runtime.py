@@ -151,8 +151,11 @@ print(json.dumps([
     lib.omp_get_dynamic(), lib.omp_get_max_active_levels(),
     [os.environ[k] for k in ('OPENBLAS_NUM_THREADS', 'OPENBLAS_DEFAULT_NUM_THREADS',
      'BLIS_NUM_THREADS', 'GOTO_NUM_THREADS', 'MKL_NUM_THREADS', 'NUMEXPR_NUM_THREADS',
-     'NUMEXPR_MAX_THREADS', 'VECLIB_MAXIMUM_THREADS')],
-    'MKL_DOMAIN_NUM_THREADS' in os.environ,
+     'NUMEXPR_MAX_THREADS', 'VECLIB_MAXIMUM_THREADS', 'FLEXIBLAS_NUM_THREADS',
+     'AOCL_NUM_THREADS', 'NVPL_BLAS_NUM_THREADS')],
+    any(k in os.environ for k in ('MKL_DOMAIN_NUM_THREADS', 'OMP_NESTED',
+        'KMP_ALL_THREADS', 'KMP_DEVICE_THREAD_LIMIT', 'KMP_TEAMS_THREAD_LIMIT',
+        'BLIS_IC_NT', 'BLIS_JC_NT', 'BLIS_JR_NT', 'BLIS_IR_NT')),
 ]))
 """
         env = dict(
@@ -161,10 +164,17 @@ print(json.dumps([
             OMP_THREAD_LIMIT="1",
             OMP_DYNAMIC="TRUE",
             OMP_MAX_ACTIVE_LEVELS="8",
+            OMP_NESTED="TRUE",
+            KMP_ALL_THREADS="64",
+            KMP_DEVICE_THREAD_LIMIT="64",
+            KMP_TEAMS_THREAD_LIMIT="64",
             MKL_DOMAIN_NUM_THREADS="MKL_DOMAIN_ALL=99",
             BLIS_NUM_THREADS="99",
+            BLIS_IC_NT="64",
+            BLIS_JC_NT="64",
             GOTO_NUM_THREADS="99",
             OPENBLAS_DEFAULT_NUM_THREADS="99",
+            FLEXIBLAS_NUM_THREADS="99",
         )
         res = subprocess.run(
             [sys.executable, "-c", code],
@@ -174,7 +184,51 @@ print(json.dumps([
             check=True,
             timeout=30,
         )
-        self.assertEqual(json.loads(res.stdout), [3, 3, 0, 1, ["1"] * 8, False])
+        self.assertEqual(json.loads(res.stdout), [3, 3, 0, 1, ["1"] * 11, False])
+        self.assertNotIn("OMP:", res.stderr)
+        self.assertNotIn("KMP:", res.stderr)
+
+    def test_configure_threads_updates_loaded_openmp_and_blas_runtimes(self):
+        code = """
+import ctypes
+import json
+import numpy as np
+from numpy.linalg import _umath_linalg
+from hapla import sharing_cy
+from hapla.runtime import configureThreads
+before = sharing_cy.maxThreads()
+configureThreads(2, blas=1)
+after = sharing_cy.maxThreads()
+lib = ctypes.CDLL(_umath_linalg.__file__)
+get = None
+for prefix in ('', 'scipy_'):
+    for suffix in ('', '64_'):
+        get = getattr(lib, prefix + 'openblas_get_num_threads' + suffix, None)
+        if get is not None:
+            break
+    if get is not None:
+        break
+print(json.dumps([before, after, None if get is None else get()]))
+"""
+        env = dict(
+            os.environ,
+            PYTHONPATH=str(Path(hapla.__file__).resolve().parent.parent),
+            OMP_NUM_THREADS="4",
+            OMP_THREAD_LIMIT="4",
+            OPENBLAS_NUM_THREADS="4",
+        )
+        res = subprocess.run(
+            [sys.executable, "-c", code],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=30,
+        )
+        before, after, blas = json.loads(res.stdout)
+        self.assertEqual(before, 4)
+        self.assertEqual(after, 2)
+        self.assertIn(blas, (None, 1))
 
     def test_blas_limit_preserves_native_threads(self):
         code = """

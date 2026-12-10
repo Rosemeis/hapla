@@ -196,7 +196,7 @@ def adaptiveWindows(buf, size, length, data=None, cm=None):
 ### Read strictly increasing, zero-based window starts
 def readStarts(pth):
     idx = []
-    with open(pth) as src:
+    with open(pth, encoding="utf-8-sig") as src:
         for line in src:
             val = line.split("#", 1)[0].strip()
             if not val:

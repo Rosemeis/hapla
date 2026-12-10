@@ -98,13 +98,8 @@ cdef extern from *:
     #include <omp.h>
     #include "htslib/hts.h"
     #include "htslib/vcf.h"
-    #if defined(__unix__) || defined(__APPLE__)
     #include <sys/mman.h>
     #include <sys/stat.h>
-    #define HAPLA_VCF_MMAP 1
-    #else
-    #define HAPLA_VCF_MMAP 0
-    #endif
     #if !defined(__BYTE_ORDER__) || __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
     #define HAPLA_VCF_LE 1
     #else
@@ -402,12 +397,12 @@ cdef extern from *:
         return 0;
     }
 
-    #if HAPLA_VCF_MMAP
     static inline const char *hapla_try_mmap_file(FILE *fp, size_t *out_size) {
         struct stat st;
         int fd = fileno(fp);
         if (fd < 0 || fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) return NULL;
         if (st.st_size < (off_t)(256 * 1024)) return NULL;
+        if ((uint64_t)st.st_size > (uint64_t)SIZE_MAX) return NULL;
         size_t sz = (size_t)st.st_size;
         void *p = mmap(NULL, sz, PROT_READ, MAP_PRIVATE, fd, 0);
         if (p == MAP_FAILED) return NULL;
@@ -465,7 +460,6 @@ cdef extern from *:
         *out_total = total;
         return ns;
     }
-    #endif
 
     static inline int hapla_parse_path_tail(
         const char **io_p,
@@ -538,7 +532,7 @@ cdef extern from *:
                 p += 32;
             }
             if (col >= W) break;
-            if (p + 3 < end) {
+            if ((size_t)(end - p) > 3) {
                 unsigned char c0 = (unsigned char)p[0];
                 unsigned char c1 = (unsigned char)p[1];
                 if ((unsigned char)(c0 - '0') < (unsigned char)k_fast && c1 == ' ') {
@@ -588,7 +582,7 @@ cdef extern from *:
         int k_fast = (K < 10) ? K : 10;
 
         while (col < W) {
-            while (col < W && p + 3 < end) {
+            while (col < W && (size_t)(end - p) > 3) {
                 unsigned char c0 = (unsigned char)p[0];
                 unsigned char c1 = (unsigned char)p[1];
                 if ((unsigned char)(c0 - '0') < (unsigned char)k_fast && c1 == ' ') {
@@ -631,9 +625,9 @@ cdef extern from *:
         FILE *fp = fopen(path, "rb");
         if (!fp) return 1;
         int nt = threads > 1 ? threads : 1;
-        if (nt > (int)H) nt = (int)H;
+        if ((Py_ssize_t)nt > H) nt = (int)H;
+        if (nt < 1) nt = 1;
         int use_avx2 = hapla_has_avx2();
-        #if HAPLA_VCF_MMAP
         size_t fsize = 0;
         const char *mapped = hapla_try_mmap_file(fp, &fsize);
         if (mapped) {
@@ -698,7 +692,6 @@ cdef extern from *:
             fclose(fp);
             return status;
         }
-        #endif
         size_t cap = (nt > 1 && H >= 16) ? (32u * 1024u * 1024u) : (1024u * 1024u);
         char *buf = (char *)malloc(cap);
         if (!buf) { fclose(fp); return 4; }
@@ -817,7 +810,7 @@ cdef extern from *:
 
         while (col < W) {
             // Fast path for space-separated [0, 1] decimals and exact 0/1 tokens
-            while (col < W && p + 20 < end) {
+            while (col < W && (size_t)(end - p) > 20) {
                 char c0 = p[0];
                 char c1 = p[1];
                 if (c0 == '0' && c1 == '.') {
@@ -970,8 +963,8 @@ cdef extern from *:
         FILE *fp = fopen(path, "rb");
         if (!fp) return 1;
         int nt = threads > 1 ? threads : 1;
-        if (nt > (int)H) nt = (int)H;
-        #if HAPLA_VCF_MMAP
+        if ((Py_ssize_t)nt > H) nt = (int)H;
+        if (nt < 1) nt = 1;
         size_t fsize = 0;
         const char *mapped = hapla_try_mmap_file(fp, &fsize);
         if (mapped) {
@@ -1038,7 +1031,6 @@ cdef extern from *:
             fclose(fp);
             return status;
         }
-        #endif
         size_t cap = (nt > 1 && H >= 16) ? (32u * 1024u * 1024u) : (1024u * 1024u);
         char *buf = (char *)malloc(cap);
         if (!buf) { fclose(fp); return 4; }
@@ -1139,7 +1131,8 @@ cdef extern from *:
     static void hapla_filter_homozygous(int16_t *__restrict arr, Py_ssize_t N, Py_ssize_t W, int threads) {
         if (N <= 0 || W <= 0) return;
         int nt = threads > 1 ? threads : 1;
-        if (nt > (int)N) nt = (int)N;
+        if ((Py_ssize_t)nt > N) nt = (int)N;
+        if (nt < 1) nt = 1;
         int use_avx2 = hapla_has_avx2();
         if (nt > 1 && N >= 16) {
             #pragma omp parallel for schedule(static) num_threads(nt)
@@ -1231,7 +1224,8 @@ cdef extern from *:
         int use_bp = beg_bp != NULL && end_bp != NULL && min_bp > 0;
         if ((min_len <= 1 && !use_bp) || W <= 0 || H <= 0) return;
         int nt = threads > 1 ? threads : 1;
-        if (nt > (int)H) nt = (int)H;
+        if ((Py_ssize_t)nt > H) nt = (int)H;
+        if (nt < 1) nt = 1;
         if (nt > 1 && H >= 16) {
             #pragma omp parallel for schedule(static) num_threads(nt)
             for (Py_ssize_t h = 0; h < H; h++) {
@@ -1356,7 +1350,8 @@ cdef extern from *:
         if (!fp) return 1;
         setvbuf(fp, NULL, _IONBF, 0);
         int nt = threads > 1 ? threads : 1;
-        if (nt > (int)H) nt = (int)H;
+        if ((Py_ssize_t)nt > H) nt = (int)H;
+        if (nt < 1) nt = 1;
         int use_avx2 = hapla_has_avx2();
         size_t row_cap = (size_t)W * 7u + 16u;
         int err = 0;
@@ -1418,7 +1413,9 @@ cdef extern from *:
                     if (pos > 0 && fwrite(buf, 1, pos, fp) != pos) { err = 1; break; }
                     pos = 0;
                 }
-                size_t n = hapla_format_path_row(arr + h * W, W, buf + pos, use_avx2);
+                size_t n = hapla_format_path_row(
+                    W > 0 ? arr + h * W : NULL, W, buf + pos, use_avx2
+                );
                 if (n == (size_t)-1) { err = 1; break; }
                 pos += n;
             }
@@ -1475,7 +1472,8 @@ cdef extern from *:
     ) {
         if (N <= 0 || W <= 0 || K <= 0) return;
         int nt = threads > 1 ? threads : 1;
-        if (nt > (int)N) nt = (int)N;
+        if ((Py_ssize_t)nt > N) nt = (int)N;
+        if (nt < 1) nt = 1;
         if (nt > 1 && N >= 16) {
             #pragma omp parallel for schedule(static) num_threads(nt)
             for (Py_ssize_t i = 0; i < N; i++) {
@@ -1514,7 +1512,8 @@ cdef extern from *:
         const Py_ssize_t tile = 32;
         Py_ssize_t ntiles = (W + tile - 1) / tile;
         int nt = threads > 1 ? threads : 1;
-        if (nt > (int)ntiles) nt = (int)ntiles;
+        if ((Py_ssize_t)nt > ntiles) nt = (int)ntiles;
+        if (nt < 1) nt = 1;
         #pragma omp parallel for schedule(static) num_threads(nt) if(nt > 1)
         for (Py_ssize_t t = 0; t < ntiles; t++) {
             Py_ssize_t w0 = t * tile;
@@ -1819,7 +1818,8 @@ def expandDeconv(
         const int16_t* anc_ptr
     if (
         labels.shape[1] % 2 or selected.shape[1] != 2 or ancestry.shape[0] != 2 * N or beg < 0
-        or beg + W > anc_stride or out.shape[0] != W or out.shape[1] != out_stride
+        or beg > anc_stride or W > anc_stride - beg or out.shape[0] != W
+        or out.shape[1] != out_stride
     ):
         raise ValueError("Invalid deconvolution block dimensions")
     for j in range(S):
@@ -1888,6 +1888,8 @@ cdef class BcfThreadPool:
 
     ### Allocate HTSlib thread pool
     def __init__(self, int threads):
+        if self.pool != NULL:
+            raise RuntimeError("HTSlib thread pool is already initialized")
         if threads < 1:
             raise ValueError("HTSlib thread pool size must be positive")
         self.pool = hts_tpool_init(threads)
@@ -1930,6 +1932,7 @@ def writeDeconvBcf(
     samples = None,
     windows = None,
     BcfThreadPool pool = None,
+    bint src_pool = True,
 ):
     cdef:
         object width_obj = np.ascontiguousarray(widths, dtype=np.int64)
@@ -2011,7 +2014,7 @@ def writeDeconvBcf(
             raise ValueError(f"Truncated BGZF/BCF file (missing EOF marker): {path}")
         if eof_ok < 0:
             raise OSError(f"Cannot verify EOF of genotype file: {path}")
-        if tpool.pool != NULL and hts_set_opt(src, HTS_OPT_THREAD_POOL, &tpool) != 0:
+        if tpool.pool != NULL and src_pool and hts_set_opt(src, HTS_OPT_THREAD_POOL, &tpool) != 0:
             raise OSError("HTSlib could not attach decompression thread pool")
         src_hdr = bcf_hdr_read(src)
         if src_hdr == NULL or bcf_hdr_nsamples(src_hdr) != N:
@@ -2276,6 +2279,18 @@ cdef class Reader:
         cdef:
             bytes encoded
             int eof_ok
+            const char* cname
+        if self.busy:
+            raise RuntimeError("Cannot reinitialize a reader while readInto is running")
+        if self.handle != NULL or self.header != NULL or self.record != NULL:
+            self._release()
+        self.rid0 = -1
+        self.pos0 = -1
+        self.finished = False
+        self.failed = False
+        self.variants = 0
+        self.samples = []
+        self.contigs = []
         if threads < 0:
             raise ValueError("HTSlib threads must be nonnegative")
         self.path = os.fspath(path)
@@ -2286,42 +2301,45 @@ cdef class Reader:
         self.handle = hts_open(encoded, b"r")
         if self.handle == NULL:
             raise OSError(f"Cannot open genotype file: {self.path}")
-        eof_ok = hts_check_EOF(self.handle)
-        if eof_ok == 0:
-            raise ValueError(f"Truncated BGZF/BCF file (missing EOF marker): {self.path}")
-        if eof_ok < 0:
-            raise OSError(f"Cannot verify EOF of genotype file: {self.path}")
-        if threads and hts_set_threads(self.handle, threads) != 0:
-            raise OSError("HTSlib could not initialize decompression threads")
-        self.header = bcf_hdr_read(self.handle)
-        if self.header == NULL:
-            raise ValueError(f"Invalid VCF/BCF header: {self.path}")
-        self.N = bcf_hdr_nsamples(self.header)
-        if self.N <= 0:
-            raise ValueError("VCF/BCF contains no samples")
-        self.gid = bcf_hdr_id2int(self.header, BCF_DT_ID, b"GT")
-        if self.gid < 0 or not bcf_hdr_idinfo_exists(self.header, BCF_HL_FMT, self.gid):
-            raise ValueError("VCF/BCF header does not declare FORMAT/GT")
-        self.samples = [self.header.samples[i].decode("utf-8") for i in range(self.N)]
-        if len(set(self.samples)) != len(self.samples):
-            raise ValueError("VCF/BCF sample IDs must be unique")
-        for name in self.samples:
-            if not name or any(map(str.isspace, name)):
-                raise ValueError("Sample IDs must be nonempty and contain no whitespace")
-        cdef const char* cname
-        self.contigs = []
-        for i in range(self.header.n[BCF_DT_CTG]):
-            cname = bcf_hdr_id2name(self.header, i)
-            if cname == NULL:
-                self.contigs.append(None)
-            else:
-                name = cname.decode("utf-8")
+        try:
+            eof_ok = hts_check_EOF(self.handle)
+            if eof_ok == 0:
+                raise ValueError(f"Truncated BGZF/BCF file (missing EOF marker): {self.path}")
+            if eof_ok < 0:
+                raise OSError(f"Cannot verify EOF of genotype file: {self.path}")
+            if threads and hts_set_threads(self.handle, threads) != 0:
+                raise OSError("HTSlib could not initialize decompression threads")
+            self.header = bcf_hdr_read(self.handle)
+            if self.header == NULL:
+                raise ValueError(f"Invalid VCF/BCF header: {self.path}")
+            self.N = bcf_hdr_nsamples(self.header)
+            if self.N <= 0:
+                raise ValueError("VCF/BCF contains no samples")
+            self.gid = bcf_hdr_id2int(self.header, BCF_DT_ID, b"GT")
+            if self.gid < 0 or not bcf_hdr_idinfo_exists(self.header, BCF_HL_FMT, self.gid):
+                raise ValueError("VCF/BCF header does not declare FORMAT/GT")
+            self.samples = [self.header.samples[i].decode("utf-8") for i in range(self.N)]
+            if len(set(self.samples)) != len(self.samples):
+                raise ValueError("VCF/BCF sample IDs must be unique")
+            for name in self.samples:
                 if not name or any(map(str.isspace, name)):
-                    raise ValueError("Contig names must be nonempty and contain no whitespace")
-                self.contigs.append(name)
-        self.record = bcf_init()
-        if self.record == NULL:
-            raise MemoryError("Cannot allocate HTSlib record")
+                    raise ValueError("Sample IDs must be nonempty and contain no whitespace")
+            self.contigs = []
+            for i in range(self.header.n[BCF_DT_CTG]):
+                cname = bcf_hdr_id2name(self.header, i)
+                if cname == NULL:
+                    self.contigs.append(None)
+                else:
+                    name = cname.decode("utf-8")
+                    if not name or any(map(str.isspace, name)):
+                        raise ValueError("Contig names must be nonempty and contain no whitespace")
+                    self.contigs.append(name)
+            self.record = bcf_init()
+            if self.record == NULL:
+                raise MemoryError("Cannot allocate HTSlib record")
+        except:
+            self._release()
+            raise
 
     ### Close the reader when no read is in progress
     def close(self):
@@ -2343,10 +2361,13 @@ cdef class Reader:
         if self.gt != NULL:
             free(self.gt)
             self.gt = NULL
+            self.cap = 0
         if self.sbuf.s != NULL:
             free(self.sbuf.s)
             self.sbuf.s = NULL
             self.sbuf.l = self.sbuf.m = 0
+        self.N = 0
+        self.gid = -1
 
     ### Release native buffers when the reader is destroyed
     def __dealloc__(self):
@@ -2379,7 +2400,7 @@ cdef class Reader:
             bint decoded
         if self.busy:
             raise RuntimeError("Concurrent calls on the same genotype reader are unsupported")
-        if self.handle == NULL or self.failed:
+        if self.handle == NULL or self.header == NULL or self.record == NULL or self.failed:
             raise ValueError("Genotype reader is closed or failed")
         if output.shape[1] != 2 * self.N:
             raise ValueError("Genotype buffer has the wrong number of haplotypes")

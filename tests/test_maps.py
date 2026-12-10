@@ -207,7 +207,7 @@ class GeneticHMM(unittest.TestCase):
                 path = cy.viterbi(E, q[None], 30, dist=dist)[0]
                 self.assertAlmostEqual(scores[np.all(states == path, axis=1)][0], scores.max())
                 direct = cy.mapScore(z, P.ravel(), c, use, q[None], dist, 30)
-                np.testing.assert_allclose(direct, L[:, 0], atol=2e-12)
+                np.testing.assert_allclose(direct, L, atol=2e-12)
 
     def test_zero_distance_underflow_falls_back_to_log_recursion(self):
         E = np.array([[0.0, -250], [0, -250], [0, -250], [-1000, 0], [-1000, 0]])
@@ -259,7 +259,7 @@ class GeneticHMM(unittest.TestCase):
                     t,
                 )
                 np.testing.assert_allclose(
-                    direct, cy.posterior(E, q, t, dist=d[a:b], score=True)[2][:, 0], atol=1e-12
+                    direct, cy.posterior(E, q, t, dist=d[a:b], score=True)[2], atol=1e-12
                 )
 
     def test_date_bounds_and_nonidentifiability(self):
@@ -360,10 +360,10 @@ class GeneticHMM(unittest.TestCase):
                 actual[i : i + 1], cy.mapScore(Z[i : i + 1], P, c, use, q[i : i + 1], d, 30)
             )
 
-    def test_multi_rate_variable_step_kernels(self):
+    def test_variable_step_kernels(self):
         rng = np.random.default_rng(202611)
 
-        # Verify lazy multi-rate variable-step FB, compaction, zero plateaus, and Viterbi
+        # Verify lazy variable-step FB, compaction, zero plateaus, and Viterbi
         for K in (1, 2, 5, 8, 12):
             W, N = 97, 6
             c = np.arange(0, 3 * W + 1, 3, dtype=np.int64)
@@ -386,41 +386,30 @@ class GeneticHMM(unittest.TestCase):
             d_zero = d_pos.copy()
             d_zero[10:15] = 0.0
             for d in (d_pos, d_zero):
-                for A in (1, 2, 3, 4, 5, 7):
-                    rates = np.geomspace(0.01, 100.0, A)
-                    G, C, L = cy.posterior(E, q, rates, resets=True, dist=d)
-                    _, _, S = cy.posterior(E, q, rates, score=True, dist=d)
-                    D, Pr, Ld = cy.posteriorDecode(E, q, rates, confidence=True, dist=d)
+                for rate in (0.01, 10.0, 100.0):
+                    G, C, L = cy.posterior(E, q, rate, resets=True, dist=d)
+                    _, _, S = cy.posterior(E, q, rate, score=True, dist=d)
+                    D, Pr, Ld = cy.posteriorDecode(E, q, rate, confidence=True, dist=d)
                     np.testing.assert_allclose(S, L, rtol=1e-13, atol=1e-11)
                     np.testing.assert_allclose(Ld, L, rtol=1e-13, atol=1e-11)
                     np.testing.assert_array_equal(D, G.argmax(axis=2))
                     np.testing.assert_allclose(Pr, G.max(axis=2), atol=1e-14)
-                    parts = [cy.posterior(E, q, [r], resets=True, dist=d) for r in rates]
-                    np.testing.assert_allclose(
-                        G, np.mean([p[0] for p in parts], axis=0), atol=1e-12
-                    )
-                    np.testing.assert_allclose(
-                        C, np.mean([p[1] for p in parts], axis=0), atol=1e-11
-                    )
-                    np.testing.assert_allclose(
-                        L, np.column_stack([p[2][:, 0] for p in parts]), rtol=1e-13, atol=1e-11
-                    )
                     Dr = np.empty((N, W), np.uint8)
                     Pr_r = np.empty((N, W))
                     ll_r = np.zeros(N)
                     cy.decodeRegion(
-                        Z, table, cache, Q, c, use, 0, W, rates, d, False, Dr, Pr_r, ll_r
+                        Z, table, cache, Q, c, use, 0, W, rate, d, False, Dr, Pr_r, ll_r
                     )
                     np.testing.assert_array_equal(Dr, D)
                     np.testing.assert_allclose(Pr_r, Pr, atol=1e-14)
-                    np.testing.assert_allclose(ll_r, L.mean(axis=1), rtol=1e-13, atol=1e-11)
+                    np.testing.assert_allclose(ll_r, L, rtol=1e-13, atol=1e-11)
 
                     # Verify fused refineRegion counts and likelihoods match dense posterior
                     cp = np.zeros_like(P)
                     cq = np.zeros_like(Q)
                     ll_ref = np.zeros(N)
                     cy.refineRegion(
-                        Z, table, cache, Q, c, use, 0, W, rates, d, False, cp, cq, ll_ref
+                        Z, table, cache, Q, c, use, 0, W, rate, d, False, cp, cq, ll_ref
                     )
                     cp_ref = np.zeros_like(P).reshape(-1, K)
                     for w in range(W):
@@ -430,41 +419,40 @@ class GeneticHMM(unittest.TestCase):
                                     cp_ref[c[w] + Z[h, w]] += G[h, w]
                     np.testing.assert_allclose(cp, cp_ref.ravel(), atol=1e-12)
                     np.testing.assert_allclose(cq, C.reshape(-1, 2, K).sum(axis=1), atol=1e-11)
-                    np.testing.assert_allclose(ll_ref, L.mean(axis=1), rtol=1e-13, atol=1e-11)
+                    np.testing.assert_allclose(ll_ref, L, rtol=1e-13, atol=1e-11)
 
-                    # Verify lockstep multi-rate variable-step Viterbi matches dense reference
-                    v_ref = cy.viterbi(E, q, rates, dist=d)
+                    # Verify variable-step Viterbi matches dense reference
+                    v_ref = cy.viterbi(E, q, rate, dist=d)
                     Dv = np.empty((N, W), np.uint8)
-                    cy.decodeRegion(Z, table, None, Q, c, use, 0, W, rates, d, True, Dv, None, None)
+                    cy.decodeRegion(Z, table, None, Q, c, use, 0, W, rate, d, True, Dv, None, None)
                     np.testing.assert_array_equal(Dv, v_ref)
 
-        # Verify multi-rate zero-distance underflow restarts cleanly in log space
+        # Verify zero-distance underflow restarts cleanly in log space
         Eu = np.array([[0.0, -250], [0, -250], [0, -250], [-1000, 0], [-1000, 0]])
         qu = np.array([[0.5, 0.5]])
         du = np.zeros(5)
-        rates = np.geomspace(0.01, 100.0, 5)
-        G, C, L = cy.posterior(Eu[None], qu, rates, resets=True, dist=du)
+        G, C, L = cy.posterior(Eu[None], qu, 10.0, resets=True, dist=du)
         target, counts, ll, _, _ = exact(Eu, qu[0], du)
         np.testing.assert_allclose(G[0], target, atol=1e-12)
         np.testing.assert_allclose(C[0], counts, atol=1e-12)
-        np.testing.assert_allclose(L, np.full((1, 5), ll), atol=1e-12)
-        np.testing.assert_allclose(cy.posterior(Eu[None], qu, rates, score=True, dist=du)[2], L)
-        Du, Pu, Lu = cy.posteriorDecode(Eu[None], qu, rates, confidence=True, dist=du)
+        np.testing.assert_allclose(L, [ll], atol=1e-12)
+        np.testing.assert_allclose(cy.posterior(Eu[None], qu, 10.0, score=True, dist=du)[2], L)
+        Du, Pu, Lu = cy.posteriorDecode(Eu[None], qu, 10.0, confidence=True, dist=du)
         np.testing.assert_array_equal(Du, G.argmax(axis=2))
         np.testing.assert_allclose(Pu, G.max(axis=2), atol=1e-12)
         np.testing.assert_allclose(Lu, L, atol=1e-12)
 
-        # Verify uniform distance scaling matches constant multi-alpha bit-for-bit
+        # Verify uniform distance scaling matches constant alpha
         E_u = np.log(rng.uniform(0.05, 0.4, (4, 41, 5)))
         q_u = rng.dirichlet(np.ones(5), 4)
         d_u = np.full(41, 0.001)
         for actual, expected in zip(
-            cy.posterior(E_u, q_u, rates, resets=True, dist=d_u),
-            cy.posterior(E_u, q_u, 0.001 * rates, resets=True),
+            cy.posterior(E_u, q_u, 10.0, resets=True, dist=d_u),
+            cy.posterior(E_u, q_u, 0.01, resets=True),
         ):
             np.testing.assert_allclose(actual, expected, atol=1e-12)
         np.testing.assert_array_equal(
-            cy.viterbi(E_u, q_u, rates, dist=d_u), cy.viterbi(E_u, q_u, 0.001 * rates)
+            cy.viterbi(E_u, q_u, 10.0, dist=d_u), cy.viterbi(E_u, q_u, 0.01)
         )
 
 
@@ -612,24 +600,27 @@ class GeneticPipeline(TemporaryTests):
         for flags in (
             ["--map", g, "--time", 0],
             ["--map", g, "--time", 20, "--alpha", 0.1],
-            ["--map", g, "--alpha-ensemble"],
-            ["--time", 20, "--alpha-ensemble"],
-            ["--alpha", 0.1, "--alpha-ensemble"],
-            ["--alpha", 0.1, "--alpha-min", 3],
+            ["--map", g, "--alpha", 0.1],
+            ["--time", 20, "--alpha", 0.1],
+            ["--alpha-ensemble"],
+            ["--alpha-min", 3],
+            ["--alpha-max", 9],
+            ["--alpha-num", 5],
             ["--time-min", 1],
             ["--time-max", 10],
             ["--time-num", 5],
             ["--map", g, "--dating", "--time", 20],
             ["--map", g, "--dating", "--medians", "--fixed-model"],
             ["--map", g, "--medians", "--fixed-model"],
+            ["--medians", "--fixed-model"],
             ["--time", 20, "--date-min", 2],
-            ["--alpha-ensemble", "--date-max", 100],
+            ["--alpha", 0.1, "--date-max", 100],
             ["--map", g, "--dating", "--date-min", 501],
         ):
             res = command("local", *opts, *flags, "--out", self.root / "bad", success=False)
             self.assertIn("error:", res.stderr)
 
-    def test_distance_scaled_ensembles_and_map_free_time(self):
+    def test_distance_scaled_and_constant_alpha_modes(self):
         ref, g, _ = self.fixture()
         opts = ["--clusters", ref, "--pfile", f"{ref}.P", "--qfile", f"{ref}.Q", "--fixed-model"]
         opts += ["--emission-weight", 1]
@@ -689,16 +680,16 @@ class GeneticPipeline(TemporaryTests):
         np.testing.assert_array_equal(np.loadtxt(f"{out_t}.path"), np.hstack(exp_p))
         np.testing.assert_allclose(np.loadtxt(f"{out_t}.prob"), np.hstack(exp_pr), atol=5e-9)
 
-        # Opt-in --alpha-ensemble uses constant per-window rates
-        out_a = self.root / "alpha-ens"
-        command("local", *opts, "--alpha-ensemble", "--save-posteriors", "--out", out_a)
+        # Constant --alpha uses single per-window rate without distance scaling
+        out_a = self.root / "alpha-const"
+        command("local", *opts, "--alpha", 0.01, "--save-posteriors", "--out", out_a)
         log_a = readLog(out_a)
-        self.assertIn("Alpha", log_a)
+        self.assertEqual(float(log_a["Alpha"]), 0.01)
         self.assertNotIn("Distance unit", log_a)
         exp_p = [
-            cy.posterior(
-                cy.emissions(Z.T.copy(), table, c, use, 3, beg, end), q, np.logspace(-9, -4, 5)
-            )[0].argmax(axis=2)
+            cy.posterior(cy.emissions(Z.T.copy(), table, c, use, 3, beg, end), q, 0.01)[0].argmax(
+                axis=2
+            )
             for beg, end in regions
         ]
         np.testing.assert_array_equal(np.loadtxt(f"{out_a}.path"), np.hstack(exp_p))
@@ -752,51 +743,46 @@ class GeneticPipeline(TemporaryTests):
         E = cy.emissions(Z, table, c, use, K, 0, W)
 
         # Reference log-space forward/backward for any variable step distance
-        def log_fb_ref(E_h, q_h, rates):
-            Gs, Cs, lls = [], [], []
-            for rate in rates:
-                lq = np.log(q_h)
-                F = np.empty((W, K))
-                F[0] = lq + E_h[0]
-                sh = np.empty(W)
-                sh[0] = np.logaddexp.reduce(F[0])
-                F[0] -= sh[0]
-                for w in range(1, W):
+        def log_fb_ref(E_h, q_h, rate):
+            lq = np.log(q_h)
+            F = np.empty((W, K))
+            F[0] = lq + E_h[0]
+            sh = np.empty(W)
+            sh[0] = np.logaddexp.reduce(F[0])
+            F[0] -= sh[0]
+            for w in range(1, W):
+                aw = rate * dist[w]
+                ls = np.log(-np.expm1(-aw)) if aw > 0 else -np.inf
+                for k in range(K):
+                    F[w, k] = E_h[w, k] + np.logaddexp(-aw + F[w - 1, k], ls + lq[k])
+                sh[w] = np.logaddexp.reduce(F[w])
+                F[w] -= sh[w]
+            beta = np.zeros(K)
+            G = np.empty((W, K))
+            C = np.zeros(K)
+            for w in range(W - 1, -1, -1):
+                v = F[w] + beta
+                nrm = np.logaddexp.reduce(v)
+                G[w] = np.exp(v - nrm)
+                if w == 0:
+                    C += G[0]
+                else:
                     aw = rate * dist[w]
                     ls = np.log(-np.expm1(-aw)) if aw > 0 else -np.inf
-                    for k in range(K):
-                        F[w, k] = E_h[w, k] + np.logaddexp(-aw + F[w - 1, k], ls + lq[k])
-                    sh[w] = np.logaddexp.reduce(F[w])
-                    F[w] -= sh[w]
-                beta = np.zeros(K)
-                G = np.empty((W, K))
-                C = np.zeros(K)
-                for w in range(W - 1, -1, -1):
-                    v = F[w] + beta
-                    nrm = np.logaddexp.reduce(v)
-                    G[w] = np.exp(v - nrm)
-                    if w == 0:
-                        C += G[0]
-                    else:
-                        aw = rate * dist[w]
-                        ls = np.log(-np.expm1(-aw)) if aw > 0 else -np.inf
-                        C += np.exp(ls + lq + E_h[w] + beta - (nrm + sh[w]))
-                        tot = np.logaddexp.reduce(lq + E_h[w] + beta)
-                        beta = np.logaddexp(-aw + E_h[w] + beta, ls + tot)
-                        beta -= np.logaddexp.reduce(beta)
-                Gs.append(G)
-                Cs.append(C)
-                lls.append(sh.sum())
-            return np.mean(Gs, axis=0), np.mean(Cs, axis=0), np.array(lls)
+                    C += np.exp(ls + lq + E_h[w] + beta - (nrm + sh[w]))
+                    tot = np.logaddexp.reduce(lq + E_h[w] + beta)
+                    beta = np.logaddexp(-aw + E_h[w] + beta, ls + tot)
+                    beta -= np.logaddexp.reduce(beta)
+            return G, C, float(sh.sum())
 
-        for rates in (np.array([10.0]), np.geomspace(0.01, 100.0, 5)):
-            ref_G, ref_C, ref_L = log_fb_ref(E[0], q[0], rates)
-            G, C, L = cy.posterior(E, q, rates, resets=True, dist=dist)
+        for rate in (0.01, 10.0, 100.0):
+            ref_G, ref_C, ref_L = log_fb_ref(E[0], q[0], rate)
+            G, C, L = cy.posterior(E, q, rate, resets=True, dist=dist)
             self.assertTrue(np.isfinite(G).all() and np.isfinite(C).all() and np.isfinite(L).all())
             np.testing.assert_allclose(G[0], ref_G, atol=1e-12)
             np.testing.assert_allclose(C[0], ref_C, atol=1e-12)
             np.testing.assert_allclose(L[0], ref_L, atol=1e-10)
-            D, Pr, Ld = cy.posteriorDecode(E, q, rates, confidence=True, dist=dist)
+            D, Pr, Ld = cy.posteriorDecode(E, q, rate, confidence=True, dist=dist)
             np.testing.assert_array_equal(D[0], ref_G.argmax(axis=1))
             np.testing.assert_allclose(Pr[0], ref_G.max(axis=1), atol=1e-12)
             np.testing.assert_allclose(Ld[0], ref_L, atol=1e-10)
@@ -806,34 +792,45 @@ class GeneticPipeline(TemporaryTests):
             countQ = np.zeros_like(Q)
             ll_sub = np.zeros(2)
             cy.refineRegion(
-                Z, table, cache, Q, c, use, 0, W, rates, dist, False, countP, countQ, ll_sub
+                Z, table, cache, Q, c, use, 0, W, rate, dist, False, countP, countQ, ll_sub
             )
             self.assertTrue(np.isfinite(countP).all() and np.isfinite(countQ).all())
             np.testing.assert_allclose(countQ[0], 2 * ref_C, atol=1e-12)
-            np.testing.assert_allclose(ll_sub, ref_L.mean(), atol=1e-10)
+            np.testing.assert_allclose(ll_sub, ref_L, atol=1e-10)
             D_reg = np.empty((2, W), np.uint8)
             P_reg = np.empty((2, W))
             ll_reg = np.zeros(2)
             cy.decodeRegion(
-                Z, table, cache, Q, c, use, 0, W, rates, dist, False, D_reg, P_reg, ll_reg
+                Z, table, cache, Q, c, use, 0, W, rate, dist, False, D_reg, P_reg, ll_reg
             )
             np.testing.assert_array_equal(D_reg[0], ref_G.argmax(axis=1))
             np.testing.assert_allclose(P_reg[0], ref_G.max(axis=1), atol=1e-12)
 
-        # Mixed step sizes (0, <=0.02, 0.02..0.5, >0.5) in multi-rate Viterbi match exact 1-by-1
+        # Mixed step sizes (0, <=0.02, 0.02..0.5, >0.5) in variable-step Viterbi match dense DP
         rng = np.random.default_rng(909)
         E_m = np.log(rng.uniform(0.05, 0.9, (4, 30, 4)))
         q_m = rng.dirichlet(np.ones(4), 4)
         d_m = np.array([0.0] + [0.0, 1e-4, 0.002, 0.01, 0.05, 0.2] * 4 + [0.003] * 5)
-        rates_m = np.geomspace(0.01, 100.0, 5)
-        D_multi = cy.viterbi(E_m, q_m, rates_m, dist=d_m)
-        votes = np.zeros((4, 30, 4), np.int64)
-        for r in rates_m:
-            single = cy.viterbi(E_m, q_m, np.array([r]), dist=d_m)
+        for r in (0.01, 1.0, 100.0):
+            got = cy.viterbi(E_m, q_m, r, dist=d_m)
             for i in range(4):
-                for w in range(30):
-                    votes[i, w, single[i, w]] += 1
-        np.testing.assert_array_equal(D_multi, votes.argmax(axis=2))
+                lq = np.log(q_m[i])
+                f = E_m[i, 0] + lq
+                prev = np.empty((30, 4), int)
+                for w in range(1, 30):
+                    aw = r * d_m[w]
+                    s = -np.expm1(-aw)
+                    T = np.exp(-aw) * np.eye(4) + s * q_m[i][:, None]
+                    with np.errstate(divide="ignore"):
+                        sc = np.log(T) + f
+                    prev[w] = sc.argmax(axis=1)
+                    f = E_m[i, w] + sc.max(axis=1)
+                    f -= f.max()
+                path = np.empty(30, np.uint8)
+                path[-1] = f.argmax()
+                for w in range(28, -1, -1):
+                    path[w] = prev[w + 1, path[w + 1]]
+                np.testing.assert_array_equal(got[i], path)
 
     def test_dating_uses_single_backing_file_across_many_regions(self):
         from hapla.dating import fit

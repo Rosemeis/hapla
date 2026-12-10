@@ -14,8 +14,10 @@ from time import perf_counter
 
 from hapla.runtime import (
     batchSize,
+    blasThreads,
     checkOutputs,
     commitOutputs,
+    configureThreads,
     openReader,
     printDone,
     printHeader,
@@ -193,7 +195,7 @@ def predictBatch(item, *, R_arr, plink=False, max_w=0, z_pool=None, bed_pool=Non
     return (res,)
 
 
-### Execute parallel zero-copy slab prediction with an ordered async writer thread
+### Execute parallel zero-copy slab prediction with an ordered writer within the thread budget
 def _runParallel(buf, ref, count, R_arr, plink, workers, max_slabs, write):
     import numpy as np
 
@@ -208,11 +210,20 @@ def _runParallel(buf, ref, count, R_arr, plink, workers, max_slabs, write):
     free_slabs = deque()
     z_pool = deque()
     bed_pool = deque()
-    pool_cap = 2 * workers + 4
+    async_writer = workers >= 4
+    pool_workers = workers - 1 if async_writer else workers
+    pool_cap = 2 * pool_workers + 4
     pending = deque()
-    limit = 4 * workers
-    write_q = Queue(maxsize=max(4, 2 * workers))
+    limit = 4 * pool_workers
+    write_q = Queue(maxsize=max(4, 2 * pool_workers)) if async_writer else None
     write_err = [None]
+
+    def writeItem(res, z_raw, bed_raw):
+        write(res)
+        if z_raw is not None and len(z_pool) < pool_cap:
+            z_pool.append(z_raw)
+        if bed_raw is not None and bed_raw.size and len(bed_pool) < pool_cap:
+            bed_pool.append(bed_raw)
 
     def writerLoop():
         try:
@@ -220,12 +231,7 @@ def _runParallel(buf, ref, count, R_arr, plink, workers, max_slabs, write):
                 item = write_q.get()
                 if item is None:
                     return
-                res, z_raw, bed_raw = item
-                write(res)
-                if z_raw is not None and len(z_pool) < pool_cap:
-                    z_pool.append(z_raw)
-                if bed_raw is not None and bed_raw.size and len(bed_pool) < pool_cap:
-                    bed_pool.append(bed_raw)
+                writeItem(*item)
         except BaseException as exc:
             write_err[0] = exc
             while True:
@@ -253,7 +259,10 @@ def _runParallel(buf, ref, count, R_arr, plink, workers, max_slabs, write):
         if entry[0] == 0 and entry[1]:
             del slab_refs[sid]
             free_slabs.append(entry[2])
-        enqueueWrite((res, z_raw, bed_raw))
+        if async_writer:
+            enqueueWrite((res, z_raw, bed_raw))
+        else:
+            writeItem(res, z_raw, bed_raw)
 
     def ensureRows(b, need):
         left = b["end"] - b["beg"]
@@ -296,11 +305,13 @@ def _runParallel(buf, ref, count, R_arr, plink, workers, max_slabs, write):
         z_pool=z_pool,
         bed_pool=bed_pool if plink else None,
     )
-    writer = threading.Thread(target=writerLoop, name="hapla-writer", daemon=True)
-    writer.start()
+    writer = None
+    if async_writer:
+        writer = threading.Thread(target=writerLoop, name="hapla-writer", daemon=True)
+        writer.start()
     primary_err = None
     try:
-        with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="hapla") as pool:
+        with ThreadPoolExecutor(max_workers=pool_workers, thread_name_prefix="hapla") as pool:
             try:
                 for batch in predictionBatches(buf, ref, count, copy_block=False, fill=ensureRows):
                     while pending and (pending[0][0].done() or len(pending) >= limit):
@@ -319,7 +330,7 @@ def _runParallel(buf, ref, count, R_arr, plink, workers, max_slabs, write):
         primary_err = exc
         raise
     finally:
-        if writer.is_alive():
+        if writer is not None and writer.is_alive():
             while writer.is_alive() and write_err[0] is None:
                 try:
                     write_q.put(None, timeout=0.05)
@@ -349,6 +360,7 @@ def main(args):
     if io is None:
         io = min(3, max(0, (args.threads - 2) // 2))
     nt, nio = threadPlan(args.threads, io)
+    configureThreads(1)
     from hapla.formats import openOutputs, outputSuffixes, readHeader
     from hapla.identity import readIdentity, writeIdentity
     from hapla.windows import createBuffer
@@ -364,6 +376,8 @@ def main(args):
     if ident["windows"] != len(ref) or ident["clusters"] != sum(k for _, k, _ in ref):
         raise ValueError("Reference identity dimensions do not match the medians")
     import numpy as np
+
+    blasThreads(1)
 
     R_arr = R.view(np.ndarray) if isinstance(R, np.memmap) else R
     mem = args.buffer_mb * 1024**2
@@ -394,13 +408,7 @@ def main(args):
         row_b = 2 * len(ids) + 13
         buf_limit = min(mem // 4, max(16 * 1024**2, max_B * row_b)) if par else mem // 4
         buf = createBuffer(src.readInto, ids, src.contigs, buf_limit, sites=checkSites)
-        n = batchSize(
-            max_B * len(ids) * 2,
-            args.batch_windows,
-            buf_limit,
-            mem // 2,
-            nt,
-        )
+        n = batchSize(max_B * len(ids) * 2, args.batch_windows, buf_limit, mem // 2, nt)
         slab_g_bytes = buf["G"].nbytes
         max_slabs = min(8, (3 * mem // 4) // max(1, slab_g_bytes)) if par else 1
         digests = {}

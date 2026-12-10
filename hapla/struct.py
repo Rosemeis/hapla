@@ -498,9 +498,7 @@ def main(args):
                 missingness="haplotype mean imputation",
                 count_is_pairwise_observed=False,
             )
-            G, _ = grm(
-                data, p, args.chunk, not args.grm_no_center, info=info, threads=args.threads
-            )
+            G, _ = grm(data, p, args.chunk, not args.grm_no_center, info=info, threads=args.threads)
             fill = np.full(min(262144, len(G)), count, dtype="<f4")
             with out[".grm.bin"].open("wb") as dst, out[".grm.N.bin"].open("wb") as cnt:
                 for beg in range(0, len(G), 262144):

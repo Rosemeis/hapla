@@ -14,8 +14,10 @@ from time import perf_counter
 
 from hapla.runtime import (
     batchSize,
+    blasThreads,
     checkOutputs,
     commitOutputs,
+    configureThreads,
     openReader,
     printDone,
     printHeader,
@@ -503,7 +505,7 @@ def fitBatch(
 def main(args):
     if not args.vcf:
         raise ValueError("Provide an existing phased VCF/BCF with --bcf or --vcf")
-    if not args.prefix or any(x in args.prefix for x in ("/", "\\")):
+    if not args.prefix or "/" in args.prefix:
         raise ValueError("Output chromosome prefix must be a filename component")
     n = len(args.vcf)
     out = args.out
@@ -532,7 +534,10 @@ def main(args):
         checkArgs(cur)
         jobs.append(cur)
     nt, nio = threadPlan(args.threads, args.io_threads)
+    configureThreads(1)
     from hapla.formats import outputSuffixes
+
+    blasThreads(1)
 
     # Check every output against all inputs before reading maps or opening inputs
     inputs = [*args.vcf, *(args.windows or []), args.map]

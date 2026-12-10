@@ -12,7 +12,7 @@ from cython.parallel import parallel, prange
 from libc.math cimport fmaxf, fminf, isfinite, sqrt
 from libc.stddef cimport size_t
 from libc.stdint cimport int64_t, uint8_t, uint32_t
-from libc.stdlib cimport free, malloc
+from libc.stdlib cimport calloc, free, malloc
 from libc.string cimport memset
 
 from hapla._simd cimport hapla_has_avx2_fma, hapla_has_avx512, hapla_omp_barrier
@@ -344,12 +344,6 @@ cdef extern from *:
     }
     #endif
 
-    #if defined(__GNUC__) || defined(__clang__)
-    #define HAPLA_NOINLINE __attribute__((noinline))
-    #else
-    #define HAPLA_NOINLINE
-    #endif
-
     // Exact mantissa/exponent product batching for fast log-likelihood accumulation
     typedef struct {
         double prod;
@@ -426,7 +420,7 @@ cdef extern from *:
 
     static inline HAPLA_ALWAYS_INLINE void hapla_log_mul2(hapla_log_acc *a, double h0, double h1) {
         const double h01 = h0 * h1;
-        if (__builtin_expect(h01 >= 1e-100 && h01 <= 1e100, 1)) {
+        if (__builtin_expect(h0 > 0.0 && h1 > 0.0 && h01 >= 1e-100 && h01 <= 1e100, 1)) {
             const double p = a->prod * h01;
             a->prod = p;
             if (__builtin_expect(!(p >= 1e-200 && p <= 1e200), 0)) hapla_log_renorm(a);
@@ -437,7 +431,7 @@ cdef extern from *:
 
     static inline HAPLA_ALWAYS_INLINE void hapla_inv2(double h0, double h1, double *r0, double *r1) {
         const double h01 = h0 * h1;
-        if (h01 >= 1e-200) {
+        if (h0 > 0.0 && h1 > 0.0 && h01 >= 1e-200 && h01 <= 1e200) {
             const double inv = 1.0 / h01;
             *r0 = h1 * inv;
             *r1 = h0 * inv;
@@ -2117,11 +2111,19 @@ cdef extern from *:
     }
 
     #if HAPLA_AVX2_FMA || HAPLA_AVX512
+    #define HAPLA_P4_INV_OK(hprod_, hva_, hvb_) ( \
+        _mm256_movemask_pd(_mm256_and_pd( \
+            _mm256_and_pd(_mm256_cmp_pd((hprod_), tiny4, _CMP_GE_OQ), \
+                          _mm256_cmp_pd((hprod_), hi200, _CMP_LE_OQ)), \
+            _mm256_cmp_pd(_mm256_min_pd((hva_), (hvb_)), _mm256_setzero_pd(), _CMP_GT_OQ))) == 0xF)
+
     #define HAPLA_P_LL4(hprod_, hva_, hvb_) do { \
         const __m256d np_ = _mm256_mul_pd(acc_p, (hprod_)); \
         const __m256d ok_ = _mm256_and_pd( \
-            _mm256_and_pd(_mm256_cmp_pd((hprod_), lo100, _CMP_GE_OQ), \
-                          _mm256_cmp_pd((hprod_), hi100, _CMP_LE_OQ)), \
+            _mm256_and_pd( \
+                _mm256_and_pd(_mm256_cmp_pd((hprod_), lo100, _CMP_GE_OQ), \
+                              _mm256_cmp_pd((hprod_), hi100, _CMP_LE_OQ)), \
+                _mm256_cmp_pd(_mm256_min_pd((hva_), (hvb_)), _mm256_setzero_pd(), _CMP_GT_OQ)), \
             _mm256_and_pd(_mm256_cmp_pd(np_, lo200, _CMP_GE_OQ), \
                           _mm256_cmp_pd(np_, hi200, _CMP_LE_OQ))); \
         if (__builtin_expect(_mm256_movemask_pd(ok_) == 0xF, 1)) { \
@@ -2216,7 +2218,7 @@ cdef extern from *:
                 #undef HAPLA_D5
                 const __m256d hprod = _mm256_mul_pd(hva, hvb);
                 double ra[4], rb[4], wa[4], wb[4];
-                if (__builtin_expect(_mm256_movemask_pd(_mm256_cmp_pd(hprod, tiny4, _CMP_GE_OQ)) == 0xF, 1)) {
+                if (__builtin_expect(HAPLA_P4_INV_OK(hprod, hva, hvb), 1)) {
                     const __m256d inv = _mm256_div_pd(one4, hprod);
                     const __m256d rva = _mm256_mul_pd(hvb, inv);
                     const __m256d rvb = _mm256_mul_pd(hva, inv);
@@ -2277,7 +2279,7 @@ cdef extern from *:
                 const __m256d hvb = _mm256_set_pd(hb3, hb2, hb1, hb0);
                 const __m256d hprod = _mm256_mul_pd(hva, hvb);
                 double ra[4], rb[4], wa[4], wb[4];
-                if (__builtin_expect(_mm256_movemask_pd(_mm256_cmp_pd(hprod, tiny4, _CMP_GE_OQ)) == 0xF, 1)) {
+                if (__builtin_expect(HAPLA_P4_INV_OK(hprod, hva, hvb), 1)) {
                     const __m256d inv = _mm256_div_pd(one4, hprod);
                     const __m256d rva = _mm256_mul_pd(hvb, inv);
                     const __m256d rvb = _mm256_mul_pd(hva, inv);
@@ -2368,7 +2370,7 @@ cdef extern from *:
                     const __m256d hprod = _mm256_mul_pd(hva, hvb);
                     double ra[4], rb[4];
                     float wa[4], wb[4];
-                    if (__builtin_expect(_mm256_movemask_pd(_mm256_cmp_pd(hprod, tiny4, _CMP_GE_OQ)) == 0xF, 1)) {
+                    if (__builtin_expect(HAPLA_P4_INV_OK(hprod, hva, hvb), 1)) {
                         const __m256d inv = _mm256_div_pd(one4, hprod);
                         const __m256d rva = _mm256_mul_pd(hvb, inv);
                         const __m256d rvb = _mm256_mul_pd(hva, inv);
@@ -2432,7 +2434,7 @@ cdef extern from *:
                     const __m256d hprod = _mm256_mul_pd(hva, hvb);
                     double ra[4], rb[4];
                     float wa[4], wb[4];
-                    if (__builtin_expect(_mm256_movemask_pd(_mm256_cmp_pd(hprod, tiny4, _CMP_GE_OQ)) == 0xF, 1)) {
+                    if (__builtin_expect(HAPLA_P4_INV_OK(hprod, hva, hvb), 1)) {
                         const __m256d inv = _mm256_div_pd(one4, hprod);
                         const __m256d rva = _mm256_mul_pd(hvb, inv);
                         const __m256d rvb = _mm256_mul_pd(hva, inv);
@@ -2493,7 +2495,7 @@ cdef extern from *:
                     const __m256d hprod = _mm256_mul_pd(hva, hvb);
                     double ra[4], rb[4];
                     float wa[4], wb[4];
-                    if (__builtin_expect(_mm256_movemask_pd(_mm256_cmp_pd(hprod, tiny4, _CMP_GE_OQ)) == 0xF, 1)) {
+                    if (__builtin_expect(HAPLA_P4_INV_OK(hprod, hva, hvb), 1)) {
                         const __m256d inv = _mm256_div_pd(one4, hprod);
                         const __m256d rva = _mm256_mul_pd(hvb, inv);
                         const __m256d rvb = _mm256_mul_pd(hva, inv);
@@ -2618,7 +2620,7 @@ cdef extern from *:
                 #undef HAPLA_D5_512
                 const __m256d hprod = _mm256_mul_pd(hva, hvb);
                 double ra[4], rb[4], wa[4], wb[4];
-                if (__builtin_expect(_mm256_movemask_pd(_mm256_cmp_pd(hprod, tiny4, _CMP_GE_OQ)) == 0xF, 1)) {
+                if (__builtin_expect(HAPLA_P4_INV_OK(hprod, hva, hvb), 1)) {
                     const __m256d inv = _mm256_div_pd(one4, hprod);
                     const __m256d rva = _mm256_mul_pd(hvb, inv);
                     const __m256d rvb = _mm256_mul_pd(hva, inv);
@@ -2684,7 +2686,7 @@ cdef extern from *:
                 const __m256d hvb = _mm256_set_pd(hb3, hb2, hb1, hb0);
                 const __m256d hprod = _mm256_mul_pd(hva, hvb);
                 double ra[4], rb[4], wa[4], wb[4];
-                if (__builtin_expect(_mm256_movemask_pd(_mm256_cmp_pd(hprod, tiny4, _CMP_GE_OQ)) == 0xF, 1)) {
+                if (__builtin_expect(HAPLA_P4_INV_OK(hprod, hva, hvb), 1)) {
                     const __m256d inv = _mm256_div_pd(one4, hprod);
                     const __m256d rva = _mm256_mul_pd(hvb, inv);
                     const __m256d rvb = _mm256_mul_pd(hva, inv);
@@ -2775,7 +2777,7 @@ cdef extern from *:
                     const __m256d hprod = _mm256_mul_pd(hva, hvb);
                     double ra[4], rb[4];
                     float wa[4], wb[4];
-                    if (__builtin_expect(_mm256_movemask_pd(_mm256_cmp_pd(hprod, tiny4, _CMP_GE_OQ)) == 0xF, 1)) {
+                    if (__builtin_expect(HAPLA_P4_INV_OK(hprod, hva, hvb), 1)) {
                         const __m256d inv = _mm256_div_pd(one4, hprod);
                         const __m256d rva = _mm256_mul_pd(hvb, inv);
                         const __m256d rvb = _mm256_mul_pd(hva, inv);
@@ -2841,7 +2843,7 @@ cdef extern from *:
                     const __m256d hprod = _mm256_mul_pd(hva, hvb);
                     double ra[4], rb[4];
                     float wa[4], wb[4];
-                    if (__builtin_expect(_mm256_movemask_pd(_mm256_cmp_pd(hprod, tiny4, _CMP_GE_OQ)) == 0xF, 1)) {
+                    if (__builtin_expect(HAPLA_P4_INV_OK(hprod, hva, hvb), 1)) {
                         const __m256d inv = _mm256_div_pd(one4, hprod);
                         const __m256d rva = _mm256_mul_pd(hvb, inv);
                         const __m256d rvb = _mm256_mul_pd(hva, inv);
@@ -2904,7 +2906,7 @@ cdef extern from *:
                     const __m256d hprod = _mm256_mul_pd(hva, hvb);
                     double ra[4], rb[4];
                     float wa[4], wb[4];
-                    if (__builtin_expect(_mm256_movemask_pd(_mm256_cmp_pd(hprod, tiny4, _CMP_GE_OQ)) == 0xF, 1)) {
+                    if (__builtin_expect(HAPLA_P4_INV_OK(hprod, hva, hvb), 1)) {
                         const __m256d inv = _mm256_div_pd(one4, hprod);
                         const __m256d rva = _mm256_mul_pd(hvb, inv);
                         const __m256d rvb = _mm256_mul_pd(hva, inv);
@@ -3159,7 +3161,9 @@ cdef extern from *:
                             hapla_log_mul2(acc_blk + (i - i0), h0, h1);                 \
                         } else {                                                        \
                             const double h01 = h0 * h1;                                 \
-                            s_ll[i] += wt * (h01 >= 1e-200 ? log(h01) : log(h0) + log(h1)); \
+                            s_ll[i] += wt * (                                           \
+                                h0 > 0.0 && h1 > 0.0 && h01 >= 1e-200 && h01 <= 1e200   \
+                                ? log(h01) : log(h0) + log(h1));                        \
                         }                                                               \
                     }                                                                   \
                     if (!fixed) {                                                       \
@@ -3253,6 +3257,56 @@ cdef extern from *:
             _mm256_storeu_pd(ha_, (hva_)); \
             _mm256_storeu_pd(hb_, (hvb_)); \
             for (int b_ = 0; b_ < 4; ++b_) hapla_log_mul2((ac_), ha_[b_], hb_[b_]); \
+        } \
+    } while (0)
+
+    // Branchless homozygous Hessian cap matching HAPLA_ACC_Q_BODY's min(2*rs^2, CAP)
+    #define HAPLA_Q4_WEIGHTS_F64(rsa_, rsb_, cap4_, a0_, b0_, a1_, b1_, a2_, b2_, a3_, b3_, wa_, wb_) do { \
+        const __m256d eq_ = _mm256_castsi256_pd(_mm256_set_epi64x( \
+            -(int64_t)((a3_) == (b3_)), -(int64_t)((a2_) == (b2_)), \
+            -(int64_t)((a1_) == (b1_)), -(int64_t)((a0_) == (b0_)))); \
+        const __m256d wa0_ = _mm256_min_pd(_mm256_mul_pd((rsa_), (rsa_)), (cap4_)); \
+        const __m256d wb0_ = _mm256_min_pd(_mm256_mul_pd((rsb_), (rsb_)), (cap4_)); \
+        const __m256d wav_ = _mm256_blendv_pd(wa0_, _mm256_min_pd(_mm256_add_pd(wa0_, wb0_), (cap4_)), eq_); \
+        const __m256d wbv_ = _mm256_andnot_pd(eq_, wb0_); \
+        _mm256_storeu_pd((wa_), wav_); \
+        _mm256_storeu_pd((wb_), wbv_); \
+    } while (0)
+
+    #define HAPLA_Q4_WEIGHTS_F32(rsa_, rsb_, cap4_, a0_, b0_, a1_, b1_, a2_, b2_, a3_, b3_, wa_, wb_) do { \
+        const __m256d eq_ = _mm256_castsi256_pd(_mm256_set_epi64x( \
+            -(int64_t)((a3_) == (b3_)), -(int64_t)((a2_) == (b2_)), \
+            -(int64_t)((a1_) == (b1_)), -(int64_t)((a0_) == (b0_)))); \
+        const __m256d wa0_ = _mm256_min_pd(_mm256_mul_pd((rsa_), (rsa_)), (cap4_)); \
+        const __m256d wb0_ = _mm256_min_pd(_mm256_mul_pd((rsb_), (rsb_)), (cap4_)); \
+        const __m256d wav_ = _mm256_blendv_pd(wa0_, _mm256_min_pd(_mm256_add_pd(wa0_, wb0_), (cap4_)), eq_); \
+        const __m256d wbv_ = _mm256_andnot_pd(eq_, wb0_); \
+        _mm_storeu_ps((wa_), _mm256_cvtpd_ps(wav_)); \
+        _mm_storeu_ps((wb_), _mm256_cvtpd_ps(wbv_)); \
+    } while (0)
+
+    #define HAPLA_Q4_SLOW_LOOP(gi_, hi_, KK_, KP_, CAP_, CAP_FN_, AXPY_G1_, AXPY_G2_, AXPY_H1_, AXPY_H2_, SLOW_FN_) do { \
+        const uint8_t as_[4] = {a0, a1, a2, a3}, bs_[4] = {b0, b1, b2, b3}; \
+        for (int b_ = 0; b_ < 4; ++b_) { \
+            if (as_[b_] == bs_[b_]) { \
+                if (ha[b_] >= 1e-300) { \
+                    const double r0_ = 1.0 / ha[b_], rs0_ = sas[b_] * r0_; \
+                    AXPY_G1_((gi_), pas[b_], 2.0 * r0_, (KK_)); \
+                    AXPY_H1_((hi_), oas[b_], CAP_FN_(2.0 * rs0_ * rs0_, (CAP_)), (KP_)); \
+                } else { \
+                    SLOW_FN_((gi_), (hi_), pas[b_], oas[b_], sas[b_], ha[b_], 2.0, (KK_), (KP_)); \
+                } \
+            } else if (ha[b_] >= 1e-300 && hb[b_] >= 1e-300) { \
+                double r0_, r1_; \
+                hapla_inv2(ha[b_], hb[b_], &r0_, &r1_); \
+                const double rs0_ = sas[b_] * r0_, rs1_ = sbs[b_] * r1_; \
+                AXPY_G2_((gi_), pas[b_], pbs[b_], r0_, r1_, (KK_)); \
+                AXPY_H2_((hi_), oas[b_], obs[b_], \
+                    CAP_FN_(rs0_ * rs0_, (CAP_)), CAP_FN_(rs1_ * rs1_, (CAP_)), (KP_)); \
+            } else { \
+                SLOW_FN_((gi_), (hi_), pas[b_], oas[b_], sas[b_], ha[b_], 1.0, (KK_), (KP_)); \
+                SLOW_FN_((gi_), (hi_), pbs[b_], obs[b_], sbs[b_], hb[b_], 1.0, (KK_), (KP_)); \
+            } \
         } \
     } while (0)
     #endif
@@ -3360,20 +3414,10 @@ cdef extern from *:
                                             O2 + (ptrdiff_t)b2 * 15, O3 + (ptrdiff_t)b3 * 15};
                     const double sas[4] = {S0[a0], S1[a1], S2[a2], S3[a3]};
                     const double sbs[4] = {S0[b0], S1[b1], S2[b2], S3[b3]};
-                    for (int b = 0; b < 4; ++b) {
-                        if (ha[b] >= 1e-300 && hb[b] >= 1e-300) {
-                            double r0, r1;
-                            hapla_inv2(ha[b], hb[b], &r0, &r1);
-                            const double rs0 = sas[b] * r0, rs1 = sbs[b] * r1;
-                            hapla_axpy2_q_f64_avx2(gi, pas[b], pbs[b], r0, r1, 5);
-                            hapla_axpy2_q_f64_avx2(
-                                hi, oas[b], obs[b],
-                                hapla_cap_f64(rs0 * rs0, 1e200), hapla_cap_f64(rs1 * rs1, 1e200), 15);
-                        } else {
-                            hapla_acc_Q_slow_f64(gi, hi, pas[b], oas[b], sas[b], ha[b], 1.0, 5, 15);
-                            hapla_acc_Q_slow_f64(gi, hi, pbs[b], obs[b], sbs[b], hb[b], 1.0, 5, 15);
-                        }
-                    }
+                    HAPLA_Q4_SLOW_LOOP(
+                        gi, hi, 5, 15, 1e200, hapla_cap_f64,
+                        hapla_axpy1_f64_avx2, hapla_axpy2_q_f64_avx2,
+                        hapla_axpy1_f64_avx2, hapla_axpy2_q_f64_avx2, hapla_acc_Q_slow_f64);
                     continue;
                 }
                 const __m256d inv = _mm256_div_pd(one4, hprod);
@@ -3384,8 +3428,7 @@ cdef extern from *:
                 double ra[4], rb[4], wa[4], wb[4];
                 _mm256_storeu_pd(ra, rva);
                 _mm256_storeu_pd(rb, rvb);
-                _mm256_storeu_pd(wa, _mm256_min_pd(_mm256_mul_pd(rsa, rsa), cap4));
-                _mm256_storeu_pd(wb, _mm256_min_pd(_mm256_mul_pd(rsb, rsb), cap4));
+                HAPLA_Q4_WEIGHTS_F64(rsa, rsb, cap4, a0, b0, a1, b1, a2, b2, a3, b3, wa, wb);
 
                 __m256d gv = _mm256_loadu_pd(gi);
                 gv = _mm256_fmadd_pd(_mm256_set1_pd(ra[0]), va0, gv);
@@ -3470,20 +3513,10 @@ cdef extern from *:
                 const double *oas[4] = {oa0, oa1, oa2, oa3}, *obs[4] = {ob0, ob1, ob2, ob3};
                 const double sas[4] = {S0[a0], S1[a1], S2[a2], S3[a3]};
                 const double sbs[4] = {S0[b0], S1[b1], S2[b2], S3[b3]};
-                for (int b = 0; b < 4; ++b) {
-                    if (ha[b] >= 1e-300 && hb[b] >= 1e-300) {
-                        double r0, r1;
-                        hapla_inv2(ha[b], hb[b], &r0, &r1);
-                        const double rs0 = sas[b] * r0, rs1 = sbs[b] * r1;
-                        hapla_axpy2_q_f64_avx2(gi, pas[b], pbs[b], r0, r1, K);
-                        hapla_axpy2_q_f64_avx2(
-                            hi, oas[b], obs[b],
-                            hapla_cap_f64(rs0 * rs0, 1e200), hapla_cap_f64(rs1 * rs1, 1e200), kp);
-                    } else {
-                        hapla_acc_Q_slow_f64(gi, hi, pas[b], oas[b], sas[b], ha[b], 1.0, K, kp);
-                        hapla_acc_Q_slow_f64(gi, hi, pbs[b], obs[b], sbs[b], hb[b], 1.0, K, kp);
-                    }
-                }
+                HAPLA_Q4_SLOW_LOOP(
+                    gi, hi, K, kp, 1e200, hapla_cap_f64,
+                    hapla_axpy1_f64_avx2, hapla_axpy2_q_f64_avx2,
+                    hapla_axpy1_f64_avx2, hapla_axpy2_q_f64_avx2, hapla_acc_Q_slow_f64);
                 continue;
             }
             const __m256d inv = _mm256_div_pd(one4, hprod);
@@ -3494,8 +3527,7 @@ cdef extern from *:
             double ra[4], rb[4], wa[4], wb[4];
             _mm256_storeu_pd(ra, rva);
             _mm256_storeu_pd(rb, rvb);
-            _mm256_storeu_pd(wa, _mm256_min_pd(_mm256_mul_pd(rsa, rsa), cap4));
-            _mm256_storeu_pd(wb, _mm256_min_pd(_mm256_mul_pd(rsb, rsb), cap4));
+            HAPLA_Q4_WEIGHTS_F64(rsa, rsb, cap4, a0, b0, a1, b1, a2, b2, a3, b3, wa, wb);
 
             {
                 const __m256d g0 = _mm256_set1_pd(ra[0]), g1 = _mm256_set1_pd(rb[0]);
@@ -3614,20 +3646,10 @@ cdef extern from *:
                                            O2 + (ptrdiff_t)b2 * 36, O3 + (ptrdiff_t)b3 * 36};
                     const double sas[4] = {S0[a0], S1[a1], S2[a2], S3[a3]};
                     const double sbs[4] = {S0[b0], S1[b1], S2[b2], S3[b3]};
-                    for (int b = 0; b < 4; ++b) {
-                        if (ha[b] >= 1e-300 && hb[b] >= 1e-300) {
-                            double r0, r1;
-                            hapla_inv2(ha[b], hb[b], &r0, &r1);
-                            const double rs0 = sas[b] * r0, rs1 = sbs[b] * r1;
-                            hapla_axpy2_q_f64_avx2(gi, pas[b], pbs[b], r0, r1, 8);
-                            hapla_axpy2_q_f32_avx2(
-                                hi, oas[b], obs[b],
-                                hapla_cap_f32(rs0 * rs0, 1e28), hapla_cap_f32(rs1 * rs1, 1e28), 36);
-                        } else {
-                            hapla_acc_Q_slow_f32(gi, hi, pas[b], oas[b], sas[b], ha[b], 1.0, 8, 36);
-                            hapla_acc_Q_slow_f32(gi, hi, pbs[b], obs[b], sbs[b], hb[b], 1.0, 8, 36);
-                        }
-                    }
+                    HAPLA_Q4_SLOW_LOOP(
+                        gi, hi, 8, 36, 1e28, hapla_cap_f32,
+                        hapla_axpy1_f64_avx2, hapla_axpy2_q_f64_avx2,
+                        hapla_axpy1_f32_avx2, hapla_axpy2_q_f32_avx2, hapla_acc_Q_slow_f32);
                     continue;
                 }
                 const __m256d inv = _mm256_div_pd(one4, hprod);
@@ -3639,8 +3661,7 @@ cdef extern from *:
                 float wa[4], wb[4];
                 _mm256_storeu_pd(ra, rva);
                 _mm256_storeu_pd(rb, rvb);
-                _mm_storeu_ps(wa, _mm256_cvtpd_ps(_mm256_min_pd(_mm256_mul_pd(rsa, rsa), cap4)));
-                _mm_storeu_ps(wb, _mm256_cvtpd_ps(_mm256_min_pd(_mm256_mul_pd(rsb, rsb), cap4)));
+                HAPLA_Q4_WEIGHTS_F32(rsa, rsb, cap4, a0, b0, a1, b1, a2, b2, a3, b3, wa, wb);
 
                 __m256d g0 = _mm256_loadu_pd(gi), g1 = _mm256_loadu_pd(gi + 4);
                 #define HAPLA_QG8(pa, pb, k_) do { \
@@ -3727,20 +3748,10 @@ cdef extern from *:
                     const float *oas[4] = {oa0, oa1, oa2, oa3}, *obs[4] = {ob0, ob1, ob2, ob3};
                     const double sas[4] = {S0[a0], S1[a1], S2[a2], S3[a3]};
                     const double sbs[4] = {S0[b0], S1[b1], S2[b2], S3[b3]};
-                    for (int b = 0; b < 4; ++b) {
-                        if (ha[b] >= 1e-300 && hb[b] >= 1e-300) {
-                            double r0, r1;
-                            hapla_inv2(ha[b], hb[b], &r0, &r1);
-                            const double rs0 = sas[b] * r0, rs1 = sbs[b] * r1;
-                            hapla_axpy2_q_f64_avx2(gi, pas[b], pbs[b], r0, r1, 12);
-                            hapla_axpy2_q_f32_avx2(
-                                hi, oas[b], obs[b],
-                                hapla_cap_f32(rs0 * rs0, 1e28), hapla_cap_f32(rs1 * rs1, 1e28), 78);
-                        } else {
-                            hapla_acc_Q_slow_f32(gi, hi, pas[b], oas[b], sas[b], ha[b], 1.0, 12, 78);
-                            hapla_acc_Q_slow_f32(gi, hi, pbs[b], obs[b], sbs[b], hb[b], 1.0, 12, 78);
-                        }
-                    }
+                    HAPLA_Q4_SLOW_LOOP(
+                        gi, hi, 12, 78, 1e28, hapla_cap_f32,
+                        hapla_axpy1_f64_avx2, hapla_axpy2_q_f64_avx2,
+                        hapla_axpy1_f32_avx2, hapla_axpy2_q_f32_avx2, hapla_acc_Q_slow_f32);
                     continue;
                 }
                 const __m256d inv = _mm256_div_pd(one4, hprod);
@@ -3752,8 +3763,7 @@ cdef extern from *:
                 float wa[4], wb[4];
                 _mm256_storeu_pd(ra, rva);
                 _mm256_storeu_pd(rb, rvb);
-                _mm_storeu_ps(wa, _mm256_cvtpd_ps(_mm256_min_pd(_mm256_mul_pd(rsa, rsa), cap4)));
-                _mm_storeu_ps(wb, _mm256_cvtpd_ps(_mm256_min_pd(_mm256_mul_pd(rsb, rsb), cap4)));
+                HAPLA_Q4_WEIGHTS_F32(rsa, rsb, cap4, a0, b0, a1, b1, a2, b2, a3, b3, wa, wb);
 
                 __m256d g0 = _mm256_loadu_pd(gi);
                 __m256d g1 = _mm256_loadu_pd(gi + 4);
@@ -3847,20 +3857,10 @@ cdef extern from *:
                 const float *oas[4] = {oa0, oa1, oa2, oa3}, *obs[4] = {ob0, ob1, ob2, ob3};
                 const double sas[4] = {S0[a0], S1[a1], S2[a2], S3[a3]};
                 const double sbs[4] = {S0[b0], S1[b1], S2[b2], S3[b3]};
-                for (int b = 0; b < 4; ++b) {
-                    if (ha[b] >= 1e-300 && hb[b] >= 1e-300) {
-                        double r0, r1;
-                        hapla_inv2(ha[b], hb[b], &r0, &r1);
-                        const double rs0 = sas[b] * r0, rs1 = sbs[b] * r1;
-                        hapla_axpy2_q_f64_avx2(gi, pas[b], pbs[b], r0, r1, K);
-                        hapla_axpy2_q_f32_avx2(
-                            hi, oas[b], obs[b],
-                            hapla_cap_f32(rs0 * rs0, 1e28), hapla_cap_f32(rs1 * rs1, 1e28), kp);
-                    } else {
-                        hapla_acc_Q_slow_f32(gi, hi, pas[b], oas[b], sas[b], ha[b], 1.0, K, kp);
-                        hapla_acc_Q_slow_f32(gi, hi, pbs[b], obs[b], sbs[b], hb[b], 1.0, K, kp);
-                    }
-                }
+                HAPLA_Q4_SLOW_LOOP(
+                    gi, hi, K, kp, 1e28, hapla_cap_f32,
+                    hapla_axpy1_f64_avx2, hapla_axpy2_q_f64_avx2,
+                    hapla_axpy1_f32_avx2, hapla_axpy2_q_f32_avx2, hapla_acc_Q_slow_f32);
                 continue;
             }
             const __m256d inv = _mm256_div_pd(one4, hprod);
@@ -3872,8 +3872,7 @@ cdef extern from *:
             float wa[4], wb[4];
             _mm256_storeu_pd(ra, rva);
             _mm256_storeu_pd(rb, rvb);
-            _mm_storeu_ps(wa, _mm256_cvtpd_ps(_mm256_min_pd(_mm256_mul_pd(rsa, rsa), cap4)));
-            _mm_storeu_ps(wb, _mm256_cvtpd_ps(_mm256_min_pd(_mm256_mul_pd(rsb, rsb), cap4)));
+            HAPLA_Q4_WEIGHTS_F32(rsa, rsb, cap4, a0, b0, a1, b1, a2, b2, a3, b3, wa, wb);
 
             {
                 const __m256d g0 = _mm256_set1_pd(ra[0]), g1 = _mm256_set1_pd(rb[0]);
@@ -4041,20 +4040,10 @@ cdef extern from *:
                                             O2 + (ptrdiff_t)b2 * 15, O3 + (ptrdiff_t)b3 * 15};
                     const double sas[4] = {S0[a0], S1[a1], S2[a2], S3[a3]};
                     const double sbs[4] = {S0[b0], S1[b1], S2[b2], S3[b3]};
-                    for (int b = 0; b < 4; ++b) {
-                        if (ha[b] >= 1e-300 && hb[b] >= 1e-300) {
-                            double r0, r1;
-                            hapla_inv2(ha[b], hb[b], &r0, &r1);
-                            const double rs0 = sas[b] * r0, rs1 = sbs[b] * r1;
-                            hapla_axpy2_q_f64_avx512(gi, pas[b], pbs[b], r0, r1, 5);
-                            hapla_axpy2_q_f64_avx512(
-                                hi, oas[b], obs[b],
-                                hapla_cap_f64(rs0 * rs0, 1e200), hapla_cap_f64(rs1 * rs1, 1e200), 15);
-                        } else {
-                            hapla_acc_Q_slow_f64(gi, hi, pas[b], oas[b], sas[b], ha[b], 1.0, 5, 15);
-                            hapla_acc_Q_slow_f64(gi, hi, pbs[b], obs[b], sbs[b], hb[b], 1.0, 5, 15);
-                        }
-                    }
+                    HAPLA_Q4_SLOW_LOOP(
+                        gi, hi, 5, 15, 1e200, hapla_cap_f64,
+                        hapla_axpy1_f64_avx512, hapla_axpy2_q_f64_avx512,
+                        hapla_axpy1_f64_avx512, hapla_axpy2_q_f64_avx512, hapla_acc_Q_slow_f64);
                     continue;
                 }
                 const __m256d inv = _mm256_div_pd(one4, hprod);
@@ -4065,8 +4054,7 @@ cdef extern from *:
                 double ra[4], rb[4], wa[4], wb[4];
                 _mm256_storeu_pd(ra, rva);
                 _mm256_storeu_pd(rb, rvb);
-                _mm256_storeu_pd(wa, _mm256_min_pd(_mm256_mul_pd(rsa, rsa), cap4));
-                _mm256_storeu_pd(wb, _mm256_min_pd(_mm256_mul_pd(rsb, rsb), cap4));
+                HAPLA_Q4_WEIGHTS_F64(rsa, rsb, cap4, a0, b0, a1, b1, a2, b2, a3, b3, wa, wb);
 
                 __m512d gv = _mm512_maskz_loadu_pd(m5, gi);
                 gv = _mm512_fmadd_pd(_mm512_set1_pd(ra[0]), va0, gv);
@@ -4138,20 +4126,10 @@ cdef extern from *:
                 const double *oas[4] = {oa0, oa1, oa2, oa3}, *obs[4] = {ob0, ob1, ob2, ob3};
                 const double sas[4] = {S0[a0], S1[a1], S2[a2], S3[a3]};
                 const double sbs[4] = {S0[b0], S1[b1], S2[b2], S3[b3]};
-                for (int b = 0; b < 4; ++b) {
-                    if (ha[b] >= 1e-300 && hb[b] >= 1e-300) {
-                        double r0, r1;
-                        hapla_inv2(ha[b], hb[b], &r0, &r1);
-                        const double rs0 = sas[b] * r0, rs1 = sbs[b] * r1;
-                        hapla_axpy2_q_f64_avx512(gi, pas[b], pbs[b], r0, r1, K);
-                        hapla_axpy2_q_f64_avx512(
-                            hi, oas[b], obs[b],
-                            hapla_cap_f64(rs0 * rs0, 1e200), hapla_cap_f64(rs1 * rs1, 1e200), kp);
-                    } else {
-                        hapla_acc_Q_slow_f64(gi, hi, pas[b], oas[b], sas[b], ha[b], 1.0, K, kp);
-                        hapla_acc_Q_slow_f64(gi, hi, pbs[b], obs[b], sbs[b], hb[b], 1.0, K, kp);
-                    }
-                }
+                HAPLA_Q4_SLOW_LOOP(
+                    gi, hi, K, kp, 1e200, hapla_cap_f64,
+                    hapla_axpy1_f64_avx512, hapla_axpy2_q_f64_avx512,
+                    hapla_axpy1_f64_avx512, hapla_axpy2_q_f64_avx512, hapla_acc_Q_slow_f64);
                 continue;
             }
             const __m256d inv = _mm256_div_pd(one4, hprod);
@@ -4162,8 +4140,7 @@ cdef extern from *:
             double ra[4], rb[4], wa[4], wb[4];
             _mm256_storeu_pd(ra, rva);
             _mm256_storeu_pd(rb, rvb);
-            _mm256_storeu_pd(wa, _mm256_min_pd(_mm256_mul_pd(rsa, rsa), cap4));
-            _mm256_storeu_pd(wb, _mm256_min_pd(_mm256_mul_pd(rsb, rsb), cap4));
+            HAPLA_Q4_WEIGHTS_F64(rsa, rsb, cap4, a0, b0, a1, b1, a2, b2, a3, b3, wa, wb);
 
             {
                 const __m512d g0 = _mm512_set1_pd(ra[0]), g1 = _mm512_set1_pd(rb[0]);
@@ -4297,20 +4274,10 @@ cdef extern from *:
                                            O2 + (ptrdiff_t)b2 * 36, O3 + (ptrdiff_t)b3 * 36};
                     const double sas[4] = {S0[a0], S1[a1], S2[a2], S3[a3]};
                     const double sbs[4] = {S0[b0], S1[b1], S2[b2], S3[b3]};
-                    for (int b = 0; b < 4; ++b) {
-                        if (ha[b] >= 1e-300 && hb[b] >= 1e-300) {
-                            double r0, r1;
-                            hapla_inv2(ha[b], hb[b], &r0, &r1);
-                            const double rs0 = sas[b] * r0, rs1 = sbs[b] * r1;
-                            hapla_axpy2_q_f64_avx512(gi, pas[b], pbs[b], r0, r1, 8);
-                            hapla_axpy2_q_f32_avx512(
-                                hi, oas[b], obs[b],
-                                hapla_cap_f32(rs0 * rs0, 1e28), hapla_cap_f32(rs1 * rs1, 1e28), 36);
-                        } else {
-                            hapla_acc_Q_slow_f32(gi, hi, pas[b], oas[b], sas[b], ha[b], 1.0, 8, 36);
-                            hapla_acc_Q_slow_f32(gi, hi, pbs[b], obs[b], sbs[b], hb[b], 1.0, 8, 36);
-                        }
-                    }
+                    HAPLA_Q4_SLOW_LOOP(
+                        gi, hi, 8, 36, 1e28, hapla_cap_f32,
+                        hapla_axpy1_f64_avx512, hapla_axpy2_q_f64_avx512,
+                        hapla_axpy1_f32_avx512, hapla_axpy2_q_f32_avx512, hapla_acc_Q_slow_f32);
                     continue;
                 }
                 const __m256d inv = _mm256_div_pd(one4, hprod);
@@ -4322,8 +4289,7 @@ cdef extern from *:
                 float wa[4], wb[4];
                 _mm256_storeu_pd(ra, rva);
                 _mm256_storeu_pd(rb, rvb);
-                _mm_storeu_ps(wa, _mm256_cvtpd_ps(_mm256_min_pd(_mm256_mul_pd(rsa, rsa), cap4)));
-                _mm_storeu_ps(wb, _mm256_cvtpd_ps(_mm256_min_pd(_mm256_mul_pd(rsb, rsb), cap4)));
+                HAPLA_Q4_WEIGHTS_F32(rsa, rsb, cap4, a0, b0, a1, b1, a2, b2, a3, b3, wa, wb);
 
                 __m512d gv = _mm512_loadu_pd(gi);
                 gv = _mm512_fmadd_pd(_mm512_set1_pd(ra[0]), va0, gv);
@@ -4399,20 +4365,10 @@ cdef extern from *:
                                            O2 + (ptrdiff_t)b2 * 78, O3 + (ptrdiff_t)b3 * 78};
                     const double sas[4] = {S0[a0], S1[a1], S2[a2], S3[a3]};
                     const double sbs[4] = {S0[b0], S1[b1], S2[b2], S3[b3]};
-                    for (int b = 0; b < 4; ++b) {
-                        if (ha[b] >= 1e-300 && hb[b] >= 1e-300) {
-                            double r0, r1;
-                            hapla_inv2(ha[b], hb[b], &r0, &r1);
-                            const double rs0 = sas[b] * r0, rs1 = sbs[b] * r1;
-                            hapla_axpy2_q_f64_avx512(gi, pas[b], pbs[b], r0, r1, 12);
-                            hapla_axpy2_q_f32_avx512(
-                                hi, oas[b], obs[b],
-                                hapla_cap_f32(rs0 * rs0, 1e28), hapla_cap_f32(rs1 * rs1, 1e28), 78);
-                        } else {
-                            hapla_acc_Q_slow_f32(gi, hi, pas[b], oas[b], sas[b], ha[b], 1.0, 12, 78);
-                            hapla_acc_Q_slow_f32(gi, hi, pbs[b], obs[b], sbs[b], hb[b], 1.0, 12, 78);
-                        }
-                    }
+                    HAPLA_Q4_SLOW_LOOP(
+                        gi, hi, 12, 78, 1e28, hapla_cap_f32,
+                        hapla_axpy1_f64_avx512, hapla_axpy2_q_f64_avx512,
+                        hapla_axpy1_f32_avx512, hapla_axpy2_q_f32_avx512, hapla_acc_Q_slow_f32);
                     continue;
                 }
                 const __m256d inv = _mm256_div_pd(one4, hprod);
@@ -4424,8 +4380,7 @@ cdef extern from *:
                 float wa[4], wb[4];
                 _mm256_storeu_pd(ra, rva);
                 _mm256_storeu_pd(rb, rvb);
-                _mm_storeu_ps(wa, _mm256_cvtpd_ps(_mm256_min_pd(_mm256_mul_pd(rsa, rsa), cap4)));
-                _mm_storeu_ps(wb, _mm256_cvtpd_ps(_mm256_min_pd(_mm256_mul_pd(rsb, rsb), cap4)));
+                HAPLA_Q4_WEIGHTS_F32(rsa, rsb, cap4, a0, b0, a1, b1, a2, b2, a3, b3, wa, wb);
 
                 __m512d g0 = _mm512_loadu_pd(gi);
                 __m256d g1 = _mm256_loadu_pd(gi + 8);
@@ -4519,20 +4474,10 @@ cdef extern from *:
                 const float *oas[4] = {oa0, oa1, oa2, oa3}, *obs[4] = {ob0, ob1, ob2, ob3};
                 const double sas[4] = {S0[a0], S1[a1], S2[a2], S3[a3]};
                 const double sbs[4] = {S0[b0], S1[b1], S2[b2], S3[b3]};
-                for (int b = 0; b < 4; ++b) {
-                    if (ha[b] >= 1e-300 && hb[b] >= 1e-300) {
-                        double r0, r1;
-                        hapla_inv2(ha[b], hb[b], &r0, &r1);
-                        const double rs0 = sas[b] * r0, rs1 = sbs[b] * r1;
-                        hapla_axpy2_q_f64_avx512(gi, pas[b], pbs[b], r0, r1, K);
-                        hapla_axpy2_q_f32_avx512(
-                            hi, oas[b], obs[b],
-                            hapla_cap_f32(rs0 * rs0, 1e28), hapla_cap_f32(rs1 * rs1, 1e28), kp);
-                    } else {
-                        hapla_acc_Q_slow_f32(gi, hi, pas[b], oas[b], sas[b], ha[b], 1.0, K, kp);
-                        hapla_acc_Q_slow_f32(gi, hi, pbs[b], obs[b], sbs[b], hb[b], 1.0, K, kp);
-                    }
-                }
+                HAPLA_Q4_SLOW_LOOP(
+                    gi, hi, K, kp, 1e28, hapla_cap_f32,
+                    hapla_axpy1_f64_avx512, hapla_axpy2_q_f64_avx512,
+                    hapla_axpy1_f32_avx512, hapla_axpy2_q_f32_avx512, hapla_acc_Q_slow_f32);
                 continue;
             }
             const __m256d inv = _mm256_div_pd(one4, hprod);
@@ -4544,8 +4489,7 @@ cdef extern from *:
             float wa[4], wb[4];
             _mm256_storeu_pd(ra, rva);
             _mm256_storeu_pd(rb, rvb);
-            _mm_storeu_ps(wa, _mm256_cvtpd_ps(_mm256_min_pd(_mm256_mul_pd(rsa, rsa), cap4)));
-            _mm_storeu_ps(wb, _mm256_cvtpd_ps(_mm256_min_pd(_mm256_mul_pd(rsb, rsb), cap4)));
+            HAPLA_Q4_WEIGHTS_F32(rsa, rsb, cap4, a0, b0, a1, b1, a2, b2, a3, b3, wa, wb);
 
             {
                 const __m512d g0 = _mm512_set1_pd(ra[0]), g1 = _mm512_set1_pd(rb[0]);
@@ -5833,17 +5777,54 @@ def em(
     const f64[::1] weights = None,
 ):
     cdef:
-        Py_ssize_t W = Z.shape[0] if rows is None else rows.shape[0]
+        Py_ssize_t W_all = Z.shape[0]
+        Py_ssize_t W = W_all if rows is None else rows.shape[0]
         Py_ssize_t N = Q.shape[0], K = Q.shape[1], B = min(W, qt.shape[0])
-        Py_ssize_t tile = qt.shape[1], j, beg, end, b, t, w, i, k, l, C
+        Py_ssize_t tile = qt.shape[1], j, beg, end, b, t, w, i, k, l, C, c_max = 0
         int simd = 2 if (K > 4 and hapla_has_avx512()) else (1 if hapla_has_avx2_fma() else 0)
         bint missing
         f64* out
         f64* work
-    if tile < 1 or qt.shape[2] != K or (W and B < 1):
+        u8* seen = NULL
+    if (
+        K < 1
+        or tile < 1
+        or qt.shape[2] != K
+        or (W and B < 1)
+        or Z.shape[1] != 2 * N
+        or k_vec.shape[0] != W_all
+        or c_vec.shape[0] != W_all + 1
+        or T.shape[0] != N
+        or T.shape[1] != K
+        or (obs is not None and obs.shape[0] != W_all)
+        or (P_new is not None and P_new.shape[0] != P.shape[0])
+    ):
         raise ValueError("Invalid EM workspace dimensions")
-    if weights is not None and weights.shape[0] != Z.shape[0]:
+    if weights is not None and weights.shape[0] != W_all:
         raise ValueError("Window weights do not match assignments")
+    if rows is not None and P_new is not None and W > 0 and W_all > 0:
+        seen = <u8*>calloc(<size_t>W_all, 1)
+        if seen == NULL:
+            raise MemoryError("Unable to allocate EM row validation buffer")
+    try:
+        for t in range(W):
+            w = t if rows is None else rows[t]
+            if w < 0 or w >= W_all:
+                raise ValueError("Window index out of bounds")
+            if seen != NULL:
+                if seen[w]:
+                    raise ValueError("Duplicate window index in rows")
+                seen[w] = 1
+            C = k_vec[w]
+            if <Py_ssize_t>c_vec[w] + C * K > P.shape[0]:
+                raise ValueError("Window frequency slice exceeds P buffer")
+            if C > c_max:
+                c_max = C
+    finally:
+        free(seen)
+    if tile >= N and P_new is not None and W > 0:
+        if pt.shape[0] < B or pt.shape[1] < c_max * K:
+            raise ValueError("Invalid EM workspace dimensions")
 
     # Direct native callers may update P in place without a spare output buffer
     if tile < N and P_new is not None and P.shape[0] and &P[0] == &P_new[0]:
@@ -5937,7 +5918,7 @@ def observedCounts(const u8[:, ::1] Z, const u32[::1] rows = None):
 
 
 ### Validate mapped labels without allocating chromosome-sized boolean arrays
-cpdef void validateLabels(const u8[:, ::1] Z, const u32[::1] k_vec):
+cpdef void validateLabels(const u8[:, ::1] Z, const u32[::1] k_vec, int threads = 0):
     cdef:
         Py_ssize_t w, i
         int bad = 0
@@ -5946,9 +5927,15 @@ cpdef void validateLabels(const u8[:, ::1] Z, const u32[::1] k_vec):
     for w in range(k_vec.shape[0]):
         if k_vec[w] > 255:
             raise ValueError("Admixture requires 0..255 clusters per window")
-    for w in prange(Z.shape[0], nogil=True, schedule="static"):
-        for i in range(Z.shape[1]):
-            bad |= (Z[w, i] != 255) & (Z[w, i] >= k_vec[w])
+    if threads == 1:
+        with nogil:
+            for w in range(Z.shape[0]):
+                for i in range(Z.shape[1]):
+                    bad |= (Z[w, i] != 255) & (Z[w, i] >= k_vec[w])
+    else:
+        for w in prange(Z.shape[0], nogil=True, schedule="static"):
+            for i in range(Z.shape[1]):
+                bad |= (Z[w, i] != 255) & (Z[w, i] >= k_vec[w])
     if bad:
         raise ValueError("Observed assignment is outside its window's cluster range")
 
@@ -5965,6 +5952,12 @@ cpdef void accelQ(
         Py_ssize_t N = Q.shape[0], K = Q.shape[1], i, k
         f64 S
     if obs is None:
+        if W <= 0:
+            for i in prange(N, schedule="guided"):
+                for k in range(K):
+                    Q_new[i, k] = Q[i, k]
+                    Q_tmp[i, k] = 0.0
+            return
         S = 1.0 / <f64>(W << 1)
         for i in prange(N, schedule="guided"):
             _updateQ(&Q[i, 0], &Q_new[i, 0], &Q_tmp[i, 0], S, K)
@@ -6073,16 +6066,16 @@ def alsStepP(
 ):
     cdef:
         Py_ssize_t W = k_vec.shape[0], M = Y.shape[0], D = Y.shape[1], K = P.shape[1]
-        Py_ssize_t B = min(64, max(1, W // 64)), b, k, l, d
+        Py_ssize_t B = min(64, max(1, W // 64)), b, w, k, l, d
         int simd = 2 if (K > 8 and hapla_has_avx512()) else (1 if hapla_has_avx2_fma() else 0), mem_err = 0
-        const f32* y_ptr = &Y[0, 0] if M > 0 and D > 0 else NULL
-        f32* p_ptr = &P[0, 0] if M > 0 and K > 0 else NULL
-        const f32* m1_ptr = &M1[0, 0] if M1 is not None and D > 0 and K > 0 else NULL
-        const f32* pv_ptr = &p_vec[0] if M > 0 else NULL
-        const f32* sh_ptr = &shift[0] if shift is not None and K > 0 else NULL
-        const f32* wt_ptr = &weights[0] if weights is not None and M > 0 else NULL
-        const u32* kv_ptr = &k_vec[0] if W > 0 else NULL
-        const u32* cv_ptr = &c_vec[0]
+        const f32* y_ptr = NULL
+        f32* p_ptr = NULL
+        const f32* m1_ptr = NULL
+        const f32* pv_ptr = NULL
+        const f32* sh_ptr = NULL
+        const f32* wt_ptr = NULL
+        const u32* kv_ptr = NULL
+        const u32* cv_ptr = NULL
         f64[:, :, ::1] ptp_b
         f64[:, :, ::1] ytp_b
         f64[:, ::1] pp_b
@@ -6092,10 +6085,28 @@ def alsStepP(
         f32[:, ::1] ptp_out = np.zeros((K, K), dtype=np.float32)
         f32[:, ::1] ytp_out = np.zeros((D, K), dtype=np.float32)
         f32[::1] pp_out = np.zeros(K, dtype=np.float32)
-    if (M1 is None) != (shift is None):
+    if (
+        (M1 is None) != (shift is None)
+        or P.shape[0] != M
+        or p_vec.shape[0] != M
+        or c_vec.shape[0] != W + 1
+        or (M1 is not None and (M1.shape[0] != D or M1.shape[1] != K or shift.shape[0] != K))
+        or (weights is not None and weights.shape[0] != M)
+    ):
         raise ValueError("Invalid ALS update arguments")
-    if M == 0 or W == 0:
+    if M == 0 or W == 0 or K == 0 or D == 0:
         return np.asarray(ptp_out), np.asarray(ytp_out), np.asarray(pp_out)
+    for w in range(W):
+        if <Py_ssize_t>c_vec[w] + <Py_ssize_t>k_vec[w] > M:
+            raise ValueError("Invalid ALS update arguments")
+    y_ptr = &Y[0, 0]
+    p_ptr = &P[0, 0]
+    m1_ptr = &M1[0, 0] if M1 is not None else NULL
+    pv_ptr = &p_vec[0]
+    sh_ptr = &shift[0] if shift is not None else NULL
+    wt_ptr = &weights[0] if weights is not None else NULL
+    kv_ptr = &k_vec[0]
+    cv_ptr = &c_vec[0]
     ptp_b = np.empty((B, K, K), dtype=np.float64)
     ytp_b = np.empty((B, D, K), dtype=np.float64)
     pp_b = np.empty((B, K), dtype=np.float64)
@@ -6454,8 +6465,8 @@ def sqpP(
         Py_ssize_t W = W_all if rows is None else rows.shape[0]
         Py_ssize_t N = Q.shape[0], K = Q.shape[1], kp = K * (K + 1) // 2
         bint use_f32 = q_out_f is not None and h_f is not None
-        Py_ssize_t q_cap, batch_cap = 0, ngrp, grp
-        int nt = min(ws_d.shape[0], max(1, omp.omp_get_max_threads()))
+        Py_ssize_t q_cap, batch_cap = 0, ngrp, grp, c_max = 1
+        int nt
         int simd = 2 if (K > 4 and hapla_has_avx512()) else (1 if hapla_has_avx2_fma() else 0)
         Py_ssize_t i, j, w, off, C, i0, ni, tid
         bint has_rows = rows is not None
@@ -6464,16 +6475,16 @@ def sqpP(
         bint has_like = like is not None
         bint miss, precomp
         f64 wt, ll_w, total = 0.0
-        const u8* z_ptr = &Z[0, 0] if W_all > 0 and N > 0 else NULL
-        const f64* p_ptr = &P[0] if P.shape[0] > 0 else NULL
-        f64* pout_ptr = &P_out[0] if P_out.shape[0] > 0 else NULL
-        const f64* q_ptr = &Q[0, 0] if N > 0 else NULL
-        const u32* k_ptr = &k_vec[0] if W_all > 0 else NULL
-        const u32* c_ptr = &c_vec[0]
-        const u32* rows_ptr = &rows[0] if has_rows and W > 0 else NULL
-        const u32* obs_ptr = &obs[0] if has_obs and W_all > 0 else NULL
-        const f64* wt_ptr = &weights[0] if has_weights and W_all > 0 else NULL
-        f64* like_ptr = &like[0] if has_like and W > 0 else NULL
+        const u8* z_ptr = NULL
+        const f64* p_ptr = NULL
+        f64* pout_ptr = NULL
+        const f64* q_ptr = NULL
+        const u32* k_ptr = NULL
+        const u32* c_ptr = NULL
+        const u32* rows_ptr = NULL
+        const u32* obs_ptr = NULL
+        const f64* wt_ptr = NULL
+        f64* like_ptr = NULL
         f64* qo_ptr = NULL
         f32* qof_ptr = NULL
         f32* hf_ptr = NULL
@@ -6486,30 +6497,86 @@ def sqpP(
         f64* batch_d = NULL
         f32* batch_f = NULL
         int* batch_i = NULL
+        u8* seen = NULL
     if not 1 <= K <= 46340:
         raise ValueError("SQP requires 1 <= K <= 46340")
-    if W_all != k_vec.shape[0] or c_vec.shape[0] != W_all + 1 or Z.shape[1] != 2 * N:
+    if (
+        W_all != k_vec.shape[0]
+        or c_vec.shape[0] != W_all + 1
+        or Z.shape[1] != 2 * N
+        or P_out.shape[0] != P.shape[0]
+    ):
         raise ValueError("Invalid SQP P dimensions")
+    if has_obs and obs.shape[0] != W_all:
+        raise ValueError("Invalid observed haplotype dimensions")
     if has_weights and weights.shape[0] != W_all:
         raise ValueError("Invalid window weight dimensions")
     if has_like and like.shape[0] < W:
         raise ValueError("Invalid likelihood buffer dimensions")
+    if (q_out_f is None) != (h_f is None):
+        raise ValueError("Provide both float32 Q outer-product and Hessian buffers")
     if not use_f32 and q_out is None:
         raise ValueError("Missing float64 Q outer-product buffer")
+    if ws_d.shape[0] < 1 or ws_i.shape[0] < 1 or ws_u8.shape[0] < 1:
+        raise ValueError("Invalid SQP P workspace dimensions")
     if W == 0 or N == 0:
         return 0.0
+    if has_rows and W_all > 0:
+        seen = <u8*>calloc(<size_t>W_all, 1)
+        if seen == NULL:
+            raise MemoryError("Unable to allocate SQP row validation buffer")
+    try:
+        for j in range(W):
+            w = rows[j] if has_rows else j
+            if w < 0 or w >= W_all:
+                raise ValueError("Window index out of bounds")
+            if seen != NULL:
+                if seen[w]:
+                    raise ValueError("Duplicate window index in rows")
+                seen[w] = 1
+            C = k_vec[w]
+            if <Py_ssize_t>c_vec[w] + C * K > P.shape[0]:
+                raise ValueError("Window frequency slice exceeds P buffer")
+            if C > c_max:
+                c_max = C
+    finally:
+        free(seen)
+    if (
+        ws_d.shape[1] < hapla_p_ws_doubles(<int>c_max, <int>K)
+        or ws_i.shape[1] < hapla_p_ws_ints(<int>c_max, <int>K)
+        or ws_u8.shape[1] < hapla_p_ws_u8(<int>c_max, <int>K)
+    ):
+        raise ValueError("Invalid SQP P workspace dimensions")
+    nt = <int>min(
+        min(ws_d.shape[0], min(ws_i.shape[0], ws_u8.shape[0])),
+        <Py_ssize_t>max(1, omp.omp_get_max_threads()),
+    )
     if use_f32:
+        if q_out_f.shape[0] < 1 or q_out_f.shape[1] < kp or h_f.shape[0] < 1 or h_f.shape[1] < c_max * kp:
+            raise ValueError("Invalid SQP float32 P workspace dimensions")
         q_cap = q_out_f.shape[0]
         qof_ptr = &q_out_f[0, 0]
-        nt = min(nt, <int>h_f.shape[0])
+        nt = <int>min(<Py_ssize_t>nt, h_f.shape[0])
     else:
+        if q_out.shape[0] < 1 or q_out.shape[1] < kp:
+            raise ValueError("Invalid SQP Q outer-product buffer dimensions")
         q_cap = q_out.shape[0]
         qo_ptr = &q_out[0, 0]
+    z_ptr = &Z[0, 0]
+    p_ptr = &P[0] if P.shape[0] > 0 else NULL
+    pout_ptr = &P_out[0] if P_out.shape[0] > 0 else NULL
+    q_ptr = &Q[0, 0]
+    k_ptr = &k_vec[0]
+    c_ptr = &c_vec[0]
+    rows_ptr = &rows[0] if has_rows else NULL
+    obs_ptr = &obs[0] if has_obs else NULL
+    wt_ptr = &weights[0] if has_weights else NULL
+    like_ptr = &like[0] if has_like else NULL
     precomp = q_cap >= N and (N * kp * (4 if use_f32 else 8) <= (64 << 20) or N <= 64)
     if not precomp:
         if q_cap < 64:
             raise ValueError("SQP Q outer-product buffer too small for tiled path")
-        nt = min(nt, <int>(q_cap // 64))
+        nt = <int>min(<Py_ssize_t>nt, q_cap // 64)
     if simd >= 1 and precomp and W >= 4:
         batch_cap = (96 << 10) // max(1, K * 8 + kp * (4 if use_f32 else 8))
         if batch_cap >= 8:
@@ -6800,7 +6867,7 @@ def sqpQ(
         Py_ssize_t N = Q.shape[0], K = Q.shape[1], kp = K * (K + 1) // 2
         bint use_f32 = p_out_f is not None and hq_blk is not None
         Py_ssize_t p_cap
-        int nt = min(ws_d.shape[0], max(1, omp.omp_get_max_threads()))
+        int nt
         int simd = 2 if (K > 4 and hapla_has_avx512()) else (1 if hapla_has_avx2_fma() else 0)
         Py_ssize_t bi = 64 if N >= 512 else (16 if N >= 128 else 1)
         Py_ssize_t n_blk = (N + bi - 1) // bi
@@ -6810,21 +6877,21 @@ def sqpQ(
         bint has_y = y is not None
         bint has_weights = weights is not None
         f64 total = 0.0
-        const u8* z_ptr = &Z[0, 0] if W_all > 0 and N > 0 else NULL
-        const f64* p_ptr = &P[0] if P.shape[0] > 0 else NULL
-        const f64* q_ptr = &Q[0, 0] if N > 0 else NULL
-        f64* qout_ptr = &Q_out[0, 0] if N > 0 else NULL
+        const u8* z_ptr = NULL
+        const f64* p_ptr = NULL
+        const f64* q_ptr = NULL
+        f64* qout_ptr = NULL
         f64* po_ptr = NULL
         f32* pof_ptr = NULL
-        f64* gq_ptr = &gq[0, 0] if N > 0 else NULL
-        f64* hq_ptr = &hq[0, 0] if N > 0 else NULL
-        const u8* y_ptr = &y[0] if has_y and N > 0 else NULL
-        f64* ll_ptr = &s_ll[0] if score and N > 0 else NULL
-        const u32* k_ptr = &k_vec[0] if W_all > 0 else NULL
-        const u32* c_ptr = &c_vec[0]
-        const u32* rows_ptr = &rows[0] if has_rows and W > 0 else NULL
-        const u32* obs_ptr = &obs[0] if has_obs and W_all > 0 else NULL
-        const f64* wt_ptr = &weights[0] if has_weights and W_all > 0 else NULL
+        f64* gq_ptr = NULL
+        f64* hq_ptr = NULL
+        const u8* y_ptr = NULL
+        f64* ll_ptr = NULL
+        const u32* k_ptr = NULL
+        const u32* c_ptr = NULL
+        const u32* rows_ptr = NULL
+        const u32* obs_ptr = NULL
+        const f64* wt_ptr = NULL
         Py_ssize_t* slab_mem = NULL
         Py_ssize_t* slab_off = NULL
         Py_ssize_t* slab_beg = NULL
@@ -6832,12 +6899,39 @@ def sqpQ(
         f64* p_scale = NULL
     if not 1 <= K <= 46340:
         raise ValueError("SQP requires 1 <= K <= 46340")
-    if W_all != k_vec.shape[0] or c_vec.shape[0] != W_all + 1 or Z.shape[1] != 2 * N:
+    if (
+        W_all != k_vec.shape[0]
+        or c_vec.shape[0] != W_all + 1
+        or Z.shape[1] != 2 * N
+        or Q_out.shape[0] != N
+        or Q_out.shape[1] != K
+        or gq.shape[0] != N
+        or gq.shape[1] != K
+        or hq.shape[0] != N
+        or hq.shape[1] != kp
+    ):
         raise ValueError("Invalid SQP Q dimensions")
+    if has_obs and obs.shape[0] != W_all:
+        raise ValueError("Invalid observed haplotype dimensions")
+    if has_y and y.shape[0] != N:
+        raise ValueError("Invalid supervised label dimensions")
+    if score and s_ll.shape[0] < N:
+        raise ValueError("Invalid sample log-likelihood buffer dimensions")
     if has_weights and weights.shape[0] != W_all:
         raise ValueError("Invalid window weight dimensions")
+    if (p_out_f is None) != (hq_blk is None):
+        raise ValueError("Provide both float32 P outer-product and Hessian buffers")
     if not use_f32 and p_out is None:
         raise ValueError("Missing float64 P outer-product buffer")
+    if (
+        ws_d.shape[0] < 1
+        or ws_i.shape[0] < 1
+        or ws_u8.shape[0] < 1
+        or ws_d.shape[1] < hapla_q_ws_doubles(<int>K)
+        or ws_i.shape[1] < hapla_q_ws_ints(<int>K)
+        or ws_u8.shape[1] < K
+    ):
+        raise ValueError("Invalid SQP Q workspace dimensions")
     if N == 0:
         return 0.0
     if W == 0:
@@ -6845,13 +6939,48 @@ def sqpQ(
             for k in range(K):
                 Q_out[i, k] = Q[i, k]
         return 0.0
+    nt = <int>min(
+        min(ws_d.shape[0], min(ws_i.shape[0], ws_u8.shape[0])),
+        <Py_ssize_t>max(1, omp.omp_get_max_threads()),
+    )
     if use_f32:
+        if (
+            p_out_f.shape[0] < 1
+            or p_out_f.shape[1] < kp
+            or hq_blk.shape[0] < 1
+            or hq_blk.shape[1] < bi * kp
+        ):
+            raise ValueError("Invalid SQP float32 Q workspace dimensions")
         p_cap = p_out_f.shape[0]
         pof_ptr = &p_out_f[0, 0]
-        nt = min(nt, <int>hq_blk.shape[0])
+        nt = <int>min(<Py_ssize_t>nt, hq_blk.shape[0])
     else:
+        if p_out.shape[0] < 1 or p_out.shape[1] < kp:
+            raise ValueError("Invalid SQP P outer-product buffer dimensions")
         p_cap = p_out.shape[0]
         po_ptr = &p_out[0, 0]
+    for j in range(W):
+        w = rows[j] if has_rows else j
+        if w < 0 or w >= W_all:
+            raise ValueError("Window index out of bounds")
+        c = k_vec[w]
+        if <Py_ssize_t>c_vec[w] + c * K > P.shape[0]:
+            raise ValueError("Window frequency slice exceeds P buffer")
+        if c > p_cap:
+            raise ValueError("SQP P outer-product buffer smaller than window clusters")
+    z_ptr = &Z[0, 0]
+    p_ptr = &P[0] if P.shape[0] > 0 else NULL
+    q_ptr = &Q[0, 0]
+    qout_ptr = &Q_out[0, 0]
+    gq_ptr = &gq[0, 0]
+    hq_ptr = &hq[0, 0]
+    y_ptr = &y[0] if has_y else NULL
+    ll_ptr = &s_ll[0] if score else NULL
+    k_ptr = &k_vec[0]
+    c_ptr = &c_vec[0]
+    rows_ptr = &rows[0] if has_rows else NULL
+    obs_ptr = &obs[0] if has_obs else NULL
+    wt_ptr = &weights[0] if has_weights else NULL
     slab_mem = <Py_ssize_t*>malloc(<size_t>(3 * W + 1) * sizeof(Py_ssize_t))
     p_scale = <f64*>malloc(<size_t>max(1, p_cap) * sizeof(f64))
     if slab_mem == NULL or p_scale == NULL:
@@ -6871,8 +7000,6 @@ def sqpQ(
             while s1 < W:
                 w = rows[s1] if has_rows else s1
                 c = k_vec[w]
-                if c > p_cap:
-                    raise ValueError("SQP P outer-product buffer smaller than window clusters")
                 if used > 0 and used + c > p_cap:
                     break
                 slab_off[s1] = used
@@ -7135,12 +7262,25 @@ cpdef void zalGram(
 ) noexcept nogil:
     cdef:
         Py_ssize_t a, k, n_q = UQ.shape[1]
-        const f32* up = &UP[0, 0] if UP is not None and UP.shape[1] > 0 else NULL
-        const f32* vp = &VP[0, 0] if VP is not None and VP.shape[1] > 0 else NULL
-        const f32* uq = &UQ[0, 0] if n_q > 0 else NULL
-        const f32* vq = &VQ[0, 0] if n_q > 0 else NULL
-    if n <= 0 or n > 3:
+        const f32* up = NULL
+        const f32* vp = NULL
+        const f32* uq = NULL
+        const f32* vq = NULL
+    if n <= 0 or n > 3 or last < 0 or last >= n or A.shape[0] < n or A.shape[1] < n or b.shape[0] < n:
         return
+    if (
+        UP is not None
+        and VP is not None
+        and UP.shape[0] >= n
+        and VP.shape[0] >= n
+        and UP.shape[1] == VP.shape[1]
+        and UP.shape[1] > 0
+    ):
+        up = &UP[0, 0]
+        vp = &VP[0, 0]
+    if UQ.shape[0] >= n and VQ.shape[0] >= n and UQ.shape[1] == VQ.shape[1] and n_q > 0:
+        uq = &UQ[0, 0]
+        vq = &VQ[0, 0]
     for a in range(n):
         b[a] = 0.0
         for k in range(n):
@@ -7169,7 +7309,8 @@ cdef inline void _zalApplyPWindow(
         f64 c1 = coeff[1] if n >= 2 else 0.0
         f64 c2 = coeff[2] if n >= 3 else 0.0
         f64 d
-        u8[256] act
+        u8* act
+        u8[256] stack_act
     if n == 1:
         for j in range(off, off + C * K):
             pout[j] = p1[j] + c0 * <f64>vp[j]
@@ -7187,8 +7328,18 @@ cdef inline void _zalApplyPWindow(
             for a in range(n):
                 d += coeff[a] * <f64>vp[a * n_p + j]
             pout[j] = p1[j] + d
-    for k in range(K):
-        hapla_project_simplex(&pout[off + k], C, K, PRO_MIN, &act[0])
+    if C <= 256:
+        for k in range(K):
+            hapla_project_simplex(&pout[off + k], C, K, PRO_MIN, &stack_act[0])
+    else:
+        act = <u8*>malloc(<size_t>C)
+        if act != NULL:
+            for k in range(K):
+                hapla_project_simplex(&pout[off + k], C, K, PRO_MIN, act)
+            free(act)
+        else:
+            for k in range(K):
+                _simplex(&pout[off + k], C, K)
 
 
 ### Extrapolate P with ZAL coefficients and project every column onto the floored simplex
@@ -7208,8 +7359,21 @@ cpdef void zalApplyP(
         f64* pout
         const f32* vp
         const f64* cp
-    if W == 0 or n_p == 0 or n == 0:
+    if (
+        W == 0
+        or n_p == 0
+        or n == 0
+        or K <= 0
+        or P_out.shape[0] != n_p
+        or VP.shape[0] < n
+        or VP.shape[1] != n_p
+        or c_vec.shape[0] < W
+    ):
         return
+    for w in range(W):
+        C = k_vec[w]
+        if <Py_ssize_t>c_vec[w] > n_p or (C > 0 and C > (n_p - <Py_ssize_t>c_vec[w]) // K):
+            return
     p1 = &P1[0]
     pout = &P_out[0]
     vp = &VP[0, 0]

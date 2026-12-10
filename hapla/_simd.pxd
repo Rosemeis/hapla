@@ -14,15 +14,17 @@ cdef extern from *:
     #if defined(__GNUC__) || defined(__clang__)
     #define HAPLA_RESTRICT __restrict__
     #define HAPLA_ALWAYS_INLINE __attribute__((always_inline))
+    #define HAPLA_NOINLINE __attribute__((noinline))
     #define HAPLA_ALIGN(n) __attribute__((aligned(n)))
-    #elif defined(_MSC_VER)
-    #define HAPLA_RESTRICT __restrict
-    #define HAPLA_ALWAYS_INLINE __forceinline
-    #define HAPLA_ALIGN(n) __declspec(align(n))
+    #define HAPLA_LIKELY(x) __builtin_expect(!!(x), 1)
+    #define HAPLA_UNLIKELY(x) __builtin_expect(!!(x), 0)
     #else
     #define HAPLA_RESTRICT restrict
     #define HAPLA_ALWAYS_INLINE
+    #define HAPLA_NOINLINE
     #define HAPLA_ALIGN(n)
+    #define HAPLA_LIKELY(x) (!!(x))
+    #define HAPLA_UNLIKELY(x) (!!(x))
     #endif
 
     #if defined(_OPENMP) && _OPENMP >= 201307
@@ -31,8 +33,8 @@ cdef extern from *:
     #define HAPLA_OMP_SIMD(...)
     #endif
 
-    #if (defined(__aarch64__) || defined(__arm64__) || defined(_M_ARM64)) && \
-            (defined(__ARM_NEON) || defined(__ARM_NEON__) || defined(_M_ARM64)) && \
+    #if (defined(__aarch64__) || defined(__arm64__)) && \
+            (defined(__ARM_NEON) || defined(__ARM_NEON__)) && \
             !defined(__AARCH64EB__) && \
             !(defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__)
     #define HAPLA_NEON 1
@@ -41,8 +43,7 @@ cdef extern from *:
     #define HAPLA_NEON 0
     #endif
 
-    #if defined(__SSE2__) || defined(_M_X64) || defined(_M_AMD64) || \
-            (defined(_M_IX86_FP) && _M_IX86_FP >= 2)
+    #if defined(__SSE2__)
     #define HAPLA_SSE2 1
     #include <emmintrin.h>
     #else

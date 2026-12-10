@@ -344,7 +344,7 @@ class DeconvolutionTests(TemporaryTests):
         vcf_cy.filterTracts(tr, 3, breaks=[4, 2, 2])
         np.testing.assert_array_equal(tr, [[-1, -1, -1, -1, 1, 1, 1], [-1, -1, -1, -1, 2, 2, 2]])
 
-        # Physical tract filter: span from the first window start to the last window end, masked runs untouched
+        # Physical tract filter: span from first start to last end, masked runs untouched
         tr = np.array([[0, 0, 1, 1, 1, -1, 2], [3, 3, 3, 3, 3, 3, 3]], np.int16)
         beg, end = np.arange(7) * 100 + 1, np.arange(7) * 100 + 100
         vcf_cy.filterTracts(tr, 0, bounds=(beg, end), min_bp=250)

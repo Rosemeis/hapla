@@ -2939,8 +2939,13 @@ hapla_simd_caps()
 
 
 ### Grow one native buffer on demand without losing the previous pointer on OOM
+cdef Py_ssize_t SSIZE_MAX_VAL = <Py_ssize_t>((<size_t>-1) >> 1)
+
+
 cdef inline int _grow(void** ptr, Py_ssize_t* cap, Py_ssize_t need, size_t elem) noexcept nogil:
     cdef void* p
+    if need < 0 or (elem > 0 and <size_t>need > (<size_t>-1) // elem):
+        return -1
     if need <= cap[0]:
         return 0
     p = realloc(ptr[0], <size_t>need * elem)
@@ -3113,6 +3118,8 @@ cdef class ClusterScratch:
     ### Ensure unique-pattern buffer capacities
     cdef int ensureUnique(self, Py_ssize_t cap_u, Py_ssize_t Q) noexcept nogil:
         cdef Py_ssize_t c
+        if cap_u < 0 or Q < 0 or (Q > 0 and cap_u > SSIZE_MAX_VAL // Q):
+            return -1
         if cap_u > self.cap_U:
             c = self.cap_U
             if _grow(<void**>&self.w, &c, cap_u, sizeof(u32)) < 0:
@@ -3150,6 +3157,14 @@ cdef class ClusterScratch:
     ### Ensure per-window variant, word-stride, and center-distance capacities
     cdef int ensureBQ(self, Py_ssize_t B, Py_ssize_t Q, int K_max) noexcept nogil:
         cdef Py_ssize_t c
+        if (
+            B < 0
+            or Q < 0
+            or K_max < 0
+            or (B > 0 and <Py_ssize_t>K_max > SSIZE_MAX_VAL // B)
+            or Q > SSIZE_MAX_VAL // 256
+        ):
+            return -1
         if self.D_cc == NULL:
             self.D_cc = <u32*>malloc(<size_t>(256 * 256) * sizeof(u32))
             if self.D_cc == NULL:
@@ -3181,6 +3196,8 @@ cdef class ClusterScratch:
     ### Ensure adaptive root-block cache capacities
     cdef int ensureRoot(self, Py_ssize_t H, Py_ssize_t U_root, Py_ssize_t Q) noexcept nogil:
         cdef Py_ssize_t c
+        if H < 0 or U_root < 0 or Q < 0 or (Q > 0 and U_root > SSIZE_MAX_VAL // Q):
+            return -1
         if _grow(<void**>&self.root_inv, &self.cap_root_H, H, sizeof(u32)) < 0:
             return -1
         if U_root > self.cap_root_U:
@@ -3196,6 +3213,8 @@ cdef class ClusterScratch:
     ### Ensure adaptive missing-haplotype cache capacities
     cdef int ensureMiss(self, Py_ssize_t cap_m, Py_ssize_t Q) noexcept nogil:
         cdef Py_ssize_t c
+        if cap_m < 0 or Q < 0 or (Q > 0 and cap_m > SSIZE_MAX_VAL // Q):
+            return -1
         if cap_m > self.cap_miss:
             c = self.cap_miss
             if _grow(<void**>&self.miss_idx, &c, cap_m, sizeof(u32)) < 0:
@@ -3218,42 +3237,46 @@ cdef class ClusterScratch:
     cdef int ensureArena(
         self, Py_ssize_t add_n, Py_ssize_t add_u8, Py_ssize_t add_u32, Py_ssize_t add_u64
     ) noexcept nogil:
-        cdef Py_ssize_t need
+        cdef Py_ssize_t need, dbl
+        if (
+            add_n < 0 or add_u8 < 0 or add_u32 < 0 or add_u64 < 0
+            or add_n > SSIZE_MAX_VAL - self.an_n
+            or add_u8 > SSIZE_MAX_VAL - self.an_u8_n
+            or add_u32 > SSIZE_MAX_VAL - self.an_u32_n
+            or add_u64 > SSIZE_MAX_VAL - self.an_u64_n
+        ):
+            return -1
         need = self.an_n + add_n
         if need > self.cap_an_nodes:
-            if _grow(
-                <void**>&self.an_nodes,
-                &self.cap_an_nodes,
-                max(need, max(<Py_ssize_t>32, self.cap_an_nodes << 1)),
-                sizeof(AdaptiveNode),
-            ) < 0:
+            dbl = (
+                SSIZE_MAX_VAL if self.cap_an_nodes > (SSIZE_MAX_VAL >> 1)
+                else max(<Py_ssize_t>32, self.cap_an_nodes << 1)
+            )
+            if _grow(<void**>&self.an_nodes, &self.cap_an_nodes, max(need, dbl), sizeof(AdaptiveNode)) < 0:
                 return -1
         need = self.an_u8_n + add_u8
         if need > self.cap_an_u8:
-            if _grow(
-                <void**>&self.an_u8,
-                &self.cap_an_u8,
-                max(need, max(<Py_ssize_t>4096, self.cap_an_u8 << 1)),
-                sizeof(u8),
-            ) < 0:
+            dbl = (
+                SSIZE_MAX_VAL if self.cap_an_u8 > (SSIZE_MAX_VAL >> 1)
+                else max(<Py_ssize_t>4096, self.cap_an_u8 << 1)
+            )
+            if _grow(<void**>&self.an_u8, &self.cap_an_u8, max(need, dbl), sizeof(u8)) < 0:
                 return -1
         need = self.an_u32_n + add_u32
         if need > self.cap_an_u32:
-            if _grow(
-                <void**>&self.an_u32,
-                &self.cap_an_u32,
-                max(need, max(<Py_ssize_t>4096, self.cap_an_u32 << 1)),
-                sizeof(u32),
-            ) < 0:
+            dbl = (
+                SSIZE_MAX_VAL if self.cap_an_u32 > (SSIZE_MAX_VAL >> 1)
+                else max(<Py_ssize_t>4096, self.cap_an_u32 << 1)
+            )
+            if _grow(<void**>&self.an_u32, &self.cap_an_u32, max(need, dbl), sizeof(u32)) < 0:
                 return -1
         need = self.an_u64_n + add_u64
         if need > self.cap_an_u64:
-            if _grow(
-                <void**>&self.an_u64,
-                &self.cap_an_u64,
-                max(need, max(<Py_ssize_t>1024, self.cap_an_u64 << 1)),
-                sizeof(u64),
-            ) < 0:
+            dbl = (
+                SSIZE_MAX_VAL if self.cap_an_u64 > (SSIZE_MAX_VAL >> 1)
+                else max(<Py_ssize_t>1024, self.cap_an_u64 << 1)
+            )
+            if _grow(<void**>&self.an_u64, &self.cap_an_u64, max(need, dbl), sizeof(u64)) < 0:
                 return -1
         return 0
 
@@ -4701,7 +4724,8 @@ def fitWindow(
         src_Q = src.shape[1]
         if (
             offset < 0
-            or offset + B > stop
+            or offset > stop
+            or B > stop - offset
             or src.shape[0] != H
             or src_Q != (stop + 63) >> 6
             or (missing and (mask.shape[0] != H or mask.shape[1] != src_Q))
@@ -6091,11 +6115,13 @@ def predictWindow(
     cdef:
         Py_ssize_t B = G.shape[0], H = G.shape[1], K = medians.shape[0], n_miss = 0
         int bad = 0, mem_err = 0
-        const u8* g_ptr = &G[0, 0] if B > 0 and H > 0 else NULL
-        const u8* m_ptr = &medians[0, 0] if K > 0 and B > 0 else NULL
+        const u8* g_ptr = NULL
+        const u8* m_ptr = NULL
         PredictScratch sc
     if B < 1 or B >= 2**32 - 1 or H < 1 or out.shape[0] != H or medians.shape[1] != B or K > 255:
         raise ValueError("Invalid prediction genotype/median dimensions")
+    g_ptr = &G[0, 0]
+    m_ptr = &medians[0, 0] if K > 0 else NULL
     sc = scratch if scratch is not None else PredictScratch()
     with nogil:
         n_miss = predictInto(g_ptr, m_ptr, B, H, K, missing, sc, &out[0], &bad, &mem_err)
@@ -6126,11 +6152,11 @@ def predictBatchInto(
         int K, bad = 0, mem_err = 0
         bint do_plink = bed_buf is not None
         bint has_mf = miss_flags is not None
-        const u8* blk_ptr = &block[0, 0] if M > 0 and H > 0 else NULL
-        const u8* r_base = &R_arr[0] if R_len > 0 else NULL
-        const u8* mf_ptr = &miss_flags[0] if has_mf and W_b > 0 else NULL
-        u8* z_base = &z_buf[0, 0] if W_b > 0 and H > 0 else NULL
-        u8* bed_base = &bed_buf[0, 0] if do_plink and bed_buf.shape[0] > 0 and row_bytes > 0 else NULL
+        const u8* blk_ptr = NULL
+        const u8* r_base = NULL
+        const u8* mf_ptr = NULL
+        u8* z_base = NULL
+        u8* bed_base = NULL
         PredictScratch sc
     if (
         s1s.shape[0] != W_b or Ks.shape[0] != W_b or offs.shape[0] != W_b
@@ -6141,10 +6167,12 @@ def predictBatchInto(
         raise ValueError("Invalid batch prediction dimensions")
     for i in range(W_b):
         s0, s1, K, off = s0s[i], s1s[i], Ks[i], offs[i]
+        if s0 < 0 or s1 <= s0 or s1 > M:
+            raise ValueError("Invalid batch window bounds or median slice")
         B = s1 - s0
         if (
-            s0 < 0 or B < 1 or B >= 2**32 - 1 or s1 > M or K < 0 or K > 255
-            or off < 0 or off + <Py_ssize_t>K * B > R_len
+            B >= 2**32 - 1 or K < 0 or K > 255
+            or off < 0 or off > R_len or (K > 0 and B > (R_len - off) // K)
         ):
             raise ValueError("Invalid batch window bounds or median slice")
         k_off += K
@@ -6152,6 +6180,11 @@ def predictBatchInto(
         raise ValueError("PLINK batch buffer rows do not match total clusters")
     if W_b == 0 or H == 0:
         return 0
+    blk_ptr = &block[0, 0] if M > 0 and H > 0 else NULL
+    r_base = &R_arr[0] if R_len > 0 else NULL
+    mf_ptr = &miss_flags[0] if has_mf else NULL
+    z_base = &z_buf[0, 0]
+    bed_base = &bed_buf[0, 0] if do_plink and bed_buf.shape[0] > 0 and row_bytes > 0 else NULL
     sc = scratch if scratch is not None else PredictScratch()
     k_off = 0
     with nogil:
@@ -6200,19 +6233,19 @@ def formatBimBatch(specs, Py_ssize_t w_start):
         if K > 0:
             cb = meta[1].encode("utf-8")
             clen = len(cb)
-            if clen > 48:
-                # Rare huge contig name falls back to Python
+            if clen > 48 or w_start + i < 0 or meta[2] < 0 or meta[4] < 0 or K > 255:
+                # Rare huge contig name or edge-case fields fall back to Python
                 parts = []
                 for j, sp in enumerate(specs):
                     _, chrom, b0, _, bw = sp[0]
                     kj = sp[3]
-                    if kj:
+                    if kj > 0:
                         pre = f"{chrom}\t{chrom}_W{w_start + j}_K"
                         suf = f"_B{bw}\t0\t{b0}\tK\t0\n"
                         parts.append("".join([f"{pre}{k}{suf}" for k in range(1, kj + 1)]))
                 return "".join(parts) if parts else None
             cbytes.append((cb, meta[2], meta[4], K, w_start + i))
-            cap += <Py_ssize_t>K * (2 * clen + 80)
+            cap += <Py_ssize_t>K * (2 * clen + 96)
             total_K += K
     if total_K == 0:
         return None

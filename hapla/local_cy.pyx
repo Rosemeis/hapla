@@ -10,7 +10,7 @@ import numpy as np
 cimport openmp as omp
 from cython.parallel cimport prange, threadid
 from libc.math cimport INFINITY, exp, expm1, fabs, isfinite, log, log1p
-from libc.stdint cimport int64_t, uint8_t, uint32_t
+from libc.stdint cimport int64_t, uint8_t
 from libc.stdio cimport FILE, fclose, fdopen, fwrite
 from libc.string cimport memset
 from posix.unistd cimport close, dup
@@ -18,7 +18,6 @@ from posix.unistd cimport close, dup
 from hapla._simd cimport hapla_simd_caps
 
 ctypedef uint8_t u8
-ctypedef uint32_t u32
 ctypedef int64_t i64
 ctypedef double f64
 ctypedef float f32
@@ -190,15 +189,14 @@ cdef extern from *:
         )));
     }
 
-    // Probability-space forward/backward fallback (lsq < -160; handles constant alpha and variable steps)
+    // Probability-space forward/backward fallback (lsq < -160; constant alpha or variable steps)
     static double hapla_fb_prob_dispatch(
         const double *HAPLA_RESTRICT S,
         double shift_sum,
         double *HAPLA_RESTRICT scale,
         double *HAPLA_RESTRICT F,
         const double *HAPLA_RESTRICT q,
-        const double *G_in,
-        double *G_out,
+        double *HAPLA_RESTRICT G_out,
         double *HAPLA_RESTRICT count,
         uint8_t *HAPLA_RESTRICT D_out,
         double *HAPLA_RESTRICT P_out,
@@ -207,11 +205,8 @@ cdef extern from *:
         int64_t K,
         double e_const,
         double s_const,
-        double weight,
-        int first,
         const double *HAPLA_RESTRICT step_e,
-        const double *HAPLA_RESTRICT step_s,
-        int64_t step_stride
+        const double *HAPLA_RESTRICT step_s
     ) {
         int var_mode = (step_e != NULL);
         double ql[256], f[256];
@@ -231,8 +226,8 @@ cdef extern from *:
         if (G_out == NULL && D_out == NULL) {
             for (int64_t w = 1; w < W; w++) {
                 const double *HAPLA_RESTRICT sw = S + w * K;
-                double e = var_mode ? step_e[w * step_stride] : e_const;
-                double s = var_mode ? step_s[w * step_stride] : s_const;
+                double e = var_mode ? step_e[w] : e_const;
+                double s = var_mode ? step_s[w] : s_const;
                 norm = 0.0;
                 for (int64_t k = 0; k < K; k++) {
                     double u = e * f[k] + s * ql[k];
@@ -254,8 +249,8 @@ cdef extern from *:
         for (int64_t w = 1; w < W; w++) {
             const double *HAPLA_RESTRICT sw = S + w * K;
             double *HAPLA_RESTRICT fw = F + w * K;
-            double e = var_mode ? step_e[w * step_stride] : e_const;
-            double s = var_mode ? step_s[w * step_stride] : s_const;
+            double e = var_mode ? step_e[w] : e_const;
+            double s = var_mode ? step_s[w] : s_const;
             norm = 0.0;
             for (int64_t k = 0; k < K; k++) {
                 double u = e * f[k] + s * ql[k];
@@ -278,15 +273,13 @@ cdef extern from *:
             for (int64_t w = W - 1; w >= 1; w--) {
                 const double *HAPLA_RESTRICT fw = F + w * K;
                 const double *HAPLA_RESTRICT sw = S + w * K;
-                const double *gi = first ? NULL : (G_in + w * K);
-                double best = first ? (weight * (fw[0] * b[0])) : (gi[0] + weight * (fw[0] * b[0]));
+                double best = fw[0] * b[0];
                 int64_t dst = 0;
                 double v0 = sw[0] * b[0];
                 v[0] = v0;
                 double total = ql[0] * v0;
                 for (int64_t k = 1; k < K; k++) {
-                    double term = weight * (fw[k] * b[k]);
-                    double val = first ? term : (gi[k] + term);
+                    double val = fw[k] * b[k];
                     if (val > best) { best = val; dst = k; }
                     double vk = sw[k] * b[k];
                     v[k] = vk;
@@ -295,8 +288,8 @@ cdef extern from *:
                 if (var_mode && !isfinite(total)) return -INFINITY;
                 D_out[w] = act != NULL ? act[dst] : (uint8_t)dst;
                 if (P_out != NULL) P_out[w] = best;
-                double e = var_mode ? step_e[w * step_stride] : e_const;
-                double s = var_mode ? step_s[w * step_stride] : s_const;
+                double e = var_mode ? step_e[w] : e_const;
+                double s = var_mode ? step_s[w] : s_const;
                 inv = scale[w];
                 double e_inv = e * inv, st_inv = (s * total) * inv;
                 for (int64_t k = 0; k < K; k++) {
@@ -305,10 +298,10 @@ cdef extern from *:
                     b[k] = bk;
                 }
             }
-            double best = first ? (weight * (F[0] * b[0])) : (G_in[0] + weight * (F[0] * b[0]));
+            double best = F[0] * b[0];
             int64_t dst = 0;
             for (int64_t k = 1; k < K; k++) {
-                double val = first ? (weight * (F[k] * b[k])) : (G_in[k] + weight * (F[k] * b[k]));
+                double val = F[k] * b[k];
                 if (val > best) { best = val; dst = k; }
             }
             D_out[0] = act != NULL ? act[dst] : (uint8_t)dst;
@@ -318,24 +311,22 @@ cdef extern from *:
         for (int64_t w = W - 1; w >= 1; w--) {
             const double *HAPLA_RESTRICT fw = F + w * K;
             const double *HAPLA_RESTRICT sw = S + w * K;
-            const double *gi = first ? NULL : (G_in + w * K);
-            double *go = G_out + w * K;
+            double *HAPLA_RESTRICT go = G_out + w * K;
             double total = 0.0;
             for (int64_t k = 0; k < K; k++) {
-                double term = weight * (fw[k] * b[k]);
-                go[k] = first ? term : (gi[k] + term);
+                go[k] = fw[k] * b[k];
                 double vk = sw[k] * b[k], qvk = ql[k] * vk;
                 v[k] = vk; qv[k] = qvk; total += qvk;
             }
             if (var_mode && !isfinite(total)) return -INFINITY;
-            double e = var_mode ? step_e[w * step_stride] : e_const;
-            double s = var_mode ? step_s[w * step_stride] : s_const;
+            double e = var_mode ? step_e[w] : e_const;
+            double s = var_mode ? step_s[w] : s_const;
             inv = scale[w];
             double e_inv = e * inv, st_inv = (s * total) * inv;
             if (count != NULL) {
-                double ws_inv = (weight * s) * inv;
+                double s_inv = s * inv;
                 for (int64_t k = 0; k < K; k++) {
-                    c_acc[k] += ws_inv * qv[k];
+                    c_acc[k] += s_inv * qv[k];
                     double bk = e_inv * v[k] + st_inv;
                     if (var_mode && !(bk <= 1e140)) return -INFINITY;
                     b[k] = bk;
@@ -349,32 +340,28 @@ cdef extern from *:
             }
         }
         for (int64_t k = 0; k < K; k++) {
-            double val = weight * (F[k] * b[k]);
-            G_out[k] = first ? val : (G_in[k] + val);
+            double val = F[k] * b[k];
+            G_out[k] = val;
             if (count != NULL) count[k] += c_acc[k] + val;
         }
         return ll;
     }
 
-    // Portable multi-rate lockstep Viterbi (constant alpha or variable distance steps, 1 <= B <= 5)
-    static int hapla_viterbi_multi_base(
-        int B, int var_mode,
+    // Portable single-rate Viterbi (constant alpha or variable distance steps)
+    static int hapla_viterbi_base(
+        int var_mode,
         const double *HAPLA_RESTRICT E, const uint8_t *HAPLA_RESTRICT z,
         const double *HAPLA_RESTRICT table, const int64_t *HAPLA_RESTRICT c,
         const uint8_t *HAPLA_RESTRICT use, int64_t beg,
         const double *HAPLA_RESTRICT q, uint8_t *HAPLA_RESTRICT D_out,
-        uint8_t *HAPLA_RESTRICT votes8, uint32_t *HAPLA_RESTRICT votes32,
         uint8_t *HAPLA_RESTRICT prev, int64_t W, int64_t K,
-        const double *HAPLA_RESTRICT step_a, const double *HAPLA_RESTRICT step_ls,
-        int64_t step_stride
+        double alpha, const double *HAPLA_RESTRICT step_a,
+        const double *HAPLA_RESTRICT step_ls
     ) {
-        double v[256][5], diag0[256][5], off0[256][5], lq[256], omq[256], norm[5];
-        double ls0[5], neg_a0[5];
-        for (int j = 0; j < B; j++) {
-            neg_a0[j] = var_mode ? 0.0 : -step_a[j];
-            ls0[j] = var_mode ? 0.0 : log(-expm1(neg_a0[j]));
-            norm[j] = -INFINITY;
-        }
+        double v[256], diag0[256], off0[256], lq[256], omq[256];
+        double neg_a0 = var_mode ? 0.0 : -alpha;
+        double ls0 = var_mode ? 0.0 : log(-expm1(neg_a0));
+        double norm = -INFINITY;
         const double *e0 = NULL;
         if (E != NULL) {
             e0 = E;
@@ -388,44 +375,33 @@ cdef extern from *:
             double ek = e0 != NULL ? e0[k] : 0.0;
             if (ek != ek || ek == INFINITY) return -1;
             double v0 = ek + lqk;
-            for (int j = 0; j < B; j++) {
-                if (!var_mode) {
-                    double ok = q[k] > 0.0 ? ls0[j] + lqk : -INFINITY;
-                    off0[k][j] = ok;
-                    diag0[k][j] = hapla_log_add(neg_a0[j], ok);
-                } else {
-                    off0[k][j] = 0.0; diag0[k][j] = 0.0;
-                }
-                v[k][j] = v0;
-                if (v0 > norm[j]) norm[j] = v0;
+            if (!var_mode) {
+                double ok = q[k] > 0.0 ? ls0 + lqk : -INFINITY;
+                off0[k] = ok;
+                diag0[k] = hapla_log_add(neg_a0, ok);
+            } else {
+                off0[k] = 0.0; diag0[k] = 0.0;
             }
+            v[k] = v0;
+            if (v0 > norm) norm = v0;
         }
-        for (int j = 0; j < B; j++) {
-            if (norm[j] == -INFINITY) return -1;
-            if (norm[j] < -1e4 || norm[j] > 1e4) {
-                double nj = norm[j];
-                for (int64_t k = 0; k < K; k++) v[k][j] -= nj;
-            }
+        if (norm == -INFINITY) return -1;
+        if (norm < -1e4 || norm > 1e4) {
+            for (int64_t k = 0; k < K; k++) v[k] -= norm;
         }
         for (int64_t w = 1; w < W; w++) {
-            int64_t first[5];
-            double best[5];
-            for (int j = 0; j < B; j++) { first[j] = 0; best[j] = v[0][j]; norm[j] = -INFINITY; }
+            int64_t first = 0;
+            double best = v[0];
             for (int64_t k = 1; k < K; k++) {
-                for (int j = 0; j < B; j++) {
-                    if (v[k][j] > best[j]) { best[j] = v[k][j]; first[j] = k; }
-                }
+                if (v[k] > best) { best = v[k]; first = k; }
             }
-            const double *HAPLA_RESTRICT aw = var_mode ? (step_a + w * step_stride) : NULL;
-            const double *HAPLA_RESTRICT lsw = var_mode ? (step_ls + w * step_stride) : NULL;
-            double sw[5];
-            int fast_step = var_mode;
+            double aw = var_mode ? step_a[w] : 0.0;
+            double lsw = var_mode ? step_ls[w] : 0.0;
+            double sw = 0.0;
+            int fast_step = 0;
             if (var_mode) {
-                for (int j = 0; j < B; j++) {
-                    double aj = aw[j];
-                    if (aj <= 0.02) { sw[j] = hapla_small_s(aj); }
-                    else { sw[j] = aj <= 0.5 ? -expm1(-aj) : -1.0; fast_step = 0; }
-                }
+                if (aw <= 0.02) { sw = hapla_small_s(aw); fast_step = 1; }
+                else { sw = aw <= 0.5 ? -expm1(-aw) : -1.0; }
             }
             const double *ew = NULL;
             if (E != NULL) {
@@ -437,106 +413,67 @@ cdef extern from *:
                     ew = table + (c[a] + z[a]) * K;
                 }
             }
-            uint8_t *pw = prev + w * K * B;
+            uint8_t *pw = prev + w * K;
+            norm = -INFINITY;
             for (int64_t k = 0; k < K; k++) {
                 double ek = ew != NULL ? ew[k] : 0.0;
                 if (ek != ek || ek == INFINITY) return -1;
-                double lqk = lq[k], rk = omq[k];
-                for (int j = 0; j < B; j++) {
-                    double ok, dk;
-                    if (!var_mode) {
-                        ok = off0[k][j]; dk = diag0[k][j];
-                    } else if (fast_step) {
-                        ok = lqk > -INFINITY ? lsw[j] + lqk : -INFINITY;
-                        dk = hapla_small_log1m(sw[j] * rk);
-                    } else {
-                        ok = lqk > -INFINITY ? lsw[j] + lqk : -INFINITY;
-                        dk = aw[j] <= 0.02 ? hapla_small_log1m(sw[j] * rk)
-                            : (sw[j] >= 0.0 ? log1p(-sw[j] * rk) : hapla_log_add(-aw[j], ok));
-                    }
-                    double jump = best[j] + ok, stay = v[k][j] + dk;
-                    int64_t dst = k;
-                    if (jump > stay || (jump == stay && first[j] < k)) { stay = jump; dst = first[j]; }
-                    pw[k * B + j] = (uint8_t)dst;
-                    double uk = stay + ek;
-                    v[k][j] = uk;
-                    if (uk > norm[j]) norm[j] = uk;
-                }
-            }
-            int recenter = (w & 63) == 0;
-            for (int j = 0; j < B; j++) {
-                if (norm[j] == -INFINITY) return -1;
-                if (recenter || norm[j] < -1e4 || norm[j] > 1e4) {
-                    double nj = norm[j];
-                    for (int64_t k = 0; k < K; k++) v[k][j] -= nj;
-                }
-            }
-        }
-        uint8_t cur[5];
-        for (int j = 0; j < B; j++) {
-            int64_t dst = 0; double best = v[0][j];
-            for (int64_t k = 1; k < K; k++) {
-                if (v[k][j] > best) { best = v[k][j]; dst = k; }
-            }
-            if (best == -INFINITY) return -1;
-            cur[j] = (uint8_t)dst;
-        }
-        for (int64_t w = W - 1; w >= 0; w--) {
-            if (D_out != NULL) {
-                int all_same = 1;
-                for (int j = 1; j < B; j++) all_same &= (cur[j] == cur[0]);
-                if (all_same) {
-                    D_out[w] = cur[0];
+                double ok, dk;
+                if (!var_mode) {
+                    ok = off0[k]; dk = diag0[k];
                 } else {
-                    int best_cnt = 0; uint8_t best_st = 255;
-                    for (int j = 0; j < B; j++) {
-                        uint8_t st = cur[j]; int cnt = 1;
-                        for (int m = j + 1; m < B; m++) cnt += (cur[m] == st);
-                        if (cnt > best_cnt || (cnt == best_cnt && st < best_st)) {
-                            best_cnt = cnt; best_st = st;
-                        }
-                    }
-                    D_out[w] = best_st;
+                    double lqk = lq[k], rk = omq[k];
+                    ok = lqk > -INFINITY ? lsw + lqk : -INFINITY;
+                    dk = fast_step ? hapla_small_log1m(sw * rk)
+                        : (sw >= 0.0 ? log1p(-sw * rk) : hapla_log_add(-aw, ok));
                 }
-            } else if (votes8 != NULL) {
-                uint8_t *vw = votes8 + w * K;
-                for (int j = 0; j < B; j++) vw[cur[j]] += 1;
-            } else {
-                uint32_t *vw = votes32 + w * K;
-                for (int j = 0; j < B; j++) vw[cur[j]] += 1;
+                double jump = best + ok, stay = v[k] + dk;
+                int64_t dst = k;
+                if (jump > stay || (jump == stay && first < k)) { stay = jump; dst = first; }
+                pw[k] = (uint8_t)dst;
+                double uk = stay + ek;
+                v[k] = uk;
+                if (uk > norm) norm = uk;
             }
-            if (w > 0) {
-                const uint8_t *pw = prev + w * K * B;
-                for (int j = 0; j < B; j++) cur[j] = pw[(int)cur[j] * B + j];
+            if (norm == -INFINITY) return -1;
+            if ((w & 63) == 0 || norm < -1e4 || norm > 1e4) {
+                for (int64_t k = 0; k < K; k++) v[k] -= norm;
             }
+        }
+        int64_t dst = 0;
+        double best = v[0];
+        for (int64_t k = 1; k < K; k++) {
+            if (v[k] > best) { best = v[k]; dst = k; }
+        }
+        if (best == -INFINITY) return -1;
+        uint8_t cur = (uint8_t)dst;
+        for (int64_t w = W - 1; w >= 0; w--) {
+            D_out[w] = cur;
+            if (w > 0) cur = prev[w * K + cur];
         }
         return 0;
     }
 
     #if HAPLA_AVX2_FMA
-    // K-vectorized branchless AVX2+FMA Viterbi with compact bitmask traceback (1 <= B <= 5, 2 <= K <= 16)
+    // K-vectorized branchless AVX2+FMA single-rate Viterbi with compact bitmask traceback (2 <= K <= 16)
     #define HAPLA_DEFINE_VITERBI_AVX2(NV)                                                   \
     HAPLA_TARGET_AVX2_FMA                                                                   \
     static int hapla_viterbi_avx2_v##NV(                                                    \
-        int B, int var_mode,                                                                \
+        int var_mode,                                                                       \
         const double *HAPLA_RESTRICT E, const uint8_t *HAPLA_RESTRICT z,                    \
         const double *HAPLA_RESTRICT table, const int64_t *HAPLA_RESTRICT c,                \
         const uint8_t *HAPLA_RESTRICT use, int64_t beg,                                     \
         const double *HAPLA_RESTRICT q, uint8_t *HAPLA_RESTRICT D_out,                      \
-        uint8_t *HAPLA_RESTRICT votes8, uint32_t *HAPLA_RESTRICT votes32,                   \
         uint8_t *HAPLA_RESTRICT prev, int64_t W, int64_t K,                                 \
-        const double *HAPLA_RESTRICT step_a, const double *HAPLA_RESTRICT step_ls,          \
-        int64_t step_stride                                                                 \
+        double alpha, const double *HAPLA_RESTRICT step_a,                                  \
+        const double *HAPLA_RESTRICT step_ls                                                \
     ) {                                                                                     \
         const int64_t K4 = (NV - 1) * 4;                                                    \
         const int k_rem = (int)(K - K4);                                                    \
         const int rec_bytes = (NV <= 2) ? 2 : 4;                                            \
-        double lq_p[4 * NV], omq_p[4 * NV];                                                 \
-        double off_p[5][4 * NV], diag_p[5][4 * NV], ls0[5], neg_a0[5];                      \
-        for (int j = 0; j < B; j++) {                                                       \
-            neg_a0[j] = var_mode ? 0.0 : -step_a[j];                                        \
-            ls0[j] = var_mode ? 0.0 : log(-expm1(neg_a0[j]));                               \
-        }                                                                                   \
+        double lq_p[4 * NV], omq_p[4 * NV], off_p[4 * NV], diag_p[4 * NV], e_p[4 * NV];     \
+        double neg_a0 = var_mode ? 0.0 : -alpha;                                            \
+        double ls0 = var_mode ? 0.0 : log(-expm1(neg_a0));                                  \
         const double *e0 = NULL;                                                            \
         if (E != NULL) {                                                                    \
             e0 = E;                                                                         \
@@ -544,7 +481,6 @@ cdef extern from *:
             if (z[beg] >= c[beg + 1] - c[beg]) return -1;                                   \
             e0 = table + (c[beg] + z[beg]) * K;                                             \
         }                                                                                   \
-        double e_p[4 * NV];                                                                 \
         for (int64_t k = 0; k < 4 * NV; k++) {                                              \
             if (k < K) {                                                                    \
                 double lqk = q[k] > 0.0 ? log(q[k]) : -INFINITY;                            \
@@ -552,58 +488,50 @@ cdef extern from *:
                 double ek = e0 != NULL ? e0[k] : 0.0;                                       \
                 if (ek != ek || ek == INFINITY) return -1;                                  \
                 e_p[k] = ek;                                                                \
-                for (int j = 0; j < B; j++) {                                               \
-                    if (!var_mode) {                                                        \
-                        double ok = q[k] > 0.0 ? ls0[j] + lqk : -INFINITY;                  \
-                        off_p[j][k] = ok;                                                   \
-                        diag_p[j][k] = hapla_log_add(neg_a0[j], ok);                        \
-                    } else {                                                                \
-                        off_p[j][k] = -INFINITY; diag_p[j][k] = -INFINITY;                  \
-                    }                                                                       \
+                if (!var_mode) {                                                            \
+                    double ok = q[k] > 0.0 ? ls0 + lqk : -INFINITY;                         \
+                    off_p[k] = ok;                                                          \
+                    diag_p[k] = hapla_log_add(neg_a0, ok);                                  \
+                } else {                                                                    \
+                    off_p[k] = -INFINITY; diag_p[k] = -INFINITY;                            \
                 }                                                                           \
             } else {                                                                        \
                 lq_p[k] = -INFINITY; omq_p[k] = 0.0; e_p[k] = -INFINITY;                    \
-                for (int j = 0; j < B; j++) {                                               \
-                    off_p[j][k] = -INFINITY; diag_p[j][k] = -INFINITY;                      \
-                }                                                                           \
+                off_p[k] = -INFINITY; diag_p[k] = -INFINITY;                                \
             }                                                                               \
         }                                                                                   \
-        __m256d vlq[NV], vomq[NV], vv[5][NV], voff[5][NV], vdiag[5][NV], vk_idx[NV];        \
+        __m256d vlq[NV], vomq[NV], vv[NV], voff[NV], vdiag[NV], vk_idx[NV];                 \
         for (int v = 0; v < NV; v++) {                                                      \
             vlq[v] = _mm256_loadu_pd(lq_p + 4 * v);                                         \
             vomq[v] = _mm256_loadu_pd(omq_p + 4 * v);                                       \
             vk_idx[v] = _mm256_set_pd(                                                      \
                 (double)(4 * v + 3), (double)(4 * v + 2),                                   \
                 (double)(4 * v + 1), (double)(4 * v));                                      \
-            __m256d v0 = _mm256_add_pd(_mm256_loadu_pd(e_p + 4 * v), vlq[v]);               \
-            for (int j = 0; j < B; j++) {                                                   \
-                vv[j][v] = v0;                                                              \
-                voff[j][v] = _mm256_loadu_pd(off_p[j] + 4 * v);                             \
-                vdiag[j][v] = _mm256_loadu_pd(diag_p[j] + 4 * v);                           \
-            }                                                                               \
+            vv[v] = _mm256_add_pd(_mm256_loadu_pd(e_p + 4 * v), vlq[v]);                    \
+            voff[v] = _mm256_loadu_pd(off_p + 4 * v);                                       \
+            vdiag[v] = _mm256_loadu_pd(diag_p + 4 * v);                                     \
         }                                                                                   \
-        double best_arr[5]; int first_arr[5];                                               \
+        double best;                                                                        \
+        int first;                                                                          \
         {                                                                                   \
-            __m256d vm = vv[0][0];                                                          \
-            for (int v = 1; v < NV; v++) vm = _mm256_max_pd(vm, vv[0][v]);                  \
+            __m256d vm = vv[0];                                                             \
+            for (int v = 1; v < NV; v++) vm = _mm256_max_pd(vm, vv[v]);                     \
             __m128d lo = _mm256_castpd256_pd128(vm);                                        \
             __m128d hi = _mm256_extractf128_pd(vm, 1);                                      \
             __m128d m2 = _mm_max_pd(lo, hi);                                                \
-            double b0 = _mm_cvtsd_f64(_mm_max_sd(m2, _mm_unpackhi_pd(m2, m2)));             \
-            if (!(b0 > -INFINITY) || b0 == INFINITY) return -1;                             \
-            __m256d vb0 = _mm256_set1_pd(b0);                                               \
+            best = _mm_cvtsd_f64(_mm_max_sd(m2, _mm_unpackhi_pd(m2, m2)));                  \
+            if (!(best > -INFINITY) || best == INFINITY) return -1;                         \
+            __m256d vb0 = _mm256_set1_pd(best);                                             \
             unsigned eq = 0;                                                                \
             for (int v = 0; v < NV; v++)                                                    \
-                eq |= (unsigned)_mm256_movemask_pd(_mm256_cmp_pd(vv[0][v], vb0, _CMP_EQ_OQ))\
+                eq |= (unsigned)_mm256_movemask_pd(_mm256_cmp_pd(vv[v], vb0, _CMP_EQ_OQ))   \
                     << (4 * v);                                                             \
             if (!eq) return -1;                                                             \
-            int f0 = __builtin_ctz(eq);                                                     \
-            if (b0 < -1e4 || b0 > 1e4) {                                                    \
-                for (int j = 0; j < B; j++)                                                 \
-                    for (int v = 0; v < NV; v++) vv[j][v] = _mm256_sub_pd(vv[j][v], vb0);   \
-                b0 = 0.0;                                                                   \
+            first = __builtin_ctz(eq);                                                      \
+            if (best < -1e4 || best > 1e4) {                                                \
+                for (int v = 0; v < NV; v++) vv[v] = _mm256_sub_pd(vv[v], vb0);             \
+                best = 0.0;                                                                 \
             }                                                                               \
-            for (int j = 0; j < B; j++) { best_arr[j] = b0; first_arr[j] = f0; }            \
         }                                                                                   \
         const __m256d v_zero = _mm256_setzero_pd();                                         \
         const __m256d v_ninf = _mm256_set1_pd(-INFINITY);                                   \
@@ -659,135 +587,95 @@ cdef extern from *:
                     ve[NV - 1] = _mm256_loadu_pd(tail);                                     \
                 }                                                                           \
             }                                                                               \
-            const double *HAPLA_RESTRICT aw = var_mode ? (step_a + w * step_stride) : NULL; \
-            const double *HAPLA_RESTRICT lsw = var_mode ? (step_ls + w * step_stride) : NULL;\
-            uint8_t *pw = prev + (w * B) * rec_bytes;                                       \
-            const int recenter = (w & 63) == 0;                                             \
-            for (int j = 0; j < B; j++) {                                                   \
-                const __m256d vbest_j = _mm256_set1_pd(best_arr[j]);                        \
-                const int fj_prev = first_arr[j];                                           \
-                const __m256d vfirst_j = _mm256_set1_pd((double)fj_prev);                   \
-                double aj = 0.0, lsw_j = 0.0, sw_j = 0.0;                                   \
-                if (var_mode) {                                                             \
-                    aj = aw[j]; lsw_j = lsw[j];                                             \
-                    sw_j = aj <= 0.02 ? hapla_small_s(aj)                                   \
-                        : (aj <= 0.5 ? -expm1(-aj) : -1.0);                                 \
-                }                                                                           \
-                unsigned jmask = 0;                                                         \
-                __m256d vm = v_ninf;                                                        \
-                for (int v = 0; v < NV; v++) {                                              \
-                    __m256d vok, vdk;                                                       \
-                    if (!var_mode) {                                                        \
-                        vok = voff[j][v];                                                   \
-                        vdk = vdiag[j][v];                                                  \
-                    } else if (aj <= 0.02) {                                                \
-                        vok = _mm256_add_pd(_mm256_set1_pd(lsw_j), vlq[v]);                 \
-                        __m256d vx = _mm256_mul_pd(_mm256_set1_pd(sw_j), vomq[v]);          \
-                        __m256d vp = _mm256_fmadd_pd(vx, v_c9, v_c8);                       \
-                        vp = _mm256_fmadd_pd(vx, vp, v_c7);                                 \
-                        vp = _mm256_fmadd_pd(vx, vp, v_c6);                                 \
-                        vp = _mm256_fmadd_pd(vx, vp, v_c5);                                 \
-                        vp = _mm256_fmadd_pd(vx, vp, v_c4);                                 \
-                        vp = _mm256_fmadd_pd(vx, vp, v_c3);                                 \
-                        vp = _mm256_fmadd_pd(vx, vp, v_c2);                                 \
-                        vp = _mm256_fmadd_pd(vx, vp, v_c1);                                 \
-                        vdk = _mm256_sub_pd(v_zero, _mm256_mul_pd(vx, vp));                 \
-                    } else {                                                                \
-                        vok = _mm256_add_pd(_mm256_set1_pd(lsw_j), vlq[v]);                 \
-                        double dk_t[4];                                                     \
-                        for (int r = 0; r < 4; r++) {                                       \
-                            int64_t k = 4 * v + r;                                          \
-                            if (k < K) {                                                    \
-                                double ok_k = lq_p[k] > -INFINITY                           \
-                                    ? lsw_j + lq_p[k] : -INFINITY;                          \
-                                dk_t[r] = sw_j >= 0.0 ? log1p(-sw_j * omq_p[k])             \
-                                    : hapla_log_add(-aj, ok_k);                             \
-                            } else {                                                        \
-                                dk_t[r] = -INFINITY;                                        \
-                            }                                                               \
-                        }                                                                   \
-                        vdk = _mm256_loadu_pd(dk_t);                                        \
-                    }                                                                       \
-                    __m256d vjump = _mm256_add_pd(vbest_j, vok);                            \
-                    __m256d vstay = _mm256_add_pd(vv[j][v], vdk);                           \
-                    __m256d vgt = _mm256_cmp_pd(vjump, vstay, _CMP_GT_OQ);                  \
-                    __m256d veq = _mm256_cmp_pd(vjump, vstay, _CMP_EQ_OQ);                  \
-                    __m256d vflt = _mm256_cmp_pd(vfirst_j, vk_idx[v], _CMP_LT_OQ);          \
-                    __m256d vuse = _mm256_or_pd(vgt, _mm256_and_pd(veq, vflt));             \
-                    jmask |= (unsigned)_mm256_movemask_pd(vuse) << (4 * v);                 \
-                    __m256d vuk = _mm256_add_pd(_mm256_blendv_pd(vstay, vjump, vuse), ve[v]);\
-                    vv[j][v] = vuk;                                                         \
-                    vm = _mm256_max_pd(vm, vuk);                                            \
-                }                                                                           \
-                if (rec_bytes == 2) {                                                       \
-                    uint16_t rec = (uint16_t)((uint8_t)fj_prev) | ((uint16_t)jmask << 8);   \
-                    memcpy(pw + j * 2, &rec, 2);                                            \
+            const __m256d vbest = _mm256_set1_pd(best);                                     \
+            const int f_prev = first;                                                       \
+            const __m256d vfirst = _mm256_set1_pd((double)f_prev);                          \
+            double aw = 0.0, lsw = 0.0, sw = 0.0;                                           \
+            if (var_mode) {                                                                 \
+                aw = step_a[w]; lsw = step_ls[w];                                           \
+                sw = aw <= 0.02 ? hapla_small_s(aw) : (aw <= 0.5 ? -expm1(-aw) : -1.0);     \
+            }                                                                               \
+            unsigned jmask = 0;                                                             \
+            __m256d vm = v_ninf;                                                            \
+            for (int v = 0; v < NV; v++) {                                                  \
+                __m256d vok, vdk;                                                           \
+                if (!var_mode) {                                                            \
+                    vok = voff[v];                                                          \
+                    vdk = vdiag[v];                                                         \
+                } else if (aw <= 0.02) {                                                    \
+                    vok = _mm256_add_pd(_mm256_set1_pd(lsw), vlq[v]);                       \
+                    __m256d vx = _mm256_mul_pd(_mm256_set1_pd(sw), vomq[v]);                \
+                    __m256d vp = _mm256_fmadd_pd(vx, v_c9, v_c8);                           \
+                    vp = _mm256_fmadd_pd(vx, vp, v_c7);                                     \
+                    vp = _mm256_fmadd_pd(vx, vp, v_c6);                                     \
+                    vp = _mm256_fmadd_pd(vx, vp, v_c5);                                     \
+                    vp = _mm256_fmadd_pd(vx, vp, v_c4);                                     \
+                    vp = _mm256_fmadd_pd(vx, vp, v_c3);                                     \
+                    vp = _mm256_fmadd_pd(vx, vp, v_c2);                                     \
+                    vp = _mm256_fmadd_pd(vx, vp, v_c1);                                     \
+                    vdk = _mm256_sub_pd(v_zero, _mm256_mul_pd(vx, vp));                     \
                 } else {                                                                    \
-                    uint32_t rec = (uint32_t)((uint8_t)fj_prev) | ((uint32_t)jmask << 16);  \
-                    memcpy(pw + j * 4, &rec, 4);                                            \
+                    vok = _mm256_add_pd(_mm256_set1_pd(lsw), vlq[v]);                       \
+                    double dk_t[4];                                                         \
+                    for (int r = 0; r < 4; r++) {                                           \
+                        int64_t k = 4 * v + r;                                              \
+                        if (k < K) {                                                        \
+                            double ok_k = lq_p[k] > -INFINITY ? lsw + lq_p[k] : -INFINITY;  \
+                            dk_t[r] = sw >= 0.0 ? log1p(-sw * omq_p[k])                     \
+                                : hapla_log_add(-aw, ok_k);                                 \
+                        } else {                                                            \
+                            dk_t[r] = -INFINITY;                                            \
+                        }                                                                   \
+                    }                                                                       \
+                    vdk = _mm256_loadu_pd(dk_t);                                            \
                 }                                                                           \
-                __m128d lo = _mm256_castpd256_pd128(vm);                                    \
-                __m128d hi = _mm256_extractf128_pd(vm, 1);                                  \
-                __m128d m2 = _mm_max_pd(lo, hi);                                            \
-                double bj = _mm_cvtsd_f64(_mm_max_sd(m2, _mm_unpackhi_pd(m2, m2)));         \
-                if (!(bj > -INFINITY) || bj == INFINITY) return -1;                         \
-                __m256d vb = _mm256_set1_pd(bj);                                            \
-                unsigned eq = 0;                                                            \
-                for (int v = 0; v < NV; v++)                                                \
-                    eq |= (unsigned)_mm256_movemask_pd(                                     \
-                        _mm256_cmp_pd(vv[j][v], vb, _CMP_EQ_OQ)) << (4 * v);                \
-                if (!eq) return -1;                                                         \
-                int fj = __builtin_ctz(eq);                                                 \
-                if (recenter || bj < -1e4 || bj > 1e4) {                                    \
-                    for (int v = 0; v < NV; v++) vv[j][v] = _mm256_sub_pd(vv[j][v], vb);    \
-                    bj = 0.0;                                                               \
-                }                                                                           \
-                best_arr[j] = bj;                                                           \
-                first_arr[j] = fj;                                                          \
+                __m256d vjump = _mm256_add_pd(vbest, vok);                                  \
+                __m256d vstay = _mm256_add_pd(vv[v], vdk);                                  \
+                __m256d vgt = _mm256_cmp_pd(vjump, vstay, _CMP_GT_OQ);                      \
+                __m256d veq = _mm256_cmp_pd(vjump, vstay, _CMP_EQ_OQ);                      \
+                __m256d vflt = _mm256_cmp_pd(vfirst, vk_idx[v], _CMP_LT_OQ);                \
+                __m256d vuse = _mm256_or_pd(vgt, _mm256_and_pd(veq, vflt));                 \
+                jmask |= (unsigned)_mm256_movemask_pd(vuse) << (4 * v);                     \
+                __m256d vuk = _mm256_add_pd(_mm256_blendv_pd(vstay, vjump, vuse), ve[v]);   \
+                vv[v] = vuk;                                                                \
+                vm = _mm256_max_pd(vm, vuk);                                                \
+            }                                                                               \
+            uint8_t *pw = prev + w * rec_bytes;                                             \
+            if (rec_bytes == 2) {                                                           \
+                uint16_t rec = (uint16_t)((uint8_t)f_prev) | ((uint16_t)jmask << 8);        \
+                memcpy(pw, &rec, 2);                                                        \
+            } else {                                                                        \
+                uint32_t rec = (uint32_t)((uint8_t)f_prev) | ((uint32_t)jmask << 16);       \
+                memcpy(pw, &rec, 4);                                                        \
+            }                                                                               \
+            __m128d lo = _mm256_castpd256_pd128(vm);                                        \
+            __m128d hi = _mm256_extractf128_pd(vm, 1);                                      \
+            __m128d m2 = _mm_max_pd(lo, hi);                                                \
+            best = _mm_cvtsd_f64(_mm_max_sd(m2, _mm_unpackhi_pd(m2, m2)));                  \
+            if (!(best > -INFINITY) || best == INFINITY) return -1;                         \
+            __m256d vb = _mm256_set1_pd(best);                                              \
+            unsigned eq = 0;                                                                \
+            for (int v = 0; v < NV; v++)                                                    \
+                eq |= (unsigned)_mm256_movemask_pd(                                         \
+                    _mm256_cmp_pd(vv[v], vb, _CMP_EQ_OQ)) << (4 * v);                       \
+            if (!eq) return -1;                                                             \
+            first = __builtin_ctz(eq);                                                      \
+            if ((w & 63) == 0 || best < -1e4 || best > 1e4) {                               \
+                for (int v = 0; v < NV; v++) vv[v] = _mm256_sub_pd(vv[v], vb);              \
+                best = 0.0;                                                                 \
             }                                                                               \
         }                                                                                   \
-        uint8_t cur[5];                                                                     \
-        for (int j = 0; j < B; j++) cur[j] = (uint8_t)first_arr[j];                         \
+        uint8_t cur = (uint8_t)first;                                                       \
         for (int64_t w = W - 1; w >= 0; w--) {                                              \
-            if (D_out != NULL) {                                                            \
-                if (B == 1) {                                                               \
-                    D_out[w] = cur[0];                                                      \
-                } else {                                                                    \
-                    int all_same = 1;                                                       \
-                    for (int j = 1; j < B; j++) all_same &= (cur[j] == cur[0]);             \
-                    if (all_same) {                                                         \
-                        D_out[w] = cur[0];                                                  \
-                    } else {                                                                \
-                        int best_cnt = 0; uint8_t best_st = 255;                            \
-                        for (int j = 0; j < B; j++) {                                       \
-                            uint8_t st = cur[j]; int cnt = 1;                               \
-                            for (int m = j + 1; m < B; m++) cnt += (cur[m] == st);          \
-                            if (cnt > best_cnt || (cnt == best_cnt && st < best_st)) {      \
-                                best_cnt = cnt; best_st = st;                               \
-                            }                                                               \
-                        }                                                                   \
-                        D_out[w] = best_st;                                                 \
-                    }                                                                       \
-                }                                                                           \
-            } else if (votes8 != NULL) {                                                    \
-                uint8_t *vw = votes8 + w * K;                                               \
-                for (int j = 0; j < B; j++) vw[cur[j]] += 1;                                \
-            } else {                                                                        \
-                uint32_t *vw = votes32 + w * K;                                             \
-                for (int j = 0; j < B; j++) vw[cur[j]] += 1;                                \
-            }                                                                               \
+            D_out[w] = cur;                                                                 \
             if (w > 0) {                                                                    \
-                const uint8_t *pw = prev + (w * B) * rec_bytes;                             \
+                const uint8_t *pw = prev + w * rec_bytes;                                   \
                 if (rec_bytes == 2) {                                                       \
-                    for (int j = 0; j < B; j++) {                                           \
-                        uint16_t rec; memcpy(&rec, pw + j * 2, 2);                          \
-                        if (((rec >> 8) >> cur[j]) & 1U) cur[j] = (uint8_t)(rec & 0xFFU);   \
-                    }                                                                       \
+                    uint16_t rec; memcpy(&rec, pw, 2);                                      \
+                    if (((rec >> 8) >> cur) & 1U) cur = (uint8_t)(rec & 0xFFU);             \
                 } else {                                                                    \
-                    for (int j = 0; j < B; j++) {                                           \
-                        uint32_t rec; memcpy(&rec, pw + j * 4, 4);                          \
-                        if (((rec >> 16) >> cur[j]) & 1U) cur[j] = (uint8_t)(rec & 0xFFU);  \
-                    }                                                                       \
+                    uint32_t rec; memcpy(&rec, pw, 4);                                      \
+                    if (((rec >> 16) >> cur) & 1U) cur = (uint8_t)(rec & 0xFFU);            \
                 }                                                                           \
             }                                                                               \
         }                                                                                   \
@@ -799,16 +687,14 @@ cdef extern from *:
     HAPLA_DEFINE_VITERBI_AVX2(4)
     #endif
 
-    static inline int hapla_viterbi_multi_dispatch(
-        int B,
+    static inline int hapla_viterbi_dispatch(
         const double *HAPLA_RESTRICT E, const uint8_t *HAPLA_RESTRICT z,
         const double *HAPLA_RESTRICT table, const int64_t *HAPLA_RESTRICT c,
         const uint8_t *HAPLA_RESTRICT use, int64_t beg,
         const double *HAPLA_RESTRICT q, uint8_t *HAPLA_RESTRICT D_out,
-        uint8_t *HAPLA_RESTRICT votes8, uint32_t *HAPLA_RESTRICT votes32,
         uint8_t *HAPLA_RESTRICT prev, int64_t W, int64_t K,
-        const double *HAPLA_RESTRICT step_a, const double *HAPLA_RESTRICT step_ls,
-        int64_t step_stride
+        double alpha, const double *HAPLA_RESTRICT step_a,
+        const double *HAPLA_RESTRICT step_ls
     ) {
         if (K == 1) {
             for (int64_t w = 0; w < W; w++) {
@@ -823,33 +709,26 @@ cdef extern from *:
                     }
                 }
                 if (ek != ek || ek == INFINITY || ek == -INFINITY) return -1;
-                if (D_out != NULL) D_out[w] = 0;
-                else if (votes8 != NULL) votes8[w] += (uint8_t)B;
-                else votes32[w] += (uint32_t)B;
+                D_out[w] = 0;
             }
             return 0;
         }
-        int var_mode = (step_stride > 0);
+        int var_mode = (step_a != NULL);
         #if HAPLA_AVX2_FMA
-        if (B >= 1 && B <= 5 && K >= 2 && K <= 16 && hapla_has_avx2_fma()) {
+        if (K >= 2 && K <= 16 && hapla_has_avx2_fma()) {
             int nv = (int)((K + 3) >> 2);
             if (nv == 1) return hapla_viterbi_avx2_v1(
-                B, var_mode, E, z, table, c, use, beg, q, D_out, votes8, votes32,
-                prev, W, K, step_a, step_ls, step_stride);
+                var_mode, E, z, table, c, use, beg, q, D_out, prev, W, K, alpha, step_a, step_ls);
             if (nv == 2) return hapla_viterbi_avx2_v2(
-                B, var_mode, E, z, table, c, use, beg, q, D_out, votes8, votes32,
-                prev, W, K, step_a, step_ls, step_stride);
+                var_mode, E, z, table, c, use, beg, q, D_out, prev, W, K, alpha, step_a, step_ls);
             if (nv == 3) return hapla_viterbi_avx2_v3(
-                B, var_mode, E, z, table, c, use, beg, q, D_out, votes8, votes32,
-                prev, W, K, step_a, step_ls, step_stride);
+                var_mode, E, z, table, c, use, beg, q, D_out, prev, W, K, alpha, step_a, step_ls);
             return hapla_viterbi_avx2_v4(
-                B, var_mode, E, z, table, c, use, beg, q, D_out, votes8, votes32,
-                prev, W, K, step_a, step_ls, step_stride);
+                var_mode, E, z, table, c, use, beg, q, D_out, prev, W, K, alpha, step_a, step_ls);
         }
         #endif
-        return hapla_viterbi_multi_base(
-            B, var_mode, E, z, table, c, use, beg, q, D_out, votes8, votes32,
-            prev, W, K, step_a, step_ls, step_stride);
+        return hapla_viterbi_base(
+            var_mode, E, z, table, c, use, beg, q, D_out, prev, W, K, alpha, step_a, step_ls);
     }
 
     // Lazy-rescaled paired diploid forward pass (single time, two haplotypes sharing q, any K >= 2)
@@ -1653,207 +1532,163 @@ cdef extern from *:
         return 0;
     }
 
-    // Lazy-rescaled multi-rate forward/backward (portable scalar + AVX2+FMA for B=1,4,5)
+    // Lazy-rescaled single-rate forward/backward (portable scalar + AVX2+FMA)
     static int hapla_fb_lazy_base(
-        int B, int var_mode,
+        int var_mode,
         const double *HAPLA_RESTRICT S, double shift_sum,
         double *HAPLA_RESTRICT F, double *HAPLA_RESTRICT c_post,
         int64_t *HAPLA_RESTRICT resc_w, double *HAPLA_RESTRICT resc_inv,
-        const double *HAPLA_RESTRICT q, const double *G_in, double *G_out,
+        const double *HAPLA_RESTRICT q, double *HAPLA_RESTRICT G_out,
         double *HAPLA_RESTRICT count, uint8_t *HAPLA_RESTRICT D_out,
         double *HAPLA_RESTRICT P_out, const uint8_t *HAPLA_RESTRICT act,
         int64_t W, int64_t K,
-        const double *HAPLA_RESTRICT e_arr, const double *HAPLA_RESTRICT s_arr,
-        int64_t step_stride, double weight, int first, double *HAPLA_RESTRICT ll_out
+        double e_const, double s_const,
+        const double *HAPLA_RESTRICT step_e, const double *HAPLA_RESTRICT step_s,
+        double *HAPLA_RESTRICT ll_out
     ) {
-        double ql[256], ev0[5], sv0[5], wsv0[5], f[256][5], sum_f[5], ll[5];
+        double ql[256], f[256];
         for (int64_t k = 0; k < K; k++) ql[k] = q[k];
-        for (int j = 0; j < B; j++) {
-            ev0[j] = var_mode ? 0.0 : e_arr[j];
-            sv0[j] = var_mode ? 0.0 : s_arr[j];
-            wsv0[j] = weight * sv0[j];
-            ll[j] = 0.0;
-        }
-        double sum0 = 0.0;
+        double sum_f = 0.0, ll = 0.0;
         for (int64_t k = 0; k < K; k++) {
             double fk0 = S[k] * ql[k];
-            sum0 += fk0;
-            for (int j = 0; j < B; j++) f[k][j] = fk0;
+            f[k] = fk0;
+            sum_f += fk0;
         }
-        if (!(sum0 >= 1e-140)) return -1;
-        if (!(sum0 >= 1e-50)) {
-            double inv0 = 1.0 / sum0, l0 = log(sum0);
-            for (int j = 0; j < B; j++) { ll[j] = l0; sum_f[j] = 1.0; }
-            for (int64_t k = 0; k < K; k++) {
-                double fk0 = f[k][0] * inv0;
-                for (int j = 0; j < B; j++) f[k][j] = fk0;
-            }
-        } else {
-            for (int j = 0; j < B; j++) sum_f[j] = sum0;
+        if (!(sum_f >= 1e-140)) return -1;
+        if (!(sum_f >= 1e-50)) {
+            double inv0 = 1.0 / sum_f;
+            ll = log(sum_f);
+            sum_f = 1.0;
+            for (int64_t k = 0; k < K; k++) f[k] *= inv0;
         }
         int64_t n_resc = 0;
         if (G_out == NULL && D_out == NULL) {
             for (int64_t w = 1; w < W; w++) {
                 const double *HAPLA_RESTRICT sw = S + w * K;
-                const double *HAPLA_RESTRICT ev = var_mode ? (e_arr + w * step_stride) : ev0;
-                const double *HAPLA_RESTRICT sv = var_mode ? (s_arr + w * step_stride) : sv0;
-                double s_sum[5];
-                int zero_step = 0;
-                for (int j = 0; j < B; j++) {
-                    s_sum[j] = sv[j] * sum_f[j]; sum_f[j] = 0.0;
-                    if (var_mode) zero_step |= (sv[j] == 0.0);
-                }
+                double e = var_mode ? step_e[w] : e_const;
+                double s = var_mode ? step_s[w] : s_const;
+                double s_sum = s * sum_f;
+                int zero_step = var_mode && (s == 0.0);
+                sum_f = 0.0;
                 for (int64_t k = 0; k < K; k++) {
-                    double swk = sw[k], qk = ql[k];
-                    for (int j = 0; j < B; j++) {
-                        double u = ev[j] * f[k][j] + s_sum[j] * qk;
-                        double fk = swk * u;
-                        if (zero_step && u > 0.0 && swk > 0.0 && fk < 1e-200) return -1;
-                        f[k][j] = fk; sum_f[j] += fk;
-                    }
+                    double u = e * f[k] + s_sum * ql[k];
+                    double fk = sw[k] * u;
+                    if (zero_step && u > 0.0 && sw[k] > 0.0 && fk < 1e-200) return -1;
+                    f[k] = fk;
+                    sum_f += fk;
                 }
-                double min_s = sum_f[0];
-                for (int j = 1; j < B; j++) if (!(sum_f[j] >= min_s)) min_s = sum_f[j];
-                if (!(min_s >= 1e-50)) {
-                    double inv[5];
-                    for (int j = 0; j < B; j++) {
-                        if (!(sum_f[j] >= 1e-140)) return -1;
-                        inv[j] = 1.0 / sum_f[j]; ll[j] += log(sum_f[j]); sum_f[j] = 1.0;
-                    }
-                    for (int64_t k = 0; k < K; k++)
-                        for (int j = 0; j < B; j++) f[k][j] *= inv[j];
+                if (!(sum_f >= 1e-50)) {
+                    if (!(sum_f >= 1e-140)) return -1;
+                    double inv = 1.0 / sum_f;
+                    ll += log(sum_f);
+                    sum_f = 1.0;
+                    for (int64_t k = 0; k < K; k++) f[k] *= inv;
                 }
             }
-            for (int j = 0; j < B; j++) ll_out[j] = shift_sum + (ll[j] + log(sum_f[j]));
+            *ll_out = shift_sum + (ll + log(sum_f));
             return 0;
         }
-        for (int64_t k = 0; k < K; k++)
-            for (int j = 0; j < B; j++) F[k * B + j] = f[k][j];
-        if (count != NULL) for (int j = 0; j < B; j++) c_post[j] = sum_f[j];
+        for (int64_t k = 0; k < K; k++) F[k] = f[k];
+        if (count != NULL) c_post[0] = sum_f;
         for (int64_t w = 1; w < W; w++) {
             const double *HAPLA_RESTRICT sw = S + w * K;
-            double *HAPLA_RESTRICT fw = F + w * K * B;
-            const double *HAPLA_RESTRICT ev = var_mode ? (e_arr + w * step_stride) : ev0;
-            const double *HAPLA_RESTRICT sv = var_mode ? (s_arr + w * step_stride) : sv0;
-            double s_sum[5];
-            int zero_step = 0;
-            for (int j = 0; j < B; j++) {
-                s_sum[j] = sv[j] * sum_f[j]; sum_f[j] = 0.0;
-                if (var_mode) zero_step |= (sv[j] == 0.0);
-            }
+            double *HAPLA_RESTRICT fw = F + w * K;
+            double e = var_mode ? step_e[w] : e_const;
+            double s = var_mode ? step_s[w] : s_const;
+            double s_sum = s * sum_f;
+            int zero_step = var_mode && (s == 0.0);
+            sum_f = 0.0;
             for (int64_t k = 0; k < K; k++) {
-                double swk = sw[k], qk = ql[k];
-                for (int j = 0; j < B; j++) {
-                    double u = ev[j] * f[k][j] + s_sum[j] * qk;
-                    double fk = swk * u;
-                    if (zero_step && u > 0.0 && swk > 0.0 && fk < 1e-200) return -1;
-                    f[k][j] = fk; sum_f[j] += fk;
-                }
+                double u = e * f[k] + s_sum * ql[k];
+                double fk = sw[k] * u;
+                if (zero_step && u > 0.0 && sw[k] > 0.0 && fk < 1e-200) return -1;
+                f[k] = fk;
+                sum_f += fk;
             }
-            double min_s = sum_f[0];
-            for (int j = 1; j < B; j++) if (!(sum_f[j] >= min_s)) min_s = sum_f[j];
-            if (!(min_s >= 1e-50)) {
-                double inv[5], *ri = resc_inv + n_resc * B;
-                for (int j = 0; j < B; j++) {
-                    if (!(sum_f[j] >= 1e-140)) return -1;
-                    inv[j] = 1.0 / sum_f[j]; ri[j] = inv[j];
-                    ll[j] += log(sum_f[j]); sum_f[j] = 1.0;
-                }
+            if (!(sum_f >= 1e-50)) {
+                if (!(sum_f >= 1e-140)) return -1;
+                double inv = 1.0 / sum_f;
+                resc_inv[n_resc] = inv;
                 resc_w[n_resc++] = w;
-                for (int64_t k = 0; k < K; k++)
-                    for (int j = 0; j < B; j++) f[k][j] *= inv[j];
+                ll += log(sum_f);
+                sum_f = 1.0;
+                for (int64_t k = 0; k < K; k++) f[k] *= inv;
             }
-            for (int64_t k = 0; k < K; k++)
-                for (int j = 0; j < B; j++) fw[k * B + j] = f[k][j];
-            if (count != NULL) {
-                double *cp = c_post + w * B;
-                for (int j = 0; j < B; j++) cp[j] = sum_f[j];
-            }
+            for (int64_t k = 0; k < K; k++) fw[k] = f[k];
+            if (count != NULL) c_post[w] = sum_f;
         }
-        for (int j = 0; j < B; j++) ll_out[j] = shift_sum + (ll[j] + log(sum_f[j]));
-        double b[256][5], v[256][5], c_acc[256][5], row_val[256];
-        for (int j = 0; j < B; j++) {
-            double inv_e = 1.0 / sum_f[j];
-            for (int64_t k = 0; k < K; k++) { b[k][j] = inv_e; c_acc[k][j] = 0.0; }
-        }
+        *ll_out = shift_sum + (ll + log(sum_f));
+        double b[256], v[256], c_acc[256];
+        double inv_e = 1.0 / sum_f;
+        for (int64_t k = 0; k < K; k++) { b[k] = inv_e; c_acc[k] = 0.0; }
         int64_t next_resc = n_resc - 1;
         int64_t next_rw = next_resc >= 0 ? resc_w[next_resc] : -1;
         for (int64_t w = W - 1; w >= 1; w--) {
-            const double *HAPLA_RESTRICT fw = F + w * K * B;
+            const double *HAPLA_RESTRICT fw = F + w * K;
             const double *HAPLA_RESTRICT sw = S + w * K;
-            const double *gi = first ? NULL : (G_in + w * K);
-            double *go = (D_out == NULL) ? (G_out + w * K) : row_val;
-            const double *ev = var_mode ? (e_arr + w * step_stride) : ev0;
-            const double *sv = var_mode ? (s_arr + w * step_stride) : sv0;
+            double e = var_mode ? step_e[w] : e_const;
+            double s = var_mode ? step_s[w] : s_const;
             int is_rw = (w == next_rw);
-            const double *ri = is_rw ? (resc_inv + next_resc * B) : NULL;
-            double total[5], ws_c[5];
-            for (int j = 0; j < B; j++) {
-                total[j] = 0.0;
-                if (count != NULL) {
-                    double wsvj = var_mode ? (weight * sv[j]) : wsv0[j];
-                    double cpj = c_post[(w - 1) * B + j];
-                    ws_c[j] = is_rw ? ((wsvj * cpj) * ri[j]) : (wsvj * cpj);
-                }
-            }
-            for (int64_t k = 0; k < K; k++) {
-                double gsum = 0.0, swk = sw[k], qk = ql[k];
-                for (int j = 0; j < B; j++) {
-                    double bkj = b[k][j];
-                    gsum += fw[k * B + j] * bkj;
-                    double vkj = swk * bkj;
-                    v[k][j] = vkj;
-                    total[j] += qk * vkj;
-                    if (count != NULL) c_acc[k][j] += (ws_c[j] * qk) * vkj;
-                }
-                go[k] = first ? (weight * gsum) : (gi[k] + weight * gsum);
-            }
+            double ri = is_rw ? resc_inv[next_resc] : 1.0;
+            double total = 0.0;
             if (D_out != NULL) {
-                double best = row_val[0]; int64_t dst = 0;
-                for (int64_t k = 1; k < K; k++)
-                    if (row_val[k] > best) { best = row_val[k]; dst = k; }
+                double best = fw[0] * b[0];
+                int64_t dst = 0;
+                double v0 = sw[0] * b[0];
+                v[0] = v0;
+                total = ql[0] * v0;
+                for (int64_t k = 1; k < K; k++) {
+                    double val = fw[k] * b[k];
+                    if (val > best) { best = val; dst = k; }
+                    double vk = sw[k] * b[k];
+                    v[k] = vk;
+                    total += ql[k] * vk;
+                }
                 D_out[w] = act != NULL ? act[dst] : (uint8_t)dst;
                 if (P_out != NULL) P_out[w] = best;
+            } else {
+                double *HAPLA_RESTRICT go = G_out + w * K;
+                double ws_c = (count != NULL)
+                    ? (is_rw ? ((s * c_post[w - 1]) * ri) : (s * c_post[w - 1])) : 0.0;
+                for (int64_t k = 0; k < K; k++) {
+                    double bk = b[k];
+                    go[k] = fw[k] * bk;
+                    double vk = sw[k] * bk, qvk = ql[k] * vk;
+                    v[k] = vk;
+                    total += qvk;
+                    if (count != NULL) c_acc[k] += ws_c * qvk;
+                }
             }
             if (is_rw) {
-                double e_sc[5], st_sc[5];
-                for (int j = 0; j < B; j++) {
-                    if (var_mode && !isfinite(total[j])) return -1;
-                    e_sc[j] = ev[j] * ri[j]; st_sc[j] = (sv[j] * total[j]) * ri[j];
-                }
+                if (var_mode && !isfinite(total)) return -1;
+                double e_sc = e * ri, st_sc = (s * total) * ri;
                 for (int64_t k = 0; k < K; k++) {
-                    for (int j = 0; j < B; j++) {
-                        double bkj = e_sc[j] * v[k][j] + st_sc[j];
-                        if (var_mode && !(bkj <= 1e140)) return -1;
-                        b[k][j] = bkj;
-                    }
+                    double bk = e_sc * v[k] + st_sc;
+                    if (var_mode && !(bk <= 1e140)) return -1;
+                    b[k] = bk;
                 }
                 next_resc--;
                 next_rw = next_resc >= 0 ? resc_w[next_resc] : -1;
             } else {
-                double st[5];
-                for (int j = 0; j < B; j++) st[j] = sv[j] * total[j];
-                for (int64_t k = 0; k < K; k++)
-                    for (int j = 0; j < B; j++) b[k][j] = ev[j] * v[k][j] + st[j];
+                double st = s * total;
+                for (int64_t k = 0; k < K; k++) b[k] = e * v[k] + st;
             }
-        }
-        double *go0 = (D_out == NULL) ? G_out : row_val;
-        for (int64_t k = 0; k < K; k++) {
-            double gsum = 0.0, csum = 0.0;
-            for (int j = 0; j < B; j++) {
-                gsum += F[k * B + j] * b[k][j];
-                if (count != NULL) csum += c_acc[k][j];
-            }
-            double val = weight * gsum;
-            go0[k] = first ? val : (G_in[k] + val);
-            if (count != NULL) count[k] += csum + val;
         }
         if (D_out != NULL) {
-            double best = row_val[0]; int64_t dst = 0;
-            for (int64_t k = 1; k < K; k++)
-                if (row_val[k] > best) { best = row_val[k]; dst = k; }
+            double best = F[0] * b[0];
+            int64_t dst = 0;
+            for (int64_t k = 1; k < K; k++) {
+                double val = F[k] * b[k];
+                if (val > best) { best = val; dst = k; }
+            }
             D_out[0] = act != NULL ? act[dst] : (uint8_t)dst;
             if (P_out != NULL) P_out[0] = best;
+        } else {
+            for (int64_t k = 0; k < K; k++) {
+                double val = F[k] * b[k];
+                G_out[k] = val;
+                if (count != NULL) count[k] += c_acc[k] + val;
+            }
         }
         return 0;
     }
@@ -1898,7 +1733,7 @@ cdef extern from *:
     }
 
     #if HAPLA_AVX2_FMA
-    // Checkpointed K-vectorized AVX2+FMA multi-rate lazy forward/backward (1 <= B <= 5, 2 <= K <= 16)
+    // Checkpointed K-vectorized AVX2+FMA single-rate lazy forward/backward (2 <= K <= 16)
     #define HAPLA_LAZY_LOAD_SW(SW_PTR, K4_V, KREM_V, NV_V, DST_V) do {                      \
         for (int _v = 0; _v < (NV_V) - 1; _v++)                                             \
             (DST_V)[_v] = _mm256_loadu_pd((SW_PTR) + 4 * _v);                               \
@@ -1914,219 +1749,167 @@ cdef extern from *:
     #define HAPLA_DEFINE_FB_LAZY_AVX2(NV)                                                   \
     HAPLA_TARGET_AVX2_FMA                                                                   \
     static int hapla_fb_lazy_avx2_v##NV(                                                    \
-        int B, int var_mode,                                                                \
+        int var_mode,                                                                       \
         const double *HAPLA_RESTRICT S, double shift_sum,                                   \
         double *HAPLA_RESTRICT F, double *HAPLA_RESTRICT c_post,                            \
         int64_t *HAPLA_RESTRICT resc_w, double *HAPLA_RESTRICT resc_inv,                    \
-        const double *HAPLA_RESTRICT q, const double *G_in, double *G_out,                  \
+        const double *HAPLA_RESTRICT q, double *HAPLA_RESTRICT G_out,                       \
         double *HAPLA_RESTRICT count, uint8_t *HAPLA_RESTRICT D_out,                        \
         double *HAPLA_RESTRICT P_out, const uint8_t *HAPLA_RESTRICT act,                    \
         int64_t W, int64_t K,                                                               \
-        const double *HAPLA_RESTRICT e_arr, const double *HAPLA_RESTRICT s_arr,             \
-        int64_t step_stride, double weight, int first, double *HAPLA_RESTRICT ll_out        \
+        double e_const, double s_const,                                                     \
+        const double *HAPLA_RESTRICT step_e, const double *HAPLA_RESTRICT step_s,           \
+        double *HAPLA_RESTRICT ll_out                                                       \
     ) {                                                                                     \
         const int64_t K_pad = 4 * NV;                                                       \
         const int64_t K4 = (NV - 1) * 4;                                                    \
         const int k_rem = (int)(K - K4);                                                    \
         const int64_t W_CHK = 512;                                                          \
-        double q_p[4 * NV], ev0[5], sv0[5], wsv0[5], ll[5], sum_f[5];                       \
+        double q_p[4 * NV];                                                                 \
         for (int64_t k = 0; k < 4 * NV; k++) q_p[k] = k < K ? q[k] : 0.0;                   \
-        __m256d vq[NV], vf[5][NV], vsw[NV];                                                 \
+        __m256d vq[NV], vf[NV], vsw[NV];                                                    \
         for (int v = 0; v < NV; v++) vq[v] = _mm256_loadu_pd(q_p + 4 * v);                  \
-        for (int j = 0; j < B; j++) {                                                       \
-            ev0[j] = var_mode ? 0.0 : e_arr[j];                                             \
-            sv0[j] = var_mode ? 0.0 : s_arr[j];                                             \
-            wsv0[j] = weight * sv0[j];                                                      \
-            ll[j] = 0.0;                                                                    \
-        }                                                                                   \
         HAPLA_LAZY_LOAD_SW(S, K4, k_rem, NV, vsw);                                          \
         __m256d vs0 = _mm256_setzero_pd();                                                  \
         for (int v = 0; v < NV; v++) {                                                      \
-            __m256d fk0 = _mm256_mul_pd(vsw[v], vq[v]);                                     \
-            for (int j = 0; j < B; j++) vf[j][v] = fk0;                                     \
-            vs0 = _mm256_add_pd(vs0, fk0);                                                  \
+            vf[v] = _mm256_mul_pd(vsw[v], vq[v]);                                           \
+            vs0 = _mm256_add_pd(vs0, vf[v]);                                                \
         }                                                                                   \
-        double sum0 = hapla_hsum256_pd(vs0);                                                \
-        if (!(sum0 >= 1e-140)) return -1;                                                   \
-        if (!(sum0 >= 1e-50)) {                                                             \
-            double inv0 = 1.0 / sum0, l0 = log(sum0);                                       \
+        double sum_f = hapla_hsum256_pd(vs0), ll = 0.0;                                     \
+        if (!(sum_f >= 1e-140)) return -1;                                                  \
+        if (!(sum_f >= 1e-50)) {                                                            \
+            double inv0 = 1.0 / sum_f;                                                      \
+            ll = log(sum_f);                                                                \
+            sum_f = 1.0;                                                                    \
             __m256d vi = _mm256_set1_pd(inv0);                                              \
-            for (int j = 0; j < B; j++) {                                                   \
-                ll[j] = l0; sum_f[j] = 1.0;                                                 \
-                for (int v = 0; v < NV; v++) vf[j][v] = _mm256_mul_pd(vf[j][v], vi);        \
-            }                                                                               \
-        } else {                                                                            \
-            for (int j = 0; j < B; j++) sum_f[j] = sum0;                                    \
+            for (int v = 0; v < NV; v++) vf[v] = _mm256_mul_pd(vf[v], vi);                  \
         }                                                                                   \
         const int score_only = (G_out == NULL && D_out == NULL);                            \
         const int use_ckpt = (!score_only && W > W_CHK);                                    \
         const int64_t n_chk = use_ckpt ? ((W + W_CHK - 1) / W_CHK) : 1;                     \
         double *HAPLA_RESTRICT F_loc = F;                                                   \
-        double *HAPLA_RESTRICT F_ck = use_ckpt ? (F + W_CHK * B * K_pad) : NULL;            \
-        double *HAPLA_RESTRICT S_ck = use_ckpt ? (F_ck + n_chk * B * K_pad) : NULL;         \
+        double *HAPLA_RESTRICT F_ck = use_ckpt ? (F + W_CHK * K_pad) : NULL;                \
+        double *HAPLA_RESTRICT S_ck = use_ckpt ? (F_ck + n_chk * K_pad) : NULL;             \
         int64_t n_resc = 0;                                                                 \
         if (!score_only) {                                                                  \
             if (use_ckpt) {                                                                 \
-                for (int j = 0; j < B; j++) {                                               \
-                    for (int v = 0; v < NV; v++)                                            \
-                        _mm256_storeu_pd(F_ck + j * K_pad + 4 * v, vf[j][v]);               \
-                    S_ck[j] = sum_f[j];                                                     \
-                }                                                                           \
+                for (int v = 0; v < NV; v++) _mm256_storeu_pd(F_ck + 4 * v, vf[v]);         \
+                S_ck[0] = sum_f;                                                            \
             } else {                                                                        \
-                for (int j = 0; j < B; j++) {                                               \
-                    for (int v = 0; v < NV; v++)                                            \
-                        _mm256_storeu_pd(F_loc + j * K_pad + 4 * v, vf[j][v]);              \
-                    if (count != NULL) c_post[j] = sum_f[j];                                \
-                }                                                                           \
+                for (int v = 0; v < NV; v++) _mm256_storeu_pd(F_loc + 4 * v, vf[v]);        \
+                if (count != NULL) c_post[0] = sum_f;                                       \
             }                                                                               \
         }                                                                                   \
         for (int64_t w = 1; w < W; w++) {                                                   \
             const double *HAPLA_RESTRICT sw = S + w * K;                                    \
-            const double *HAPLA_RESTRICT ev = var_mode ? (e_arr + w * step_stride) : ev0;   \
-            const double *HAPLA_RESTRICT sv = var_mode ? (s_arr + w * step_stride) : sv0;   \
+            double e = var_mode ? step_e[w] : e_const;                                      \
+            double s = var_mode ? step_s[w] : s_const;                                      \
             HAPLA_LAZY_LOAD_SW(sw, K4, k_rem, NV, vsw);                                     \
-            int need_resc = 0;                                                              \
-            for (int j = 0; j < B; j++) {                                                   \
-                double ej = ev[j], sj = sv[j];                                              \
-                if (var_mode && sj == 0.0) {                                                \
-                    double fl[4 * NV];                                                      \
-                    for (int v = 0; v < NV; v++) _mm256_storeu_pd(fl + 4 * v, vf[j][v]);    \
-                    for (int64_t k = 0; k < K; k++) {                                       \
-                        double u = ej * fl[k], fk = sw[k] * u;                              \
-                        if (u > 0.0 && sw[k] > 0.0 && fk < 1e-200) return -1;               \
-                        fl[k] = fk;                                                         \
-                    }                                                                       \
-                    for (int64_t k = K; k < K_pad; k++) fl[k] = 0.0;                        \
-                    __m256d vac = _mm256_setzero_pd();                                      \
-                    for (int v = 0; v < NV; v++) {                                          \
-                        __m256d fv = _mm256_loadu_pd(fl + 4 * v);                           \
-                        vf[j][v] = fv;                                                      \
-                        vac = _mm256_add_pd(vac, fv);                                       \
-                    }                                                                       \
-                    sum_f[j] = hapla_hsum256_pd(vac);                                       \
-                } else {                                                                    \
-                    __m256d ve = _mm256_set1_pd(ej);                                        \
-                    __m256d vs = _mm256_set1_pd(sj * sum_f[j]);                             \
-                    __m256d vac = _mm256_setzero_pd();                                      \
-                    for (int v = 0; v < NV; v++) {                                          \
-                        __m256d fk = _mm256_mul_pd(vsw[v],                                  \
-                            _mm256_fmadd_pd(ve, vf[j][v], _mm256_mul_pd(vs, vq[v])));       \
-                        vf[j][v] = fk;                                                      \
-                        vac = _mm256_add_pd(vac, fk);                                       \
-                    }                                                                       \
-                    sum_f[j] = hapla_hsum256_pd(vac);                                       \
+            if (var_mode && s == 0.0) {                                                     \
+                double fl[4 * NV];                                                          \
+                for (int v = 0; v < NV; v++) _mm256_storeu_pd(fl + 4 * v, vf[v]);           \
+                for (int64_t k = 0; k < K; k++) {                                           \
+                    double u = e * fl[k], fk = sw[k] * u;                                   \
+                    if (u > 0.0 && sw[k] > 0.0 && fk < 1e-200) return -1;                   \
+                    fl[k] = fk;                                                             \
                 }                                                                           \
-                need_resc |= !(sum_f[j] >= 1e-50);                                          \
+                for (int64_t k = K; k < K_pad; k++) fl[k] = 0.0;                            \
+                __m256d vac = _mm256_setzero_pd();                                          \
+                for (int v = 0; v < NV; v++) {                                              \
+                    vf[v] = _mm256_loadu_pd(fl + 4 * v);                                    \
+                    vac = _mm256_add_pd(vac, vf[v]);                                        \
+                }                                                                           \
+                sum_f = hapla_hsum256_pd(vac);                                              \
+            } else {                                                                        \
+                __m256d ve = _mm256_set1_pd(e);                                             \
+                __m256d vs = _mm256_set1_pd(s * sum_f);                                     \
+                __m256d vac = _mm256_setzero_pd();                                          \
+                for (int v = 0; v < NV; v++) {                                              \
+                    __m256d fk = _mm256_mul_pd(vsw[v],                                      \
+                        _mm256_fmadd_pd(ve, vf[v], _mm256_mul_pd(vs, vq[v])));              \
+                    vf[v] = fk;                                                             \
+                    vac = _mm256_add_pd(vac, fk);                                           \
+                }                                                                           \
+                sum_f = hapla_hsum256_pd(vac);                                              \
             }                                                                               \
-            if (need_resc) {                                                                \
-                double *ri = (!score_only && !use_ckpt) ? (resc_inv + n_resc * B) : NULL;   \
-                for (int j = 0; j < B; j++) {                                               \
-                    if (!(sum_f[j] >= 1e-140)) return -1;                                   \
-                    double inv = 1.0 / sum_f[j];                                            \
-                    if (ri != NULL) ri[j] = inv;                                            \
-                    ll[j] += log(sum_f[j]);                                                 \
-                    sum_f[j] = 1.0;                                                         \
-                    __m256d vi = _mm256_set1_pd(inv);                                       \
-                    for (int v = 0; v < NV; v++) vf[j][v] = _mm256_mul_pd(vf[j][v], vi);    \
+            if (!(sum_f >= 1e-50)) {                                                        \
+                if (!(sum_f >= 1e-140)) return -1;                                          \
+                double inv = 1.0 / sum_f;                                                   \
+                if (!score_only && !use_ckpt) {                                             \
+                    resc_inv[n_resc] = inv;                                                 \
+                    resc_w[n_resc++] = w;                                                   \
                 }                                                                           \
-                if (!score_only && !use_ckpt) resc_w[n_resc++] = w;                         \
+                ll += log(sum_f);                                                           \
+                sum_f = 1.0;                                                                \
+                __m256d vi = _mm256_set1_pd(inv);                                           \
+                for (int v = 0; v < NV; v++) vf[v] = _mm256_mul_pd(vf[v], vi);              \
             }                                                                               \
             if (!score_only) {                                                              \
                 if (use_ckpt) {                                                             \
                     if (((w + 1) & (W_CHK - 1)) == 0 && w + 1 < W) {                        \
                         int64_t ck = (w + 1) >> 9;                                          \
-                        double *fck = F_ck + ck * B * K_pad;                                \
-                        double *sck = S_ck + ck * B;                                        \
-                        for (int j = 0; j < B; j++) {                                       \
-                            for (int v = 0; v < NV; v++)                                    \
-                                _mm256_storeu_pd(fck + j * K_pad + 4 * v, vf[j][v]);        \
-                            sck[j] = sum_f[j];                                              \
-                        }                                                                   \
+                        double *fck = F_ck + ck * K_pad;                                    \
+                        for (int v = 0; v < NV; v++) _mm256_storeu_pd(fck + 4 * v, vf[v]);  \
+                        S_ck[ck] = sum_f;                                                   \
                     }                                                                       \
                 } else {                                                                    \
-                    double *fw = F_loc + w * B * K_pad;                                     \
-                    for (int j = 0; j < B; j++) {                                           \
-                        for (int v = 0; v < NV; v++)                                        \
-                            _mm256_storeu_pd(fw + j * K_pad + 4 * v, vf[j][v]);             \
-                        if (count != NULL) c_post[w * B + j] = sum_f[j];                    \
-                    }                                                                       \
+                    double *fw = F_loc + w * K_pad;                                         \
+                    for (int v = 0; v < NV; v++) _mm256_storeu_pd(fw + 4 * v, vf[v]);       \
+                    if (count != NULL) c_post[w] = sum_f;                                   \
                 }                                                                           \
             }                                                                               \
         }                                                                                   \
-        for (int j = 0; j < B; j++) ll_out[j] = shift_sum + (ll[j] + log(sum_f[j]));        \
+        *ll_out = shift_sum + (ll + log(sum_f));                                            \
         if (score_only) return 0;                                                           \
                                                                                             \
-        __m256d vb[5][NV], vca[5][NV];                                                      \
+        __m256d vb[NV], vca[NV];                                                            \
         const __m256d v_zero = _mm256_setzero_pd();                                         \
         const __m256d v_lim = _mm256_set1_pd(1e140);                                        \
-        const __m256d v_wt = _mm256_set1_pd(weight);                                        \
-        for (int j = 0; j < B; j++) {                                                       \
-            __m256d vie = _mm256_set1_pd(1.0 / sum_f[j]);                                   \
-            for (int v = 0; v < NV; v++) { vb[j][v] = vie; vca[j][v] = v_zero; }            \
-        }                                                                                   \
-        double cp_prev[5], row_val[4 * NV];                                                 \
+        __m256d vie = _mm256_set1_pd(1.0 / sum_f);                                          \
+        for (int v = 0; v < NV; v++) { vb[v] = vie; vca[v] = v_zero; }                      \
+        double cp_prev = 0.0, row_val[4 * NV];                                              \
         for (int64_t chk = n_chk - 1; chk >= 0; chk--) {                                    \
             int64_t c0 = chk * W_CHK;                                                       \
             int64_t c1 = (c0 + W_CHK < W) ? (c0 + W_CHK) : W;                               \
             if (use_ckpt) {                                                                 \
                 n_resc = 0;                                                                 \
-                const double *fck = F_ck + chk * B * K_pad;                                 \
-                const double *sck = S_ck + chk * B;                                         \
-                for (int j = 0; j < B; j++) {                                               \
-                    for (int v = 0; v < NV; v++)                                            \
-                        vf[j][v] = _mm256_loadu_pd(fck + j * K_pad + 4 * v);                \
-                    sum_f[j] = sck[j];                                                      \
-                    cp_prev[j] = sck[j];                                                    \
-                }                                                                           \
+                const double *fck = F_ck + chk * K_pad;                                     \
+                for (int v = 0; v < NV; v++) vf[v] = _mm256_loadu_pd(fck + 4 * v);          \
+                sum_f = S_ck[chk];                                                          \
+                cp_prev = sum_f;                                                            \
                 int64_t w_start = c0;                                                       \
                 if (chk == 0) {                                                             \
-                    for (int j = 0; j < B; j++) {                                           \
-                        for (int v = 0; v < NV; v++)                                        \
-                            _mm256_storeu_pd(F_loc + j * K_pad + 4 * v, vf[j][v]);          \
-                        if (count != NULL) c_post[j] = sum_f[j];                            \
-                    }                                                                       \
+                    for (int v = 0; v < NV; v++) _mm256_storeu_pd(F_loc + 4 * v, vf[v]);    \
+                    if (count != NULL) c_post[0] = sum_f;                                   \
                     w_start = 1;                                                            \
                 }                                                                           \
                 for (int64_t w = w_start; w < c1; w++) {                                    \
                     const double *HAPLA_RESTRICT sw = S + w * K;                            \
-                    const double *HAPLA_RESTRICT ev = var_mode                              \
-                        ? (e_arr + w * step_stride) : ev0;                                  \
-                    const double *HAPLA_RESTRICT sv = var_mode                              \
-                        ? (s_arr + w * step_stride) : sv0;                                  \
+                    double e = var_mode ? step_e[w] : e_const;                              \
+                    double s = var_mode ? step_s[w] : s_const;                              \
                     HAPLA_LAZY_LOAD_SW(sw, K4, k_rem, NV, vsw);                             \
-                    int need_resc = 0;                                                      \
-                    for (int j = 0; j < B; j++) {                                           \
-                        double ej = ev[j], sj = sv[j];                                      \
-                        __m256d ve = _mm256_set1_pd(ej);                                    \
-                        __m256d vs = _mm256_set1_pd(sj * sum_f[j]);                         \
-                        __m256d vac = _mm256_setzero_pd();                                  \
-                        for (int v = 0; v < NV; v++) {                                      \
-                            __m256d fk = _mm256_mul_pd(vsw[v],                              \
-                                _mm256_fmadd_pd(ve, vf[j][v], _mm256_mul_pd(vs, vq[v])));   \
-                            vf[j][v] = fk;                                                  \
-                            vac = _mm256_add_pd(vac, fk);                                   \
-                        }                                                                   \
-                        sum_f[j] = hapla_hsum256_pd(vac);                                   \
-                        need_resc |= !(sum_f[j] >= 1e-50);                                  \
+                    __m256d ve = _mm256_set1_pd(e);                                         \
+                    __m256d vs = _mm256_set1_pd(s * sum_f);                                 \
+                    __m256d vac = _mm256_setzero_pd();                                      \
+                    for (int v = 0; v < NV; v++) {                                          \
+                        __m256d fk = _mm256_mul_pd(vsw[v],                                  \
+                            _mm256_fmadd_pd(ve, vf[v], _mm256_mul_pd(vs, vq[v])));          \
+                        vf[v] = fk;                                                         \
+                        vac = _mm256_add_pd(vac, fk);                                       \
                     }                                                                       \
-                    if (need_resc) {                                                        \
-                        double *ri = resc_inv + n_resc * B;                                 \
-                        for (int j = 0; j < B; j++) {                                       \
-                            double inv = 1.0 / sum_f[j];                                    \
-                            ri[j] = inv; sum_f[j] = 1.0;                                    \
-                            __m256d vi = _mm256_set1_pd(inv);                               \
-                            for (int v = 0; v < NV; v++)                                    \
-                                vf[j][v] = _mm256_mul_pd(vf[j][v], vi);                     \
-                        }                                                                   \
+                    sum_f = hapla_hsum256_pd(vac);                                          \
+                    if (!(sum_f >= 1e-50)) {                                                \
+                        double inv = 1.0 / sum_f;                                           \
+                        resc_inv[n_resc] = inv;                                             \
                         resc_w[n_resc++] = w;                                               \
+                        sum_f = 1.0;                                                        \
+                        __m256d vi = _mm256_set1_pd(inv);                                   \
+                        for (int v = 0; v < NV; v++) vf[v] = _mm256_mul_pd(vf[v], vi);      \
                     }                                                                       \
                     int64_t lw = w - c0;                                                    \
-                    double *fw = F_loc + lw * B * K_pad;                                    \
-                    for (int j = 0; j < B; j++) {                                           \
-                        for (int v = 0; v < NV; v++)                                        \
-                            _mm256_storeu_pd(fw + j * K_pad + 4 * v, vf[j][v]);             \
-                        if (count != NULL) c_post[lw * B + j] = sum_f[j];                   \
-                    }                                                                       \
+                    double *fw = F_loc + lw * K_pad;                                        \
+                    for (int v = 0; v < NV; v++) _mm256_storeu_pd(fw + 4 * v, vf[v]);       \
+                    if (count != NULL) c_post[lw] = sum_f;                                  \
                 }                                                                           \
             }                                                                               \
             int64_t next_resc = n_resc - 1;                                                 \
@@ -2134,112 +1917,75 @@ cdef extern from *:
             int64_t w_lo = (c0 > 0) ? c0 : 1;                                               \
             for (int64_t w = c1 - 1; w >= w_lo; w--) {                                      \
                 const int64_t lw = w - c0;                                                  \
-                const double *HAPLA_RESTRICT fw_base = F_loc + lw * B * K_pad;              \
+                const double *HAPLA_RESTRICT fw = F_loc + lw * K_pad;                       \
                 const double *HAPLA_RESTRICT sw = S + w * K;                                \
                 HAPLA_LAZY_LOAD_SW(sw, K4, k_rem, NV, vsw);                                 \
-                const double *ev = var_mode ? (e_arr + w * step_stride) : ev0;              \
-                const double *sv = var_mode ? (s_arr + w * step_stride) : sv0;              \
+                double e = var_mode ? step_e[w] : e_const;                                  \
+                double s = var_mode ? step_s[w] : s_const;                                  \
                 const int is_rw = (w == next_rw);                                           \
-                const double *ri = is_rw ? (resc_inv + next_resc * B) : NULL;               \
-                const double *cp = (count != NULL)                                          \
-                    ? ((lw == 0) ? cp_prev : (c_post + (lw - 1) * B)) : NULL;               \
-                __m256d vg[NV];                                                             \
-                for (int v = 0; v < NV; v++) vg[v] = v_zero;                                \
-                for (int j = 0; j < B; j++) {                                               \
-                    const double *fw = fw_base + j * K_pad;                                 \
-                    __m256d vv[NV], vtot = v_zero;                                          \
-                    for (int v = 0; v < NV; v++) {                                          \
-                        vg[v] = _mm256_fmadd_pd(_mm256_loadu_pd(fw + 4 * v),                \
-                            vb[j][v], vg[v]);                                               \
-                        vv[v] = _mm256_mul_pd(vsw[v], vb[j][v]);                            \
-                        vtot = _mm256_fmadd_pd(vq[v], vv[v], vtot);                         \
-                    }                                                                       \
-                    double tot_j = hapla_hsum256_pd(vtot);                                  \
-                    if (count != NULL) {                                                    \
-                        double wsvj = var_mode ? (weight * sv[j]) : wsv0[j];                \
-                        double wscj = is_rw ? ((wsvj * cp[j]) * ri[j]) : (wsvj * cp[j]);    \
-                        __m256d vwsc = _mm256_set1_pd(wscj);                                \
-                        for (int v = 0; v < NV; v++)                                        \
-                            vca[j][v] = _mm256_fmadd_pd(                                    \
-                                _mm256_mul_pd(vwsc, vq[v]), vv[v], vca[j][v]);              \
-                    }                                                                       \
-                    if (is_rw) {                                                            \
-                        if (var_mode && !isfinite(tot_j)) return -1;                        \
-                        double rij = ri[j];                                                 \
-                        __m256d ve_s = _mm256_set1_pd(ev[j] * rij);                         \
-                        __m256d vst_s = _mm256_set1_pd((sv[j] * tot_j) * rij);              \
-                        for (int v = 0; v < NV; v++) {                                      \
-                            __m256d bnew = _mm256_fmadd_pd(ve_s, vv[v], vst_s);             \
-                            if (var_mode && _mm256_movemask_pd(                             \
-                                _mm256_cmp_pd(bnew, v_lim, _CMP_NLE_UQ))) return -1;        \
-                            vb[j][v] = bnew;                                                \
-                        }                                                                   \
-                    } else {                                                                \
-                        __m256d ve_s = _mm256_set1_pd(ev[j]);                               \
-                        __m256d vst_s = _mm256_set1_pd(sv[j] * tot_j);                      \
-                        for (int v = 0; v < NV; v++)                                        \
-                            vb[j][v] = _mm256_fmadd_pd(ve_s, vv[v], vst_s);                 \
-                    }                                                                       \
+                const double ri = is_rw ? resc_inv[next_resc] : 1.0;                        \
+                __m256d vv[NV], vtot = v_zero;                                              \
+                for (int v = 0; v < NV; v++) {                                              \
+                    _mm256_storeu_pd(row_val + 4 * v,                                       \
+                        _mm256_mul_pd(_mm256_loadu_pd(fw + 4 * v), vb[v]));                 \
+                    vv[v] = _mm256_mul_pd(vsw[v], vb[v]);                                   \
+                    vtot = _mm256_fmadd_pd(vq[v], vv[v], vtot);                             \
+                }                                                                           \
+                double tot = hapla_hsum256_pd(vtot);                                        \
+                if (count != NULL) {                                                        \
+                    double cp = (lw == 0) ? cp_prev : c_post[lw - 1];                       \
+                    double wsc = is_rw ? ((s * cp) * ri) : (s * cp);                        \
+                    __m256d vwsc = _mm256_set1_pd(wsc);                                     \
+                    for (int v = 0; v < NV; v++)                                            \
+                        vca[v] = _mm256_fmadd_pd(                                           \
+                            _mm256_mul_pd(vwsc, vq[v]), vv[v], vca[v]);                     \
                 }                                                                           \
                 if (is_rw) {                                                                \
+                    if (var_mode && !isfinite(tot)) return -1;                              \
+                    __m256d ve_s = _mm256_set1_pd(e * ri);                                  \
+                    __m256d vst_s = _mm256_set1_pd((s * tot) * ri);                         \
+                    for (int v = 0; v < NV; v++) {                                          \
+                        __m256d bnew = _mm256_fmadd_pd(ve_s, vv[v], vst_s);                 \
+                        if (var_mode && _mm256_movemask_pd(                                 \
+                            _mm256_cmp_pd(bnew, v_lim, _CMP_NLE_UQ))) return -1;            \
+                        vb[v] = bnew;                                                       \
+                    }                                                                       \
                     next_resc--;                                                            \
                     next_rw = next_resc >= 0 ? resc_w[next_resc] : -1;                      \
+                } else {                                                                    \
+                    __m256d ve_s = _mm256_set1_pd(e);                                       \
+                    __m256d vst_s = _mm256_set1_pd(s * tot);                                \
+                    for (int v = 0; v < NV; v++)                                            \
+                        vb[v] = _mm256_fmadd_pd(ve_s, vv[v], vst_s);                        \
                 }                                                                           \
-                for (int v = 0; v < NV; v++)                                                \
-                    _mm256_storeu_pd(row_val + 4 * v, _mm256_mul_pd(v_wt, vg[v]));          \
                 if (D_out != NULL) {                                                        \
-                    if (!first) {                                                           \
-                        const double *gi = G_in + w * K;                                    \
-                        for (int64_t k = 0; k < K; k++) row_val[k] += gi[k];                \
-                    }                                                                       \
                     double best = row_val[0]; int64_t dst = 0;                              \
                     for (int64_t k = 1; k < K; k++)                                         \
                         if (row_val[k] > best) { best = row_val[k]; dst = k; }              \
                     D_out[w] = act != NULL ? act[dst] : (uint8_t)dst;                       \
                     if (P_out != NULL) P_out[w] = best;                                     \
                 } else {                                                                    \
-                    double *go = G_out + w * K;                                             \
-                    if (first) {                                                            \
-                        memcpy(go, row_val, (size_t)K * sizeof(double));                    \
-                    } else {                                                                \
-                        const double *gi = G_in + w * K;                                    \
-                        for (int64_t k = 0; k < K; k++) go[k] = gi[k] + row_val[k];         \
-                    }                                                                       \
+                    memcpy(G_out + w * K, row_val, (size_t)K * sizeof(double));             \
                 }                                                                           \
-            }                                                                               \
-        }                                                                                   \
-        __m256d vg0[NV], vc0[NV];                                                           \
-        for (int v = 0; v < NV; v++) { vg0[v] = v_zero; vc0[v] = v_zero; }                  \
-        for (int j = 0; j < B; j++) {                                                       \
-            const double *fw = F_loc + j * K_pad;                                           \
-            for (int v = 0; v < NV; v++) {                                                  \
-                vg0[v] = _mm256_fmadd_pd(_mm256_loadu_pd(fw + 4 * v), vb[j][v], vg0[v]);    \
-                if (count != NULL) vc0[v] = _mm256_add_pd(vc0[v], vca[j][v]);               \
             }                                                                               \
         }                                                                                   \
         double c_val[4 * NV];                                                               \
         for (int v = 0; v < NV; v++) {                                                      \
-            _mm256_storeu_pd(row_val + 4 * v, _mm256_mul_pd(v_wt, vg0[v]));                 \
-            if (count != NULL) _mm256_storeu_pd(c_val + 4 * v, vc0[v]);                     \
+            _mm256_storeu_pd(row_val + 4 * v,                                               \
+                _mm256_mul_pd(_mm256_loadu_pd(F_loc + 4 * v), vb[v]));                      \
+            if (count != NULL) _mm256_storeu_pd(c_val + 4 * v, vca[v]);                     \
         }                                                                                   \
         if (count != NULL) {                                                                \
             for (int64_t k = 0; k < K; k++) count[k] += c_val[k] + row_val[k];              \
         }                                                                                   \
         if (D_out != NULL) {                                                                \
-            if (!first) {                                                                   \
-                for (int64_t k = 0; k < K; k++) row_val[k] += G_in[k];                      \
-            }                                                                               \
             double best = row_val[0]; int64_t dst = 0;                                      \
             for (int64_t k = 1; k < K; k++)                                                 \
                 if (row_val[k] > best) { best = row_val[k]; dst = k; }                      \
             D_out[0] = act != NULL ? act[dst] : (uint8_t)dst;                               \
             if (P_out != NULL) P_out[0] = best;                                             \
         } else {                                                                            \
-            if (first) {                                                                    \
-                memcpy(G_out, row_val, (size_t)K * sizeof(double));                         \
-            } else {                                                                        \
-                for (int64_t k = 0; k < K; k++) G_out[k] = G_in[k] + row_val[k];            \
-            }                                                                               \
+            memcpy(G_out, row_val, (size_t)K * sizeof(double));                             \
         }                                                                                   \
         return 0;                                                                           \
     }
@@ -2250,41 +1996,41 @@ cdef extern from *:
     #endif
 
     static inline int hapla_fb_lazy_dispatch(
-        int B,
         const double *HAPLA_RESTRICT S, double shift_sum,
         double *HAPLA_RESTRICT F, double *HAPLA_RESTRICT c_post,
         int64_t *HAPLA_RESTRICT resc_w, double *HAPLA_RESTRICT resc_inv,
-        const double *HAPLA_RESTRICT q, const double *G_in, double *G_out,
+        const double *HAPLA_RESTRICT q, double *HAPLA_RESTRICT G_out,
         double *HAPLA_RESTRICT count, uint8_t *HAPLA_RESTRICT D_out,
         double *HAPLA_RESTRICT P_out, const uint8_t *HAPLA_RESTRICT act,
         int64_t W, int64_t K,
-        const double *HAPLA_RESTRICT e_arr, const double *HAPLA_RESTRICT s_arr,
-        int64_t step_stride, double weight, int first, double *HAPLA_RESTRICT ll_out
+        double e_const, double s_const,
+        const double *HAPLA_RESTRICT step_e, const double *HAPLA_RESTRICT step_s,
+        double *HAPLA_RESTRICT ll_out
     ) {
-        int var_mode = (step_stride > 0);
+        int var_mode = (step_e != NULL);
         #if HAPLA_AVX2_FMA
-        if (B >= 1 && B <= 5 && K >= 2 && K <= 16 && hapla_has_avx2_fma()) {
+        if (K >= 2 && K <= 16 && hapla_has_avx2_fma()) {
             int nv = (int)((K + 3) >> 2);
             if (nv == 1) return hapla_fb_lazy_avx2_v1(
-                B, var_mode, S, shift_sum, F, c_post, resc_w, resc_inv, q, G_in, G_out,
-                count, D_out, P_out, act, W, K, e_arr, s_arr, step_stride, weight, first, ll_out);
+                var_mode, S, shift_sum, F, c_post, resc_w, resc_inv, q, G_out,
+                count, D_out, P_out, act, W, K, e_const, s_const, step_e, step_s, ll_out);
             if (nv == 2) return hapla_fb_lazy_avx2_v2(
-                B, var_mode, S, shift_sum, F, c_post, resc_w, resc_inv, q, G_in, G_out,
-                count, D_out, P_out, act, W, K, e_arr, s_arr, step_stride, weight, first, ll_out);
+                var_mode, S, shift_sum, F, c_post, resc_w, resc_inv, q, G_out,
+                count, D_out, P_out, act, W, K, e_const, s_const, step_e, step_s, ll_out);
             if (nv == 3) return hapla_fb_lazy_avx2_v3(
-                B, var_mode, S, shift_sum, F, c_post, resc_w, resc_inv, q, G_in, G_out,
-                count, D_out, P_out, act, W, K, e_arr, s_arr, step_stride, weight, first, ll_out);
+                var_mode, S, shift_sum, F, c_post, resc_w, resc_inv, q, G_out,
+                count, D_out, P_out, act, W, K, e_const, s_const, step_e, step_s, ll_out);
             return hapla_fb_lazy_avx2_v4(
-                B, var_mode, S, shift_sum, F, c_post, resc_w, resc_inv, q, G_in, G_out,
-                count, D_out, P_out, act, W, K, e_arr, s_arr, step_stride, weight, first, ll_out);
+                var_mode, S, shift_sum, F, c_post, resc_w, resc_inv, q, G_out,
+                count, D_out, P_out, act, W, K, e_const, s_const, step_e, step_s, ll_out);
         }
         #endif
         return hapla_fb_lazy_base(
-            B, var_mode, S, shift_sum, F, c_post, resc_w, resc_inv, q, G_in, G_out,
-            count, D_out, P_out, act, W, K, e_arr, s_arr, step_stride, weight, first, ll_out);
+            var_mode, S, shift_sum, F, c_post, resc_w, resc_inv, q, G_out,
+            count, D_out, P_out, act, W, K, e_const, s_const, step_e, step_s, ll_out);
     }
 
-    // Checkpointed diploid-pair forward/backward reading directly from padded scaleTable (A == 1)
+    // Checkpointed diploid-pair forward/backward reading directly from padded scaleTable
     #define HAPLA_PAIR_CHUNK 512
 
     #define HAPLA_PAIR_RESOLVE(AW, P0, P1) do {                                             \
@@ -4656,13 +4402,15 @@ cdef extern from *:
                     const double *pr = p_ptr + idx * K;
                     const double *tr = tbl_ptr + idx * K;
                     for (int64_t a = 0; a < K; a++) {
-                        __m256d vp = _mm256_set1_pd(pr[a]);
+                        double pa = pr[a];
+                        if (!(pa > 0.0)) continue;
+                        __m256d vp = _mm256_set1_pd(pa);
                         double *ca = cr[a];
                         int64_t b = 0;
                         for (; b + 4 <= K; b += 4)
                             _mm256_storeu_pd(ca + b, _mm256_fmadd_pd(
                                 vp, _mm256_loadu_pd(tr + b), _mm256_loadu_pd(ca + b)));
-                        for (; b < K; b++) ca[b] += pr[a] * tr[b];
+                        for (; b < K; b++) ca[b] += pa * tr[b];
                     }
                 }
                 for (int64_t a = 0; a < K; a++) {
@@ -4682,6 +4430,7 @@ cdef extern from *:
                 for (int64_t b = 0; b < K; b++) cr[b] = 0.0;
                 for (int64_t idx = i0; idx < i1; idx++) {
                     double pa = p_ptr[idx * K + a];
+                    if (!(pa > 0.0)) continue;
                     const double *tr = tbl_ptr + idx * K;
                     __m256d vp = _mm256_set1_pd(pa);
                     int64_t b = 0;
@@ -4715,13 +4464,15 @@ cdef extern from *:
                     const double *pr = p_ptr + idx * K;
                     const double *tr = tbl_ptr + idx * K;
                     for (int64_t a = 0; a < K; a++) {
-                        float64x2_t vp = vdupq_n_f64(pr[a]);
+                        double pa = pr[a];
+                        if (!(pa > 0.0)) continue;
+                        float64x2_t vp = vdupq_n_f64(pa);
                         double *ca = cr[a];
                         int64_t b = 0;
                         for (; b + 2 <= K; b += 2)
                             vst1q_f64(ca + b, vfmaq_f64(
                                 vld1q_f64(ca + b), vp, vld1q_f64(tr + b)));
-                        if (b < K) ca[b] += pr[a] * tr[b];
+                        if (b < K) ca[b] += pa * tr[b];
                     }
                 }
                 for (int64_t a = 0; a < K; a++) {
@@ -4741,6 +4492,7 @@ cdef extern from *:
                 for (int64_t b = 0; b < K; b++) cr[b] = 0.0;
                 for (int64_t idx = i0; idx < i1; idx++) {
                     double pa = p_ptr[idx * K + a];
+                    if (!(pa > 0.0)) continue;
                     const double *tr = tbl_ptr + idx * K;
                     float64x2_t vp = vdupq_n_f64(pa);
                     int64_t b = 0;
@@ -4777,6 +4529,7 @@ cdef extern from *:
                 for (int64_t b = 0; b < K; b++) cr[b] = 0.0;
                 for (int64_t idx = i0; idx < i1; idx++) {
                     double pa = p_ptr[idx * K + a];
+                    if (!(pa > 0.0)) continue;
                     const double *tr = tbl_ptr + idx * K;
                     for (int64_t b = 0; b < K; b++) cr[b] += pa * tr[b];
                 }
@@ -4903,13 +4656,7 @@ cdef extern from *:
                         }
                         w += 16;
                     } else {
-                        #if defined(__GNUC__) || defined(__clang__)
                         int adv = __builtin_ctzll(~m) >> 2;
-                        #else
-                        int adv = 0;
-                        uint64_t inv = ~m;
-                        while ((inv & 0xFULL) == 0ULL) { inv >>= 4; adv++; }
-                        #endif
                         if (phase && adv > 0) {
                             memset(d0 + w, p1, (size_t)adv);
                             memset(d1 + w, p0, (size_t)adv);
@@ -5071,7 +4818,7 @@ cdef extern from *:
                                 for (int64_t idx = c[aw]; idx < c[aw + 1]; idx++) {
                                     const double *pr = p + idx * K;
                                     const double *lr = table + idx * K;
-                                    mu_w += pr[a] * (lr[a] - lr[b]);
+                                    if (pr[a] > 0.0) mu_w += pr[a] * (lr[a] - lr[b]);
                                 }
                                 v -= mu_w;
                             }
@@ -5097,15 +4844,14 @@ cdef extern from *:
     ) noexcept nogil
     f64 hapla_fb_prob_dispatch(
         const f64* S, f64 shift_sum, f64* scale, f64* F, const f64* q,
-        const f64* G_in, f64* G_out, f64* count, u8* D_out, f64* P_out,
-        const u8* act, i64 W, i64 K, f64 e, f64 s, f64 weight, int first,
-        const f64* step_e, const f64* step_s, i64 step_stride
+        f64* G_out, f64* count, u8* D_out, f64* P_out, const u8* act,
+        i64 W, i64 K, f64 e, f64 s, const f64* step_e, const f64* step_s
     ) noexcept nogil
     int hapla_fb_lazy_dispatch(
-        int B, const f64* S, f64 shift_sum, f64* F, f64* c_post, i64* resc_w,
-        f64* resc_inv, const f64* q, const f64* G_in, f64* G_out, f64* count,
-        u8* D_out, f64* P_out, const u8* act, i64 W, i64 K, const f64* e_arr,
-        const f64* s_arr, i64 step_stride, f64 weight, int first, f64* ll_out
+        const f64* S, f64 shift_sum, f64* F, f64* c_post, i64* resc_w,
+        f64* resc_inv, const f64* q, f64* G_out, f64* count, u8* D_out,
+        f64* P_out, const u8* act, i64 W, i64 K, f64 e, f64 s,
+        const f64* step_e, const f64* step_s, f64* ll_out
     ) noexcept nogil
     int hapla_fb_pair_fwd(
         int var_mode, const u8* z0, const u8* z1, const f64* scaled, const i64* c,
@@ -5141,11 +4887,10 @@ cdef extern from *:
         const u8* z, const f64* scaled, const i64* c, const u8* use,
         i64 beg, i64 W, i64 K, i64 K_pad, f64* S, f64* shift_sum_out, f64* span_out
     ) noexcept nogil
-    int hapla_viterbi_multi_dispatch(
-        int B, const f64* E, const u8* z, const f64* table, const i64* c,
-        const u8* use, i64 beg, const f64* q, u8* D_out, u8* votes8,
-        u32* votes32, u8* prev, i64 W, i64 K, const f64* step_a,
-        const f64* step_ls, i64 step_stride
+    int hapla_viterbi_dispatch(
+        const f64* E, const u8* z, const f64* table, const i64* c,
+        const u8* use, i64 beg, const f64* q, u8* D_out, u8* prev,
+        i64 W, i64 K, f64 alpha, const f64* step_a, const f64* step_ls
     ) noexcept nogil
     int hapla_map_fwd_pair_dispatch(
         const u8* z0, const u8* z1, const f64* p, const i64* c, const u8* use,
@@ -5415,7 +5160,7 @@ def emissions(
     return np.asarray(E)
 
 
-### Check priors and alpha once before entering unchecked recursions
+### Check priors and transition rate once before entering unchecked recursions
 def _checkQA(Q, Py_ssize_t n_rows, Py_ssize_t K, alpha):
     Q = np.asarray(Q, dtype=np.float64)
     if Q.shape != (n_rows, K) or not np.all(np.isfinite(Q)) or np.any(Q < 0):
@@ -5423,28 +5168,28 @@ def _checkQA(Q, Py_ssize_t n_rows, Py_ssize_t K, alpha):
     sums = Q.sum(axis=1)
     if not np.allclose(sums, 1, atol=1e-5, rtol=0):
         raise ValueError("HMM ancestry proportions must sum to one")
-    alpha = np.atleast_1d(np.asarray(alpha, dtype=np.float64))
-    if alpha.ndim != 1 or not len(alpha) or not np.all(np.isfinite(alpha)) or np.any(alpha <= 0):
-        raise ValueError("HMM alpha values must be finite and positive")
-    return np.ascontiguousarray(Q / sums[:, None]), np.ascontiguousarray(alpha)
+    arr = np.atleast_1d(np.asarray(alpha, dtype=np.float64))
+    if arr.ndim != 1 or len(arr) != 1 or not isfinite(arr[0]) or arr[0] <= 0:
+        raise ValueError("HMM alpha must be a single finite positive value")
+    return np.ascontiguousarray(Q / sums[:, None]), float(arr[0])
 
 
-### Check dense emissions, priors, and alpha once before unchecked recursions
+### Check dense emissions, priors, and transition rate once before unchecked recursions
 def _arguments(E, Q, alpha):
     if E.ndim != 3 or min(E.shape) < 1 or E.shape[2] > 255:
         raise ValueError("HMM emissions require positive dimensions and 1..255 ancestries")
     return _checkQA(Q, E.shape[0], E.shape[2], alpha)
 
 
-### Precompute multi-rate distance-scaled probability step tables (W, A)
-def _stepProb(dist, alpha, W):
+### Precompute distance-scaled probability step tables (W,)
+def _stepProb(dist, f64 alpha, Py_ssize_t W):
     if dist is None:
-        return None, None, None, False, float(alpha.min())
+        return None, None, None, False, alpha
     d = np.ascontiguousarray(dist, dtype=np.float64)
     if d.shape != (W,) or not np.isfinite(d).all() or np.any(d < 0):
         raise ValueError("Genetic distances must be finite, nonnegative, and match the windows")
     with np.errstate(over="ignore"):
-        a = d[:, None] * alpha[None, :]
+        a = d * alpha
         if not np.isfinite(a).all():
             raise ValueError("Time times genetic distance must be finite")
         step_e = np.ascontiguousarray(np.exp(-a))
@@ -5456,15 +5201,15 @@ def _stepProb(dist, alpha, W):
         return d, step_e, step_s, has_zero, amin
 
 
-### Precompute multi-rate distance-scaled log-transition tables (W, A) for Viterbi
-def _stepLog(dist, alpha, W):
+### Precompute distance-scaled log-transition tables (W,) for Viterbi
+def _stepLog(dist, f64 alpha, Py_ssize_t W):
     if dist is None:
         return None, None
     d = np.asarray(dist, dtype=np.float64)
     if d.shape != (W,) or not np.isfinite(d).all() or np.any(d < 0):
         raise ValueError("Genetic distances must be finite, nonnegative, and match the windows")
     with np.errstate(over="ignore", divide="ignore"):
-        step_a = np.ascontiguousarray(d[:, None] * alpha[None, :])
+        step_a = np.ascontiguousarray(d * alpha)
         if not np.isfinite(step_a).all():
             raise ValueError("Time times genetic distance must be finite")
         step_ls = np.ascontiguousarray(np.log(-np.expm1(-step_a)))
@@ -5707,8 +5452,6 @@ cdef f64 _fbLog(
     Py_ssize_t W,
     Py_ssize_t K,
     f64 alpha,
-    f64 weight,
-    bint first,
     const f64* dist,
 ) noexcept nogil:
     cdef:
@@ -5747,9 +5490,9 @@ cdef f64 _fbLog(
         norm = _sum(v, K)
         for k in range(K):
             value = exp(v[k] - norm)
-            G[w * K + k] = weight * value if first else G[w * K + k] + weight * value
+            G[w * K + k] = value
             if count != NULL and w == 0:
-                count[k] += weight * value
+                count[k] += value
         if w:
             if dist != NULL:
                 a_w = alpha * dist[w]
@@ -5758,7 +5501,7 @@ cdef f64 _fbLog(
                 # Reuse the forward scale and posterior normalizer for reset counts
                 norm += shift[w]
                 for k in range(K):
-                    count[k] += weight * exp(ls + lq[k] + E[w * K + k] + beta[k] - norm)
+                    count[k] += exp(ls + lq[k] + E[w * K + k] + beta[k] - norm)
             for k in range(K):
                 v[k] = lq[k] + E[w * K + k] + beta[k]
             total = _sum(v, K)
@@ -5776,24 +5519,19 @@ cdef inline void _oneState(
     Py_ssize_t k0,
     Py_ssize_t W,
     Py_ssize_t K,
-    Py_ssize_t A,
-    const f64* exp_s,
+    f64 exp_s,
     const f64* step_s,
     f64* G_out,
     f64* count_out,
     u8* D_out,
     f64* P_out,
     f64* ll_out,
-    f64* mean_ll_out,
 ) noexcept nogil:
     cdef:
-        Py_ssize_t a, w
+        Py_ssize_t w
         f64 s_sum = 0.0
     if ll_out != NULL:
-        for a in range(A):
-            ll_out[a] = shift_sum
-    if mean_ll_out != NULL:
-        mean_ll_out[0] += shift_sum
+        ll_out[0] = shift_sum
     if D_out != NULL:
         memset(D_out, <int>k0, <size_t>W)
         if P_out != NULL:
@@ -5806,13 +5544,10 @@ cdef inline void _oneState(
     if count_out != NULL:
         if step_s != NULL:
             for w in range(1, W):
-                for a in range(A):
-                    s_sum += step_s[w * A + a]
-            count_out[k0] += 1.0 + s_sum / A
+                s_sum += step_s[w]
+            count_out[k0] += 1.0 + s_sum
         else:
-            for a in range(A):
-                s_sum += exp_s[a]
-            count_out[k0] += 1.0 + (W - 1) * (s_sum / A)
+            count_out[k0] += 1.0 + (W - 1) * exp_s
 
 
 ### Scatter compacted active-state posteriors/counts back to full K width
@@ -5837,19 +5572,6 @@ cdef inline void _scatterCompact(
             c_full[act[j]] += c_act[j]
 
 
-### Determine the multi-rate lockstep width independently of thread or batch budgets
-cdef inline Py_ssize_t _alphaWidth(Py_ssize_t A, Py_ssize_t W, Py_ssize_t K) noexcept nogil:
-    if W * K > 262144:
-        return 1
-    if A == 5:
-        return 5
-    if A >= 4:
-        return 4
-    if A >= 2:
-        return 2
-    return 1
-
-
 ### Decode per-window MAP states and optional posteriors from one gamma buffer
 cdef inline void _argmaxDecode(
     const f64* g, u8* D_out, f64* P_out, Py_ssize_t W, Py_ssize_t K
@@ -5870,96 +5592,18 @@ cdef inline void _argmaxDecode(
             P_out[w] = best
 
 
-### Choose lockstep multi-alpha block width from remaining rates and budget
-cdef inline Py_ssize_t _pickBlockWidth(Py_ssize_t b_max, Py_ssize_t rem) noexcept nogil:
-    if b_max >= 5 and rem == 5:
-        return 5
-    if b_max >= 4 and rem >= 4:
-        return 4
-    if b_max >= 2 and rem >= 2:
-        return 2
-    return 1
-
-
-### Route posterior input and output pointers for one alpha block
-cdef inline void _routeTargets(
-    bint score_only,
-    bint compact,
-    bint first_blk,
-    bint last_blk,
-    u8* D_out,
-    f64* P_out,
-    f64* G_out,
-    f64* g_thr,
-    f64** g_in,
-    f64** g_dst,
-    u8** d_dst,
-    f64** p_dst,
-) noexcept nogil:
-    d_dst[0] = NULL
-    p_dst[0] = NULL
-    if score_only:
-        g_in[0] = NULL
-        g_dst[0] = NULL
-    elif D_out != NULL:
-        g_in[0] = NULL if first_blk else g_thr
-        if last_blk:
-            g_dst[0] = NULL
-            d_dst[0] = D_out
-            p_dst[0] = P_out
-        else:
-            g_dst[0] = g_thr
-    elif compact:
-        g_in[0] = NULL if first_blk else g_thr
-        g_dst[0] = g_thr
-    elif (first_blk and last_blk) or g_thr == NULL:
-        g_in[0] = NULL if first_blk else G_out
-        g_dst[0] = G_out
-    elif last_blk:
-        g_in[0] = g_thr
-        g_dst[0] = G_out
-    else:
-        g_in[0] = NULL if first_blk else g_thr
-        g_dst[0] = g_thr
-
-
 ### Compute per-thread F scratch length covering both checkpointed AVX2 lazy FB and full fallback
-cdef inline Py_ssize_t _lazyFSize(Py_ssize_t W, Py_ssize_t K, Py_ssize_t b_max) noexcept nogil:
+cdef inline Py_ssize_t _lazyFSize(Py_ssize_t W, Py_ssize_t K) noexcept nogil:
     cdef:
         Py_ssize_t K_pad = (K + 3) & ~3
         Py_ssize_t w_loc = 512 if W > 512 else W
         Py_ssize_t n_chk = (W + 511) // 512 if W > 512 else 0
-        Py_ssize_t ckpt = (w_loc + n_chk) * K_pad * b_max + n_chk * b_max
-        Py_ssize_t full = W * K * b_max
+        Py_ssize_t ckpt = (w_loc + n_chk) * K_pad + n_chk
+        Py_ssize_t full = W * K
     return ckpt if ckpt > full else full
 
 
-### Select majority-vote Viterbi states and zero the vote scratch row
-cdef inline void _resolveVotes(
-    u8* dst_row, u8* votes8, u32* votes32, bint small_votes, Py_ssize_t W, Py_ssize_t K
-) noexcept nogil:
-    cdef Py_ssize_t w, k, dst
-    if small_votes:
-        for w in range(W):
-            dst = 0
-            for k in range(1, K):
-                if votes8[w * K + k] > votes8[w * K + dst]:
-                    dst = k
-            dst_row[w] = <u8>dst
-            for k in range(K):
-                votes8[w * K + k] = 0
-    else:
-        for w in range(W):
-            dst = 0
-            for k in range(1, K):
-                if votes32[w * K + k] > votes32[w * K + dst]:
-                    dst = k
-            dst_row[w] = <u8>dst
-            for k in range(K):
-                votes32[w * K + k] = 0
-
-
-### Run the full alpha ensemble for one haplotype in either probability or log space
+### Run single-rate forward/backward for one haplotype in either probability or log space
 cdef int _runHaplotype(
     const f64* E_row,
     const u8* z_row,
@@ -5971,16 +5615,14 @@ cdef int _runHaplotype(
     const f64* q_row,
     Py_ssize_t W,
     Py_ssize_t K,
-    Py_ssize_t A,
-    const f64* rates,
-    const f64* exp_e,
-    const f64* exp_s,
+    f64 rate,
+    f64 exp_e,
+    f64 exp_s,
     f64 lamin,
     bint has_zero,
     const f64* dist,
     const f64* step_e,
     const f64* step_s,
-    Py_ssize_t b_max,
     f64* S_buf,
     f64* F_buf,
     f64* g_thr,
@@ -5995,26 +5637,21 @@ cdef int _runHaplotype(
     u8* D_out,
     f64* P_out,
     f64* ll_out,
-    f64* mean_ll_out,
 ) noexcept nogil:
     cdef:
         u8[256] act
         f64[256] q_act
         f64[256] c_act
-        f64[8] ll_blk
-        Py_ssize_t Ka = K, a, j, B
+        Py_ssize_t Ka = K
         int mode
-        f64 shift_sum = 0.0, lsq = 0.0, value, weight = 1.0 / A, ll_sum = 0.0
+        f64 shift_sum = 0.0, lsq = 0.0, value = 0.0
         const f64* E_log
         const f64* q_use
         const u8* act_use
-        f64* g_in = NULL
-        f64* g_dst = NULL
+        f64* g_dst
         f64* c_dst
-        u8* d_dst = NULL
-        f64* p_dst = NULL
         bint score_only = G_out == NULL and D_out == NULL
-        bint compact, last_blk, fallback = False
+        bint compact, fallback = False
     mode = _prepareFromTables(
         E_row, S_buf, &shift_sum, &lsq, q_row, act, q_act, &Ka,
         z_row, scaled, table, c, use, beg, W, K, lamin, has_zero,
@@ -6025,8 +5662,8 @@ cdef int _runHaplotype(
         if not isfinite(shift_sum):
             return -1
         _oneState(
-            shift_sum, act[0], W, K, A, exp_s, step_s,
-            G_out, count_out, D_out, P_out, ll_out, mean_ll_out,
+            shift_sum, act[0], W, K, exp_s, step_s,
+            G_out, count_out, D_out, P_out, ll_out,
         )
         return 0
     if mode:
@@ -6034,19 +5671,15 @@ cdef int _runHaplotype(
         if E_log == NULL:
             _fillLogRow(z_row, table, c, use, beg, W, K, S_buf)
             E_log = S_buf
-        for a in range(A):
-            value = _fbLog(
-                E_log, shift_buf, F_buf, tmp_buf, q_row,
-                NULL if score_only else (g_thr if D_out != NULL else G_out),
-                count_out, W, K, rates[a], weight, a == 0, dist,
-            )
-            if ll_out != NULL:
-                ll_out[a] = value
-            ll_sum += value
-            if not isfinite(value):
-                return -1
-        if mean_ll_out != NULL:
-            mean_ll_out[0] += ll_sum / A
+        value = _fbLog(
+            E_log, shift_buf, F_buf, tmp_buf, q_row,
+            NULL if score_only else (g_thr if D_out != NULL else G_out),
+            count_out, W, K, rate, dist,
+        )
+        if not isfinite(value):
+            return -1
+        if ll_out != NULL:
+            ll_out[0] = value
         if D_out != NULL:
             _argmaxDecode(g_thr, D_out, P_out, W, K)
         return 0
@@ -6054,6 +5687,7 @@ cdef int _runHaplotype(
     if compact and count_out != NULL:
         memset(c_act, 0, <size_t>Ka * sizeof(f64))
     c_dst = &c_act[0] if (compact and count_out != NULL) else count_out
+    g_dst = NULL if (score_only or D_out != NULL) else (g_thr if compact else G_out)
     if compact:
         q_use = &q_act[0]
         act_use = &act[0]
@@ -6061,110 +5695,63 @@ cdef int _runHaplotype(
         q_use = q_row
         act_use = NULL
 
-    # Use lazy-rescaled multi-rate lockstep whenever s_min * q_min >= exp(-160)
+    # Use lazy-rescaled forward/backward whenever s_min * q_min >= exp(-160)
     if lsq >= -160.0:
-        a = 0
-        while a < A:
-            B = _pickBlockWidth(b_max, A - a)
-            last_blk = (a + B) == A
-            _routeTargets(
-                score_only, compact, a == 0, last_blk, D_out, P_out, G_out, g_thr,
-                &g_in, &g_dst, &d_dst, &p_dst,
-            )
-            if hapla_fb_lazy_dispatch(
-                <int>B, S_buf, shift_sum,
+        if (
+            hapla_fb_lazy_dispatch(
+                S_buf, shift_sum,
                 NULL if score_only else F_buf,
                 c_post_buf if (not score_only and c_dst != NULL) else NULL,
                 NULL if score_only else resc_w_buf,
                 NULL if score_only else resc_inv_buf,
-                q_use, g_in, g_dst, c_dst, d_dst, p_dst, act_use,
-                W, Ka,
-                (step_e + a) if step_e != NULL else &exp_e[a],
-                (step_s + a) if step_s != NULL else &exp_s[a],
-                A if step_e != NULL else 0,
-                weight, a == 0, &ll_blk[0],
-            ) < 0:
-                if step_e != NULL:
-                    fallback = True
-                    break
+                q_use, g_dst, c_dst, D_out, P_out, act_use,
+                W, Ka, exp_e, exp_s, step_e, step_s, &value,
+            ) < 0
+            or not isfinite(value)
+        ):
+            if step_e != NULL:
+                fallback = True
+            else:
                 return -1
-            for j in range(B):
-                value = ll_blk[j]
-                if not isfinite(value):
-                    if step_e != NULL:
-                        fallback = True
-                        break
-                    return -1
-                if ll_out != NULL:
-                    ll_out[a + j] = value
-                ll_sum += value
-            if fallback:
-                break
-            a += B
-        if not fallback:
-            if mean_ll_out != NULL:
-                mean_ll_out[0] += ll_sum / A
-            if compact and not score_only:
-                _scatterCompact(
-                    g_thr, G_out, &c_act[0] if count_out != NULL else NULL,
-                    count_out, &act[0], W, K, Ka,
-                )
-            return 0
     else:
-        for a in range(A):
-            _routeTargets(
-                score_only, compact, a == 0, a == A - 1, D_out, P_out, G_out, g_thr,
-                &g_in, &g_dst, &d_dst, &p_dst,
-            )
-            value = hapla_fb_prob_dispatch(
-                S_buf, shift_sum,
-                NULL if score_only else scale_buf,
-                NULL if score_only else F_buf,
-                q_use, g_in, g_dst, c_dst, d_dst, p_dst, act_use,
-                W, Ka, exp_e[a], exp_s[a], weight, a == 0,
-                (step_e + a) if step_e != NULL else NULL,
-                (step_s + a) if step_s != NULL else NULL,
-                A if step_e != NULL else 0,
-            )
-            if not isfinite(value):
-                if step_e != NULL:
-                    fallback = True
-                    break
+        value = hapla_fb_prob_dispatch(
+            S_buf, shift_sum,
+            NULL if score_only else scale_buf,
+            NULL if score_only else F_buf,
+            q_use, g_dst, c_dst, D_out, P_out, act_use,
+            W, Ka, exp_e, exp_s, step_e, step_s,
+        )
+        if not isfinite(value):
+            if step_e != NULL:
+                fallback = True
+            else:
                 return -1
-            if ll_out != NULL:
-                ll_out[a] = value
-            ll_sum += value
-        if not fallback:
-            if mean_ll_out != NULL:
-                mean_ll_out[0] += ll_sum / A
-            if compact and not score_only:
-                _scatterCompact(
-                    g_thr, G_out, &c_act[0] if count_out != NULL else NULL,
-                    count_out, &act[0], W, K, Ka,
-                )
-            return 0
+    if not fallback:
+        if ll_out != NULL:
+            ll_out[0] = value
+        if compact and not score_only and (G_out != NULL or count_out != NULL):
+            _scatterCompact(
+                g_thr, G_out, &c_act[0] if count_out != NULL else NULL,
+                count_out, &act[0], W, K, Ka,
+            )
+        return 0
 
-    # Restart cleanly in log space across all rates on distance-scaled underflow/overflow
+    # Restart cleanly in log space on distance-scaled underflow/overflow
     E_log = E_row
     if E_log == NULL:
         _fillLogRow(z_row, table, c, use, beg, W, K, S_buf)
         E_log = S_buf
     if count_out != NULL:
         memset(count_out, 0, <size_t>K * sizeof(f64))
-    ll_sum = 0.0
-    for j in range(A):
-        value = _fbLog(
-            E_log, shift_buf, F_buf, tmp_buf, q_row,
-            NULL if score_only else (g_thr if D_out != NULL else G_out),
-            count_out, W, K, rates[j], weight, j == 0, dist,
-        )
-        if not isfinite(value):
-            return -1
-        if ll_out != NULL:
-            ll_out[j] = value
-        ll_sum += value
-    if mean_ll_out != NULL:
-        mean_ll_out[0] += ll_sum / A
+    value = _fbLog(
+        E_log, shift_buf, F_buf, tmp_buf, q_row,
+        NULL if score_only else (g_thr if D_out != NULL else G_out),
+        count_out, W, K, rate, dist,
+    )
+    if not isfinite(value):
+        return -1
+    if ll_out != NULL:
+        ll_out[0] = value
     if D_out != NULL:
         _argmaxDecode(g_thr, D_out, P_out, W, K)
     return 0
@@ -6184,20 +5771,20 @@ cdef _posterior(
 ):
     if score and resets:
         raise ValueError("Reset counts require posterior decoding")
-    Q, alpha = _arguments(np.asarray(E), Q, alpha)
-    d_arr, se_arr, ss_arr, has_zero_flag, amin_val = _stepProb(dist, alpha, E.shape[1])
+    Q, rate_val = _arguments(np.asarray(E), Q, alpha)
+    d_arr, se_arr, ss_arr, has_zero_flag, amin_val = _stepProb(dist, rate_val, E.shape[1])
     cdef:
         const f64[:, ::1] q = Q
-        const f64[::1] rates = alpha
-        Py_ssize_t N = E.shape[0], W = E.shape[1], K = E.shape[2], A = len(alpha)
+        f64 rate = rate_val
+        Py_ssize_t N = E.shape[0], W = E.shape[1], K = E.shape[2]
         Py_ssize_t nt = min(N, omp.omp_get_max_threads()), i, t
         int bad = 0
         const f64[::1] dist_v = d_arr
-        const f64[:, ::1] step_e = se_arr
-        const f64[:, ::1] step_s = ss_arr
+        const f64[::1] step_e = se_arr
+        const f64[::1] step_s = ss_arr
         const f64* dist_ptr = &dist_v[0] if d_arr is not None else NULL
-        const f64* se_ptr = &step_e[0, 0] if se_arr is not None else NULL
-        const f64* ss_ptr = &step_s[0, 0] if ss_arr is not None else NULL
+        const f64* se_ptr = &step_e[0] if se_arr is not None else NULL
+        const f64* ss_ptr = &step_s[0] if ss_arr is not None else NULL
         const f64[:, ::1] scaled = None
         const u8[:, ::1] Z = None
         const i64[::1] c = None
@@ -6216,25 +5803,23 @@ cdef _posterior(
         bint has_zero = has_zero_flag
         f64 amin = amin_val
         f64 lamin = log(-expm1(-amin))
-        Py_ssize_t b_max = _alphaWidth(A, W, K)
-        Py_ssize_t f_mult = 1 if score else b_max
-        f64[::1] exp_e = np.ascontiguousarray(np.exp(-alpha))
-        f64[::1] exp_s = np.ascontiguousarray(-np.expm1(-alpha))
+        f64 exp_e = exp(-rate)
+        f64 exp_s = -expm1(-rate)
         f64[:, :, ::1] G = (
             np.empty((0, 0, 0)) if (score or decode) else np.empty((N, W, K))
         )
         u8[:, ::1] D = np.empty((N, W), np.uint8) if decode else None
         f64[:, ::1] P = (np.empty((N, W)) if confidence else np.empty((0, 0))) if decode else None
         f64[:, ::1] C = np.zeros((N, K)) if resets else np.empty((0, 0))
-        f64[:, ::1] ll = np.empty((N, A))
-        f64[:, ::1] F = np.empty((nt, _lazyFSize(W, K, f_mult)))
+        f64[::1] ll = np.empty(N)
+        f64[:, ::1] F = np.empty((nt, W * K if score else _lazyFSize(W, K)))
         f64[:, ::1] S = np.empty((nt, W * K))
         f64[:, ::1] g_thr = None if score else np.empty((nt, W * K))
         f64[:, ::1] shift = np.empty((nt, W))
         f64[:, ::1] scale = None if score else np.empty((nt, W))
-        f64[:, ::1] c_post = np.empty((nt, W * b_max)) if (resets and not score) else None
+        f64[:, ::1] c_post = np.empty((nt, W)) if (resets and not score) else None
         i64[:, ::1] resc_w = np.empty((nt, W), np.int64) if not score else None
-        f64[:, ::1] resc_inv = np.empty((nt, W * b_max)) if not score else None
+        f64[:, ::1] resc_inv = np.empty((nt, W)) if not score else None
         f64[:, ::1] tmp = np.empty((nt, 3 * K))
         const f64* scaled_ptr = &scaled[0, 0] if cache is not None and scaled.shape[0] else NULL
         const u8* z_base = &Z[0, 0] if cache is not None else NULL
@@ -6252,9 +5837,8 @@ cdef _posterior(
             use_ptr,
             beg,
             &q[i, 0],
-            W, K, A,
-            &rates[0], &exp_e[0], &exp_s[0], lamin, has_zero,
-            dist_ptr, se_ptr, ss_ptr, b_max,
+            W, K, rate, exp_e, exp_s, lamin, has_zero,
+            dist_ptr, se_ptr, ss_ptr,
             &S[t, 0],
             &F[t, 0],
             &g_thr[t, 0] if not score else NULL,
@@ -6268,8 +5852,7 @@ cdef _posterior(
             &C[i, 0] if resets else NULL,
             &D[i, 0] if decode else NULL,
             &P[i, 0] if (decode and confidence) else NULL,
-            &ll[i, 0],
-            NULL,
+            &ll[i],
         ) < 0:
             bad |= 1
     if bad:
@@ -6279,7 +5862,7 @@ cdef _posterior(
     return np.asarray(G), np.asarray(C), np.asarray(ll)
 
 
-### Average ancestry posteriors and reset counts across alpha values
+### Compute ancestry posteriors and optional reset counts for one transition rate
 def posterior(
     const f64[:, :, ::1] E,
     Q,
@@ -6292,7 +5875,7 @@ def posterior(
     return _posterior(E, Q, alpha, resets, score, False, False, dist, cache)
 
 
-### Decode the mean posterior from bounded per-thread scratch
+### Decode per-window MAP posteriors from bounded per-thread scratch
 def posteriorDecode(
     const f64[:, :, ::1] E,
     Q,
@@ -6367,19 +5950,18 @@ def refineRegion(
         or countQ_sub.shape[0] != n_samp or countQ_sub.shape[1] != K
     ):
         raise ValueError("Invalid refinement count buffer dimensions")
-    Q_norm, alpha = _checkQA(Q_sub, n_samp, K, alpha)
-    d_arr, se_arr, ss_arr, has_zero_flag, amin_val = _stepProb(dist, alpha, W)
+    Q_norm, rate_val = _checkQA(Q_sub, n_samp, K, alpha)
+    d_arr, se_arr, ss_arr, has_zero_flag, amin_val = _stepProb(dist, rate_val, W)
     cdef:
         const f64[:, ::1] q = Q_norm
-        const f64[::1] rates = alpha
-        Py_ssize_t A = len(alpha)
+        f64 rate = rate_val
         Py_ssize_t nt = min(N, omp.omp_get_max_threads())
         const f64[::1] dist_v = d_arr
-        const f64[:, ::1] step_e = se_arr
-        const f64[:, ::1] step_s = ss_arr
+        const f64[::1] step_e = se_arr
+        const f64[::1] step_s = ss_arr
         const f64* dist_ptr = &dist_v[0] if d_arr is not None else NULL
-        const f64* se_ptr = &step_e[0, 0] if se_arr is not None else NULL
-        const f64* ss_ptr = &step_s[0, 0] if ss_arr is not None else NULL
+        const f64* se_ptr = &step_e[0] if se_arr is not None else NULL
+        const f64* ss_ptr = &step_s[0] if ss_arr is not None else NULL
         const f64[:, ::1] scaled = scaled_arr
     cdef Py_ssize_t K_pad = (K + 3) & ~3
     if scaled_arr is not None:
@@ -6389,10 +5971,8 @@ def refineRegion(
         bint has_zero = has_zero_flag
         f64 amin = amin_val
         f64 lamin = log(-expm1(-amin))
-        Py_ssize_t b_max = _alphaWidth(A, W, K)
-        Py_ssize_t f_mult = 1 if finish else b_max
-        f64[::1] exp_e = np.ascontiguousarray(np.exp(-alpha))
-        f64[::1] exp_s = np.ascontiguousarray(-np.expm1(-alpha))
+        f64 exp_e = exp(-rate)
+        f64 exp_s = -expm1(-rate)
         Py_ssize_t tile_bytes, tile_cap, T_h, h0, m, r, t, k, wb, n_wblk, w0, w1
         Py_ssize_t W_CHUNK = 512, n_chk = (W + 511) // 512, blk, c0_w, c1_w, L_chk, n_sub, sb
         int bad = 0, bwd_fail = 0, rc
@@ -6400,10 +5980,10 @@ def refineRegion(
             &scaled[0, 0] if scaled_arr is not None and scaled.shape[0] else NULL
         )
         const f64* table_ptr = &table[0] if table.shape[0] else NULL
-        bint use_pair = A == 1 and K >= 2 and scaled_ptr != NULL and not has_zero
+        bint use_pair = K >= 2 and scaled_ptr != NULL and not has_zero
         int var_mode = 1 if se_ptr != NULL else 0
-        const f64* pair_se = se_ptr if var_mode else &exp_e[0]
-        const f64* pair_ss = ss_ptr if var_mode else &exp_s[0]
+        const f64* pair_se = se_ptr if var_mode else &exp_e
+        const f64* pair_ss = ss_ptr if var_mode else &exp_s
         Py_ssize_t h_idx, s_idx, m_pair, n_fail, old_fail, fi, lw
         f64 v0, v1
         f64* c_row
@@ -6468,27 +6048,30 @@ def refineRegion(
                     if pair_ok[s_idx] == 0:
                         t = threadid()
                         h_idx = 2 * s_idx
+                        v0 = 0.0
+                        v1 = 0.0
                         if (
                             _runHaplotype(
                                 NULL, &Z[h_idx, 0], scaled_ptr, table_ptr, &c[0], &use[0], beg,
-                                &q[s_idx, 0], W, K, A,
-                                &rates[0], &exp_e[0], &exp_s[0], lamin, has_zero,
-                                dist_ptr, se_ptr, ss_ptr, b_max,
+                                &q[s_idx, 0], W, K, rate, exp_e, exp_s, lamin, has_zero,
+                                dist_ptr, se_ptr, ss_ptr,
                                 &S[t, 0], &F[t, 0], NULL, NULL, NULL, NULL, NULL,
                                 &shift[t, 0], &tmp[t, 0],
-                                NULL, NULL, NULL, NULL, NULL, &ll_sub[h_idx],
+                                NULL, NULL, NULL, NULL, &v0,
                             ) < 0
                             or _runHaplotype(
                                 NULL, &Z[h_idx + 1, 0], scaled_ptr, table_ptr, &c[0], &use[0], beg,
-                                &q[s_idx, 0], W, K, A,
-                                &rates[0], &exp_e[0], &exp_s[0], lamin, has_zero,
-                                dist_ptr, se_ptr, ss_ptr, b_max,
+                                &q[s_idx, 0], W, K, rate, exp_e, exp_s, lamin, has_zero,
+                                dist_ptr, se_ptr, ss_ptr,
                                 &S[t, 0], &F[t, 0], NULL, NULL, NULL, NULL, NULL,
                                 &shift[t, 0], &tmp[t, 0],
-                                NULL, NULL, NULL, NULL, NULL, &ll_sub[h_idx + 1],
+                                NULL, NULL, NULL, NULL, &v1,
                             ) < 0
                         ):
                             bad |= 1
+                        else:
+                            ll_sub[h_idx] += v0
+                            ll_sub[h_idx + 1] += v1
         else:
             F = _growBuf(work, "F", (nt, W * K))
             S = _growBuf(work, "S", (nt, W * K))
@@ -6496,16 +6079,18 @@ def refineRegion(
             tmp = _growBuf(work, "tmp", (nt, 3 * K))
             for h_idx in prange(N, nogil=True, schedule="static", num_threads=nt):
                 t = threadid()
+                v0 = 0.0
                 if _runHaplotype(
                     NULL, &Z[h_idx, 0], scaled_ptr, table_ptr, &c[0], &use[0], beg,
-                    &q[h_idx >> 1, 0], W, K, A,
-                    &rates[0], &exp_e[0], &exp_s[0], lamin, has_zero,
-                    dist_ptr, se_ptr, ss_ptr, b_max,
+                    &q[h_idx >> 1, 0], W, K, rate, exp_e, exp_s, lamin, has_zero,
+                    dist_ptr, se_ptr, ss_ptr,
                     &S[t, 0], &F[t, 0], NULL, NULL, NULL, NULL, NULL,
                     &shift[t, 0], &tmp[t, 0],
-                    NULL, NULL, NULL, NULL, NULL, &ll_sub[h_idx],
+                    NULL, NULL, NULL, NULL, &v0,
                 ) < 0:
                     bad |= 1
+                else:
+                    ll_sub[h_idx] += v0
     elif use_pair:
         # Keep G_chunk inside L3 (~8 MiB) while streaming large haplotype tiles across countP
         tile_cap = max(2 * nt, (8 * 1024 * 1024) // max(1, W_CHUNK * K_pad * 8))
@@ -6552,7 +6137,7 @@ def refineRegion(
                 else:
                     fail_map[s_idx] = -1
             if n_fail:
-                F = _growBuf(work, "F", (nt, _lazyFSize(W, K, 1)))
+                F = _growBuf(work, "F", (nt, _lazyFSize(W, K)))
                 S = _growBuf(work, "S", (nt, W * K))
                 g_thr = _growBuf(work, "g", (nt, W * K))
                 scale = _growBuf(work, "scale", (nt, W))
@@ -6568,29 +6153,24 @@ def refineRegion(
                         r = 2 * s_idx
                         h_idx = h0 + r
                         fi = 2 * fail_map[s_idx]
-                        LL_tile[r] = 0.0
-                        LL_tile[r + 1] = 0.0
                         if (
                             _runHaplotype(
                                 NULL, &Z[h_idx, 0], scaled_ptr, table_ptr, &c[0], &use[0], beg,
-                                &q[h_idx >> 1, 0], W, K, A,
-                                &rates[0], &exp_e[0], &exp_s[0], lamin, has_zero,
-                                dist_ptr, se_ptr, ss_ptr, b_max,
+                                &q[h_idx >> 1, 0], W, K, rate, exp_e, exp_s, lamin, has_zero,
+                                dist_ptr, se_ptr, ss_ptr,
                                 &S[t, 0], &F[t, 0], &g_thr[t, 0], &scale[t, 0],
                                 &c_post[t, 0], &resc_w[t, 0], &resc_inv[t, 0],
                                 &shift[t, 0], &tmp[t, 0],
-                                &G_fb[fi, 0, 0], &C_tile[r, 0], NULL, NULL, NULL, &LL_tile[r],
+                                &G_fb[fi, 0, 0], &C_tile[r, 0], NULL, NULL, &LL_tile[r],
                             ) < 0
                             or _runHaplotype(
                                 NULL, &Z[h_idx + 1, 0], scaled_ptr, table_ptr, &c[0], &use[0], beg,
-                                &q[h_idx >> 1, 0], W, K, A,
-                                &rates[0], &exp_e[0], &exp_s[0], lamin, has_zero,
-                                dist_ptr, se_ptr, ss_ptr, b_max,
+                                &q[h_idx >> 1, 0], W, K, rate, exp_e, exp_s, lamin, has_zero,
+                                dist_ptr, se_ptr, ss_ptr,
                                 &S[t, 0], &F[t, 0], &g_thr[t, 0], &scale[t, 0],
                                 &c_post[t, 0], &resc_w[t, 0], &resc_inv[t, 0],
                                 &shift[t, 0], &tmp[t, 0],
-                                &G_fb[fi + 1, 0, 0], &C_tile[r + 1, 0], NULL, NULL, NULL,
-                                &LL_tile[r + 1],
+                                &G_fb[fi + 1, 0, 0], &C_tile[r + 1, 0], NULL, NULL, &LL_tile[r + 1],
                             ) < 0
                         ):
                             bad |= 1
@@ -6634,7 +6214,7 @@ def refineRegion(
                             fail_map[s_idx] = n_fail
                             n_fail += 1
                     G_fb_old = np.asarray(G_fb)[: 2 * old_fail].copy() if old_fail else None
-                    F = _growBuf(work, "F", (nt, _lazyFSize(W, K, 1)))
+                    F = _growBuf(work, "F", (nt, _lazyFSize(W, K)))
                     S = _growBuf(work, "S", (nt, W * K))
                     g_thr = _growBuf(work, "g", (nt, W * K))
                     scale = _growBuf(work, "scale", (nt, W))
@@ -6655,28 +6235,24 @@ def refineRegion(
                             h_idx = h0 + r
                             fi = 2 * fail_map[s_idx]
                             memset(&C_tile[r, 0], 0, <size_t>(2 * K) * sizeof(f64))
-                            LL_tile[r] = 0.0
-                            LL_tile[r + 1] = 0.0
                             if (
                                 _runHaplotype(
                                     NULL, &Z[h_idx, 0], scaled_ptr, table_ptr, &c[0], &use[0], beg,
-                                    &q[h_idx >> 1, 0], W, K, A,
-                                    &rates[0], &exp_e[0], &exp_s[0], lamin, has_zero,
-                                    dist_ptr, se_ptr, ss_ptr, b_max,
+                                    &q[h_idx >> 1, 0], W, K, rate, exp_e, exp_s, lamin, has_zero,
+                                    dist_ptr, se_ptr, ss_ptr,
                                     &S[t, 0], &F[t, 0], &g_thr[t, 0], &scale[t, 0],
                                     &c_post[t, 0], &resc_w[t, 0], &resc_inv[t, 0],
                                     &shift[t, 0], &tmp[t, 0],
-                                    &G_fb[fi, 0, 0], &C_tile[r, 0], NULL, NULL, NULL, &LL_tile[r],
+                                    &G_fb[fi, 0, 0], &C_tile[r, 0], NULL, NULL, &LL_tile[r],
                                 ) < 0
                                 or _runHaplotype(
                                     NULL, &Z[h_idx + 1, 0], scaled_ptr, table_ptr, &c[0], &use[0],
-                                    beg, &q[h_idx >> 1, 0], W, K, A,
-                                    &rates[0], &exp_e[0], &exp_s[0], lamin, has_zero,
-                                    dist_ptr, se_ptr, ss_ptr, b_max,
+                                    beg, &q[h_idx >> 1, 0], W, K, rate, exp_e, exp_s, lamin,
+                                    has_zero, dist_ptr, se_ptr, ss_ptr,
                                     &S[t, 0], &F[t, 0], &g_thr[t, 0], &scale[t, 0],
                                     &c_post[t, 0], &resc_w[t, 0], &resc_inv[t, 0],
                                     &shift[t, 0], &tmp[t, 0],
-                                    &G_fb[fi + 1, 0, 0], &C_tile[r + 1, 0], NULL, NULL, NULL,
+                                    &G_fb[fi + 1, 0, 0], &C_tile[r + 1, 0], NULL, NULL,
                                     &LL_tile[r + 1],
                                 ) < 0
                             ):
@@ -6712,13 +6288,13 @@ def refineRegion(
         tile_cap = max(2 * nt, tile_bytes // max(1, W * K * 8))
         tile_cap = (tile_cap // 2) * 2
         T_h = min(N, max(2, tile_cap))
-        F = _growBuf(work, "F", (nt, _lazyFSize(W, K, f_mult)))
+        F = _growBuf(work, "F", (nt, _lazyFSize(W, K)))
         S = _growBuf(work, "S", (nt, W * K))
         g_thr = _growBuf(work, "g", (nt, W * K))
         scale = _growBuf(work, "scale", (nt, W))
-        c_post = _growBuf(work, "cpost", (nt, W * b_max))
+        c_post = _growBuf(work, "cpost", (nt, W))
         resc_w = _growBuf(work, "rescw", (nt, W), np.int64)
-        resc_inv = _growBuf(work, "rescinv", (nt, W * b_max))
+        resc_inv = _growBuf(work, "rescinv", (nt, W))
         shift = _growBuf(work, "shift", (nt, W))
         tmp = _growBuf(work, "tmp", (nt, 3 * K))
         G_tile = _growBuf(work, "G_tile", (T_h, W, K))
@@ -6730,17 +6306,19 @@ def refineRegion(
                 t = threadid()
                 c_row = &C_tile[r, 0]
                 memset(c_row, 0, <size_t>K * sizeof(f64))
+                v0 = 0.0
                 if _runHaplotype(
                     NULL, &Z[h0 + r, 0], scaled_ptr, table_ptr, &c[0], &use[0], beg,
-                    &q[(h0 + r) >> 1, 0], W, K, A,
-                    &rates[0], &exp_e[0], &exp_s[0], lamin, has_zero,
-                    dist_ptr, se_ptr, ss_ptr, b_max,
+                    &q[(h0 + r) >> 1, 0], W, K, rate, exp_e, exp_s, lamin, has_zero,
+                    dist_ptr, se_ptr, ss_ptr,
                     &S[t, 0], &F[t, 0], &g_thr[t, 0], &scale[t, 0],
                     &c_post[t, 0], &resc_w[t, 0], &resc_inv[t, 0],
                     &shift[t, 0], &tmp[t, 0],
-                    &G_tile[r, 0, 0], c_row, NULL, NULL, NULL, &ll_sub[h0 + r],
+                    &G_tile[r, 0, 0], c_row, NULL, NULL, &v0,
                 ) < 0:
                     bad |= 1
+                else:
+                    ll_sub[h0 + r] += v0
             if bad:
                 break
             with nogil:
@@ -6791,82 +6369,35 @@ def decodeRegion(
         raise ValueError("Invalid decode posterior dimensions")
     if not use_viterbi and (ll_sub is None or ll_sub.shape[0] != N):
         raise ValueError("Invalid decode likelihood dimensions")
-    Q_norm, alpha = _checkQA(Q_sub, n_samp, K, alpha)
+    Q_norm, rate_val = _checkQA(Q_sub, n_samp, K, alpha)
     cdef:
         const f64[:, ::1] q = Q_norm
-        const f64[::1] rates = alpha
-        Py_ssize_t A = len(alpha)
-        Py_ssize_t nt = min(N, omp.omp_get_max_threads()), i, a, t
+        f64 rate = rate_val
+        Py_ssize_t nt = min(N, omp.omp_get_max_threads()), i, t
         const f64* table_ptr = &table[0] if table.shape[0] else NULL
         int bad = 0
         u8[:, ::1] I
-        u8[:, ::1] votes8
-        u32[:, ::1] votes32
-        Py_ssize_t b_vit, B
-        bint small_votes = A > 1 and A <= 255
-        bint direct_vit
-        const f64[:, ::1] step_a
-        const f64[:, ::1] step_ls
+        const f64[::1] step_a
+        const f64[::1] step_ls
         const f64* sa_ptr = NULL
         const f64* sls_ptr = NULL
-        Py_ssize_t v_stride = 0
 
     if use_viterbi:
-        sa_arr, sls_arr = _stepLog(dist, alpha, W)
+        sa_arr, sls_arr = _stepLog(dist, rate, W)
         if sa_arr is not None:
             step_a = sa_arr
             step_ls = sls_arr
-            sa_ptr = &step_a[0, 0]
-            sls_ptr = &step_ls[0, 0]
-            v_stride = A
-        b_vit = _alphaWidth(A, W, K)
-        direct_vit = b_vit == A
-        I_arr = _growBuf(work, "I", (nt, W * K * b_vit), np.uint8)
-        v8_arr = (
-            _growBuf(work, "v8", (nt, W * K), np.uint8, zero=True)
-            if (A > 1 and A <= 255 and not direct_vit)
-            else np.empty((nt, 0), np.uint8)
-        )
-        v32_arr = (
-            _growBuf(work, "v32", (nt, W * K), np.uint32, zero=True)
-            if A > 255
-            else np.empty((nt, 0), np.uint32)
-        )
-        I = I_arr
-        votes8 = v8_arr
-        votes32 = v32_arr
+            sa_ptr = &step_a[0]
+            sls_ptr = &step_ls[0]
+        I = _growBuf(work, "I", (nt, W * K), np.uint8)
         for i in prange(N, nogil=True, schedule="static", num_threads=nt):
             t = threadid()
-            if direct_vit:
-                if hapla_viterbi_multi_dispatch(
-                    <int>A, NULL, &Z[i, 0], table_ptr, &c[0], &use[0], beg,
-                    &q[i >> 1, 0], &D[i, beg], NULL, NULL, &I[t, 0], W, K,
-                    sa_ptr if v_stride else &rates[0], sls_ptr, v_stride,
-                ) < 0:
-                    bad |= 1
-            else:
-                a = 0
-                while a < A:
-                    B = _pickBlockWidth(b_vit, A - a)
-                    if hapla_viterbi_multi_dispatch(
-                        <int>B, NULL, &Z[i, 0], table_ptr, &c[0], &use[0], beg,
-                        &q[i >> 1, 0], NULL,
-                        &votes8[t, 0] if small_votes else NULL,
-                        &votes32[t, 0] if not small_votes else NULL,
-                        &I[t, 0], W, K,
-                        (sa_ptr + a) if v_stride else &rates[a],
-                        (sls_ptr + a) if v_stride else NULL,
-                        v_stride,
-                    ) < 0:
-                        bad |= 1
-                        break
-                    a = a + B
-                _resolveVotes(
-                    &D[i, beg],
-                    &votes8[t, 0] if small_votes else NULL,
-                    &votes32[t, 0] if not small_votes else NULL,
-                    small_votes, W, K,
-                )
+            if hapla_viterbi_dispatch(
+                NULL, &Z[i, 0], table_ptr, &c[0], &use[0], beg,
+                &q[i >> 1, 0], &D[i, beg], &I[t, 0], W, K,
+                rate, sa_ptr, sls_ptr,
+            ) < 0:
+                bad |= 1
         if bad:
             if work is not None:
                 work.clear()
@@ -6879,30 +6410,30 @@ def decodeRegion(
     if scaled_arr is not None:
         if scaled.shape[1] != K_pad + 2 or scaled.shape[0] != c[W_full]:
             raise ValueError("Invalid scaled emission cache dimensions")
-    d_arr, se_arr, ss_arr, has_zero_flag, amin_val = _stepProb(dist, alpha, W)
+    d_arr, se_arr, ss_arr, has_zero_flag, amin_val = _stepProb(dist, rate, W)
     cdef:
         const f64[::1] dist_v = d_arr
-        const f64[:, ::1] step_e = se_arr
-        const f64[:, ::1] step_s = ss_arr
+        const f64[::1] step_e = se_arr
+        const f64[::1] step_s = ss_arr
         const f64* dist_ptr = &dist_v[0] if d_arr is not None else NULL
-        const f64* se_ptr = &step_e[0, 0] if se_arr is not None else NULL
-        const f64* ss_ptr = &step_s[0, 0] if ss_arr is not None else NULL
+        const f64* se_ptr = &step_e[0] if se_arr is not None else NULL
+        const f64* ss_ptr = &step_s[0] if ss_arr is not None else NULL
         bint has_zero = has_zero_flag
         f64 amin = amin_val
         f64 lamin = log(-expm1(-amin))
-        Py_ssize_t b_max = _alphaWidth(A, W, K)
-        f64[::1] exp_e = np.ascontiguousarray(np.exp(-alpha))
-        f64[::1] exp_s = np.ascontiguousarray(-np.expm1(-alpha))
+        f64 exp_e = exp(-rate)
+        f64 exp_s = -expm1(-rate)
         const f64* scaled_ptr = (
             &scaled[0, 0] if scaled_arr is not None and scaled.shape[0] else NULL
         )
-        bint use_pair = A == 1 and K >= 2 and scaled_ptr != NULL and not has_zero
+        bint use_pair = K >= 2 and scaled_ptr != NULL and not has_zero
         int var_mode = 1 if se_ptr != NULL else 0
-        const f64* pair_se = se_ptr if var_mode else &exp_e[0]
-        const f64* pair_ss = ss_ptr if var_mode else &exp_s[0]
+        const f64* pair_se = se_ptr if var_mode else &exp_e
+        const f64* pair_ss = ss_ptr if var_mode else &exp_s
         Py_ssize_t s_idx, h_idx, nt_pair = min(n_samp, nt), W_CHUNK = 512
         Py_ssize_t n_chk = (W + 511) // 512, n_fail
         int rc
+        f64 v0, v1
         f64[:, ::1] F
         f64[:, ::1] S
         f64[:, ::1] g_thr
@@ -6948,7 +6479,7 @@ def decodeRegion(
             if dec_ok[s_idx] == 0:
                 n_fail += 1
         if n_fail:
-            F = _growBuf(work, "F", (nt, _lazyFSize(W, K, 1)))
+            F = _growBuf(work, "F", (nt, _lazyFSize(W, K)))
             S = _growBuf(work, "S", (nt, W * K))
             g_thr = _growBuf(work, "g", (nt, W * K))
             scale = _growBuf(work, "scale", (nt, W))
@@ -6960,118 +6491,84 @@ def decodeRegion(
                 if dec_ok[s_idx] == 0:
                     t = threadid()
                     h_idx = 2 * s_idx
+                    v0 = 0.0
+                    v1 = 0.0
                     if (
                         _runHaplotype(
                             NULL, &Z[h_idx, 0], scaled_ptr, table_ptr, &c[0], &use[0], beg,
-                            &q[s_idx, 0], W, K, A,
-                            &rates[0], &exp_e[0], &exp_s[0], lamin, has_zero,
-                            dist_ptr, se_ptr, ss_ptr, b_max,
+                            &q[s_idx, 0], W, K, rate, exp_e, exp_s, lamin, has_zero,
+                            dist_ptr, se_ptr, ss_ptr,
                             &S[t, 0], &F[t, 0], &g_thr[t, 0], &scale[t, 0], NULL,
                             &resc_w[t, 0], &resc_inv[t, 0], &shift[t, 0], &tmp[t, 0],
                             NULL, NULL, &D[h_idx, beg],
-                            &P_out[h_idx, beg] if P_out is not None else NULL,
-                            NULL, &ll_sub[h_idx],
+                            &P_out[h_idx, beg] if P_out is not None else NULL, &v0,
                         ) < 0
                         or _runHaplotype(
                             NULL, &Z[h_idx + 1, 0], scaled_ptr, table_ptr, &c[0], &use[0], beg,
-                            &q[s_idx, 0], W, K, A,
-                            &rates[0], &exp_e[0], &exp_s[0], lamin, has_zero,
-                            dist_ptr, se_ptr, ss_ptr, b_max,
+                            &q[s_idx, 0], W, K, rate, exp_e, exp_s, lamin, has_zero,
+                            dist_ptr, se_ptr, ss_ptr,
                             &S[t, 0], &F[t, 0], &g_thr[t, 0], &scale[t, 0], NULL,
                             &resc_w[t, 0], &resc_inv[t, 0], &shift[t, 0], &tmp[t, 0],
                             NULL, NULL, &D[h_idx + 1, beg],
-                            &P_out[h_idx + 1, beg] if P_out is not None else NULL,
-                            NULL, &ll_sub[h_idx + 1],
+                            &P_out[h_idx + 1, beg] if P_out is not None else NULL, &v1,
                         ) < 0
                     ):
                         bad |= 1
+                    else:
+                        ll_sub[h_idx] += v0
+                        ll_sub[h_idx + 1] += v1
     else:
-        F = _growBuf(work, "F", (nt, _lazyFSize(W, K, b_max)))
+        F = _growBuf(work, "F", (nt, _lazyFSize(W, K)))
         S = _growBuf(work, "S", (nt, W * K))
         g_thr = _growBuf(work, "g", (nt, W * K))
         scale = _growBuf(work, "scale", (nt, W))
         resc_w = _growBuf(work, "rescw", (nt, W), np.int64)
-        resc_inv = _growBuf(work, "rescinv", (nt, W * b_max))
+        resc_inv = _growBuf(work, "rescinv", (nt, W))
         shift = _growBuf(work, "shift", (nt, W))
         tmp = _growBuf(work, "tmp", (nt, 3 * K))
         for i in prange(N, nogil=True, schedule="static", num_threads=nt):
             t = threadid()
+            v0 = 0.0
             if _runHaplotype(
                 NULL, &Z[i, 0], scaled_ptr, table_ptr, &c[0], &use[0], beg,
-                &q[i >> 1, 0], W, K, A,
-                &rates[0], &exp_e[0], &exp_s[0], lamin, has_zero,
-                dist_ptr, se_ptr, ss_ptr, b_max,
+                &q[i >> 1, 0], W, K, rate, exp_e, exp_s, lamin, has_zero,
+                dist_ptr, se_ptr, ss_ptr,
                 &S[t, 0], &F[t, 0], &g_thr[t, 0], &scale[t, 0], NULL, &resc_w[t, 0],
                 &resc_inv[t, 0], &shift[t, 0], &tmp[t, 0],
                 NULL, NULL, &D[i, beg],
-                &P_out[i, beg] if P_out is not None else NULL,
-                NULL, &ll_sub[i],
+                &P_out[i, beg] if P_out is not None else NULL, &v0,
             ) < 0:
                 bad |= 1
+            else:
+                ll_sub[i] += v0
     if bad:
         raise ValueError("Nonfinite emissions or no supported HMM path for an observed haplotype")
 
 
-### Decode exact paths per alpha and use plurality for an ensemble
+### Decode exact Viterbi paths for one transition rate
 def viterbi(const f64[:, :, ::1] E, Q, alpha, dist=None):
-    Q, alpha = _arguments(np.asarray(E), Q, alpha)
-    sa_arr, sls_arr = _stepLog(dist, alpha, E.shape[1])
+    Q, rate_val = _arguments(np.asarray(E), Q, alpha)
+    sa_arr, sls_arr = _stepLog(dist, rate_val, E.shape[1])
     cdef:
         const f64[:, ::1] q = Q
-        const f64[::1] rates = alpha
-        Py_ssize_t N = E.shape[0], W = E.shape[1], K = E.shape[2], A = len(alpha)
-        Py_ssize_t nt = min(N, omp.omp_get_max_threads()), i, a, t
-        Py_ssize_t b_vit = _alphaWidth(A, W, K), B
-        const f64[:, ::1] step_a = sa_arr
-        const f64[:, ::1] step_ls = sls_arr
-        const f64* sa_ptr = &step_a[0, 0] if sa_arr is not None else NULL
-        const f64* sls_ptr = &step_ls[0, 0] if sls_arr is not None else NULL
-        Py_ssize_t v_stride = A if sa_arr is not None else 0
+        f64 rate = rate_val
+        Py_ssize_t N = E.shape[0], W = E.shape[1], K = E.shape[2]
+        Py_ssize_t nt = min(N, omp.omp_get_max_threads()), i, t
+        const f64[::1] step_a = sa_arr
+        const f64[::1] step_ls = sls_arr
+        const f64* sa_ptr = &step_a[0] if sa_arr is not None else NULL
+        const f64* sls_ptr = &step_ls[0] if sls_arr is not None else NULL
         int bad = 0
-        bint small_votes = A > 1 and A <= 255
-        bint direct_vit = b_vit == A
         u8[:, ::1] D = np.empty((N, W), np.uint8)
-        u8[:, ::1] I = np.empty((nt, W * K * b_vit), np.uint8)
-        u8[:, ::1] votes8 = (
-            np.zeros((nt, W * K), np.uint8)
-            if (small_votes and not direct_vit)
-            else np.empty((nt, 0), np.uint8)
-        )
-        u32[:, ::1] votes32 = (
-            np.zeros((nt, W * K), np.uint32) if A > 255 else np.empty((nt, 0), np.uint32)
-        )
+        u8[:, ::1] I = np.empty((nt, W * K), np.uint8)
     for i in prange(N, nogil=True, schedule="static", num_threads=nt):
         t = threadid()
-        if direct_vit:
-            if hapla_viterbi_multi_dispatch(
-                <int>A, &E[i, 0, 0], NULL, NULL, NULL, NULL, 0,
-                &q[i, 0], &D[i, 0], NULL, NULL, &I[t, 0], W, K,
-                sa_ptr if v_stride else &rates[0], sls_ptr, v_stride,
-            ) < 0:
-                bad |= 1
-        else:
-            a = 0
-            while a < A:
-                B = _pickBlockWidth(b_vit, A - a)
-                if hapla_viterbi_multi_dispatch(
-                    <int>B, &E[i, 0, 0], NULL, NULL, NULL, NULL, 0,
-                    &q[i, 0], NULL,
-                    &votes8[t, 0] if small_votes else NULL,
-                    &votes32[t, 0] if not small_votes else NULL,
-                    &I[t, 0], W, K,
-                    (sa_ptr + a) if v_stride else &rates[a],
-                    (sls_ptr + a) if v_stride else NULL,
-                    v_stride,
-                ) < 0:
-                    bad |= 1
-                    break
-                a = a + B
-            _resolveVotes(
-                &D[i, 0],
-                &votes8[t, 0] if small_votes else NULL,
-                &votes32[t, 0] if not small_votes else NULL,
-                small_votes, W, K,
-            )
+        if hapla_viterbi_dispatch(
+            &E[i, 0, 0], NULL, NULL, NULL, NULL, 0,
+            &q[i, 0], &D[i, 0], &I[t, 0], W, K,
+            rate, sa_ptr, sls_ptr,
+        ) < 0:
+            bad |= 1
     if bad:
         raise ValueError("No supported HMM path for an observed haplotype")
     return np.asarray(D)
@@ -7144,7 +6641,7 @@ def checkMapP(const f64[::1] P):
 cdef inline bint _qSafe(const f64* q, Py_ssize_t K) noexcept nogil:
     cdef Py_ssize_t k
     for k in range(K):
-        if q[k] > 0.0 and q[k] < 1e-30:
+        if not isfinite(q[k]) or q[k] < 0.0 or (q[k] > 0.0 and q[k] < 1e-30):
             return False
     return True
 
@@ -7302,6 +6799,8 @@ def mapScoreBatch(
         raise ValueError("Invalid ancestry count for dating")
     if W < 1 or N < 1 or c.shape[0] != W + 1 or use.shape[0] != W or dist.shape[0] != W:
         raise ValueError("Invalid date window dimensions")
+    Q_norm, _ = _checkQA(np.asarray(Q_ind), Q_ind.shape[0], K, 1.0)
+    cdef const f64[:, ::1] q_ind = Q_norm
     if not _offsetsValid(c) or c[W] * K != P.shape[0]:
         raise ValueError("Invalid date frequency dimensions")
     if not isfinite(dist[0]) or dist[0] < 0.0:
@@ -7385,21 +6884,21 @@ def mapScoreBatch(
                 v0 = 0.0
                 v1 = 0.0
                 rc = -1
-                if _qSafe(&Q_ind[i, 0], K):
+                if _qSafe(&q_ind[i, 0], K):
                     rc = hapla_map_fwd_pair_dispatch(
                         &Z[2 * i, 0], &Z[2 * i + 1, 0], p, &c[0], &use[0],
-                        &Q_ind[i, 0], se1_ptr, ss1_ptr, W, K, &v0, &v1,
+                        &q_ind[i, 0], se1_ptr, ss1_ptr, W, K, &v0, &v1,
                     )
                 if rc == 0 and isfinite(v0) and isfinite(v1):
                     ll_blk[2 * i, 0] = v0
                     ll_blk[2 * i + 1, 0] = v1
                 else:
                     v0 = _mapForwardLogDist(
-                        &Z[2 * i, 0], p, &c[0], &use[0], &Q_ind[i, 0], &dist[0], ts[a0],
+                        &Z[2 * i, 0], p, &c[0], &use[0], &q_ind[i, 0], &dist[0], ts[a0],
                         &work[t, 0], W, K,
                     )
                     v1 = _mapForwardLogDist(
-                        &Z[2 * i + 1, 0], p, &c[0], &use[0], &Q_ind[i, 0], &dist[0], ts[a0],
+                        &Z[2 * i + 1, 0], p, &c[0], &use[0], &q_ind[i, 0], &dist[0], ts[a0],
                         &work[t, 0], W, K,
                     )
                     ll_blk[2 * i, 0] = v0
@@ -7411,9 +6910,9 @@ def mapScoreBatch(
                 t = threadid()
                 q_idx = (i >> 1) if diploid else i
                 rc = -1
-                if blk_safe and _qSafe(&Q_ind[q_idx, 0], K):
+                if blk_safe and _qSafe(&q_ind[q_idx, 0], K):
                     rc = hapla_map_fwd_batch_dispatch(
-                        <int>B, &Z[i, 0], p, &c[0], &use[0], &Q_ind[q_idx, 0],
+                        <int>B, &Z[i, 0], p, &c[0], &use[0], &q_ind[q_idx, 0],
                         &se[0, a0], &ss[0, a0], A, W, K, &ll_blk[i, 0],
                     )
                 if rc == 0:
@@ -7424,7 +6923,7 @@ def mapScoreBatch(
                 if rc != 0:
                     for j in range(B):
                         v0 = _mapForwardLogDist(
-                            &Z[i, 0], p, &c[0], &use[0], &Q_ind[q_idx, 0], &dist[0], ts[a0 + j],
+                            &Z[i, 0], p, &c[0], &use[0], &q_ind[q_idx, 0], &dist[0], ts[a0 + j],
                             &work[t, 0], W, K,
                         )
                         ll_blk[i, j] = v0
@@ -7464,7 +6963,7 @@ def penalty(const f64[::1] base, const f64[::1] p, f64 mass, const f64[::1] logs
     cdef:
         Py_ssize_t n = base.shape[0], a, b, nb, a0, a1
         f64 value = 0.0, b_val
-        const f64* log_ptr = &logs[0] if (logs is not None and n > 0) else NULL
+        const f64* log_ptr = NULL
     if (
         n != p.shape[0]
         or (logs is not None and logs.shape[0] != n)
@@ -7474,6 +6973,7 @@ def penalty(const f64[::1] base, const f64[::1] p, f64 mass, const f64[::1] logs
         raise ValueError("Invalid prior dimensions or mass")
     if mass == 0 or n == 0:
         return 0.0
+    log_ptr = &logs[0] if logs is not None else NULL
     cdef f64[::1] blk
     if n >= 16384:
         nb = (n + 4095) // 4096
@@ -7726,9 +7226,10 @@ def tauRegion(
 ):
     cdef:
         Py_ssize_t H = Z.shape[0], W_full = Z.shape[1], W = end - beg
-        Py_ssize_t nt, h, wb, n_wblk, w0, w1, lag, fft_len = 0
-        int bad = 0
+        Py_ssize_t nt, h, wb, n_wblk, w0, w1, lag, fft_len = 0, h0, h1, h_blk, s, e, min_len
+        int bad = 0, any_run = 0
         i64 total_runs = 0, r
+        u8 cur
     if K > 255:
         raise ValueError("Invalid ancestry count for autocovariance")
     if K < 2 or L < 1 or W < 3 * L or H < 1:
@@ -7741,7 +7242,6 @@ def tauRegion(
         or num.shape[0] != L + 1 or den.shape[0] != L + 1
     ):
         raise ValueError("Invalid autocovariance region dimensions")
-    nt = max(1, min(H, min(threads, omp.omp_get_max_threads())))
     cdef:
         const f64[::1] p_view = None
         const f64* p_ptr = NULL
@@ -7753,50 +7253,78 @@ def tauRegion(
         if p_view.shape[0] != table.shape[0]:
             raise ValueError("Invalid frequency dimensions for expected LLR centering")
         p_ptr = &p_view[0] if p_view.shape[0] else NULL
-        if K * K * W <= 8000000:
-            mu_arr = np.zeros((K * K, W), dtype=np.float64)
-            mu_ptr = &mu_arr[0, 0]
-            n_wblk = (W + 15) // 16
-            for wb in prange(n_wblk, nogil=True, schedule="static", num_threads=nt):
-                w0 = wb * 16
-                w1 = W if w0 + 16 > W else w0 + 16
-                hapla_tau_mu_tile(&c[0], p_ptr, tbl_ptr, beg, W, K, w0, w1, mu_ptr)
+    nt = max(1, min(H, min(threads, omp.omp_get_max_threads())))
+    min_len = 3 * L
+    for h in prange(H, nogil=True, schedule="static", num_threads=nt):
+        s = beg
+        while s < end:
+            cur = D[h, s]
+            e = s + 1
+            while e < end and D[h, e] == cur:
+                e = e + 1
+            if e - s >= min_len:
+                any_run |= 1
+                break
+            s = e
+    if not any_run:
+        return 0
+    if p_ptr != NULL and K * K * W <= 8000000:
+        mu_arr = np.zeros((K * K, W), dtype=np.float64)
+        mu_ptr = &mu_arr[0, 0]
+        n_wblk = (W + 15) // 16
+        for wb in prange(n_wblk, nogil=True, schedule="static", num_threads=nt):
+            w0 = wb * 16
+            w1 = W if w0 + 16 > W else w0 + 16
+            hapla_tau_mu_tile(&c[0], p_ptr, tbl_ptr, beg, W, K, w0, w1, mu_ptr)
     if L > 128:
         fft_len = 1
         while fft_len < W + L:
             fft_len <<= 1
+    h_blk = max(nt, min(H, max(<Py_ssize_t>1, (4 * 1024 * 1024) // (L + 1))))
     cdef:
-        f64[:, ::1] num_h = np.zeros((H, L + 1), dtype=np.float64)
-        f64[:, ::1] den_h = np.zeros((H, L + 1), dtype=np.float64)
-        i64[::1] runs_h = np.zeros(H, dtype=np.int64)
+        f64[::1] num_acc = np.zeros(L + 1, dtype=np.float64)
+        f64[::1] den_acc = np.zeros(L + 1, dtype=np.float64)
+        f64[:, ::1] num_h = np.empty((h_blk, L + 1), dtype=np.float64)
+        f64[:, ::1] den_h = np.empty((h_blk, L + 1), dtype=np.float64)
+        i64[::1] runs_h = np.empty(h_blk, dtype=np.int64)
         f64[:, ::1] x_buf = np.empty((nt, W), dtype=np.float64)
         f64[:, ::1] fft_re = np.empty((nt, fft_len), dtype=np.float64) if fft_len else None
         f64[:, ::1] fft_im = np.empty((nt, fft_len), dtype=np.float64) if fft_len else None
         f64* re_base = &fft_re[0, 0] if fft_len else NULL
         f64* im_base = &fft_im[0, 0] if fft_len else NULL
-        Py_ssize_t t
-    for h in prange(H, nogil=True, schedule="static", num_threads=nt):
-        t = threadid()
-        r = hapla_tau_hap(
-            &Z[h, 0], &D[h, 0], &use[0], &c[0], tbl_ptr, p_ptr, mu_ptr,
-            beg, W, K, L,
-            &x_buf[t, 0],
-            re_base + t * fft_len if fft_len else NULL,
-            im_base + t * fft_len if fft_len else NULL,
-            &num_h[h, 0], &den_h[h, 0],
-        )
-        if r < 0:
-            bad |= 1
-        else:
-            runs_h[h] = r
-    if bad:
-        raise ValueError("Observed cluster assignment outside window range")
-    # Sum haplotypes sequentially so the pooled estimate is independent of threads
+        Py_ssize_t t, cur_h
+    for h0 in range(0, H, h_blk):
+        h1 = H if h0 + h_blk > H else h0 + h_blk
+        cur_h = h1 - h0
+        for h in prange(cur_h, nogil=True, schedule="static", num_threads=nt):
+            t = threadid()
+            memset(&num_h[h, 0], 0, <size_t>(L + 1) * sizeof(f64))
+            memset(&den_h[h, 0], 0, <size_t>(L + 1) * sizeof(f64))
+            r = hapla_tau_hap(
+                &Z[h0 + h, 0], &D[h0 + h, 0], &use[0], &c[0], tbl_ptr, p_ptr, mu_ptr,
+                beg, W, K, L,
+                &x_buf[t, 0],
+                re_base + t * fft_len if fft_len else NULL,
+                im_base + t * fft_len if fft_len else NULL,
+                &num_h[h, 0], &den_h[h, 0],
+            )
+            if r < 0:
+                bad |= 1
+                runs_h[h] = 0
+            else:
+                runs_h[h] = r
+        if bad:
+            raise ValueError("Observed cluster assignment outside window range")
+        # Sum haplotypes sequentially so the pooled estimate is independent of threads
+        with nogil:
+            for h in range(cur_h):
+                if runs_h[h] > 0:
+                    total_runs += runs_h[h]
+                    for lag in range(L + 1):
+                        num_acc[lag] += num_h[h, lag]
+                        den_acc[lag] += den_h[h, lag]
     with nogil:
-        for h in range(H):
-            if runs_h[h] > 0:
-                total_runs += runs_h[h]
-                for lag in range(L + 1):
-                    num[lag] += num_h[h, lag]
-                    den[lag] += den_h[h, lag]
+        for lag in range(L + 1):
+            num[lag] += num_acc[lag]
+            den[lag] += den_acc[lag]
     return int(total_runs)

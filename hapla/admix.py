@@ -43,7 +43,8 @@ def readSnps(Z, paths, sizes, ids, vcf, threads, meta=None):
         if np.any(beg[1:] <= end[:-1]):
             raise ValueError("Hybrid SNP input requires nonoverlapping cluster windows")
         intervals[chrom] = beg, end, idx
-    with Reader(vcf, max(0, threads - 1)) as src:
+    # BGZF adds a coordinator plus the requested decompression pool on top of the caller
+    with Reader(vcf, max(0, threads - 2)) as src:
         index = {sample: i for i, sample in enumerate(src.samples)}
         if any(sample not in index for sample in ids):
             raise ValueError("Cluster samples are missing from the SNP VCF/BCF")
@@ -93,7 +94,7 @@ def main(args):
         raise ValueError("Choose either --supervised or --projection")
     if (args.filelist is None) == (args.clusters is None):
         raise ValueError("Provide exactly one of --clusters or --filelist")
-    if not args.prefix or any(x in args.prefix for x in ("/", "\\")):
+    if not args.prefix or "/" in args.prefix:
         raise ValueError("Output chromosome prefix must be a filename component")
     if args.K is None or not 1 < args.K <= 46340:
         raise ValueError("Please select 1 < K <= 46340 (a 1e-5 probability floor is used)!")
@@ -181,7 +182,7 @@ def main(args):
     for z in range(F):
         z_tmp = mapLabels(Z_list[z], w_vec[z], N_all)
         if hap_idx is not None:
-            admix_cy.validateLabels(z_tmp, k_vec[B : B + w_vec[z]])
+            admix_cy.validateLabels(z_tmp, k_vec[B : B + w_vec[z]], 1 if snp_vcf is not None else 0)
         if Z is None:
             Z = z_tmp
         elif hap_idx is None:

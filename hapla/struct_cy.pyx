@@ -1331,6 +1331,25 @@ cdef extern from *:
     }
     #endif
 
+    static inline int hapla_check_z_win(
+        const uint8_t * HAPLA_RESTRICT zw, int64_t H, int64_t K, int complete
+    ) {
+        if (H <= 0) return 0;
+        if (complete) {
+            uint8_t mx = 0;
+            for (int64_t i = 0; i < H; ++i) {
+                uint8_t v = zw[i];
+                if (v > mx) mx = v;
+            }
+            return (int64_t)mx >= K;
+        }
+        for (int64_t i = 0; i < H; ++i) {
+            uint8_t v = zw[i];
+            if (v != 255 && (int64_t)v >= K) return 1;
+        }
+        return 0;
+    }
+
     static inline void hapla_left_complete_win(
         const uint8_t * HAPLA_RESTRICT zw, int64_t cw0, int64_t cw1,
         const double * HAPLA_RESTRICT p, const double * HAPLA_RESTRICT a,
@@ -2593,6 +2612,7 @@ cdef extern from *:
         return (p >= end || *p == '#') ? 0 : -1;
     }
     """
+    int hapla_check_z_win(const u8* zw, i64 H, i64 K, int complete) noexcept nogil
     void hapla_left_complete_win(
         const u8* zw, i64 cw0, i64 cw1, const f64* p, const f64* a,
         const f64* Q, const f64* sums, f64* A, f64* sw,
@@ -2701,7 +2721,7 @@ cpdef void frequencies(
 
 
 ### Sum nonnegative squared dosage deviations without subtracting large moments
-cdef void _variation(
+cdef int _variation(
     const u8* z,
     const f64* p,
     f64* out,
@@ -2720,6 +2740,8 @@ cdef void _variation(
     for i in range(N):
         r, s = z[2 * i], z[2 * i + 1]
         if r != 255 and s != 255:
+            if r >= K or s >= K:
+                return 1
             full += 1
             if r == s:
                 hom[r] += 1
@@ -2727,8 +2749,11 @@ cdef void _variation(
                 het[r] += 1
                 het[s] += 1
         elif r != 255 or s != 255:
+            k = r if r != 255 else s
+            if k >= K:
+                return 1
             partial += 1
-            one[r if r != 255 else s] += 1
+            one[k] += 1
     for k in range(K):
         q, x = p[k], 1 - 2 * p[k]
         out[k] = (
@@ -2738,11 +2763,14 @@ cdef void _variation(
             + one[k] * (1 - q) * (1 - q)
             + (partial - one[k]) * q * q
         )
+    return 0
 
 
 ### Measure dosage variation independently for each window
 cpdef void variation(const u8[:, ::1] Z, const i64[::1] c, const f64[::1] p, f64[::1] out):
-    cdef Py_ssize_t W = Z.shape[0], N = Z.shape[1] // 2, w
+    cdef:
+        Py_ssize_t W = Z.shape[0], N = Z.shape[1] // 2, w
+        int bad = 0
     if Z.shape[1] % 2 or N < 1 or c.shape[0] != W + 1 or c[0] != 0 or c[W] != p.shape[0]:
         raise ValueError("Invalid dosage variation dimensions")
     if out.shape[0] != p.shape[0]:
@@ -2752,7 +2780,9 @@ cpdef void variation(const u8[:, ::1] Z, const i64[::1] c, const f64[::1] p, f64
             raise ValueError("Population structure requires 0..255 clusters per window")
     for w in prange(W, nogil=True, schedule="static"):
         if c[w + 1] > c[w]:
-            _variation(&Z[w, 0], &p[c[w]], &out[c[w]], N, c[w + 1] - c[w])
+            bad |= _variation(&Z[w, 0], &p[c[w]], &out[c[w]], N, c[w + 1] - c[w])
+    if bad:
+        raise ValueError("Observed assignment is outside its window's cluster range")
 
 
 ### Compute X Q per window, with optional fused scaling and shift accumulation
@@ -2771,7 +2801,7 @@ cpdef void leftProduct(
     cdef:
         Py_ssize_t W = Z.shape[0], N = Q.shape[0], L = Q.shape[1]
         Py_ssize_t w, wb, ngrp, l
-        int nt, s2 = 1 if scale2 else 0, tid
+        int nt, s2 = 1 if scale2 else 0, tid, bad = 0, grp_bad
         int isa = 2 if hapla_has_avx512() else (1 if hapla_has_avx2_fma() else 0)
         int use_4win = 1 if (isa > 0 or hapla_has_neon()) else 0
         f64[:, ::1] work = None
@@ -2794,11 +2824,13 @@ cpdef void leftProduct(
     if scale2 and (shift is None or shift.shape[0] < L):
         raise ValueError("scale2=True requires a shift buffer of length at least L")
     for w in range(W):
-        if c[w + 1] < c[w]:
-            raise ValueError("Cluster offsets must be nondecreasing")
+        if not 0 <= c[w + 1] - c[w] <= 255:
+            raise ValueError("Population structure requires 0..255 clusters per window")
+        if obs is not None and (obs[w] < 0 or obs[w] > 2 * N):
+            raise ValueError("Invalid observed haplotype count")
     if W == 0 or N == 0 or L == 0 or c[W] == 0:
         return
-    nt = max(1, min(<int>W, omp.omp_get_max_threads()))
+    nt = <int>max(<Py_ssize_t>1, min(W, <Py_ssize_t>omp.omp_get_max_threads()))
     if obs is not None:
         work = np.empty((nt, L))
         work_ptr = &work[0, 0]
@@ -2823,38 +2855,69 @@ cpdef void leftProduct(
                     )
                 )
             ):
-                hapla_left_complete_4win(
-                    &Z[0, 0], w, 2 * N, &c[0], &p[0], &a[0], &Q[0, 0], &sums[0], &A[0, 0],
-                    shift_ptr if s2 else NULL, N, L, s2, isa,
+                grp_bad = (
+                    hapla_check_z_win(&Z[w, 0], 2 * N, c[w + 1] - c[w], 1)
+                    | hapla_check_z_win(&Z[w + 1, 0], 2 * N, c[w + 2] - c[w + 1], 1)
+                    | hapla_check_z_win(&Z[w + 2, 0], 2 * N, c[w + 3] - c[w + 2], 1)
+                    | hapla_check_z_win(&Z[w + 3, 0], 2 * N, c[w + 4] - c[w + 3], 1)
                 )
+                if grp_bad:
+                    bad |= 1
+                else:
+                    hapla_left_complete_4win(
+                        &Z[0, 0], w, 2 * N, &c[0], &p[0], &a[0], &Q[0, 0], &sums[0], &A[0, 0],
+                        shift_ptr if s2 else NULL, N, L, s2, isa,
+                    )
             else:
                 tid = omp.omp_get_thread_num()
                 for l in range(w, min(W, w + 4)):
                     if obs_ptr == NULL or obs_ptr[l] == 2 * N:
-                        hapla_left_complete_win(
-                            &Z[l, 0], c[l], c[l + 1], &p[0], &a[0], &Q[0, 0], &sums[0], &A[0, 0],
-                            shift_ptr + l * L if s2 else NULL, N, L, s2, isa,
-                        )
+                        if c[l + 1] > c[l] and hapla_check_z_win(&Z[l, 0], 2 * N, c[l + 1] - c[l], 1):
+                            bad |= 1
+                        else:
+                            hapla_left_complete_win(
+                                &Z[l, 0], c[l], c[l + 1], &p[0], &a[0], &Q[0, 0], &sums[0],
+                                &A[0, 0], shift_ptr + l * L if s2 else NULL, N, L, s2, isa,
+                            )
                     else:
-                        hapla_left_incomplete_win(
-                            &Z[l, 0], c[l], c[l + 1], obs_ptr[l], &p[0], &a[0], &Q[0, 0],
-                            &sums[0], &A[0, 0], work_ptr + tid * L,
-                            shift_ptr + l * L if s2 else NULL, N, L, s2, isa,
-                        )
+                        if (
+                            c[l + 1] > c[l]
+                            and obs_ptr[l] > 0
+                            and hapla_check_z_win(&Z[l, 0], 2 * N, c[l + 1] - c[l], 0)
+                        ):
+                            bad |= 1
+                        else:
+                            hapla_left_incomplete_win(
+                                &Z[l, 0], c[l], c[l + 1], obs_ptr[l], &p[0], &a[0], &Q[0, 0],
+                                &sums[0], &A[0, 0], work_ptr + tid * L,
+                                shift_ptr + l * L if s2 else NULL, N, L, s2, isa,
+                            )
     else:
         for w in prange(W, nogil=True, schedule="dynamic", chunksize=4, num_threads=nt):
             if obs_ptr == NULL or obs_ptr[w] == 2 * N:
-                hapla_left_complete_win(
-                    &Z[w, 0], c[w], c[w + 1], &p[0], &a[0], &Q[0, 0], &sums[0], &A[0, 0],
-                    shift_ptr + w * L if s2 else NULL, N, L, s2, isa,
-                )
+                if c[w + 1] > c[w] and hapla_check_z_win(&Z[w, 0], 2 * N, c[w + 1] - c[w], 1):
+                    bad |= 1
+                else:
+                    hapla_left_complete_win(
+                        &Z[w, 0], c[w], c[w + 1], &p[0], &a[0], &Q[0, 0], &sums[0], &A[0, 0],
+                        shift_ptr + w * L if s2 else NULL, N, L, s2, isa,
+                    )
             else:
-                tid = omp.omp_get_thread_num()
-                hapla_left_incomplete_win(
-                    &Z[w, 0], c[w], c[w + 1], obs_ptr[w], &p[0], &a[0], &Q[0, 0],
-                    &sums[0], &A[0, 0], work_ptr + tid * L,
-                    shift_ptr + w * L if s2 else NULL, N, L, s2, isa,
-                )
+                if (
+                    c[w + 1] > c[w]
+                    and obs_ptr[w] > 0
+                    and hapla_check_z_win(&Z[w, 0], 2 * N, c[w + 1] - c[w], 0)
+                ):
+                    bad |= 1
+                else:
+                    tid = omp.omp_get_thread_num()
+                    hapla_left_incomplete_win(
+                        &Z[w, 0], c[w], c[w + 1], obs_ptr[w], &p[0], &a[0], &Q[0, 0],
+                        &sums[0], &A[0, 0], work_ptr + tid * L,
+                        shift_ptr + w * L if s2 else NULL, N, L, s2, isa,
+                    )
+    if bad:
+        raise ValueError("Observed assignment is outside its window's cluster range")
 
     if s2:
         with nogil:
@@ -2875,7 +2938,7 @@ cpdef void rightProduct(
     cdef:
         Py_ssize_t W = Z.shape[0], H = Z.shape[1], N = Q.shape[0], L = Q.shape[1]
         Py_ssize_t w, k, l, b, ntiles, i0, i1
-        int isa = 2 if hapla_has_avx512() else (1 if hapla_has_avx2_fma() else 0)
+        int isa = 2 if hapla_has_avx512() else (1 if hapla_has_avx2_fma() else 0), bad = 0
         f64[:, ::1] mean = None
         const i64* obs_ptr = NULL
         f64* mean_ptr = NULL
@@ -2890,8 +2953,10 @@ cpdef void rightProduct(
     ):
         raise ValueError("Right product buffer dimensions differ")
     for w in range(W):
-        if c[w + 1] < c[w]:
-            raise ValueError("Cluster offsets must be nondecreasing")
+        if not 0 <= c[w + 1] - c[w] <= 255:
+            raise ValueError("Population structure requires 0..255 clusters per window")
+        if obs is not None and (obs[w] < 0 or obs[w] > H):
+            raise ValueError("Invalid observed haplotype count")
     if W == 0 or N == 0 or L == 0 or c[W] == 0:
         return
     if obs is not None:
@@ -2899,10 +2964,18 @@ cpdef void rightProduct(
         obs_ptr = &obs[0]
         mean_ptr = &mean[0, 0]
         for w in prange(W, nogil=True, schedule="static"):
-            if obs_ptr[w] < 2 * N:
-                for k in range(c[w], c[w + 1]):
-                    for l in range(L):
-                        mean_ptr[w * L + l] += p[k] * A[k, l]
+            if c[w + 1] > c[w]:
+                bad |= hapla_check_z_win(&Z[w, 0], H, c[w + 1] - c[w], obs_ptr[w] == H)
+                if obs_ptr[w] < H:
+                    for k in range(c[w], c[w + 1]):
+                        for l in range(L):
+                            mean_ptr[w * L + l] += p[k] * A[k, l]
+    else:
+        for w in prange(W, nogil=True, schedule="static"):
+            if c[w + 1] > c[w]:
+                bad |= hapla_check_z_win(&Z[w, 0], H, c[w + 1] - c[w], 1)
+    if bad:
+        raise ValueError("Observed assignment is outside its window's cluster range")
 
     ntiles = (N + 63) // 64
     for b in prange(ntiles, nogil=True, schedule="dynamic", chunksize=1):
@@ -2972,7 +3045,7 @@ def gram(
 ):
     cdef:
         Py_ssize_t W = Z.shape[0], Hlen = Z.shape[1], N = Hlen // 2
-        Py_ssize_t w, k, i, j, t, t0, t1, B, nb, off, Wc = 0, Wi = 0, Bmax, Binc, pairs
+        Py_ssize_t w, k, kw, i, j, t, t0, t1, B, nb, off, Wc = 0, Wi = 0, Bmax, Binc, pairs
         f64 val, P2 = 0.0, s_m, nv, mv
         u8 r, s
         f64[::1] p2 = np.empty(W, dtype=np.float64)
@@ -2985,7 +3058,7 @@ def gram(
         const i64* obs_ptr = NULL
         u8* dst_r
         u8* dst_s
-        int isa = 2 if hapla_has_avx512() else (1 if hapla_has_avx2_fma() else 0)
+        int isa = 2 if hapla_has_avx512() else (1 if hapla_has_avx2_fma() else 0), bad = 0
 
     if Hlen % 2 or c.shape[0] != W + 1 or c[0] != 0 or c[W] != p.shape[0]:
         raise ValueError("Invalid Gram matrix input dimensions")
@@ -2998,6 +3071,8 @@ def gram(
     for w in range(W):
         if not 0 <= c[w + 1] - c[w] <= 255:
             raise ValueError("Population structure requires 0..255 clusters per window")
+        if obs is not None and (obs[w] < 0 or obs[w] > Hlen):
+            raise ValueError("Invalid observed haplotype count")
     if obs is not None:
         obs_ptr = &obs[0]
     if threads < 1:
@@ -3071,12 +3146,18 @@ def gram(
                 for t in range(B):
                     w = comp_w[t0 + t]
                     k = c[w]
+                    kw = c[w + 1] - k
                     r = Z[w, 2 * i]
                     s = Z[w, 2 * i + 1]
+                    if r >= kw or s >= kw:
+                        bad |= 1
+                        continue
                     dst_r[t] = r
                     dst_s[t] = s
                     s_m = s_m + p[k + r] + p[k + s]
                 M[i] = s_m
+            if bad:
+                raise ValueError("Observed assignment is outside its window's cluster range")
             pairs = (N + 1) // 2
             for nb in prange(
                 pairs, nogil=True, schedule="dynamic", chunksize=8, num_threads=threads
@@ -3115,8 +3196,12 @@ def gram(
                 for t in range(B):
                     w = inc_w[t0 + t]
                     k = c[w]
+                    kw = c[w + 1] - k
                     r = Z[w, 2 * i]
                     s = Z[w, 2 * i + 1]
+                    if (r != 255 and r >= kw) or (s != 255 and s >= kw):
+                        bad |= 1
+                        continue
                     dst_r[t] = r
                     dst_s[t] = s
                     nv = 0.0
@@ -3130,6 +3215,8 @@ def gram(
                     nf[off + t] = nv
                     mf[off + t] = mv
                     qf[off + t] = nv * p2[w] - mv
+            if bad:
+                raise ValueError("Observed assignment is outside its window's cluster range")
             for i in prange(N, nogil=True, schedule="dynamic", chunksize=8, num_threads=threads):
                 hapla_ibs_incomplete_row(&Hbuf[0], &nf[0], &mf[0], &qf[0], B, &G[0], i, isa)
             t0 = t1

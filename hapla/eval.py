@@ -6,6 +6,7 @@ from contextlib import ExitStack
 from time import perf_counter
 
 from hapla.runtime import (
+    blasThreads,
     commitOutputs,
     configureThreads,
     printDone,
@@ -47,7 +48,6 @@ def covariance(data, Q, chunk=1024, *, return_scale=False):
     N = len(Q)
     chunk = max(255, min(chunk, 64 * 1024**2 // (24 * max(1, N))))
     C, E = np.zeros((N, N), dtype=np.float64), np.zeros((N, N), dtype=np.float64)
-    tmp = None
     Q_arr = np.ascontiguousarray(Q, dtype=np.float64)
     U = basis(Q_arr)
     r_full = U.shape[1]
@@ -55,21 +55,10 @@ def covariance(data, Q, chunk=1024, *, return_scale=False):
     left_C, right_C, rows_C = [], [], 0
     left_E, right_E, rows_E = [], [], 0
 
-    def getTmp():
-        nonlocal tmp
-        if tmp is None:
-            tmp = np.empty((N, N), dtype=np.float64)
-        return tmp
-
     def flushTarget(target, left, right):
         L_cat = left[0] if len(left) == 1 else np.concatenate(left)
         R_cat = right[0] if len(right) == 1 else np.concatenate(right)
-        if L_cat.shape[0] <= 32:
-            cy.addSymRank2k(target, np.ascontiguousarray(L_cat.T), np.ascontiguousarray(R_cat.T))
-        else:
-            buf = getTmp()
-            np.matmul(L_cat.T, R_cat, out=buf)
-            cy.addSymTranspose(target, buf)
+        cy.addSymRank2k(target, np.ascontiguousarray(L_cat.T), np.ascontiguousarray(R_cat.T))
         left.clear()
         right.clear()
 
@@ -265,11 +254,13 @@ def main(args):
         raise ValueError("Provide exactly one of --clusters or --filelist")
     if args.threads < 1 or args.qfile is None:
         raise ValueError("Provide --qfile and a positive number of threads")
-    configureThreads(args.threads)
+    configureThreads(args.threads, blas=1)
 
     from hapla import eval_cy as cy
     from hapla.formats import checkQIds, readMetadata, readQ, sampleIndices
     from hapla.struct import readData
+
+    blasThreads(1)
 
     start = perf_counter()
     printHeader("eval", args)

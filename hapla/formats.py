@@ -2,6 +2,9 @@
 
 __author__ = "Jonas Meisner"
 
+import lzma
+import warnings
+import zlib
 from contextlib import nullcontext
 from hashlib import sha256
 from pathlib import Path
@@ -17,7 +20,8 @@ def readPaths(pth=None, values=None):
     if (pth is None) == (values is None):
         raise ValueError("Provide exactly one path list or filelist")
     if values is None:
-        paths = [s.strip() for s in Path(pth).read_text(encoding="utf-8").splitlines() if s.strip()]
+        text = Path(pth).read_text(encoding="utf-8-sig")
+        paths = [s.strip() for s in text.splitlines() if s.strip()]
     else:
         paths = [values] if isinstance(values, (str, Path)) else list(values)
     if not paths or any(not str(p).strip() for p in paths):
@@ -27,7 +31,7 @@ def readPaths(pth=None, values=None):
 
 ### Read one sample ID per line, preserving order
 def readIds(pth):
-    text = Path(pth).read_text(encoding="utf-8")
+    text = Path(pth).read_text(encoding="utf-8-sig")
     ids = text.splitlines()
     if not ids or text.split() != ids:
         raise ValueError("Sample file must contain one nonempty ID per line, without whitespace")
@@ -39,7 +43,12 @@ def readMatrix(pth, ndmin=2):
     if ndmin not in (0, 1, 2):
         raise ValueError(f"Illegal value of ndmin keyword: {ndmin}")
     if hasattr(pth, "read") or str(pth).lower().endswith((".gz", ".bz2", ".xz", ".lzma")):
-        return np.loadtxt(pth, dtype=np.float64, ndmin=ndmin, encoding="utf-8-sig")
+        try:
+            with warnings.catch_warnings():
+                warnings.filterwarnings("ignore", message="loadtxt: input contained no data")
+                return np.loadtxt(pth, dtype=np.float64, ndmin=ndmin, encoding="utf-8-sig")
+        except (EOFError, zlib.error, lzma.LZMAError) as err:
+            raise OSError(f"Invalid or truncated compressed matrix: {pth}") from err
     from hapla import struct_cy as cy
 
     try:
@@ -109,7 +118,7 @@ def checkQIds(pth, ids):
 ### Read six exact window fields before passing counts to native kernels
 def readWindows(pfx):
     rows = []
-    with open(f"{pfx}.win", encoding="utf-8") as src:
+    with open(f"{pfx}.win", encoding="utf-8-sig") as src:
         for line in src:
             if not line.strip() or line.startswith("#"):
                 continue

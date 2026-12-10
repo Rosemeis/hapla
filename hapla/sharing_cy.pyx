@@ -15,7 +15,7 @@ from libc.stdio cimport FILE, fclose, fopen
 from libc.stdlib cimport free, malloc
 from libc.string cimport memcpy, memmove
 
-from hapla._simd cimport hapla_has_avx2, hapla_has_avx2_fma
+from hapla._simd cimport hapla_has_avx2, hapla_has_avx2_fma, hapla_has_avx512
 
 ctypedef uint8_t u8
 ctypedef uint32_t u32
@@ -129,7 +129,7 @@ cdef extern from *:
         uint32_t * HAPLA_RESTRICT nxt,
         int32_t * HAPLA_RESTRICT nd
     ) {
-        int32_t pdiv[256] __attribute__((aligned(32)));
+        HAPLA_ALIGN(32) int32_t pdiv[256];
         int K8 = (max_z + 7) & ~7;
         __m256i vw1 = _mm256_set1_epi32(w1);
         for (int z = 0; z < K8; z += 8) {
@@ -242,7 +242,7 @@ cdef extern from *:
                 }
                 off[255] = j;
             }
-            #if defined(__ARM_NEON) || defined(__aarch64__) || defined(_M_ARM64)
+            #if HAPLA_NEON
             int32x4_t vd = vdupq_n_s32(rmax);
             for (int zz = 0; zz < Kvec; zz += 4) {
                 vst1q_s32(pdiv + zz, vmaxq_s32(vld1q_s32(pdiv + zz), vd));
@@ -1104,7 +1104,7 @@ cdef extern from *:
         double * HAPLA_RESTRICT den,
         double * HAPLA_RESTRICT val
     ) {
-        if (beg >= end) return 0.0;
+        if (beg >= end || W <= 0) return 0.0;
         memset(den, 0, (size_t)W * sizeof(double));
         int64_t e = beg;
         while (e < end) {
@@ -1114,6 +1114,7 @@ cdef extern from *:
             while (e + mult < end && seg[3 * (e + mult) + 1] == b && seg[3 * (e + mult) + 2] == r) {
                 mult++;
             }
+            if (b >= r || r > (uint32_t)W) { e += mult; continue; }
             double a = left[b];
             double z = right[r - 1];
             __m256d va = _mm256_set1_pd(a);
@@ -1153,6 +1154,10 @@ cdef extern from *:
         for (e = beg; e < end; ++e) {
             uint32_t b = seg[3 * e + 1];
             uint32_t r = seg[3 * e + 2];
+            if (b >= r || r > (uint32_t)W) {
+                val[e] = 0.0;
+                continue;
+            }
             if (e > beg && b == seg[3 * (e - 1) + 1] && r == seg[3 * (e - 1) + 2]) {
                 val[e] = val[e - 1];
                 continue;
@@ -1244,7 +1249,7 @@ cdef extern from *:
         #else
         (void)use_avx2;
         #endif
-        if (beg >= end) return 0.0;
+        if (beg >= end || W <= 0) return 0.0;
         memset(den, 0, (size_t)W * sizeof(double));
         int64_t e = beg;
         while (e < end) {
@@ -1254,6 +1259,7 @@ cdef extern from *:
             while (e + mult < end && seg[3 * (e + mult) + 1] == b && seg[3 * (e + mult) + 2] == r) {
                 mult++;
             }
+            if (b >= r || r > (uint32_t)W) { e += mult; continue; }
             double a = left[b];
             double z = right[r - 1];
             double dm = (double)mult;
@@ -1279,6 +1285,10 @@ cdef extern from *:
         for (e = beg; e < end; ++e) {
             uint32_t b = seg[3 * e + 1];
             uint32_t r = seg[3 * e + 2];
+            if (b >= r || r > (uint32_t)W) {
+                val[e] = 0.0;
+                continue;
+            }
             if (e > beg && b == seg[3 * (e - 1) + 1] && r == seg[3 * (e - 1) + 2]) {
                 val[e] = val[e - 1];
                 continue;
@@ -1332,6 +1342,678 @@ cdef extern from *:
         }
     }
 
+    static void hapla_pbwt_matches_batch(
+        int64_t n_jobs,
+        const uint8_t *const *Z_ptrs,
+        const int64_t *W_arr,
+        int64_t H,
+        const uint8_t *const *cut_ptrs,
+        const uint8_t *const *info_ptrs,
+        const uint32_t *rank32,
+        const uint32_t *inv,
+        int cap,
+        int bins,
+        int threads,
+        const char *const *fpaths,
+        int64_t *const *cnt_ptrs,
+        int64_t *totals,
+        int64_t *tieds,
+        int *errs
+    ) {
+        int nt = threads > 1 ? threads : 1;
+        #ifdef _OPENMP
+        int tlim = omp_get_thread_limit();
+        if (tlim > 0 && nt > tlim) nt = tlim;
+        #endif
+        if ((int64_t)nt > n_jobs) nt = (int)n_jobs;
+        if (nt < 1) nt = 1;
+        #pragma omp parallel for schedule(dynamic, 1) num_threads(nt)
+        for (int64_t j = 0; j < n_jobs; ++j) {
+            FILE *files[32];
+            const char *const *jp = fpaths + j * (int64_t)bins;
+            int opened = 0;
+            int err = 0;
+            for (int b = 0; b < bins; ++b) {
+                files[b] = fopen(jp[b], "wb");
+                if (files[b] == NULL) {
+                    err = 1;
+                    break;
+                }
+                opened++;
+            }
+            if (!err) {
+                err = hapla_pbwt_matches(
+                    Z_ptrs[j], W_arr[j], H, cut_ptrs[j], info_ptrs[j],
+                    rank32, inv, cap, bins, 1, files, cnt_ptrs[j], &totals[j], &tieds[j]
+                );
+            }
+            for (int b = 0; b < opened; ++b) {
+                if (fclose(files[b]) != 0 && !err) {
+                    err = 1;
+                }
+            }
+            errs[j] = err;
+        }
+    }
+
+    #if HAPLA_AVX512
+    HAPLA_TARGET_AVX512_INL
+    static inline HAPLA_ALWAYS_INLINE double hapla_hsum512_pd(__m512d v) {
+        __m256d s = _mm256_add_pd(_mm512_castpd512_pd256(v), _mm512_extractf64x4_pd(v, 1));
+        __m128d t = _mm_add_pd(_mm256_castpd256_pd128(s), _mm256_extractf128_pd(s, 1));
+        return _mm_cvtsd_f64(_mm_add_sd(t, _mm_unpackhi_pd(t, t)));
+    }
+
+    HAPLA_TARGET_AVX512
+    static void hapla_gram_tile_avx512(
+        const double * HAPLA_RESTRICT A,
+        const double * HAPLA_RESTRICT B,
+        float * HAPLA_RESTRICT out,
+        int64_t i0,
+        int64_t ni,
+        int64_t j0,
+        int64_t nj,
+        int64_t N,
+        int64_t ld,
+        int64_t col_off,
+        int64_t diag_off,
+        double scale
+    ) {
+        double acc[32][24];
+        for (int64_t r = 0; r < ni; ++r) {
+            for (int64_t c = 0; c < nj; ++c) acc[r][c] = 0.0;
+        }
+        int64_t n8 = N & ~((int64_t)7);
+        for (int64_t k0 = 0; k0 < n8; k0 += 512) {
+            int64_t k1 = (k0 + 512 < n8) ? (k0 + 512) : n8;
+            int64_t r = 0;
+            for (; r + 4 <= ni; r += 4) {
+                int64_t rlim = nj;
+                if (diag_off >= 0) {
+                    int64_t mc = diag_off + (i0 + r + 3) - col_off - j0 + 1;
+                    if (mc <= 0) continue;
+                    if (mc < rlim) rlim = mc;
+                }
+                const double * HAPLA_RESTRICT pa0 = A + (i0 + r + 0) * N;
+                const double * HAPLA_RESTRICT pa1 = A + (i0 + r + 1) * N;
+                const double * HAPLA_RESTRICT pa2 = A + (i0 + r + 2) * N;
+                const double * HAPLA_RESTRICT pa3 = A + (i0 + r + 3) * N;
+                int64_t c = 0;
+                for (; c + 6 <= rlim; c += 6) {
+                    const double * HAPLA_RESTRICT pb0 = B + (j0 + c + 0) * N;
+                    const double * HAPLA_RESTRICT pb1 = B + (j0 + c + 1) * N;
+                    const double * HAPLA_RESTRICT pb2 = B + (j0 + c + 2) * N;
+                    const double * HAPLA_RESTRICT pb3 = B + (j0 + c + 3) * N;
+                    const double * HAPLA_RESTRICT pb4 = B + (j0 + c + 4) * N;
+                    const double * HAPLA_RESTRICT pb5 = B + (j0 + c + 5) * N;
+                    __m512d s00 = _mm512_setzero_pd(), s01 = _mm512_setzero_pd();
+                    __m512d s02 = _mm512_setzero_pd(), s03 = _mm512_setzero_pd();
+                    __m512d s04 = _mm512_setzero_pd(), s05 = _mm512_setzero_pd();
+                    __m512d s10 = _mm512_setzero_pd(), s11 = _mm512_setzero_pd();
+                    __m512d s12 = _mm512_setzero_pd(), s13 = _mm512_setzero_pd();
+                    __m512d s14 = _mm512_setzero_pd(), s15 = _mm512_setzero_pd();
+                    __m512d s20 = _mm512_setzero_pd(), s21 = _mm512_setzero_pd();
+                    __m512d s22 = _mm512_setzero_pd(), s23 = _mm512_setzero_pd();
+                    __m512d s24 = _mm512_setzero_pd(), s25 = _mm512_setzero_pd();
+                    __m512d s30 = _mm512_setzero_pd(), s31 = _mm512_setzero_pd();
+                    __m512d s32 = _mm512_setzero_pd(), s33 = _mm512_setzero_pd();
+                    __m512d s34 = _mm512_setzero_pd(), s35 = _mm512_setzero_pd();
+                    for (int64_t k = k0; k < k1; k += 8) {
+                        __m512d b0 = _mm512_loadu_pd(pb0 + k);
+                        __m512d b1 = _mm512_loadu_pd(pb1 + k);
+                        __m512d b2 = _mm512_loadu_pd(pb2 + k);
+                        __m512d b3 = _mm512_loadu_pd(pb3 + k);
+                        __m512d b4 = _mm512_loadu_pd(pb4 + k);
+                        __m512d b5 = _mm512_loadu_pd(pb5 + k);
+                        __m512d a = _mm512_loadu_pd(pa0 + k);
+                        s00 = _mm512_fmadd_pd(a, b0, s00); s01 = _mm512_fmadd_pd(a, b1, s01);
+                        s02 = _mm512_fmadd_pd(a, b2, s02); s03 = _mm512_fmadd_pd(a, b3, s03);
+                        s04 = _mm512_fmadd_pd(a, b4, s04); s05 = _mm512_fmadd_pd(a, b5, s05);
+                        a = _mm512_loadu_pd(pa1 + k);
+                        s10 = _mm512_fmadd_pd(a, b0, s10); s11 = _mm512_fmadd_pd(a, b1, s11);
+                        s12 = _mm512_fmadd_pd(a, b2, s12); s13 = _mm512_fmadd_pd(a, b3, s13);
+                        s14 = _mm512_fmadd_pd(a, b4, s14); s15 = _mm512_fmadd_pd(a, b5, s15);
+                        a = _mm512_loadu_pd(pa2 + k);
+                        s20 = _mm512_fmadd_pd(a, b0, s20); s21 = _mm512_fmadd_pd(a, b1, s21);
+                        s22 = _mm512_fmadd_pd(a, b2, s22); s23 = _mm512_fmadd_pd(a, b3, s23);
+                        s24 = _mm512_fmadd_pd(a, b4, s24); s25 = _mm512_fmadd_pd(a, b5, s25);
+                        a = _mm512_loadu_pd(pa3 + k);
+                        s30 = _mm512_fmadd_pd(a, b0, s30); s31 = _mm512_fmadd_pd(a, b1, s31);
+                        s32 = _mm512_fmadd_pd(a, b2, s32); s33 = _mm512_fmadd_pd(a, b3, s33);
+                        s34 = _mm512_fmadd_pd(a, b4, s34); s35 = _mm512_fmadd_pd(a, b5, s35);
+                    }
+                    acc[r + 0][c + 0] += hapla_hsum512_pd(s00);
+                    acc[r + 0][c + 1] += hapla_hsum512_pd(s01);
+                    acc[r + 0][c + 2] += hapla_hsum512_pd(s02);
+                    acc[r + 0][c + 3] += hapla_hsum512_pd(s03);
+                    acc[r + 0][c + 4] += hapla_hsum512_pd(s04);
+                    acc[r + 0][c + 5] += hapla_hsum512_pd(s05);
+                    acc[r + 1][c + 0] += hapla_hsum512_pd(s10);
+                    acc[r + 1][c + 1] += hapla_hsum512_pd(s11);
+                    acc[r + 1][c + 2] += hapla_hsum512_pd(s12);
+                    acc[r + 1][c + 3] += hapla_hsum512_pd(s13);
+                    acc[r + 1][c + 4] += hapla_hsum512_pd(s14);
+                    acc[r + 1][c + 5] += hapla_hsum512_pd(s15);
+                    acc[r + 2][c + 0] += hapla_hsum512_pd(s20);
+                    acc[r + 2][c + 1] += hapla_hsum512_pd(s21);
+                    acc[r + 2][c + 2] += hapla_hsum512_pd(s22);
+                    acc[r + 2][c + 3] += hapla_hsum512_pd(s23);
+                    acc[r + 2][c + 4] += hapla_hsum512_pd(s24);
+                    acc[r + 2][c + 5] += hapla_hsum512_pd(s25);
+                    acc[r + 3][c + 0] += hapla_hsum512_pd(s30);
+                    acc[r + 3][c + 1] += hapla_hsum512_pd(s31);
+                    acc[r + 3][c + 2] += hapla_hsum512_pd(s32);
+                    acc[r + 3][c + 3] += hapla_hsum512_pd(s33);
+                    acc[r + 3][c + 4] += hapla_hsum512_pd(s34);
+                    acc[r + 3][c + 5] += hapla_hsum512_pd(s35);
+                }
+                for (; c < rlim; ++c) {
+                    const double * HAPLA_RESTRICT pb0 = B + (j0 + c) * N;
+                    __m512d s0 = _mm512_setzero_pd(), s1 = _mm512_setzero_pd();
+                    __m512d s2 = _mm512_setzero_pd(), s3 = _mm512_setzero_pd();
+                    for (int64_t k = k0; k < k1; k += 8) {
+                        __m512d b0 = _mm512_loadu_pd(pb0 + k);
+                        s0 = _mm512_fmadd_pd(_mm512_loadu_pd(pa0 + k), b0, s0);
+                        s1 = _mm512_fmadd_pd(_mm512_loadu_pd(pa1 + k), b0, s1);
+                        s2 = _mm512_fmadd_pd(_mm512_loadu_pd(pa2 + k), b0, s2);
+                        s3 = _mm512_fmadd_pd(_mm512_loadu_pd(pa3 + k), b0, s3);
+                    }
+                    acc[r + 0][c] += hapla_hsum512_pd(s0);
+                    acc[r + 1][c] += hapla_hsum512_pd(s1);
+                    acc[r + 2][c] += hapla_hsum512_pd(s2);
+                    acc[r + 3][c] += hapla_hsum512_pd(s3);
+                }
+            }
+            for (; r < ni; ++r) {
+                int64_t rlim = nj;
+                if (diag_off >= 0) {
+                    int64_t mc = diag_off + (i0 + r) - col_off - j0 + 1;
+                    if (mc <= 0) continue;
+                    if (mc < rlim) rlim = mc;
+                }
+                const double * HAPLA_RESTRICT pa = A + (i0 + r) * N;
+                for (int64_t c = 0; c < rlim; ++c) {
+                    const double * HAPLA_RESTRICT pb = B + (j0 + c) * N;
+                    __m512d s = _mm512_setzero_pd();
+                    for (int64_t k = k0; k < k1; k += 8) {
+                        s = _mm512_fmadd_pd(_mm512_loadu_pd(pa + k), _mm512_loadu_pd(pb + k), s);
+                    }
+                    acc[r][c] += hapla_hsum512_pd(s);
+                }
+            }
+        }
+        for (int64_t r = 0; r < ni; ++r) {
+            int64_t row = i0 + r;
+            float * HAPLA_RESTRICT dst = out + row * ld + col_off + j0;
+            int64_t clim = nj;
+            if (diag_off >= 0) {
+                int64_t max_c = diag_off + row - col_off - j0 + 1;
+                if (max_c < clim) clim = max_c;
+            }
+            if (clim <= 0) continue;
+            const double * HAPLA_RESTRICT pa = (n8 < N) ? (A + row * N) : NULL;
+            for (int64_t c = 0; c < clim; ++c) {
+                double d = acc[r][c];
+                if (pa != NULL) {
+                    const double * HAPLA_RESTRICT pb = B + (j0 + c) * N;
+                    for (int64_t k = n8; k < N; ++k) d += pa[k] * pb[k];
+                }
+                dst[c] = (float)(d * scale);
+            }
+        }
+    }
+    #endif
+
+    #if HAPLA_AVX2_FMA
+    HAPLA_TARGET_AVX2_FMA_INL
+    static inline HAPLA_ALWAYS_INLINE double hapla_hsum256_pd(__m256d v) {
+        __m128d t = _mm_add_pd(_mm256_castpd256_pd128(v), _mm256_extractf128_pd(v, 1));
+        return _mm_cvtsd_f64(_mm_add_sd(t, _mm_unpackhi_pd(t, t)));
+    }
+
+    HAPLA_TARGET_AVX2_FMA
+    static void hapla_gram_tile_avx2(
+        const double * HAPLA_RESTRICT A,
+        const double * HAPLA_RESTRICT B,
+        float * HAPLA_RESTRICT out,
+        int64_t i0,
+        int64_t ni,
+        int64_t j0,
+        int64_t nj,
+        int64_t N,
+        int64_t ld,
+        int64_t col_off,
+        int64_t diag_off,
+        double scale
+    ) {
+        double acc[32][24];
+        for (int64_t r = 0; r < ni; ++r) {
+            for (int64_t c = 0; c < nj; ++c) acc[r][c] = 0.0;
+        }
+        int64_t n4 = N & ~((int64_t)3);
+        for (int64_t k0 = 0; k0 < n4; k0 += 512) {
+            int64_t k1 = (k0 + 512 < n4) ? (k0 + 512) : n4;
+            int64_t r = 0;
+            for (; r + 4 <= ni; r += 4) {
+                int64_t rlim = nj;
+                if (diag_off >= 0) {
+                    int64_t mc = diag_off + (i0 + r + 3) - col_off - j0 + 1;
+                    if (mc <= 0) continue;
+                    if (mc < rlim) rlim = mc;
+                }
+                const double * HAPLA_RESTRICT pa0 = A + (i0 + r + 0) * N;
+                const double * HAPLA_RESTRICT pa1 = A + (i0 + r + 1) * N;
+                const double * HAPLA_RESTRICT pa2 = A + (i0 + r + 2) * N;
+                const double * HAPLA_RESTRICT pa3 = A + (i0 + r + 3) * N;
+                int64_t c = 0;
+                for (; c + 3 <= rlim; c += 3) {
+                    const double * HAPLA_RESTRICT pb0 = B + (j0 + c + 0) * N;
+                    const double * HAPLA_RESTRICT pb1 = B + (j0 + c + 1) * N;
+                    const double * HAPLA_RESTRICT pb2 = B + (j0 + c + 2) * N;
+                    __m256d s00 = _mm256_setzero_pd(), s01 = _mm256_setzero_pd(), s02 = _mm256_setzero_pd();
+                    __m256d s10 = _mm256_setzero_pd(), s11 = _mm256_setzero_pd(), s12 = _mm256_setzero_pd();
+                    __m256d s20 = _mm256_setzero_pd(), s21 = _mm256_setzero_pd(), s22 = _mm256_setzero_pd();
+                    __m256d s30 = _mm256_setzero_pd(), s31 = _mm256_setzero_pd(), s32 = _mm256_setzero_pd();
+                    for (int64_t k = k0; k < k1; k += 4) {
+                        __m256d b0 = _mm256_loadu_pd(pb0 + k);
+                        __m256d b1 = _mm256_loadu_pd(pb1 + k);
+                        __m256d b2 = _mm256_loadu_pd(pb2 + k);
+                        __m256d a = _mm256_loadu_pd(pa0 + k);
+                        s00 = _mm256_fmadd_pd(a, b0, s00);
+                        s01 = _mm256_fmadd_pd(a, b1, s01);
+                        s02 = _mm256_fmadd_pd(a, b2, s02);
+                        a = _mm256_loadu_pd(pa1 + k);
+                        s10 = _mm256_fmadd_pd(a, b0, s10);
+                        s11 = _mm256_fmadd_pd(a, b1, s11);
+                        s12 = _mm256_fmadd_pd(a, b2, s12);
+                        a = _mm256_loadu_pd(pa2 + k);
+                        s20 = _mm256_fmadd_pd(a, b0, s20);
+                        s21 = _mm256_fmadd_pd(a, b1, s21);
+                        s22 = _mm256_fmadd_pd(a, b2, s22);
+                        a = _mm256_loadu_pd(pa3 + k);
+                        s30 = _mm256_fmadd_pd(a, b0, s30);
+                        s31 = _mm256_fmadd_pd(a, b1, s31);
+                        s32 = _mm256_fmadd_pd(a, b2, s32);
+                    }
+                    acc[r + 0][c + 0] += hapla_hsum256_pd(s00);
+                    acc[r + 0][c + 1] += hapla_hsum256_pd(s01);
+                    acc[r + 0][c + 2] += hapla_hsum256_pd(s02);
+                    acc[r + 1][c + 0] += hapla_hsum256_pd(s10);
+                    acc[r + 1][c + 1] += hapla_hsum256_pd(s11);
+                    acc[r + 1][c + 2] += hapla_hsum256_pd(s12);
+                    acc[r + 2][c + 0] += hapla_hsum256_pd(s20);
+                    acc[r + 2][c + 1] += hapla_hsum256_pd(s21);
+                    acc[r + 2][c + 2] += hapla_hsum256_pd(s22);
+                    acc[r + 3][c + 0] += hapla_hsum256_pd(s30);
+                    acc[r + 3][c + 1] += hapla_hsum256_pd(s31);
+                    acc[r + 3][c + 2] += hapla_hsum256_pd(s32);
+                }
+                for (; c < rlim; ++c) {
+                    const double * HAPLA_RESTRICT pb0 = B + (j0 + c) * N;
+                    __m256d s0 = _mm256_setzero_pd(), s1 = _mm256_setzero_pd();
+                    __m256d s2 = _mm256_setzero_pd(), s3 = _mm256_setzero_pd();
+                    for (int64_t k = k0; k < k1; k += 4) {
+                        __m256d b0 = _mm256_loadu_pd(pb0 + k);
+                        s0 = _mm256_fmadd_pd(_mm256_loadu_pd(pa0 + k), b0, s0);
+                        s1 = _mm256_fmadd_pd(_mm256_loadu_pd(pa1 + k), b0, s1);
+                        s2 = _mm256_fmadd_pd(_mm256_loadu_pd(pa2 + k), b0, s2);
+                        s3 = _mm256_fmadd_pd(_mm256_loadu_pd(pa3 + k), b0, s3);
+                    }
+                    acc[r + 0][c] += hapla_hsum256_pd(s0);
+                    acc[r + 1][c] += hapla_hsum256_pd(s1);
+                    acc[r + 2][c] += hapla_hsum256_pd(s2);
+                    acc[r + 3][c] += hapla_hsum256_pd(s3);
+                }
+            }
+            for (; r < ni; ++r) {
+                int64_t rlim = nj;
+                if (diag_off >= 0) {
+                    int64_t mc = diag_off + (i0 + r) - col_off - j0 + 1;
+                    if (mc <= 0) continue;
+                    if (mc < rlim) rlim = mc;
+                }
+                const double * HAPLA_RESTRICT pa = A + (i0 + r) * N;
+                for (int64_t c = 0; c < rlim; ++c) {
+                    const double * HAPLA_RESTRICT pb = B + (j0 + c) * N;
+                    __m256d s = _mm256_setzero_pd();
+                    for (int64_t k = k0; k < k1; k += 4) {
+                        s = _mm256_fmadd_pd(_mm256_loadu_pd(pa + k), _mm256_loadu_pd(pb + k), s);
+                    }
+                    acc[r][c] += hapla_hsum256_pd(s);
+                }
+            }
+        }
+        for (int64_t r = 0; r < ni; ++r) {
+            int64_t row = i0 + r;
+            float * HAPLA_RESTRICT dst = out + row * ld + col_off + j0;
+            int64_t clim = nj;
+            if (diag_off >= 0) {
+                int64_t max_c = diag_off + row - col_off - j0 + 1;
+                if (max_c < clim) clim = max_c;
+            }
+            if (clim <= 0) continue;
+            const double * HAPLA_RESTRICT pa = (n4 < N) ? (A + row * N) : NULL;
+            for (int64_t c = 0; c < clim; ++c) {
+                double d = acc[r][c];
+                if (pa != NULL) {
+                    const double * HAPLA_RESTRICT pb = B + (j0 + c) * N;
+                    for (int64_t k = n4; k < N; ++k) d += pa[k] * pb[k];
+                }
+                dst[c] = (float)(d * scale);
+            }
+        }
+    }
+    #endif
+
+    static inline void hapla_gram_tile(
+        const double * HAPLA_RESTRICT A,
+        const double * HAPLA_RESTRICT B,
+        float * HAPLA_RESTRICT out,
+        int64_t i0,
+        int64_t ni,
+        int64_t j0,
+        int64_t nj,
+        int64_t N,
+        int64_t ld,
+        int64_t col_off,
+        int64_t diag_off,
+        double scale,
+        int simd_lvl
+    ) {
+        if (N == 0) {
+            for (int64_t r = 0; r < ni; ++r) {
+                int64_t row = i0 + r;
+                float * HAPLA_RESTRICT dst = out + row * ld + col_off + j0;
+                int64_t clim = nj;
+                if (diag_off >= 0) {
+                    int64_t max_c = diag_off + row - col_off - j0 + 1;
+                    if (max_c < clim) clim = max_c;
+                }
+                for (int64_t c = 0; c < clim; ++c) dst[c] = 0.0f;
+            }
+            return;
+        }
+        #if HAPLA_AVX512
+        if (simd_lvl >= 2 && N >= 8) {
+            hapla_gram_tile_avx512(A, B, out, i0, ni, j0, nj, N, ld, col_off, diag_off, scale);
+            return;
+        }
+        #endif
+        #if HAPLA_AVX2_FMA
+        if (simd_lvl >= 1) {
+            hapla_gram_tile_avx2(A, B, out, i0, ni, j0, nj, N, ld, col_off, diag_off, scale);
+            return;
+        }
+        #else
+        (void)simd_lvl;
+        #endif
+        #if HAPLA_NEON
+        double acc[32][24];
+        for (int64_t r = 0; r < ni; ++r) {
+            for (int64_t c = 0; c < nj; ++c) acc[r][c] = 0.0;
+        }
+        int64_t n2 = N & ~((int64_t)1);
+        for (int64_t k0 = 0; k0 < n2; k0 += 512) {
+            int64_t k1 = (k0 + 512 < n2) ? (k0 + 512) : n2;
+            int64_t r = 0;
+            for (; r + 4 <= ni; r += 4) {
+                int64_t rlim = nj;
+                if (diag_off >= 0) {
+                    int64_t mc = diag_off + (i0 + r + 3) - col_off - j0 + 1;
+                    if (mc <= 0) continue;
+                    if (mc < rlim) rlim = mc;
+                }
+                const double * HAPLA_RESTRICT pa0 = A + (i0 + r + 0) * N;
+                const double * HAPLA_RESTRICT pa1 = A + (i0 + r + 1) * N;
+                const double * HAPLA_RESTRICT pa2 = A + (i0 + r + 2) * N;
+                const double * HAPLA_RESTRICT pa3 = A + (i0 + r + 3) * N;
+                int64_t c = 0;
+                for (; c + 4 <= rlim; c += 4) {
+                    const double * HAPLA_RESTRICT pb0 = B + (j0 + c + 0) * N;
+                    const double * HAPLA_RESTRICT pb1 = B + (j0 + c + 1) * N;
+                    const double * HAPLA_RESTRICT pb2 = B + (j0 + c + 2) * N;
+                    const double * HAPLA_RESTRICT pb3 = B + (j0 + c + 3) * N;
+                    float64x2_t z = vdupq_n_f64(0.0);
+                    float64x2_t s00 = z, s01 = z, s02 = z, s03 = z;
+                    float64x2_t s10 = z, s11 = z, s12 = z, s13 = z;
+                    float64x2_t s20 = z, s21 = z, s22 = z, s23 = z;
+                    float64x2_t s30 = z, s31 = z, s32 = z, s33 = z;
+                    for (int64_t k = k0; k < k1; k += 2) {
+                        float64x2_t b0 = vld1q_f64(pb0 + k);
+                        float64x2_t b1 = vld1q_f64(pb1 + k);
+                        float64x2_t b2 = vld1q_f64(pb2 + k);
+                        float64x2_t b3 = vld1q_f64(pb3 + k);
+                        float64x2_t a = vld1q_f64(pa0 + k);
+                        s00 = vfmaq_f64(s00, a, b0); s01 = vfmaq_f64(s01, a, b1);
+                        s02 = vfmaq_f64(s02, a, b2); s03 = vfmaq_f64(s03, a, b3);
+                        a = vld1q_f64(pa1 + k);
+                        s10 = vfmaq_f64(s10, a, b0); s11 = vfmaq_f64(s11, a, b1);
+                        s12 = vfmaq_f64(s12, a, b2); s13 = vfmaq_f64(s13, a, b3);
+                        a = vld1q_f64(pa2 + k);
+                        s20 = vfmaq_f64(s20, a, b0); s21 = vfmaq_f64(s21, a, b1);
+                        s22 = vfmaq_f64(s22, a, b2); s23 = vfmaq_f64(s23, a, b3);
+                        a = vld1q_f64(pa3 + k);
+                        s30 = vfmaq_f64(s30, a, b0); s31 = vfmaq_f64(s31, a, b1);
+                        s32 = vfmaq_f64(s32, a, b2); s33 = vfmaq_f64(s33, a, b3);
+                    }
+                    acc[r + 0][c + 0] += vaddvq_f64(s00); acc[r + 0][c + 1] += vaddvq_f64(s01);
+                    acc[r + 0][c + 2] += vaddvq_f64(s02); acc[r + 0][c + 3] += vaddvq_f64(s03);
+                    acc[r + 1][c + 0] += vaddvq_f64(s10); acc[r + 1][c + 1] += vaddvq_f64(s11);
+                    acc[r + 1][c + 2] += vaddvq_f64(s12); acc[r + 1][c + 3] += vaddvq_f64(s13);
+                    acc[r + 2][c + 0] += vaddvq_f64(s20); acc[r + 2][c + 1] += vaddvq_f64(s21);
+                    acc[r + 2][c + 2] += vaddvq_f64(s22); acc[r + 2][c + 3] += vaddvq_f64(s23);
+                    acc[r + 3][c + 0] += vaddvq_f64(s30); acc[r + 3][c + 1] += vaddvq_f64(s31);
+                    acc[r + 3][c + 2] += vaddvq_f64(s32); acc[r + 3][c + 3] += vaddvq_f64(s33);
+                }
+                for (; c < rlim; ++c) {
+                    const double * HAPLA_RESTRICT pb0 = B + (j0 + c) * N;
+                    float64x2_t z = vdupq_n_f64(0.0);
+                    float64x2_t s0 = z, s1 = z, s2 = z, s3 = z;
+                    for (int64_t k = k0; k < k1; k += 2) {
+                        float64x2_t b0 = vld1q_f64(pb0 + k);
+                        s0 = vfmaq_f64(s0, vld1q_f64(pa0 + k), b0);
+                        s1 = vfmaq_f64(s1, vld1q_f64(pa1 + k), b0);
+                        s2 = vfmaq_f64(s2, vld1q_f64(pa2 + k), b0);
+                        s3 = vfmaq_f64(s3, vld1q_f64(pa3 + k), b0);
+                    }
+                    acc[r + 0][c] += vaddvq_f64(s0); acc[r + 1][c] += vaddvq_f64(s1);
+                    acc[r + 2][c] += vaddvq_f64(s2); acc[r + 3][c] += vaddvq_f64(s3);
+                }
+            }
+            for (; r < ni; ++r) {
+                int64_t rlim = nj;
+                if (diag_off >= 0) {
+                    int64_t mc = diag_off + (i0 + r) - col_off - j0 + 1;
+                    if (mc <= 0) continue;
+                    if (mc < rlim) rlim = mc;
+                }
+                const double * HAPLA_RESTRICT pa = A + (i0 + r) * N;
+                for (int64_t c = 0; c < rlim; ++c) {
+                    const double * HAPLA_RESTRICT pb = B + (j0 + c) * N;
+                    float64x2_t s = vdupq_n_f64(0.0);
+                    for (int64_t k = k0; k < k1; k += 2) {
+                        s = vfmaq_f64(s, vld1q_f64(pa + k), vld1q_f64(pb + k));
+                    }
+                    acc[r][c] += vaddvq_f64(s);
+                }
+            }
+        }
+        for (int64_t r = 0; r < ni; ++r) {
+            int64_t row = i0 + r;
+            float * HAPLA_RESTRICT dst = out + row * ld + col_off + j0;
+            int64_t clim = nj;
+            if (diag_off >= 0) {
+                int64_t max_c = diag_off + row - col_off - j0 + 1;
+                if (max_c < clim) clim = max_c;
+            }
+            if (clim <= 0) continue;
+            const double * HAPLA_RESTRICT pa = (N & 1) ? (A + row * N) : NULL;
+            for (int64_t c = 0; c < clim; ++c) {
+                double d = acc[r][c];
+                if (pa != NULL) d += pa[N - 1] * B[(j0 + c) * N + (N - 1)];
+                dst[c] = (float)(d * scale);
+            }
+        }
+        #else
+        double acc[32][24];
+        for (int64_t r = 0; r < ni; ++r) {
+            for (int64_t c = 0; c < nj; ++c) acc[r][c] = 0.0;
+        }
+        for (int64_t k0 = 0; k0 < N; k0 += 512) {
+            int64_t k1 = (k0 + 512 < N) ? (k0 + 512) : N;
+            int64_t r = 0;
+            for (; r + 4 <= ni; r += 4) {
+                int64_t rlim = nj;
+                if (diag_off >= 0) {
+                    int64_t mc = diag_off + (i0 + r + 3) - col_off - j0 + 1;
+                    if (mc <= 0) continue;
+                    if (mc < rlim) rlim = mc;
+                }
+                const double * HAPLA_RESTRICT pa0 = A + (i0 + r + 0) * N;
+                const double * HAPLA_RESTRICT pa1 = A + (i0 + r + 1) * N;
+                const double * HAPLA_RESTRICT pa2 = A + (i0 + r + 2) * N;
+                const double * HAPLA_RESTRICT pa3 = A + (i0 + r + 3) * N;
+                int64_t c = 0;
+                for (; c + 4 <= rlim; c += 4) {
+                    const double * HAPLA_RESTRICT pb0 = B + (j0 + c + 0) * N;
+                    const double * HAPLA_RESTRICT pb1 = B + (j0 + c + 1) * N;
+                    const double * HAPLA_RESTRICT pb2 = B + (j0 + c + 2) * N;
+                    const double * HAPLA_RESTRICT pb3 = B + (j0 + c + 3) * N;
+                    double s00 = acc[r + 0][c + 0], s01 = acc[r + 0][c + 1];
+                    double s02 = acc[r + 0][c + 2], s03 = acc[r + 0][c + 3];
+                    double s10 = acc[r + 1][c + 0], s11 = acc[r + 1][c + 1];
+                    double s12 = acc[r + 1][c + 2], s13 = acc[r + 1][c + 3];
+                    double s20 = acc[r + 2][c + 0], s21 = acc[r + 2][c + 1];
+                    double s22 = acc[r + 2][c + 2], s23 = acc[r + 2][c + 3];
+                    double s30 = acc[r + 3][c + 0], s31 = acc[r + 3][c + 1];
+                    double s32 = acc[r + 3][c + 2], s33 = acc[r + 3][c + 3];
+                    for (int64_t k = k0; k < k1; ++k) {
+                        double a0 = pa0[k], a1 = pa1[k], a2 = pa2[k], a3 = pa3[k];
+                        double b0 = pb0[k], b1 = pb1[k], b2 = pb2[k], b3 = pb3[k];
+                        s00 += a0 * b0; s01 += a0 * b1; s02 += a0 * b2; s03 += a0 * b3;
+                        s10 += a1 * b0; s11 += a1 * b1; s12 += a1 * b2; s13 += a1 * b3;
+                        s20 += a2 * b0; s21 += a2 * b1; s22 += a2 * b2; s23 += a2 * b3;
+                        s30 += a3 * b0; s31 += a3 * b1; s32 += a3 * b2; s33 += a3 * b3;
+                    }
+                    acc[r + 0][c + 0] = s00; acc[r + 0][c + 1] = s01;
+                    acc[r + 0][c + 2] = s02; acc[r + 0][c + 3] = s03;
+                    acc[r + 1][c + 0] = s10; acc[r + 1][c + 1] = s11;
+                    acc[r + 1][c + 2] = s12; acc[r + 1][c + 3] = s13;
+                    acc[r + 2][c + 0] = s20; acc[r + 2][c + 1] = s21;
+                    acc[r + 2][c + 2] = s22; acc[r + 2][c + 3] = s23;
+                    acc[r + 3][c + 0] = s30; acc[r + 3][c + 1] = s31;
+                    acc[r + 3][c + 2] = s32; acc[r + 3][c + 3] = s33;
+                }
+                for (; c < rlim; ++c) {
+                    const double * HAPLA_RESTRICT pb0 = B + (j0 + c) * N;
+                    double s0 = acc[r + 0][c], s1 = acc[r + 1][c];
+                    double s2 = acc[r + 2][c], s3 = acc[r + 3][c];
+                    for (int64_t k = k0; k < k1; ++k) {
+                        double b0 = pb0[k];
+                        s0 += pa0[k] * b0; s1 += pa1[k] * b0;
+                        s2 += pa2[k] * b0; s3 += pa3[k] * b0;
+                    }
+                    acc[r + 0][c] = s0; acc[r + 1][c] = s1;
+                    acc[r + 2][c] = s2; acc[r + 3][c] = s3;
+                }
+            }
+            for (; r < ni; ++r) {
+                int64_t rlim = nj;
+                if (diag_off >= 0) {
+                    int64_t mc = diag_off + (i0 + r) - col_off - j0 + 1;
+                    if (mc <= 0) continue;
+                    if (mc < rlim) rlim = mc;
+                }
+                const double * HAPLA_RESTRICT pa = A + (i0 + r) * N;
+                for (int64_t c = 0; c < rlim; ++c) {
+                    const double * HAPLA_RESTRICT pb = B + (j0 + c) * N;
+                    double s = acc[r][c];
+                    for (int64_t k = k0; k < k1; ++k) s += pa[k] * pb[k];
+                    acc[r][c] = s;
+                }
+            }
+        }
+        for (int64_t r = 0; r < ni; ++r) {
+            int64_t row = i0 + r;
+            float * HAPLA_RESTRICT dst = out + row * ld + col_off + j0;
+            int64_t clim = nj;
+            if (diag_off >= 0) {
+                int64_t max_c = diag_off + row - col_off - j0 + 1;
+                if (max_c < clim) clim = max_c;
+            }
+            for (int64_t c = 0; c < clim; ++c) {
+                dst[c] = (float)(acc[r][c] * scale);
+            }
+        }
+        #endif
+    }
+
+    static void hapla_gram_block_f32(
+        const double * HAPLA_RESTRICT A,
+        const double * HAPLA_RESTRICT B,
+        float * HAPLA_RESTRICT out,
+        int64_t M,
+        int64_t P,
+        int64_t N,
+        int64_t ld,
+        int64_t col_off,
+        int64_t diag_off,
+        double scale,
+        int threads,
+        int simd_lvl
+    ) {
+        if (M <= 0 || P <= 0) return;
+        if (diag_off >= 0 && diag_off >= col_off + P - 1) diag_off = -1;
+        int64_t n_bi = (M + 31) / 32;
+        int64_t n_bj = (P + 23) / 24;
+        int64_t n_tiles = n_bi * n_bj;
+        int nt = threads;
+        #ifdef _OPENMP
+        int max_t = omp_get_max_threads();
+        if (nt <= 0 || nt > max_t) nt = max_t;
+        int tlim = omp_get_thread_limit();
+        if (tlim > 0 && nt > tlim) nt = tlim;
+        #endif
+        if (nt < 1) nt = 1;
+        int use_par = (nt > 1 && n_tiles > 1 && (double)M * (double)P * (double)(N > 0 ? N : 1) >= 65536.0);
+        if (use_par) {
+            #pragma omp parallel for schedule(dynamic, 1) num_threads(nt)
+            for (int64_t t = 0; t < n_tiles; ++t) {
+                int64_t bj = t / n_bi;
+                int64_t bi = t - bj * n_bi;
+                int64_t i0 = bi * 32;
+                int64_t ni = (M - i0 < 32) ? (M - i0) : 32;
+                int64_t j0 = bj * 24;
+                int64_t nj = (P - j0 < 24) ? (P - j0) : 24;
+                if (diag_off >= 0) {
+                    int64_t max_c = diag_off + i0 + ni - 1 - col_off - j0 + 1;
+                    if (max_c <= 0) continue;
+                    if (max_c < nj) nj = max_c;
+                }
+                hapla_gram_tile(
+                    A, B, out, i0, ni, j0, nj, N, ld, col_off, diag_off, scale, simd_lvl
+                );
+            }
+        } else {
+            for (int64_t t = 0; t < n_tiles; ++t) {
+                int64_t bj = t / n_bi;
+                int64_t bi = t - bj * n_bi;
+                int64_t i0 = bi * 32;
+                int64_t ni = (M - i0 < 32) ? (M - i0) : 32;
+                int64_t j0 = bj * 24;
+                int64_t nj = (P - j0 < 24) ? (P - j0) : 24;
+                if (diag_off >= 0) {
+                    int64_t max_c = diag_off + i0 + ni - 1 - col_off - j0 + 1;
+                    if (max_c <= 0) continue;
+                    if (max_c < nj) nj = max_c;
+                }
+                hapla_gram_tile(
+                    A, B, out, i0, ni, j0, nj, N, ld, col_off, diag_off, scale, simd_lvl
+                );
+            }
+        }
+    }
+
     static inline void hapla_centroids_row(
         const uint32_t * HAPLA_RESTRICT col,
         const double * HAPLA_RESTRICT val,
@@ -1356,6 +2038,18 @@ cdef extern from *:
         const u8* Z, i64 W, i64 H, const u8* cut, const u8* info,
         const u32* rank32, const u32* inv, int cap, int bins, int threads, FILE** files,
         i64* count, i64* out_total, i64* out_tied,
+    ) noexcept nogil
+    void hapla_pbwt_matches_batch(
+        i64 n_jobs, const u8* const* Z_ptrs, const i64* W_arr, i64 H,
+        const u8* const* cut_ptrs, const u8* const* info_ptrs,
+        const u32* rank32, const u32* inv, int cap, int bins, int threads,
+        const char* const* fpaths, i64* const* cnt_ptrs,
+        i64* totals, i64* tieds, int* errs,
+    ) noexcept nogil
+    void hapla_gram_block_f32(
+        const f64* A, const f64* B, f32* out,
+        i64 M, i64 P, i64 N, i64 ld, i64 col_off, i64 diag_off,
+        f64 scale, int threads, int simd_lvl,
     ) noexcept nogil
     f64 hapla_paint_hap(
         const u32* seg, const f64* x, const f64* left, const f64* right,
@@ -1450,7 +2144,7 @@ def matches(
             cap_i, bins, threads, &files[0], &count[0], &total, &tied,
         )
         for i in range(bins):
-            if fclose(files[i]) != 0:
+            if fclose(files[i]) != 0 and not error:
                 error = 1
     if error == -2:
         raise MemoryError("Cannot allocate sharing match workspace")
@@ -1459,15 +2153,127 @@ def matches(
     return np.asarray(count), total, tied
 
 
+### Stream set-maximal matches across chromosomes inside one OpenMP team
+def matchesBatch(
+    jobs,
+    const i64[::1] rank,
+    i64 cap,
+    int bins = 1,
+    int threads = 1,
+):
+    cdef:
+        i64 n_jobs = len(jobs), H = rank.shape[0], j, b, W
+        int cap_i, err = 0
+        const u8[:, ::1] Z_v
+        const u8[::1] cut_v, info_v
+        i64[::1] cnt_v
+        bytes path_b, bin_b
+        const u8** z_ptrs = NULL
+        const u8** cut_ptrs = NULL
+        const u8** info_ptrs = NULL
+        i64* w_arr = NULL
+        const char** fpaths = NULL
+        i64** cnt_ptrs = NULL
+        i64* totals = NULL
+        i64* tieds = NULL
+        int* errs = NULL
+    if n_jobs == 0:
+        return []
+    if H < 4 or H % 2 or H >= 2**31 - 2 or cap < 1:
+        raise ValueError("Sharing requires positive windows, matches, and at least two samples")
+    if bins < 1 or bins > 32:
+        raise ValueError("Sharing cache requires 1..32 partitions")
+    if not np.array_equal(np.sort(rank), np.arange(H)):
+        raise ValueError("Sharing priorities must be a permutation")
+    cdef:
+        u32[::1] rank32 = np.asarray(rank, dtype=np.uint32)
+        u32[::1] inv = np.argsort(rank).astype(np.uint32)
+    cap_i = <int>min(cap, H - 2)
+    keep_views = []
+    bin_paths = []
+    counts = [np.zeros(H, np.int64) for _ in range(n_jobs)]
+    z_ptrs = <const u8**>malloc(<size_t>n_jobs * sizeof(u8*))
+    cut_ptrs = <const u8**>malloc(<size_t>n_jobs * sizeof(u8*))
+    info_ptrs = <const u8**>malloc(<size_t>n_jobs * sizeof(u8*))
+    w_arr = <i64*>malloc(<size_t>n_jobs * sizeof(i64))
+    fpaths = <const char**>malloc(<size_t>(n_jobs * bins) * sizeof(char*))
+    cnt_ptrs = <i64**>malloc(<size_t>n_jobs * sizeof(i64*))
+    totals = <i64*>malloc(<size_t>n_jobs * sizeof(i64))
+    tieds = <i64*>malloc(<size_t>n_jobs * sizeof(i64))
+    errs = <int*>malloc(<size_t>n_jobs * sizeof(int))
+    if (
+        z_ptrs == NULL or cut_ptrs == NULL or info_ptrs == NULL or w_arr == NULL
+        or fpaths == NULL or cnt_ptrs == NULL or totals == NULL or tieds == NULL or errs == NULL
+    ):
+        free(z_ptrs); free(cut_ptrs); free(info_ptrs); free(w_arr)
+        free(fpaths); free(cnt_ptrs); free(totals); free(tieds); free(errs)
+        raise MemoryError("Cannot allocate sharing batch table")
+    try:
+        for j in range(n_jobs):
+            Z_obj, cut_obj, info_obj, path_b = jobs[j]
+            Z_v = Z_obj
+            cut_v = cut_obj
+            info_v = info_obj
+            W = Z_v.shape[0]
+            if W < 1 or Z_v.shape[1] != H or W >= 2**31 - 2:
+                raise ValueError(
+                    "Sharing requires positive windows, matches, and at least two samples"
+                )
+            if cut_v.shape[0] != W or info_v.shape[0] != W:
+                raise ValueError("Invalid sharing index dimensions")
+            keep_views.append((Z_v, cut_v, info_v))
+            z_ptrs[j] = &Z_v[0, 0]
+            cut_ptrs[j] = &cut_v[0]
+            info_ptrs[j] = &info_v[0]
+            w_arr[j] = W
+            cnt_v = counts[j]
+            cnt_ptrs[j] = &cnt_v[0]
+            totals[j] = 0
+            tieds[j] = 0
+            errs[j] = 0
+            for b in range(bins):
+                bin_b = path_b if bins == 1 else path_b + b"." + str(b).encode()
+                bin_paths.append(bin_b)
+                fpaths[j * bins + b] = bin_b
+        if len(set(bin_paths)) != len(bin_paths):
+            raise ValueError("Sharing batch cache paths must be unique")
+        with nogil:
+            hapla_pbwt_matches_batch(
+                n_jobs, z_ptrs, w_arr, H, cut_ptrs, info_ptrs, &rank32[0], &inv[0],
+                cap_i, bins, threads, fpaths, cnt_ptrs, totals, tieds, errs,
+            )
+        for j in range(n_jobs):
+            if errs[j] == -2:
+                err = -2
+                break
+            if errs[j] and not err:
+                err = errs[j]
+        if err == -2:
+            raise MemoryError("Cannot allocate sharing match workspace")
+        if err:
+            raise OSError("Cannot write sharing match cache")
+        return [(counts[j], totals[j], tieds[j]) for j in range(n_jobs)]
+    finally:
+        free(z_ptrs); free(cut_ptrs); free(info_ptrs); free(w_arr)
+        free(fpaths); free(cnt_ptrs); free(totals); free(tieds); free(errs)
+
+
 ### Group matches by haplotype without sorting
 def group(const u32[:, ::1] src, i64[::1] pos, u32[:, ::1] dst):
     cdef:
         i64 e, n = src.shape[0], i, p
-        const u32* sp = &src[0, 0] if n > 0 else NULL
-        u32* dp = &dst[0, 0] if dst.shape[0] > 0 else NULL
-        i64* pp = &pos[0]
+        const u32* sp = NULL
+        u32* dp = NULL
+        i64* pp = NULL
+    if src.shape[1] != 4 or dst.shape[1] != 3:
+        raise ValueError("Invalid sharing group buffer dimensions")
     if n == 0:
         return
+    if dst.shape[0] == 0 or pos.shape[0] == 0:
+        raise ValueError("Invalid sharing group buffer dimensions")
+    sp = &src[0, 0]
+    dp = &dst[0, 0]
+    pp = &pos[0]
     with nogil:
         for e in range(n):
             i = sp[4 * e]
@@ -1490,15 +2296,29 @@ def paint(
 ):
     cdef:
         i64 H = ptr.shape[0] - 1, W = x.shape[0], h, t
-        int nt = max(1, min(<int>H, omp.omp_get_max_threads()))
+        int nt
         int use_avx2 = hapla_has_avx2_fma()
-        f64[:, ::1] wbuf = (
-            work if (work is not None and work.shape[0] >= nt and work.shape[1] >= W)
-            else np.empty((nt, W))
-        )
-        f64[::1] total = np.empty(H)
-        const u32* seg_p = &seg[0, 0] if seg.shape[0] > 0 else NULL
-        f64* val_p = &val[0] if val.shape[0] > 0 else NULL
+        f64[:, ::1] wbuf
+        f64[::1] total
+        const u32* seg_p = NULL
+        f64* val_p = NULL
+    if (
+        ptr.shape[0] < 1 or H % 2 or left.shape[0] != W or right.shape[0] != W
+        or (seg.shape[0] > 0 and seg.shape[1] != 3) or val.shape[0] < seg.shape[0]
+    ):
+        raise ValueError("Invalid sharing paint buffer dimensions")
+    if H == 0:
+        return np.empty(0, dtype=np.float64)
+    if W == 0:
+        return np.zeros(H // 2, dtype=np.float64)
+    nt = <int>max(<i64>1, min(H, <i64>omp.omp_get_max_threads()))
+    wbuf = (
+        work if (work is not None and work.shape[0] >= nt and work.shape[1] >= W)
+        else np.empty((nt, W))
+    )
+    total = np.empty(H)
+    seg_p = &seg[0, 0] if seg.shape[0] > 0 else NULL
+    val_p = &val[0] if val.shape[0] > 0 else NULL
     for h in prange(H, nogil=True, schedule="dynamic", num_threads=nt):
         t = threadid()
         total[h] = hapla_paint_hap(
@@ -1532,11 +2352,13 @@ def compact(
         i64[:, ::1] tseen
         i64[:, ::1] thit
 
+    if rows.shape[0] < 1 or first < 0 or (M > 0 and ptr.shape[0] < 2 * M + 1):
+        raise ValueError("Invalid sharing compact buffer dimensions")
     rows[0] = 0
     if M == 0:
         return 0
 
-    nt = min(nt, <int>M)
+    nt = <int>min(<i64>nt, M)
     if N > 0:
         nt = min(nt, max(1, <int>((32 * 1024 * 1024) // (24 * N))))
     if scratch is not None:
@@ -1634,6 +2456,7 @@ def combine(
         i64 i, j, e, n, used = 0, d_idx, beg, end, total_ub = 0, tid
         f64 v, inv_cov
         int nt = omp.omp_get_max_threads()
+        bint has_nonpos
         const i64[::1] ptr
         const u32[::1] col
         const f64[::1] val
@@ -1647,6 +2470,12 @@ def combine(
         f64[:, ::1] tsums
         u32[:, ::1] thit
 
+    if (
+        rows.shape[0] < 1
+        or first < 0
+        or (M > 0 and (first > cov.shape[0] or M > cov.shape[0] - first))
+    ):
+        raise ValueError("Invalid sharing combine buffer dimensions")
     rows[0] = 0
     if M == 0 or C == 0:
         for i in range(M):
@@ -1656,24 +2485,47 @@ def combine(
     # Single-chromosome columns are already unique per row
     if C == 1:
         ptr, col, val = data[0]
+        if ptr.shape[0] < 1 or first > ptr.shape[0] - 1 or M > ptr.shape[0] - 1 - first:
+            raise ValueError("Invalid sharing combine pointer length")
         with nogil:
             beg = ptr[first]
             for i in range(M):
                 rows[i + 1] = ptr[first + i + 1] - beg
             used = rows[M]
         if used > 0:
+            has_nonpos = False
             with nogil:
-                memcpy(&dst[0], &col[beg], <size_t>used * sizeof(u32))
-            for i in prange(
-                M, nogil=True, schedule="static", use_threads_if=used >= 16384
-            ):
-                inv_cov = cov[first + i]
-                if root:
-                    for e in range(rows[i], rows[i + 1]):
-                        out[e] = sqrt(val[beg + e] / inv_cov)
-                else:
-                    for e in range(rows[i], rows[i + 1]):
-                        out[e] = val[beg + e] / inv_cov
+                for e in range(used):
+                    if not (val[beg + e] > 0.0):
+                        has_nonpos = True
+                        break
+            if not has_nonpos:
+                with nogil:
+                    memcpy(&dst[0], &col[beg], <size_t>used * sizeof(u32))
+                for i in prange(
+                    M, nogil=True, schedule="static", use_threads_if=used >= 16384
+                ):
+                    inv_cov = cov[first + i]
+                    if root:
+                        for e in range(rows[i], rows[i + 1]):
+                            out[e] = sqrt(val[beg + e] / inv_cov)
+                    else:
+                        for e in range(rows[i], rows[i + 1]):
+                            out[e] = val[beg + e] / inv_cov
+            else:
+                used = 0
+                with nogil:
+                    for i in range(M):
+                        inv_cov = cov[first + i]
+                        for e in range(ptr[first + i], ptr[first + i + 1]):
+                            v = val[e]
+                            if not (v > 0.0):
+                                continue
+                            v /= inv_cov
+                            dst[used] = col[e]
+                            out[used] = sqrt(v) if root else v
+                            used += 1
+                        rows[i + 1] = used
         return used
 
     # Multi-chromosome path: extract raw C pointers once and merge in parallel
@@ -1686,14 +2538,18 @@ def combine(
         free(vals)
         raise MemoryError("Cannot allocate combine pointer table")
 
+    keep_views = []
     try:
         for d_idx in range(C):
             ptr, col, val = data[d_idx]
+            if ptr.shape[0] < 1 or first > ptr.shape[0] - 1 or M > ptr.shape[0] - 1 - first:
+                raise ValueError("Invalid sharing combine pointer length")
+            keep_views.append((ptr, col, val))
             ptrs[d_idx] = &ptr[0]
             cols[d_idx] = &col[0] if col.shape[0] > 0 else NULL
             vals[d_idx] = &val[0] if val.shape[0] > 0 else NULL
 
-        nt = min(nt, <int>M)
+        nt = <int>min(<i64>nt, M)
         if N > 0:
             nt = min(nt, max(1, <int>((32 * 1024 * 1024) // (12 * N))))
         if scratch is not None:
@@ -1706,11 +2562,14 @@ def combine(
                         beg = ptrs[d_idx][first + i]
                         end = ptrs[d_idx][first + i + 1]
                         for e in range(beg, end):
+                            v = vals[d_idx][e]
+                            if not (v > 0.0):
+                                continue
                             j = cols[d_idx][e]
                             if sums[j] == 0.0:
                                 hit[n] = <u32>j
                                 n += 1
-                            sums[j] += vals[d_idx][e]
+                            sums[j] += v
                     inv_cov = cov[first + i]
                     for e in range(n):
                         j = hit[e]
@@ -1766,11 +2625,14 @@ def combine(
                 beg = ptrs[d_idx][first + i]
                 end = ptrs[d_idx][first + i + 1]
                 for e in range(beg, end):
+                    v = vals[d_idx][e]
+                    if not (v > 0.0):
+                        continue
                     j = cols[d_idx][e]
                     if tsums[tid, j] == 0.0:
                         thit[tid, n] = <u32>j
                         n = n + 1
-                    tsums[tid, j] += vals[d_idx][e]
+                    tsums[tid, j] += v
             beg = uboff[i]
             inv_cov = cov[first + i]
             for e in range(n):
@@ -1943,7 +2805,7 @@ def rows(
                 nbuf[j] = 0.0 - mean[j]
         neg_p = &nbuf[0]
     for i in prange(
-        M, nogil=True, schedule="static", use_threads_if=parallel and M >= 64 and M * N >= 65536
+        M, nogil=True, schedule="static", use_threads_if=parallel and M >= 4 and M * N >= 65536
     ):
         memcpy(&out[i, 0], neg_p, <size_t>N * sizeof(f64))
         for e in range(ptr[beg + i], ptr[beg + i + 1]):
@@ -1952,13 +2814,43 @@ def rows(
 
 ### Compact the lower triangle of a contiguous row tile in place
 def pack(f32[:, ::1] X, i64 beg):
-    cdef i64 i, n, off = 0
+    cdef i64 i, n, off = 0, rows_n = X.shape[0], cols_n = X.shape[1]
+    if beg < 0 or (rows_n > 0 and (beg > cols_n or rows_n > cols_n - beg)):
+        raise ValueError("Invalid sharing pack dimensions")
+    if rows_n == 0:
+        return 0
     with nogil:
-        for i in range(X.shape[0]):
+        for i in range(rows_n):
             n = beg + i + 1
-            memmove(&X[0, 0] + off, &X[i, 0], n * sizeof(f32))
+            memmove(&X[0, 0] + off, &X[i, 0], <size_t>n * sizeof(f32))
             off += n
     return off
+
+
+### Compute a scaled float32 Gram block inside the existing OpenMP team
+def gramBlock(
+    const f64[:, ::1] A,
+    const f64[:, ::1] B,
+    f32[:, ::1] out,
+    f64 scale,
+    i64 col_off = 0,
+    i64 diag_off = -1,
+    int threads = 0,
+):
+    cdef:
+        i64 M = A.shape[0], N = A.shape[1], P = B.shape[0], ld = out.shape[1]
+        int simd_lvl = 2 if hapla_has_avx512() else (1 if hapla_has_avx2_fma() else 0)
+    if B.shape[1] != N or out.shape[0] != M or col_off < 0 or col_off > ld or P > ld - col_off:
+        raise ValueError("Invalid sharing Gram block dimensions")
+    if M == 0 or P == 0:
+        return
+    with nogil:
+        hapla_gram_block_f32(
+            &A[0, 0] if N > 0 else NULL,
+            &B[0, 0] if N > 0 else NULL,
+            &out[0, 0],
+            M, P, N, ld, col_off, diag_off, scale, threads, simd_lvl,
+        )
 
 
 ### Form centered group profiles directly from the cached transpose

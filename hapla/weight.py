@@ -12,6 +12,7 @@ from hapla.runtime import printTiming
 SAMPLES = 200  # individuals decoded for the estimate, spread evenly over the input order
 SPAN = 1.5e6  # autocorrelation horizon in BP (at least MIN_LAG windows); runs span 3 horizons
 MIN_LAG = 20  # minimum autocorrelation lag horizon in windows
+MAX_LAG = 4096  # upper bound on autocorrelation lag horizon in windows
 FLOOR = -20.0  # log-probability floor for exact zero frequencies
 INIT = 0.2  # initial emission weight for the pilot step
 PILOT = 20.0  # generations for the pilot fits before dating
@@ -34,63 +35,51 @@ def gaps(rows, regions):
 def horizon(spacing):
     g = np.concatenate(spacing) if spacing else np.empty(0)
     g = g[g > 0]
-    return max(MIN_LAG, int(round(SPAN / np.median(g)))) if len(g) else MIN_LAG
+    if not len(g):
+        return MIN_LAG
+    return min(MAX_LAG, max(MIN_LAG, int(round(SPAN / np.median(g)))))
 
 
 ### Decode the sampled individuals in memory with the current model
-def calls(data, P, Q, rates, dist, args, ew, pick):
+def calls(data, P, Q, rate, dist, args, ew, pick):
     cols = (2 * pick[:, None] + [0, 1]).ravel()
     q, out = Q[pick], []
-    for f, ((Z, c, use, regions, _), p) in enumerate(zip(data, P)):
+    for f, ((Z, c, use, regions, size), p) in enumerate(zip(data, P)):
         z = np.ascontiguousarray(Z[:, cols].T)
         table = cy.emissionTable(p, c, Q.shape[1])
         weighted = table if ew == 1.0 else table * ew
         cache = None if args.viterbi else cy.scaleTable(weighted, c, q)
         D, ll, work = np.empty(z.shape, np.uint8), np.zeros(len(z)), {}
-        for beg, end in regions:
-            step = dist[f][beg:end] if dist is not None else None
-            cy.decodeRegion(
-                z,
-                weighted,
-                cache,
-                q,
-                c,
-                use,
-                beg,
-                end,
-                rates,
-                step,
-                args.viterbi,
-                D,
-                None,
-                ll,
-                work,
-            )
-        del weighted, cache
-        np.maximum(table, FLOOR, out=table)
-        out.append((z, table, D, p))
+        if not len(z):
+            out.append((z, None, D, p))
+            continue
+        step_h = max(2, (size // 2) * 2) if size and size < len(z) else len(z)
+        for h0 in range(0, len(z), step_h):
+            h1 = min(len(z), h0 + step_h)
+            z_sub, q_sub = z[h0:h1], q[h0 // 2 : h1 // 2]
+            D_sub, ll_sub = D[h0:h1], ll[h0:h1]
+            for beg, end in regions:
+                step = dist[f][beg:end] if dist is not None else None
+                cy.decodeRegion(
+                    z_sub,
+                    weighted,
+                    cache,
+                    q_sub,
+                    c,
+                    use,
+                    beg,
+                    end,
+                    rate,
+                    step,
+                    args.viterbi,
+                    D_sub,
+                    None,
+                    ll_sub,
+                    work,
+                )
+        del table, weighted, cache
+        out.append((z, None, D, p))
     return out
-
-
-### Unnormalized autocovariance of one centred run at lags 0..L (power-of-two zero-padded FFT)
-def acov(x, L):
-    x = x - x.mean()
-    m = 1 << (len(x) + L - 1).bit_length()
-    f = np.fft.rfft(x, m)
-    return np.fft.irfft(f * np.conj(f), m)[: L + 1]
-
-
-### Expected per-window LLR under called ancestry a against competitor b
-def expectedLLR(p, table, c, K, beg, end, a, b):
-    lo, hi = int(c[beg]), int(c[end])
-    if hi == lo:
-        return np.zeros(end - beg)
-    P = p.reshape(-1, K)[lo:hi]
-    L = table.reshape(-1, K)[lo:hi]
-    cs = np.empty(hi - lo + 1)
-    cs[0] = 0.0
-    np.cumsum(P[:, a] * (L[:, a] - L[:, b]), out=cs[1:])
-    return np.diff(cs[c[beg : end + 1] - lo])
 
 
 ### Integrated autocorrelation time of the per-window log-likelihood ratio between the called
@@ -99,17 +88,29 @@ def expectedLLR(p, table, c, K, beg, end, a, b):
 def tau(decoded, data, K, L, threads=1):
     if K < 2 or L < 1:
         return 1.0, 0, float("nan")
+    max_w = max((end - beg for _, _, _, regions, _ in data for beg, end in regions), default=0)
+    if max_w < 3 * L:
+        return 1.0, 0, float("nan")
     num, den, runs = np.zeros(L + 1), np.zeros(L + 1), 0
     for item, (_, c, use, regions, _) in zip(decoded, data):
+        if not any(end - beg >= 3 * L for beg, end in regions):
+            continue
         z, table, D, *extra = item
         p = extra[0] if extra else None
         z_a = np.ascontiguousarray(z, np.uint8)
         d_a = np.ascontiguousarray(D, np.uint8)
-        t_a = np.ascontiguousarray(table, np.float64).ravel()
         c_a = np.ascontiguousarray(c, np.int64)
         u_a = np.ascontiguousarray(use, np.uint8)
+        if table is None:
+            p_a = np.ascontiguousarray(p, np.float64).ravel()
+            t_arr = cy.emissionTable(p_a, c_a, K)
+            np.maximum(t_arr, FLOOR, out=t_arr)
+            t_a = t_arr.ravel()
+        else:
+            t_a = np.ascontiguousarray(table, np.float64).ravel()
         for beg, end in regions:
-            runs += cy.tauRegion(z_a, t_a, d_a, c_a, u_a, beg, end, K, L, num, den, p, threads)
+            if end - beg >= 3 * L:
+                runs += cy.tauRegion(z_a, t_a, d_a, c_a, u_a, beg, end, K, L, num, den, p, threads)
     if not runs or num[0] <= 0:
         return 1.0, runs, float("nan")
     rho = num / den
@@ -124,7 +125,7 @@ def tau(decoded, data, K, L, threads=1):
 
 
 ### Estimate the emission weight in two steps: a pilot fit at INIT, then a full fit at 1/tau
-def estimate(data, P, Q, rates, dist, args, L, fit):
+def estimate(data, P, Q, rate, dist, args, L, fit):
     K = Q.shape[1]
     pick = spread(len(Q), SAMPLES)
     ew = INIT
@@ -134,7 +135,7 @@ def estimate(data, P, Q, rates, dist, args, L, fit):
         tick = perf_counter()
         print(f"\nEmission weight, step {step} (weight {ew:.3f}):", flush=True)
         Pr, Qr = fit(ew, iters)
-        decoded = calls(data, Pr, Qr, rates, dist, args, ew, pick)
+        decoded = calls(data, Pr, Qr, rate, dist, args, ew, pick)
         lag = L
         t, runs, rho1 = tau(decoded, data, K, lag, args.threads)
         while not runs and lag > MIN_LAG:

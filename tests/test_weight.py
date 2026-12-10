@@ -20,6 +20,27 @@ def stretches(rng, n, phi, rate):
     return s
 
 
+### Pure-Python reference autocovariance of one centred run at lags 0..L
+def refAcov(x, L):
+    x = x - x.mean()
+    m = 1 << (len(x) + L - 1).bit_length()
+    f = np.fft.rfft(x, m)
+    return np.fft.irfft(f * np.conj(f), m)[: L + 1]
+
+
+### Pure-Python reference expected per-window LLR under called ancestry a against competitor b
+def refExpectedLLR(p, table, c, K, beg, end, a, b):
+    lo, hi = int(c[beg]), int(c[end])
+    if hi == lo:
+        return np.zeros(end - beg)
+    P = p.reshape(-1, K)[lo:hi]
+    L = table.reshape(-1, K)[lo:hi]
+    cs = np.empty(hi - lo + 1)
+    cs[0] = 0.0
+    np.cumsum(P[:, a] * (L[:, a] - L[:, b]), out=cs[1:])
+    return np.diff(cs[c[beg : end + 1] - lo])
+
+
 class Weight(TemporaryTests):
     def test_tau_recovers_ar1_integrated_autocorrelation(self):
         rng = np.random.default_rng(11)
@@ -74,7 +95,7 @@ class Weight(TemporaryTests):
         self.assertEqual(pick.tolist(), [0, 4, 8, 13, 17, 21, 26, 30, 34, 39])
         sub = self.root / "sub.txt"
         sub.write_text("\n".join(ids[pick]) + "\n")
-        part, q, names = subset(data, Q, list(ids), 10, 1, args)
+        part, q, names = subset(data, Q, list(ids), 10, args)
         self.assertEqual(names, list(ids[pick]))
         np.testing.assert_array_equal(part[0][0], Z[:, (2 * pick[:, None] + [0, 1]).ravel()])
         with redirect_stdout(StringIO()):
@@ -183,16 +204,16 @@ class Weight(TemporaryTests):
         log = readLog(self.root / "proxy")
         self.assertEqual(log["Distance unit"], "Morgans (1 cM/Mb)")
         self.assertTrue(Path(f"{self.root / 'proxy'}.date").exists())
-        # A fixed weight still dates a refined model; constant alphas keep the paper model
+        # A fixed weight still dates a refined model; constant alpha keeps weight 1 without dating
         command("local", *opts, "--map", g, "--emission-weight", 1, "--out", self.root / "one")
         log = readLog(self.root / "one")
         self.assertEqual(float(log["Pilot generations"]), weight.PILOT)
         self.assertIn("regularized", log["Mode"])
-        command("local", *opts, "--alpha-ensemble", "--out", self.root / "paper")
-        log = readLog(self.root / "paper")
+        command("local", *opts, "--alpha", 1e-4, "--out", self.root / "const")
+        log = readLog(self.root / "const")
         self.assertEqual(float(log["Emission weight"]), 1.0)
         self.assertIn("regularized", log["Mode"])
-        self.assertFalse(Path(f"{self.root / 'paper'}.date").exists())
+        self.assertFalse(Path(f"{self.root / 'const'}.date").exists())
         command("local", *opts, "--time", 20, "--no-regularized", "--out", self.root / "plain")
         self.assertNotIn("regularized", readLog(self.root / "plain")["Mode"])
 
@@ -235,7 +256,7 @@ class Weight(TemporaryTests):
         D = np.zeros((H, W), dtype=np.uint8)
         data = [(None, c, np.ones(W, np.uint8), [(0, W)], H)]
 
-        # Without expected-LLR centering, smooth C_w variation falsely inflates tau on independent data
+        # Without expected-LLR centering, smooth C_w shifts inflate tau on independent data
         t_raw, _, _ = weight.tau([(z_ind, table, D)], data, 2, L)
         t_cen, _, rho1 = weight.tau([(z_ind, table, D, p)], data, 2, L)
         self.assertGreater(t_raw, 5.0)
@@ -247,11 +268,11 @@ class Weight(TemporaryTests):
         self.assertGreater(t_ld, 2.5)
         self.assertGreater(rho1_ld, 0.15)
 
-        # acov power-of-2 padding matches direct autocovariance exactly, and tau uses lag L
+        # Reference FFT autocovariance matches direct dot products exactly
         x = rng.normal(size=1009)
         x0 = x - x.mean()
         exact = np.array([np.dot(x0[: len(x0) - k], x0[k:]) for k in range(L + 1)])
-        np.testing.assert_allclose(weight.acov(x, L), exact, rtol=1e-11, atol=1e-11)
+        np.testing.assert_allclose(refAcov(x, L), exact, rtol=1e-11, atol=1e-11)
 
     def test_k1_skip_horizon_fallback_first_round_fit_and_subset_modes(self):
         from contextlib import redirect_stdout
@@ -306,9 +327,7 @@ class Weight(TemporaryTests):
         d[0] = 0.0
         a_ns = SimpleNamespace(iter=5, viterbi=False, threads=1)
         with redirect_stdout(StringIO()):
-            ew, info, _ = weight.estimate(
-                data, [p], Q, np.array([20.0]), [d], a_ns, 60, lambda w, it: ([p], Q)
-            )
+            ew, info, _ = weight.estimate(data, [p], Q, 20.0, [d], a_ns, 60, lambda w, it: ([p], Q))
         self.assertEqual(info["max_lag"], 30)
         self.assertTrue(0.05 < ew < 0.5, ew)
 
@@ -329,10 +348,6 @@ class Weight(TemporaryTests):
                 max_length=None,
                 quantile=None,
                 alpha=None,
-                alpha_ensemble=False,
-                alpha_min=None,
-                alpha_max=None,
-                alpha_num=None,
                 medians=False,
                 viterbi=False,
                 save_posteriors=False,
@@ -432,9 +447,9 @@ class Weight(TemporaryTests):
                 tot = e_run.sum(0)
                 tot[a] = -np.inf
                 b = int(tot.argmax())
-                mu = weight.expectedLLR(P.ravel(), table, c, K, 0, W, a, b)
+                mu = refExpectedLLR(P.ravel(), table, c, K, 0, W, a, b)
                 x = e_run[:, a] - e_run[:, b] - mu[mask]
-                num_ref += weight.acov(x, L)
+                num_ref += refAcov(x, L)
                 den_ref += len(x) - np.arange(L + 1)
             rho_ref = num_ref / den_ref
             rho_ref /= rho_ref[0]
