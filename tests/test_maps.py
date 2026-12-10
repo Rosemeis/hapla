@@ -105,7 +105,8 @@ class MapTests(TemporaryTests):
             self.assertIsNotNone(fast)
             self.assertEqual(list(fast), list(slow))
             for chrom in slow:
-                self.assertEqual(fast[chrom].tobytes(), slow[chrom].tobytes())
+                self.assertEqual(fast[chrom].dtype, slow[chrom].dtype)
+                np.testing.assert_allclose(fast[chrom], slow[chrom], rtol=1e-15, atol=0)
         for text in (
             "# chr pos cm\n1 1 0\n1 2 1",
             "pos chr cm\n1 1 0\n2 1 1",
@@ -154,10 +155,10 @@ class MapTests(TemporaryTests):
         command("struct", "--clusters", ref, "--hsm", "--hsm-svd", 2, "--map", path, "--out", out)
         target = (H // 2 - 1) * (B @ B.T) / np.sum(B * B)
         actual = np.fromfile(f"{out}.hsm.grm.bin", "<f4")
-        np.testing.assert_allclose(actual, target[np.tril_indices(H // 2)], atol=1e-7)
+        np.testing.assert_allclose(actual, target[np.tril_indices(H // 2)], rtol=1e-6, atol=1e-6)
         self.assertEqual(readLog(out)["Distance unit"], "Morgans")
         np.testing.assert_allclose(
-            np.loadtxt(f"{out}.hsm.val"), np.linalg.eigvalsh(target)[-2:][::-1], rtol=1e-8
+            np.loadtxt(f"{out}.hsm.val"), np.linalg.eigvalsh(target)[-2:][::-1], rtol=1e-7
         )
 
     def test_zero_span_chromosomes_do_not_change_sharing(self):

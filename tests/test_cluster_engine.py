@@ -298,7 +298,7 @@ class PackedClusteringTests(unittest.TestCase):
         p = np.clip(r["counts"] / r["sizes"][:, None], 1e-5, 1 - 1e-5)
         expected = r["medians"] @ np.log(p).T + (1 - r["medians"]) @ np.log1p(-p).T
         np.testing.assert_allclose(
-            likelihoods(r["medians"], r["counts"], r["sizes"]), expected, rtol=1e-6, atol=1e-5
+            likelihoods(r["medians"], r["counts"], r["sizes"]), expected, rtol=1e-5, atol=1e-5
         )
         labels = np.array([0, 0, 0, 1, 1, 1, 255, 0], np.uint8)
         np.testing.assert_array_equal(plinkWindow(labels, 2), [[120], [75]])

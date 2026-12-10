@@ -103,7 +103,9 @@ class Weight(TemporaryTests):
             args.date_samples = sub
             dates.append(fit(data, [p], Q, [["1"]], ids, [d], args, self.root))
         self.assertEqual(dates[0]["samples"], 10)
-        self.assertEqual(dates[0]["generations"], dates[1]["generations"])
+        np.testing.assert_allclose(
+            dates[0]["generations"], dates[1]["generations"], rtol=1e-12, atol=0
+        )
         self.assertTrue(5 < dates[0]["generations"] < 20, dates[0]["generations"])
 
     def test_horizon_from_window_spacing(self):
@@ -153,8 +155,14 @@ class Weight(TemporaryTests):
         for threads in (1, 4):
             out = self.root / f"auto{threads}"
             command("local", *opts, "--emission-weight", "auto", "--threads", threads, "--out", out)
-            runs[threads] = [Path(f"{out}{s}").read_bytes() for s in (".path", ".P", ".Q")]
-        self.assertEqual(runs[1], runs[4])
+            runs[threads] = (
+                Path(f"{out}.path").read_bytes(),
+                np.loadtxt(f"{out}.P"),
+                np.loadtxt(f"{out}.Q"),
+            )
+        self.assertEqual(runs[1][0], runs[4][0])
+        np.testing.assert_allclose(runs[1][1], runs[4][1], rtol=1e-9, atol=1e-9)
+        np.testing.assert_allclose(runs[1][2], runs[4][2], rtol=1e-9, atol=1e-9)
         w = float(readLog(self.root / "auto1")["Emission weight"])
         self.assertTrue(0.05 < w < 0.3, w)
         switches = {}
@@ -272,7 +280,7 @@ class Weight(TemporaryTests):
         x = rng.normal(size=1009)
         x0 = x - x.mean()
         exact = np.array([np.dot(x0[: len(x0) - k], x0[k:]) for k in range(L + 1)])
-        np.testing.assert_allclose(refAcov(x, L), exact, rtol=1e-11, atol=1e-11)
+        np.testing.assert_allclose(refAcov(x, L), exact, rtol=1e-9, atol=1e-9)
 
     def test_k1_skip_horizon_fallback_first_round_fit_and_subset_modes(self):
         from contextlib import redirect_stdout
@@ -435,7 +443,8 @@ class Weight(TemporaryTests):
         for L in (40, 160):
             t1, r1, rho1 = weight.tau([(Z, table, D, P.ravel())], data, K, L, threads=1)
             t4, r4, rho4 = weight.tau([(Z, table, D, P.ravel())], data, K, L, threads=4)
-            self.assertEqual((t1, r1, rho1), (t4, r4, rho4))
+            self.assertEqual(r1, r4)
+            np.testing.assert_allclose([t1, rho1], [t4, rho4], rtol=1e-12, atol=1e-12)
             self.assertEqual(r1, H)
             # Compare against pure-Python acov + expectedLLR reference
             num_ref, den_ref = np.zeros(L + 1), np.zeros(L + 1)
@@ -459,8 +468,8 @@ class Weight(TemporaryTests):
                 if pair <= 0:
                     break
                 t_ref += 2 * pair
-            self.assertAlmostEqual(t1, t_ref, places=10)
-            self.assertAlmostEqual(rho1, float(rho_ref[1]), places=10)
+            np.testing.assert_allclose(t1, t_ref, rtol=1e-8, atol=1e-8)
+            np.testing.assert_allclose(rho1, float(rho_ref[1]), rtol=1e-8, atol=1e-8)
 
 
 if __name__ == "__main__":

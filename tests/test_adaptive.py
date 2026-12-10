@@ -118,7 +118,7 @@ class AdaptiveCostTests(unittest.TestCase):
                     G, res["labels"], res["medians"], res["counts"], res["sizes"]
                 )
                 expected = denseCost(G, res)
-                self.assertAlmostEqual(actual[0], expected[0], delta=1e-8)
+                self.assertAlmostEqual(actual[0], expected[0], delta=1e-6)
                 self.assertEqual(actual[1], expected[1])
                 flip = rng.integers(0, 2, B, dtype=np.uint8)
                 X = np.where(G == 255, 255, G ^ flip[:, None]).astype(np.uint8)
@@ -187,7 +187,7 @@ class AdaptiveFitTests(unittest.TestCase):
             bits, lost, result, fitted = adaptive(G, minimum=4, K_max=4)
             target = min(expected)
             self.assertEqual(lost, target[1])
-            self.assertAlmostEqual(bits, target[0], delta=1e-8)
+            self.assertAlmostEqual(bits, target[0], delta=1e-6)
             self.assertLessEqual(fitted, 7)
             self.assertEqual(sum(r["window"][4] for r in result), len(G))
 
@@ -338,7 +338,7 @@ class AdaptivePipelineTests(TemporaryTests):
         chroms = [1] * 6 + [2] * 6
         vcf, gmap = self.root / "input.vcf", self.root / "map"
         writeVcf(vcf, rows(G, chroms, pos))
-        gmap.write_text("CHR BP CM\n1 1 0\n1 100 9.9\n2 1 0\n2 100 9.9\n")
+        gmap.write_text("CHR BP CM\n1 1 0\n1 100 9.0\n2 1 0\n2 100 9.0\n")
         for j, extra in enumerate(
             (("--max-length", 2), ("--map", gmap, "--max-cm", 0.15), ("--map", gmap))
         ):

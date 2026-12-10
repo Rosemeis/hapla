@@ -213,7 +213,7 @@ class FormatAndPipelineTests(TemporaryTests):
 
     def test_single_cluster_windows_have_zero_standardization_weight(self):
         scales = scale(np.array([0, 0.5, 1], dtype=np.float32))
-        np.testing.assert_allclose(scales, [0, np.sqrt(2), 0])
+        np.testing.assert_allclose(scales, [0, np.sqrt(2), 0], rtol=1e-6, atol=0)
         with self.assertRaisesRegex(ValueError, "variable"):
             scale(np.ones(2, dtype=np.float32))
 

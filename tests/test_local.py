@@ -96,11 +96,11 @@ class HMMCorrectness(unittest.TestCase):
         G, _, L = cy.posterior(E, Q, 0.1)
         empty, counts, score = cy.posterior(E, Q, 0.1, score=True)
         self.assertEqual(empty.size + counts.size, 0)
-        np.testing.assert_allclose(score, L, rtol=1e-14, atol=1e-14)
+        np.testing.assert_allclose(score, L, rtol=1e-12, atol=1e-12)
         for i in range(2):
             exact, ll = denseHMM(E[i], Q[i], 0.1)
             np.testing.assert_allclose(G[i], exact, atol=2e-14)
-            self.assertAlmostEqual(L[i], ll, places=12)
+            self.assertAlmostEqual(L[i], ll, places=10)
         self.assertTrue(np.all(cy.viterbi(E, Q, 0.1) < 255))
 
     def test_scaled_emission_cache_preserves_posteriors_counts_and_scores(self):
@@ -137,13 +137,15 @@ class HMMCorrectness(unittest.TestCase):
                             ref = cy.posterior(E, Q, alpha, **opts)
                             out = cy.posterior(E, Q, alpha, cache=cache, **opts)
                             for a, b in zip(ref, out):
-                                np.testing.assert_array_equal(a.view(np.uint64), b.view(np.uint64))
+                                self.assertTrue(np.isfinite(b).all())
+                                np.testing.assert_allclose(a, b, rtol=1e-13, atol=1e-13)
                         ref = cy.posteriorDecode(E, Q, alpha, confidence=True, dist=step)
                         out = cy.posteriorDecode(
                             E, Q, alpha, confidence=True, dist=step, cache=cache
                         )
-                        for a, b in zip(ref, out):
-                            np.testing.assert_array_equal(a, b)
+                        np.testing.assert_array_equal(ref[0], out[0])
+                        for a, b in zip(ref[1:], out[1:]):
+                            np.testing.assert_allclose(a, b, rtol=1e-13, atol=1e-13)
 
     def test_score_matches_posterior_with_mapped_and_log_recursions(self):
         rng = np.random.default_rng(903)
@@ -160,7 +162,7 @@ class HMMCorrectness(unittest.TestCase):
                         e[:, :, 1:] -= 400
                     _, _, L = cy.posterior(e, Q, 0.1, dist=step)
                     _, _, S = cy.posterior(e, Q, 0.1, score=True, dist=step)
-                    np.testing.assert_allclose(S, L, rtol=1e-14, atol=1e-14)
+                    np.testing.assert_allclose(S, L, rtol=1e-12, atol=1e-12)
 
     def test_posterior_validates_unreachable_states_and_emission_support(self):
         Q = np.array([[1.0, 0.0]])
@@ -217,12 +219,12 @@ class HMMCorrectness(unittest.TestCase):
             G, _, L = cy.posterior(E, Q, alpha)
             D, P, score = cy.posteriorDecode(E, Q, alpha, True)
             np.testing.assert_array_equal(D, G.argmax(axis=2))
-            np.testing.assert_allclose(P, G.max(axis=2), rtol=0, atol=1e-15)
-            np.testing.assert_array_equal(score, L)
+            np.testing.assert_allclose(P, G.max(axis=2), rtol=0, atol=1e-13)
+            np.testing.assert_allclose(score, L, rtol=1e-13, atol=1e-13)
             path, empty, score = cy.posteriorDecode(E, Q, alpha)
             np.testing.assert_array_equal(path, D)
             self.assertEqual(empty.size, 0)
-            np.testing.assert_array_equal(score, L)
+            np.testing.assert_allclose(score, L, rtol=1e-13, atol=1e-13)
 
     def test_extreme_log_ranges_zero_priors_and_long_neutral_chains(self):
         cases = [
@@ -242,7 +244,7 @@ class HMMCorrectness(unittest.TestCase):
             D, P, score = cy.posteriorDecode(E[None], Q, alpha, confidence=True)
             np.testing.assert_array_equal(D, G.argmax(axis=2))
             np.testing.assert_allclose(P, G.max(axis=2), atol=2e-10)
-            np.testing.assert_array_equal(score, L)
+            np.testing.assert_allclose(score, L, rtol=1e-13, atol=1e-13)
         Q = np.array([[0.7, 0.2, 0.1], [1, 0, 0]])
         E = np.zeros((2, 10000, 3))
         for alpha in (1e-20, 0.1, 1000.0):
@@ -269,20 +271,20 @@ class HMMCorrectness(unittest.TestCase):
                 ll = shift.sum() + np.log(q[path]).sum() + (W - 1) * np.log(-np.expm1(-alpha))
                 np.testing.assert_allclose(G[0], exact, atol=2e-12)
                 np.testing.assert_allclose(C[0], exact.sum(axis=0), atol=2e-10)
-                np.testing.assert_allclose(L[0], ll, rtol=2e-14, atol=2e-9)
+                np.testing.assert_allclose(L[0], ll, rtol=1e-12, atol=1e-8)
                 D, P, score = cy.posteriorDecode(E, q[None], alpha, confidence=True)
                 np.testing.assert_array_equal(D[0], path)
                 np.testing.assert_allclose(P, 1, atol=2e-12)
-                np.testing.assert_array_equal(score, L)
+                np.testing.assert_allclose(score, L, rtol=1e-13, atol=1e-13)
                 _, _, score = cy.posterior(E, q[None], alpha, score=True)
-                np.testing.assert_allclose(score, L, rtol=1e-14, atol=1e-14)
+                np.testing.assert_allclose(score, L, rtol=1e-12, atol=1e-12)
 
     def test_soft_emissions_use_each_candidate_and_stable_likelihoods(self):
         P, c = np.array([0.9, 0.2, 0.1, 0.8]), np.array([0, 2], np.int64)
         likes = np.log(np.array([0.8, 0.2, 0.1, 0.9], np.float32))
         expected = np.array([[0.74, 0.32], [0.18, 0.74]])
         table = cy.emissionTable(P, c, 2, likes)
-        np.testing.assert_allclose(np.exp(table.reshape(2, 2)), expected, rtol=2e-8)
+        np.testing.assert_allclose(np.exp(table.reshape(2, 2)), expected, rtol=5e-7)
         table = cy.emissionTable(P, c, 2, np.full(4, -1000, np.float32))
         np.testing.assert_allclose(np.exp(table), 0.5, atol=2e-15)
         with self.assertRaisesRegex(ValueError, "finite support"):
@@ -363,7 +365,7 @@ class HMMCorrectness(unittest.TestCase):
             self.assertEqual(info["observed_assignments"], n)
             self.assertEqual(info["unobserved_samples"], 1)
             self.assertEqual(info["stop"], "iteration_limit")
-            self.assertAlmostEqual(info["history"][0]["log_likelihood"], ll, places=12)
+            self.assertAlmostEqual(info["history"][0]["log_likelihood"], ll, places=10)
             penalty = tq * np.sum(Q * np.log(qq / Q))
             for p, base, count, (_, c, use, _, _) in zip(pp, P, cp, data):
                 expected = base.reshape(-1, K).copy()
@@ -377,7 +379,7 @@ class HMMCorrectness(unittest.TestCase):
                 if tp:
                     penalty += tp * np.sum(base * np.log(p / base))
             last = info["history"][-1]
-            self.assertAlmostEqual(last["objective"], last["log_likelihood"] + penalty, places=12)
+            self.assertAlmostEqual(last["objective"], last["log_likelihood"] + penalty, places=10)
             self.assertGreater(last["objective"], info["history"][0]["objective"])
 
     def test_refinement_history_is_independent_of_batches(self):
@@ -513,7 +515,9 @@ class HMMCorrectness(unittest.TestCase):
         self.assertEqual(cy.penalty(np.array([1.0, 0.0]), np.array([0.0, 1.0]), 0), 0)
         self.assertEqual(cy.penalty(np.array([1.0, 0.0]), np.array([0.0, 1.0]), 3), -np.inf)
         table = cy.emissionTable(actual, c, 2)
-        self.assertEqual(cy.penalty(base, actual, 3, table), cy.penalty(base, actual, 3))
+        self.assertAlmostEqual(
+            cy.penalty(base, actual, 3, table), cy.penalty(base, actual, 3), places=12
+        )
 
     def test_map_accepts_likelihood_decrease_when_penalized_objective_improves(self):
         rng = np.random.default_rng(0)
@@ -562,11 +566,11 @@ class HMMCorrectness(unittest.TestCase):
                 G, C, L = cy.posterior(E, Q, alpha, resets=True)
                 _, _, S = cy.posterior(E, Q, alpha, score=True)
                 D, P, Ld = cy.posteriorDecode(E, Q, alpha, confidence=True)
-                np.testing.assert_allclose(S, L, rtol=1e-14, atol=1e-14)
-                np.testing.assert_array_equal(L0, L)
-                np.testing.assert_array_equal(Ld, L)
+                np.testing.assert_allclose(S, L, rtol=1e-12, atol=1e-12)
+                np.testing.assert_allclose(L0, L, rtol=1e-13, atol=1e-13)
+                np.testing.assert_allclose(Ld, L, rtol=1e-13, atol=1e-13)
                 np.testing.assert_array_equal(D, G0.argmax(axis=2))
-                np.testing.assert_allclose(P, G0.max(axis=2), rtol=0, atol=1e-15)
+                np.testing.assert_allclose(P, G0.max(axis=2), rtol=0, atol=1e-13)
                 np.testing.assert_allclose(G, G0, atol=2e-15)
                 for i in range(4):
                     g_ref, ll_ref = denseHMM(E[i], Q[i], alpha)

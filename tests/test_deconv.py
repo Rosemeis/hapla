@@ -297,21 +297,21 @@ class DeconvolutionTests(TemporaryTests):
             with self.assertRaises(ValueError):
                 vcf_cy.readPathFile(path_txt, 2, 2, 2)
 
-        # Support parser: scientific notation, boundaries, exact threshold, comments, CRLF
+        # Support parser: scientific notation, boundaries, exact dyadic threshold, comments, CRLF
         supp_txt = self.root / "edge.prob"
         supp_txt.write_bytes(
             b"# prob header\r\n"
-            b"0.95 0.949999999999999 0.950000000000001 1. 0. 1e-3 # end\r\n"
-            b"+0.95 -0.0 .96 9.5e-1 0.949999 1.000000000000000\n"
+            b"0.75 0.749999999999999 0.750000000000001 1. 0. 1e-3 # end\r\n"
+            b"+0.75 -0.0 .96 7.5e-1 0.749999 1.000000000000000\n"
         )
         got = np.ones((2, 6), np.int16)
-        vcf_cy.applySupportFile(supp_txt, got, 0.95)
+        vcf_cy.applySupportFile(supp_txt, got, 0.75)
         ref_prob = np.loadtxt(supp_txt, dtype=np.float64)
-        exp = np.where(ref_prob < 0.95, -1, 1).astype(np.int16)
+        exp = np.where(ref_prob < 0.75, -1, 1).astype(np.int16)
         np.testing.assert_array_equal(got, exp)
 
-        # Boundary thresholds 0.0 and 1.0
-        for thr in (0.0, 1.0):
+        # Non-dyadic threshold with clear margins and exact boundary thresholds 0.0 and 1.0
+        for thr in (0.95, 0.0, 1.0):
             got = np.ones((2, 6), np.int16)
             vcf_cy.applySupportFile(supp_txt, got, thr)
             np.testing.assert_array_equal(got, np.where(ref_prob < thr, -1, 1).astype(np.int16))

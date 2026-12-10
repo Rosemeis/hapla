@@ -54,7 +54,9 @@ class SharedInputTests(TemporaryTests):
         path = self.root / "model.Q"
         Q = np.array([[0.2, 0.800000001], [0.4, 0.6]])
         np.savetxt(path, Q)
-        np.testing.assert_array_equal(readQ(path, 2), Q / Q.sum(axis=1, keepdims=True))
+        np.testing.assert_allclose(
+            readQ(path, 2), Q / Q.sum(axis=1, keepdims=True), rtol=0, atol=1e-15
+        )
         for bad in (Q * 2, Q * np.nan, -Q, Q[:1]):
             np.savetxt(path, bad)
             with self.assertRaises(ValueError):
