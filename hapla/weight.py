@@ -14,9 +14,11 @@ SPAN = 1.5e6  # autocorrelation horizon in BP (at least MIN_LAG windows); runs s
 MIN_LAG = 20  # minimum autocorrelation lag horizon in windows
 MAX_LAG = 4096  # upper bound on autocorrelation lag horizon in windows
 FLOOR = -20.0  # log-probability floor for exact zero frequencies
-INIT = 0.2  # initial emission weight for the pilot step
-PILOT = 20.0  # generations for the pilot fits before dating
-FIRST = 5  # iterations of the pilot step at INIT
+INIT = 1.0  # starting emission weight; the first fit only sets the starting point of the iteration
+ROUNDS, TOLERANCE = 6, 0.005  # refit until the weight changes less than the tolerance
+PILOT = 20.0  # generations for the fits before dating
+FIRST = 5  # iterations of the first fit (at INIT)
+CENTRING = ("mean", "expected")  # tract-mean centring (default) or model-expected LLR per window
 SUBSET = 5000  # larger cohorts fit the weight and/or date on an even spread of this many samples
 
 
@@ -85,7 +87,7 @@ def calls(data, P, Q, rate, dist, args, ew, pick):
 ### Integrated autocorrelation time of the per-window log-likelihood ratio between the called
 ### ancestry and its strongest competitor, pooled over long runs (Geyer initial positive sequence).
 ### Haplotypes run in parallel and are reduced in input order, so the result is thread-invariant
-def tau(decoded, data, K, L, threads=1):
+def tau(decoded, data, K, L, threads=1, centring="mean"):
     if K < 2 or L < 1:
         return 1.0, 0, float("nan")
     max_w = max((end - beg for _, _, _, regions, _ in data for beg, end in regions), default=0)
@@ -97,6 +99,8 @@ def tau(decoded, data, K, L, threads=1):
             continue
         z, table, D, *extra = item
         p = extra[0] if extra else None
+        # tract-mean centring unless the model-expected LLR is requested
+        mu_p = p if centring == "expected" else None
         z_a = np.ascontiguousarray(z, np.uint8)
         d_a = np.ascontiguousarray(D, np.uint8)
         c_a = np.ascontiguousarray(c, np.int64)
@@ -110,7 +114,9 @@ def tau(decoded, data, K, L, threads=1):
             t_a = np.ascontiguousarray(table, np.float64).ravel()
         for beg, end in regions:
             if end - beg >= 3 * L:
-                runs += cy.tauRegion(z_a, t_a, d_a, c_a, u_a, beg, end, K, L, num, den, p, threads)
+                runs += cy.tauRegion(
+                    z_a, t_a, d_a, c_a, u_a, beg, end, K, L, num, den, mu_p, threads
+                )
     if not runs or num[0] <= 0:
         return 1.0, runs, float("nan")
     rho = num / den
@@ -124,42 +130,48 @@ def tau(decoded, data, K, L, threads=1):
     return t, runs, float(rho[1])
 
 
-### Estimate the emission weight in two steps: a pilot fit at INIT, then a full fit at 1/tau
+### Fit, decode a sample and set the weight to 1/tau; repeat from the new weight until it settles
+### (fixed point w = 1/tau(w), started at INIT). The last fit is returned for reuse when converged
 def estimate(data, P, Q, rate, dist, args, L, fit):
     K = Q.shape[1]
     pick = spread(len(Q), SAMPLES)
-    ew = INIT
-    info = dict(samples=len(pick), max_lag=L, runs=[], lag1=[], tau=[], weights=[])
-    last = None
-    for step, iters in enumerate((min(args.iter, FIRST), None), 1):
+    centring = getattr(args, "weight_centring", "mean")
+    ew, done, last = INIT, False, None
+    info = dict(
+        samples=len(pick), max_lag=L, centring=centring, runs=[], lag1=[], tau=[], weights=[]
+    )
+    for r in range(ROUNDS):
         tick = perf_counter()
-        print(f"\nEmission weight, step {step} (weight {ew:.3f}):", flush=True)
-        Pr, Qr = fit(ew, iters)
+        print(f"\nEmission weight, round {r + 1} (weight {ew:.3f}):", flush=True)
+        Pr, Qr = fit(ew, min(args.iter, FIRST) if r == 0 else None)
         decoded = calls(data, Pr, Qr, rate, dist, args, ew, pick)
         lag = L
-        t, runs, rho1 = tau(decoded, data, K, lag, args.threads)
+        t, runs, rho1 = tau(decoded, data, K, lag, args.threads, centring)
         while not runs and lag > MIN_LAG:
             lag = max(MIN_LAG, lag // 2)
-            t, runs, rho1 = tau(decoded, data, K, lag, args.threads)
+            t, runs, rho1 = tau(decoded, data, K, lag, args.threads, centring)
         info["runs"].append(runs)
         if not runs or not np.isfinite(rho1):
-            if step == 1:
+            if last is None:
                 print(
                     "No called run is long enough to estimate the weight. Using weight 1.0.",
                     flush=True,
                 )
+                info["converged"] = False
                 return 1.0, info, None
             print(
                 f"No called run is long enough to refine the weight. Keeping weight {ew:.3f}.",
                 flush=True,
             )
-            return ew, info, (Pr, Qr)
+            break
+        last = (Pr, Qr)
         info["max_lag"] = lag
-        ew = float(1.0 / t)
+        done, ew = abs(1.0 / t - ew) < TOLERANCE, float(1.0 / t)
         info["lag1"].append(round(rho1, 4))
         info["tau"].append(round(float(t), 4))
         info["weights"].append(round(ew, 4))
         printTiming(f"Runs: {runs:,}, tau: {t:.3f}, weight: {ew:.3f}.", perf_counter() - tick)
-        if step == 2:
-            last = (Pr, Qr)
+        if done:
+            break
+    info["converged"] = done
     return ew, info, last

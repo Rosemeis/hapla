@@ -478,6 +478,14 @@ def main():
         help="Power on window emissions to offset correlated windows (auto; 1 with --alpha or "
         "--medians)",
     )
+    lai.add_argument(
+        "--weight-centring",
+        choices=("mean", "expected"),
+        default="mean",
+        help="Centring of the per-window evidence before estimating its autocorrelation for "
+        "--emission-weight auto: the mean of each called tract (mean, default) or the "
+        "model-expected log-likelihood ratio of each window (expected)",
+    )
 
     # hapla deconv
     dec.add_argument(

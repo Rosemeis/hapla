@@ -184,7 +184,10 @@ class Weight(TemporaryTests):
         values = Path(f"{out}.date").read_text().splitlines()
         date = dict(zip(values[0].split(), values[1].split()))
         self.assertAlmostEqual(float(log["Generations"]), float(date["generations"]), places=6)
-        self.assertEqual(len(log["Weights"].split(",")), 2)
+        weights = [float(x) for x in log["Weights"].split(",")]  # fixed-point iteration from INIT
+        self.assertLessEqual(len(weights), weight.ROUNDS)
+        if len(weights) < weight.ROUNDS:
+            self.assertLess(abs(weights[-1] - weights[-2]), weight.TOLERANCE)
         # Stretches have tau = 9 and the fixture is dated 5 generations, unweighted above 100
         self.assertTrue(0.08 < float(log["Emission weight"]) < 0.2)
         self.assertTrue(3 < float(date["generations"]) < 12)
@@ -266,13 +269,16 @@ class Weight(TemporaryTests):
 
         # Without expected-LLR centering, smooth C_w shifts inflate tau on independent data
         t_raw, _, _ = weight.tau([(z_ind, table, D)], data, 2, L)
-        t_cen, _, rho1 = weight.tau([(z_ind, table, D, p)], data, 2, L)
+        # Default: tract-mean centring, as without frequencies
+        t_mean, _, _ = weight.tau([(z_ind, table, D, p)], data, 2, L)
+        self.assertAlmostEqual(t_mean, t_raw, places=12)
+        t_cen, _, rho1 = weight.tau([(z_ind, table, D, p)], data, 2, L, centring="expected")
         self.assertGreater(t_raw, 5.0)
         self.assertAlmostEqual(t_cen, 1.0, delta=0.25)
         self.assertAlmostEqual(rho1, 0.0, delta=0.05)
 
         # True LD stretches are preserved after expected-LLR centering
-        t_ld, _, rho1_ld = weight.tau([(z_ld, table, D, p)], data, 2, L)
+        t_ld, _, rho1_ld = weight.tau([(z_ld, table, D, p)], data, 2, L, centring="expected")
         self.assertGreater(t_ld, 2.5)
         self.assertGreater(rho1_ld, 0.15)
 
@@ -338,8 +344,17 @@ class Weight(TemporaryTests):
             ew, info, _ = weight.estimate(data, [p], Q, 20.0, [d], a_ns, 60, lambda w, it: ([p], Q))
         self.assertEqual(info["max_lag"], 30)
         self.assertTrue(0.05 < ew < 0.5, ew)
+        self.assertEqual(info["centring"], "mean")
+        self.assertTrue(info["converged"])
+        a_ex = SimpleNamespace(iter=5, viterbi=False, threads=1, weight_centring="expected")
+        with redirect_stdout(StringIO()):
+            _, info_ex, _ = weight.estimate(
+                data, [p], Q, 20.0, [d], a_ex, 60, lambda w, it: ([p], Q)
+            )
+        self.assertEqual(info_ex["centring"], "expected")
 
-        # Two-step calibration runs pilot + full fit, reuses step-2 for dating, then runs final fit
+        # Fixed-point calibration: short first fit at INIT, full fits until the weight settles; the
+        # converged fit is reused for dating, then the final fit runs
         ref, g = self.fixture(seed=13)
 
         def baseArgs(out, **kw):
@@ -386,7 +401,8 @@ class Weight(TemporaryTests):
         with self.assertRaisesRegex(ValueError, "emission-weight"):
             local.checkArgs(baseArgs(self.root / "bool_w", emission_weight=True))
 
-        # Step 1 runs pilot (FIRST=5), step 2 runs full (None) and is reused for dating, then final
+        # Round 1 runs FIRST=5 iterations at INIT, round 2 (full) converges at 1/tau = 0.25 and is reused
+        # for dating, then the final fit
         refine_calls = []
         real_refine = local.refine
 
@@ -399,10 +415,10 @@ class Weight(TemporaryTests):
             patch.object(weight, "tau", return_value=(4.0, 10, 0.5)),
             redirect_stdout(StringIO()),
         ):
-            local.main(baseArgs(self.root / "two_step", iter=8))
+            local.main(baseArgs(self.root / "fixed_point", iter=8))
         self.assertEqual(refine_calls, [(weight.INIT, weight.FIRST), (0.25, None), (0.25, None)])
 
-        # If step 1 finds no usable runs, weight falls back to 1.0 (not INIT) and runs full pre-date
+        # If round 1 finds no usable runs, the weight falls back to 1.0 and a full fit runs before dating
         refine_calls.clear()
         with (
             patch.object(local, "refine", side_effect=spyRefine),
@@ -440,13 +456,13 @@ class Weight(TemporaryTests):
         use[100] = 0
         data = [(None, c, use, [(0, W)], 2)]
         # Verify both direct SIMD path (L=40) and radix-2 FFT path (L=160 > 128)
-        for L in (40, 160):
-            t1, r1, rho1 = weight.tau([(Z, table, D, P.ravel())], data, K, L, threads=1)
-            t4, r4, rho4 = weight.tau([(Z, table, D, P.ravel())], data, K, L, threads=4)
+        for L, centring in ((40, "expected"), (160, "expected"), (40, "mean"), (160, "mean")):
+            t1, r1, rho1 = weight.tau([(Z, table, D, P.ravel())], data, K, L, 1, centring)
+            t4, r4, rho4 = weight.tau([(Z, table, D, P.ravel())], data, K, L, 4, centring)
             self.assertEqual(r1, r4)
             np.testing.assert_allclose([t1, rho1], [t4, rho4], rtol=1e-12, atol=1e-12)
             self.assertEqual(r1, H)
-            # Compare against pure-Python acov + expectedLLR reference
+            # Compare against pure-Python acov (+ expectedLLR reference when requested)
             num_ref, den_ref = np.zeros(L + 1), np.zeros(L + 1)
             tbl = table.reshape(-1, K)
             for h in range(H):
@@ -456,7 +472,11 @@ class Weight(TemporaryTests):
                 tot = e_run.sum(0)
                 tot[a] = -np.inf
                 b = int(tot.argmax())
-                mu = refExpectedLLR(P.ravel(), table, c, K, 0, W, a, b)
+                mu = (
+                    refExpectedLLR(P.ravel(), table, c, K, 0, W, a, b)
+                    if centring == "expected"
+                    else np.zeros(W)
+                )
                 x = e_run[:, a] - e_run[:, b] - mu[mask]
                 num_ref += refAcov(x, L)
                 den_ref += len(x) - np.arange(L + 1)

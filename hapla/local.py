@@ -631,13 +631,14 @@ def main(args):
             ew, stats["weight_estimate"], last = weight.estimate(
                 dataW, P, QW, rate0, dist, args, L, fitted
             )
-            if sub_w != sub_d:
+            if sub_w != sub_d or not stats["weight_estimate"]["converged"]:
                 last = None
             stats["emission_weight"] = ew
         if args.dating:
             from hapla.dating import fit, writeDate
 
-            # Reuse step-2 weight fit at the pilot time when available on the same sample set
+            # A converged weight's last fit is at the pilot time and within tolerance of the weight;
+            # reuse it when the weight and the date are fitted on the same samples
             if not fixed:
                 stats["pilot_generations"] = weight.PILOT
             if fixed:

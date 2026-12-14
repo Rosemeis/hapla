@@ -237,11 +237,13 @@ all cluster windows.
 - **Emission weight**: neighbouring windows share linkage disequilibrium, so the
   HMM would count the same evidence several times. By default (`--emission-weight
   auto`) window emissions are raised to the power `1/tau`, where `tau` is the
-  integrated autocorrelation time of the mean-centred per-window evidence
-  (observed minus model-expected LLR) within called ancestry tracts (200 evenly
-  spread individuals), calibrated in two steps (a pilot fit from weight `0.2` at
-  20 generations when dating, then a full fit at `1/tau` whose refined model is
-  reused for dating). `--emission-weight FLOAT` in `(0, 1]` fixes the weight; it
+  integrated autocorrelation time of the per-window evidence within called
+  ancestry tracts (200 evenly spread individuals), centred on the mean of each
+  tract (`--weight-centring mean`; `expected` subtracts the model-expected
+  log-likelihood ratio of each window instead). Fitting and estimation alternate
+  from weight 1 until the weight changes by less than 0.005 (at most six fits, at
+  a pilot time of 20 generations when dating), and the last fit is reused for
+  dating. `--emission-weight FLOAT` in `(0, 1]` fixes the weight; it
   is 1 with `--alpha` or `--medians`.
 - **Model updates**: default runs regularized Baum–Welch P/Q refinement with
   Dirichlet priors toward input `P`/`Q` (`--p-prior` 10, `--q-prior` 10;
