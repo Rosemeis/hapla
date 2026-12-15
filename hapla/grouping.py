@@ -38,8 +38,17 @@ def labels(Z, K):
     return inv[Z]
 
 
+### Compute group score centroids via column-wise bincount instead of unbuffered np.add.at
+def _groupMeans(X_T, Z, n, K):
+    A = np.empty((K, len(X_T)), dtype=np.float64)
+    for c in range(len(X_T)):
+        A[:, c] = np.bincount(Z, weights=X_T[c], minlength=K)
+    A /= np.maximum(n, 1)[:, None]
+    return A
+
+
 ### Retain ties and refill empty groups with a singleton
-def assign(D, Z, K, X):
+def assign(D, Z, K, X, X_T=None):
     N = len(Z)
     idx = np.arange(N)
     out = np.argmin(D, axis=1).astype(np.int32)
@@ -51,9 +60,9 @@ def assign(D, Z, K, X):
     empty = np.flatnonzero(n == 0)
     if len(empty):
         # PCA distances choose a split without another kernel product
-        A = np.zeros((K, X.shape[1]))
-        np.add.at(A, out, X)
-        A /= np.maximum(n, 1)[:, None]
+        if X_T is None:
+            X_T = np.ascontiguousarray(X.T)
+        A = _groupMeans(X_T, out, n, K)
         d = np.sum((X - A[out]) ** 2, axis=1)
         for g in empty:
             i = np.argmax(np.where(n[out] > 1, d, -np.inf))
@@ -65,6 +74,7 @@ def assign(D, Z, K, X):
 ### Seed PCA scores with k-means++ and retain duplicate seed identities
 def initial(X, K, rng):
     N = len(X)
+    X_T = np.ascontiguousarray(X.T)
     picks = np.empty(K, np.int64)
     picks[0] = rng.integers(N)
     d = np.sum((X - X[picks[0]]) ** 2, axis=1)
@@ -84,36 +94,57 @@ def initial(X, K, rng):
     Z[picks] = np.arange(K)
     for it in range(41):
         n = np.bincount(Z, minlength=K)
-        A = np.zeros((K, X.shape[1]))
-        np.add.at(A, Z, X)
-        A /= n[:, None]
+        A = _groupMeans(X_T, Z, n, K)
         if it == 40:
             break
         D = X @ A.T
         D *= -2
         D += np.sum(A * A, axis=1)
-        out = assign(D, Z, K, X)
+        out = assign(D, Z, K, X, X_T)
         if np.array_equal(out, Z):
             break
         Z = out
     return float(np.sum((X - A[Z]) ** 2)), Z
 
 
-### Refine a flat partition against all sharing features
+### Refine a flat partition against all sharing features, updating only changed groups
 def refine(data, Z, K, X, ss, mean=None):
     if mean is None:
         mean, _ = sharing.moments(data)
+    X_T = np.ascontiguousarray(X.T)
+    Z = np.ascontiguousarray(Z, np.int32)
+    N = len(Z)
+    D, b, n = state(data, Z, K, mean)
     history = []
     for it in range(101):
-        D, b, n = state(data, Z, K, mean)
         loss = max(0.0, float(ss - n @ b))
         history.append(loss)
         if it == 100:
             return Z, D, loss, it, False, history
-        out = assign(D, Z, K, X)
+        out = assign(D, Z, K, X, X_T)
         if np.array_equal(out, Z):
             return Z, D, loss, it, True, history
+        changed = out != Z
+        dirty = np.unique(np.concatenate((Z[changed], out[changed])))
         Z = out
+        if len(dirty) == K:
+            D, b, n = state(data, Z, K, mean)
+        else:
+            n = np.bincount(Z, minlength=K)
+            gmap = np.full(K, -1, dtype=np.int32)
+            gmap[dirty] = np.arange(len(dirty), dtype=np.int32)
+            F_sub = np.empty((N, len(dirty)), dtype=np.float64)
+            sharing.cy.centroids(*data[1], Z, 1.0 / n[dirty], mean, F_sub, gmap)
+            A_sub = sharing.product(data, F_sub)
+            slots = gmap[Z]
+            idx_m = np.flatnonzero(slots >= 0)
+            b[dirty] = (
+                np.bincount(slots[idx_m], weights=A_sub[idx_m, slots[idx_m]], minlength=len(dirty))
+                / n[dirty]
+            )
+            A_sub *= -2.0
+            A_sub += b[dirty]
+            D[:, dirty] = A_sub
 
 
 ### Initialize in PCA space, then optimize the complete implicit kernel

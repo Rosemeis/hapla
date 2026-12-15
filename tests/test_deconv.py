@@ -183,7 +183,11 @@ class DeconvolutionTests(TemporaryTests):
 
     def test_filters_reject_invalid_labels_support_and_extra_rows(self):
         args = SimpleNamespace(
-            K=2, min_call_support=0.5, homozygous_only=False, min_tract_windows=None
+            K=2,
+            min_call_support=0.5,
+            homozygous_only=False,
+            min_tract_windows=None,
+            min_tract_bp=None,
         )
         for value in (65536, -2, 2):
             np.savetxt(self.path, np.full((6, 4), value), fmt="%d")
@@ -203,7 +207,11 @@ class DeconvolutionTests(TemporaryTests):
 
     def test_physical_tract_filter_uses_window_coordinates(self):
         args = SimpleNamespace(
-            K=2, min_call_support=None, homozygous_only=False, min_tract_windows=None
+            K=2,
+            min_call_support=None,
+            homozygous_only=False,
+            min_tract_windows=None,
+            min_tract_bp=None,
         )
         bounds = (np.array([1, 101, 201, 301]), np.array([100, 200, 300, 400]))
         args.min_tract_bp = 150
@@ -499,6 +507,7 @@ class DeconvolutionTests(TemporaryTests):
                         format="both",
                         min_call_support=0.6,
                         min_tract_windows=2,
+                        min_tract_bp=None,
                         homozygous_only=False,
                         min_fraction=0.0,
                         include_original=True,
@@ -685,6 +694,91 @@ class DeconvolutionTests(TemporaryTests):
                 np.ones(self.W, np.int64),
                 ["s0_0"],
             )
+
+        # Stray carriage returns in mmap path/support files must be rejected consistently
+        for bad in (b" \r \n0 0 0\n", b"\r\r\n0 0 0\n", b"\r# comment\n0 0 0\n"):
+            p_bad = self.root / "bad_cr.path"
+            p_bad.write_bytes(bad)
+            s_bad = self.root / "bad_cr.prob"
+            s_bad.write_bytes(bad.replace(b"0 0 0", b"1.0 1.0 1.0"))
+            for nt in (1, 2):
+                with self.assertRaises(ValueError):
+                    vcf_cy.readPathFile(p_bad, 1, 3, 2, threads=nt)
+                with self.assertRaises(ValueError):
+                    vcf_cy.applySupportFile(s_bad, np.zeros((1, 3), np.int16), 0.5, threads=nt)
+
+        # expandDeconv with copy_map must reject N == 0 when S > 0
+        with self.assertRaisesRegex(ValueError, "selected-copy"):
+            vcf_cy.expandDeconv(
+                np.empty((2, 0), np.uint8),
+                np.empty((0, 2), np.int16),
+                np.array([[0, 0]], np.int32),
+                np.empty((2, 2), np.uint8),
+                0,
+                False,
+                1,
+                copy_map=np.empty((0, 1), np.int32),
+            )
+
+        # writeDeconvBcf must safely handle a caller-supplied non-injective copy_map with N > S
+        non_inj = np.zeros((3, 2), dtype=np.int32)
+        out_ni = self.root / "non_inj.bcf"
+        vcf_cy.writeDeconvBcf(
+            full_bcf,
+            out_ni,
+            np.zeros((6, self.W), np.int16),
+            np.array([[0, 0]], np.int32),
+            np.ones(self.W, np.int64),
+            ["s0_0"],
+            copy_map=non_inj,
+        )
+        self.assertTrue(out_ni.is_file())
+
+        # prepareChrom must keep omp=False so OpenMP never overlaps later worker pools
+        from contextlib import redirect_stdout
+        from io import StringIO
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        from hapla import deconv
+
+        seen_omp = []
+        real_filter = deconv.filterPath
+
+        def spyFilter(*a, **kw):
+            seen_omp.append(kw.get("omp"))
+            return real_filter(*a, **kw)
+
+        for limit in (deconv._PATH_MEM_LIMIT, 1):
+            seen_omp.clear()
+            p2 = self.root / "two_paths.txt"
+            p2.write_text(f"{self.paths.read_text().strip()}\n{self.paths.read_text().strip()}\n")
+            args = SimpleNamespace(
+                clusters=[str(self.pfx), str(self.pfx)],
+                filelist=None,
+                path_filelist=str(p2),
+                support_filelist=None,
+                bcf_filelist=None,
+                K=self.K,
+                format="clusters",
+                min_fraction=0.0,
+                min_call_support=None,
+                min_tract_windows=None,
+                min_tract_bp=None,
+                homozygous_only=False,
+                include_original=False,
+                save_filtered_paths=True,
+                threads=2,
+                out=str(self.root / f"omp_lim_{limit}"),
+            )
+            with (
+                patch.object(deconv, "configureThreads"),
+                patch.object(deconv, "_PATH_MEM_LIMIT", limit),
+                patch.object(deconv, "filterPath", side_effect=spyFilter),
+                redirect_stdout(StringIO()),
+            ):
+                deconv.main(args)
+            self.assertEqual(seen_omp, [False, False])
 
 
 if __name__ == "__main__":

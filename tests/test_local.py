@@ -1143,7 +1143,7 @@ class LocalPipeline(TemporaryTests):
     def test_batch_size_and_native_bounds(self):
         from hapla.local import batchSize
 
-        # Larger regions tighten the posterior decode batch size; Viterbi needs less scratch
+        # Longer regions reduce batch size. Viterbi needs less scratch
         args = Namespace(
             viterbi=False, save_posteriors=False, fixed_model=True, threads=16, buffer_mb=128
         )
@@ -1174,6 +1174,42 @@ class LocalPipeline(TemporaryTests):
                 0,
                 1,
             )
+
+    def test_refinement_workspace_with_mixed_priors_and_flat_maps(self):
+        from hapla import sharing_cy
+        from hapla.local import batchSize
+
+        args = Namespace(
+            regularized=False,
+            iter=1,
+            tole=0,
+            viterbi=False,
+            fixed_model=False,
+            threads=sharing_cy.maxThreads(),
+        )
+        region = cy.refineRegion
+
+        def check(z, *params):
+            region(z, *params)
+            buf = z if z.base is None else z.base
+            used = buf.nbytes + sum(a.nbytes for a in params[-1].values())
+            self.assertLessEqual(used, args.buffer_mb * 1024**2)
+
+        # Reuse across ordinary, flat and mixed-prior chains, including a short tail
+        K = 5
+        for W, H, mb in ((32, 160, 1), (1024, 64, 1), (5000, 350, 16), (513, 3500, 10)):
+            args.buffer_mb = mb
+            regions = [(0, 512), (512, W)] if W == 513 else [(0, W)]
+            n = batchSize(H, W, regions, K, args)
+            c, p = np.arange(W + 1, dtype=np.int64), np.ones(W * K)
+            Z, use = np.zeros((W, H), np.uint8), np.ones(W, np.uint8)
+            Q = np.full((H // 2, K), 1 / K)
+            if W in (32, 5000):
+                Q[5:] = np.eye(K)[0]
+            dist = [np.full(W, 1e-4), np.zeros(W)] if W == 1024 else [np.full(W, 1e-4)]
+            data = [(Z, c, use, regions, n)] * len(dist)
+            with patch.object(cy, "refineRegion", check), redirect_stdout(StringIO()):
+                refine(data, [p] * len(dist), Q, 0.1, args, dist)
 
     def test_subnormal_refineP_mapScore_underflow_empty_map_and_plist_norm(self):
         # Subnormal total posterior counts in refineP must stay finite in [0, 1]
@@ -1291,3 +1327,21 @@ class LocalPipeline(TemporaryTests):
                 success=False,
             )
             self.assertIn("must not be empty", res.stderr)
+
+        # scaleTable(P=...) with subnormal probabilities must stay finite without 0 * inf -> NaN
+        sub_p = np.array([1e-315, 0.0, 0.5e-315, 1e-315], dtype=np.float64)
+        scaled = cy.scaleTable(
+            np.zeros(4, dtype=np.float64), np.array([0, 2], np.int64), np.full((3, 2), 0.5), P=sub_p
+        )
+        self.assertIsNotNone(scaled)
+        self.assertTrue(np.all(np.isfinite(scaled[:, :2])))
+        np.testing.assert_allclose(scaled[0, :2], [1.0, 0.0])
+        np.testing.assert_allclose(scaled[1, :2], [0.5, 1.0])
+
+        # _Brent must reject a zero parabolic step and fall back to golden section
+        from hapla.dating import _Brent
+
+        opt = _Brent(0.0, 10.0, [(5.0, 1.0), (3.0, 0.0), (7.0, 0.0)], -5.0, -5.0)
+        prop = opt.proposal()
+        self.assertIsNotNone(prop)
+        self.assertGreaterEqual(abs(prop - 5.0), 5e-4)

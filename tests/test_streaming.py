@@ -15,10 +15,11 @@ import numpy as np
 from hapla.vcf_cy import Reader
 from helpers import TemporaryTests, command, toBcf, writeVcf
 
+from hapla.cluster import fixedBatches
 from hapla.formats import MAGIC, readHeader
 from hapla.runtime import commitOutputs, stageOutputs, threadPlan
 from hapla.struct import readData, scale
-from hapla.windows import createBuffer, fillBuffer, fixedWindows, physicalWindows, predefinedWindows
+from hapla.windows import createBuffer, fillBuffer, physicalWindows, predefinedWindows
 
 
 ### Check native genotype decoding and reader validation
@@ -130,6 +131,13 @@ class ReaderTests(TemporaryTests):
         writeVcf(path, [("1", 1, ("1", "2", "3"))], fields="DP")
         with self.assertRaisesRegex(ValueError, "FORMAT/GT"):
             self.read(path)
+
+
+### Inspect the actual fixed-window batches before the reader reuses the buffer
+def fixedWindows(buf, size, step=None, tail="include"):
+    for _, G, _, specs, flags, _, _ in fixedBatches(buf, size, step, tail, 8):
+        for i, (meta, beg, end) in enumerate(specs):
+            yield meta, G[beg:end].copy(), flags is not None and flags[i]
 
 
 ### Check buffered windows and chromosome boundaries
@@ -577,6 +585,10 @@ class FormatAndPipelineTests(TemporaryTests):
         self.assertEqual(p.size, 0)
         self.assertEqual(Path(f"{prefix}.bcm").read_bytes(), MAGIC)
         self.assertEqual(Path(f"{prefix}.bed").read_bytes(), bytes((108, 27, 1)))
+        pred = self.root / "pred"
+        command("predict", "--vcf", vcf, "--ref", prefix, "--plink", "--out", pred)
+        for s in (".bca", ".bed", ".bim", ".win"):
+            self.assertEqual(Path(f"{pred}{s}").read_bytes(), Path(f"{prefix}{s}").read_bytes())
 
     def test_exact_buffer_eof_windows_and_clean_preflight_validation(self):
         from hapla import packed_cy

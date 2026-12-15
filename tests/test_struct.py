@@ -594,3 +594,31 @@ class StructurePipeline(TemporaryTests):
         got = cy.formatMatrix(tie).decode("ascii").strip().split()
         exp = [f"{v:.10g}" for v in tie[0]]
         self.assertEqual(got, exp)
+
+        # Centered GRM must reject zero-variation samples under reference p despite ULP drift
+        N_c = 10
+        G_const = np.full(N_c * (N_c + 1) // 2, 1.0 / 3.0, dtype=np.float64)
+        with self.assertRaisesRegex(ValueError, "positive empirical dosage variation"):
+            cy.normalizeGram(G_const, 1.0, N_c, True, 2)
+        Z_same = np.zeros((4, 2 * N_c), dtype=np.uint8)
+        c_same = np.arange(0, 9, 2, dtype=np.int64)
+        p_ref = np.tile(np.array([0.3, 0.7]), 4)
+        with self.assertRaisesRegex(ValueError, "positive empirical dosage variation"):
+            struct.grm([(Z_same, c_same, None)], p_ref, 4, center=True, threads=2)
+
+        # Label validation must also catch invalid observed codes on K=0 and K=1(p=1) windows
+        Z_k0 = np.array([[0, 0, 0, 0]], dtype=np.uint8)
+        c_k0 = np.array([0, 0], dtype=np.int64)
+        with self.assertRaisesRegex(ValueError, "outside"):
+            cy.variation(Z_k0, c_k0, np.empty(0), np.empty(0))
+        with self.assertRaisesRegex(ValueError, "outside"):
+            cy.gram(Z_k0, c_k0, np.empty(0), np.zeros(3), 2)
+        with self.assertRaisesRegex(ValueError, "outside"):
+            cy.leftProduct(
+                Z_k0, c_k0, np.empty(0), np.empty(0), np.ones((2, 2)), np.zeros(2), np.zeros((0, 2))
+            )
+        with self.assertRaisesRegex(ValueError, "outside"):
+            cy.rightProduct(Z_k0, c_k0, np.zeros((0, 2)), np.zeros((2, 2)), np.empty(0))
+        Z_k1 = np.array([[1, 0, 0, 0]], dtype=np.uint8)
+        with self.assertRaisesRegex(ValueError, "outside"):
+            cy.gram(Z_k1, np.array([0, 1], np.int64), np.array([1.0]), np.zeros(3), 999)

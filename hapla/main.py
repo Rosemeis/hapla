@@ -350,7 +350,7 @@ def main():
         type=int,
         default=256,
         metavar="INT",
-        help="HMM workspace budget in MiB (256)",
+        help="Budget for HMM batches and scratch in MiB (256)",
     )
     lai.add_argument(
         "--min-length",
@@ -475,7 +475,7 @@ def main():
         type=weight,
         default=None,
         metavar="FLOAT|auto",
-        help="Power on window emissions to offset correlated windows (auto; 1 with --alpha or "
+        help="Power on window emissions to offset correlated windows (auto, 1 with --alpha or "
         "--medians)",
     )
 

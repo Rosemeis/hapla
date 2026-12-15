@@ -75,7 +75,7 @@ def cache(path, dtype, shape):
 
 
 ### Cache sparse chromosome profiles
-def paint(path, count, x, left, right, bins=1):
+def paint(path, count, x, left, right, bins=1, threads=0):
     N = len(count) // 2
     ptr = np.r_[0, np.cumsum(count, dtype=np.int64)]
     rows, cov = np.zeros(N + 1, np.int64), np.empty(N)
@@ -91,25 +91,42 @@ def paint(path, count, x, left, right, bins=1):
         else cache(path / "segments", np.uint32, (n, 3))
     )
     row = np.empty(129, np.int64)
-    raw_buf = np.empty((min(1048576, n), 4), np.uint32)
-    raw_u8 = raw_buf.view(np.uint8).reshape(-1)
+    batch = 1 << 20
+    raw = np.empty((min(batch, n), 4), np.uint32)
     val_buf = np.empty(0, np.float64)
     col_buf = np.empty(0, np.uint32)
     out_buf = np.empty(0, np.float64)
-    work_buf = np.empty((max(1, min(256, cy.maxThreads())), len(x)), np.float64)
-    nt_c = min(cy.maxThreads(), 128, max(1, (32 * 1024**2) // (24 * max(N, 1))))
-    c_scratch = (
-        [
-            np.empty((nt_c, N), np.float64),
-            np.full((nt_c, N), -1, np.int64),
-            np.empty((nt_c, N), np.int64),
-            np.empty(0, np.uint32),
-            np.empty(0, np.float64),
-            np.empty(128, np.int64),
-        ]
-        if nt_c > 1
-        else None
+    W_x = len(x)
+    nt_cap = cy.maxThreads() if threads <= 0 else min(threads, cy.maxThreads())
+    work_buf = np.empty(
+        (max(1, min(256, nt_cap)), W_x + 3 * (W_x // 16) + 3 * (W_x // 128)), np.float64
     )
+    if N > 65536:
+        nt_c = min(nt_cap, 128)
+        c_scratch = (
+            [
+                np.empty((nt_c, 0), np.float64),
+                np.empty((0, 0), np.uint32),
+                np.empty(0, np.uint32),
+                np.empty(0, np.float64),
+                np.empty(128, np.int64),
+            ]
+            if nt_c > 1
+            else None
+        )
+    else:
+        nt_c = min(nt_cap, 128, max(1, (32 * 1024**2) // (12 * max(N, 1))))
+        c_scratch = (
+            [
+                np.zeros((nt_c, N), np.float64),
+                np.empty((nt_c, N), np.uint32),
+                np.empty(0, np.uint32),
+                np.empty(0, np.float64),
+                np.empty(128, np.int64),
+            ]
+            if nt_c > 1
+            else None
+        )
     with (path / "columns").open("wb") as cols, (path / "values").open("wb") as vals:
         for slot in range(bins):
             first, last = slot * chunk, min((slot + 1) * chunk, N)
@@ -120,16 +137,11 @@ def paint(path, count, x, left, right, bins=1):
             pth = path / ("matches" if bins == 1 else f"matches.{slot}")
             pos = ptr[:-1] - off
             with pth.open("rb") as src:
-                for beg in range(0, size, 1048576):
-                    m = int(min(1048576, size - beg))
-                    view = memoryview(raw_u8)[: 16 * m]
-                    got = 0
-                    while got < 16 * m:
-                        r = src.readinto(view[got:])
-                        if not r:
-                            break
-                        got += r
-                    cy.group(raw_buf[: got // 16], pos, seg)
+                for beg in range(0, size, batch):
+                    block = raw[: size - beg]
+                    if src.readinto(block) != block.nbytes:
+                        raise OSError(f"Incomplete sharing matches in {pth}")
+                    cy.group(block, pos, seg)
             pth.unlink()
             for beg in range(first, last, 128):
                 end = min(beg + 128, last)
@@ -143,7 +155,7 @@ def paint(path, count, x, left, right, bins=1):
                 if len(val_buf) < span:
                     val_buf = np.empty(span, np.float64)
                 val = val_buf[:span]
-                cov[beg:end] = cy.paint(seg[b:e], sub, x, left, right, val, work_buf)
+                cov[beg:end] = cy.paint(seg[b:e], sub, x, left, right, val, work_buf, threads)
                 need = min(span, (end - beg) * N)
                 if len(col_buf) < need:
                     col_buf = np.empty(need, np.uint32)
@@ -161,11 +173,12 @@ def paint(path, count, x, left, right, bins=1):
                     hit,
                     beg,
                     c_scratch,
+                    threads,
                 )
                 col_buf[:n].tofile(cols)
                 out_buf[:n].tofile(vals)
                 rows[beg + 1 : end + 1] = rows[beg] + rsub[1:]
-    del seg, raw_buf, raw_u8, val_buf, col_buf, out_buf, work_buf, c_scratch
+    del seg
     (path / "segments").unlink(missing_ok=True)
     n = int(rows[-1])
     if n == 0:
@@ -176,31 +189,60 @@ def paint(path, count, x, left, right, bins=1):
 
 
 ### Combine chromosomes and cache normalized profiles in bounded batches
-def profiles(data, cov, path, *, root=False, transpose=True):
+def profiles(data, cov, path, *, root=False, transpose=True, threads=0):
     path.mkdir()
     N = len(cov)
-    chunk = max(1, min(128, 1048576 // N))
-    n = min(chunk * N, sum(len(d[1]) for d in data))
+    total_nnz = sum(len(d[1]) for d in data)
+    avg_nnz = max(1, total_nnz // max(N, 1))
+    chunk = max(1, min(128, 1048576 // avg_nnz))
+    n = max(
+        (
+            min(
+                (min(beg + chunk, N) - beg) * N,
+                sum(int(d[0][min(beg + chunk, N)] - d[0][beg]) for d in data),
+            )
+            for beg in range(0, N, chunk)
+        ),
+        default=0,
+    )
+    if n > 4 * 1048576 and chunk > 1:
+        chunk = max(1, min(128, 1048576 // max(N, 1)))
+        n = min(chunk * N, total_nnz)
     row, rows = np.empty(chunk + 1, np.int64), np.zeros(N + 1, np.int64)
     col, val = np.empty(n, np.uint32), np.empty(n)
     sums, hit = np.zeros(N), np.empty(N, np.uint32)
-    nt_m = min(cy.maxThreads(), chunk, max(1, (32 * 1024**2) // (12 * max(N, 1))))
-    m_scratch = (
-        [
-            np.zeros((nt_m, N), np.float64),
-            np.empty((nt_m, N), np.uint32),
-            np.empty(0, np.uint32),
-            np.empty(0, np.float64),
-            np.empty(chunk, np.int64),
-        ]
-        if len(data) > 1 and nt_m > 1 and chunk >= 4
-        else None
-    )
+    nt_cap = cy.maxThreads() if threads <= 0 else min(threads, cy.maxThreads())
+    if N > 65536:
+        nt_m = min(nt_cap, chunk)
+        m_scratch = (
+            [
+                np.empty((nt_m, 0), np.float64),
+                np.empty((0, 0), np.uint32),
+                np.empty(0, np.uint32),
+                np.empty(0, np.float64),
+                np.empty(chunk, np.int64),
+            ]
+            if len(data) > 1 and nt_m > 1 and chunk >= 4
+            else None
+        )
+    else:
+        nt_m = min(nt_cap, chunk, max(1, (32 * 1024**2) // (12 * max(N, 1))))
+        m_scratch = (
+            [
+                np.zeros((nt_m, N), np.float64),
+                np.empty((nt_m, N), np.uint32),
+                np.empty(0, np.uint32),
+                np.empty(0, np.float64),
+                np.empty(chunk, np.int64),
+            ]
+            if len(data) > 1 and nt_m > 1 and chunk >= 4
+            else None
+        )
     with (path / "columns").open("wb") as cols, (path / "values").open("wb") as vals:
         for beg in range(0, N, chunk):
             end = min(beg + chunk, N)
             n = cy.combine(
-                data, cov, beg, row[: end - beg + 1], col, val, sums, hit, root, m_scratch
+                data, cov, beg, row[: end - beg + 1], col, val, sums, hit, root, m_scratch, threads
             )
             col[:n].tofile(cols)
             val[:n].tofile(vals)
@@ -214,7 +256,7 @@ def profiles(data, cov, path, *, root=False, transpose=True):
     back = np.empty_like(rows)
     idx = cache(path / "transpose-columns", np.uint32, (n,))
     out = cache(path / "transpose-values", np.float64, (n,))
-    cy.transpose(rows, col, val, back, idx, out)
+    cy.transpose(rows, col, val, back, idx, out, threads)
     return ((rows, col, val), (back, idx, out))
 
 
@@ -278,17 +320,23 @@ def build(
     if limit > 0:
         nt = min(nt, max(1, (limit - 64) // bins))
     cap = min(matches, H - 2)
-    use_pipe = nt == 1 or (
-        nt <= 4 and threads >= 2 * nt and H >= 256 and max(len(Z) for _, Z, *_ in jobs) >= 256
-    )
-    if use_pipe:
+    W = max(len(Z) for _, Z, *_ in jobs)
+    if nt == 1 or (threads >= 2 * nt and H >= 256 and W >= 256):
+        nt = min(threads, W + 1)
         runs = [
-            cy.matches(Z, cut, info, rank, cap, bytes(path / "matches"), bins, threads)
+            cy.matches(Z, cut, info, rank, cap, bytes(path / "matches"), bins, nt)
             for path, Z, info, cut, *_ in jobs
         ]
     else:
-        specs = [(Z, cut, info, bytes(path / "matches")) for path, Z, info, cut, *_ in jobs]
-        runs = cy.matchesBatch(specs, rank, cap, bins, nt)
+        order_j = sorted(range(len(jobs)), key=lambda idx: len(jobs[idx][1]), reverse=True)
+        specs = [
+            (jobs[idx][1], jobs[idx][3], jobs[idx][2], bytes(jobs[idx][0] / "matches"))
+            for idx in order_j
+        ]
+        ordered = cy.matchesBatch(specs, rank, cap, bins, nt)
+        runs = [None] * len(jobs)
+        for pos_j, idx in enumerate(order_j):
+            runs[idx] = ordered[pos_j]
     info = dict(
         chromosomes=len(jobs),
         index_threads=nt,
@@ -307,7 +355,7 @@ def build(
         (path / "labels").unlink(missing_ok=True)
         if not total:
             continue
-        cur, v = paint(path, count, x, left, right, bins)
+        cur, v = paint(path, count, x, left, right, bins, threads=threads)
         if cur is not None:
             data.append(cur)
             chrom_paths.append(path)
@@ -319,7 +367,9 @@ def build(
             f"No usable haplotype sharing for {len(absent)} samples: "
             + ", ".join(map(str, absent[:5]))
         )
-    data = profiles(data, cov, Path(tmp) / "profiles", root=root, transpose=transpose)
+    data = profiles(
+        data, cov, Path(tmp) / "profiles", root=root, transpose=transpose, threads=threads
+    )
     for path in chrom_paths:
         (path / "columns").unlink(missing_ok=True)
         (path / "values").unlink(missing_ok=True)
@@ -336,48 +386,115 @@ def build(
 
 ### Measure column means and total centered variation
 def moments(data):
-    mean, ss = cy.moments(*data[0])
+    if len(data) == 2 and len(data[0][1]) >= 65536:
+        mean, ss = cy.moments(*data[1], True)
+    else:
+        mean, ss = cy.moments(*data[0])
     if not np.isfinite(ss) or ss <= 0:
         raise ValueError("Sharing requires positive variation in the centered profiles")
     return mean, ss
 
 
-### Stream the full lower triangle using bounded OpenMP tiles
+### Stream the full lower triangle using sparse Gustavson or bounded OpenMP tiles
 def grm(path, data, mean, ss, tile=None, threads=1):
-    N = len(data[0][0]) - 1
-    if tile is None:
-        tile = max(1, min(128, 8 * 1024**2 // (8 * N)))
-    tile = min(N, tile)
+    ptr, col, val = data[0]
+    N = len(ptr) - 1
     scale = (N - 1) / ss
+    nnz = len(col)
+    c_val = float(np.dot(mean, mean))
+
+    # Sparse-sparse lower triangle when Y is sparse and centering is well-conditioned
+    if N > 0 and nnz <= 0.2 * N * N and ss >= 1e-5 * N * c_val:
+        from tempfile import TemporaryDirectory
+
+        r_vec = cy.rowDots(ptr, col, val, mean, threads)
+        s_tile = min(N, max(1, min(256, 32 * 1024**2 // (4 * max(N, 1)))) if tile is None else tile)
+        buf = np.empty(s_tile * N, dtype=np.float32)
+        if len(data) == 2:
+            tptr, tcol, tval = data[1]
+            with Path(path).open("wb") as dst:
+                for beg in range(0, N, s_tile):
+                    end = min(beg + s_tile, N)
+                    n = cy.sparseGramBlock(
+                        ptr, col, val, tptr, tcol, tval, r_vec, c_val, scale, beg, end, buf, threads
+                    )
+                    buf[:n].astype("<f4", copy=False).tofile(dst)
+        elif 12 * nnz <= 256 * 1024**2:
+            tptr = np.empty(N + 1, dtype=np.int64)
+            tcol = np.empty(nnz, dtype=np.uint32)
+            tval = np.empty(nnz, dtype=np.float64)
+            cy.transpose(ptr, col, val, tptr, tcol, tval, threads)
+            with Path(path).open("wb") as dst:
+                for beg in range(0, N, s_tile):
+                    end = min(beg + s_tile, N)
+                    n = cy.sparseGramBlock(
+                        ptr, col, val, tptr, tcol, tval, r_vec, c_val, scale, beg, end, buf, threads
+                    )
+                    buf[:n].astype("<f4", copy=False).tofile(dst)
+        else:
+            with TemporaryDirectory(prefix="hapla-hsm-t-") as tdir:
+                tp = Path(tdir)
+                tptr = np.empty(N + 1, dtype=np.int64)
+                tcol = cache(tp / "tc", np.uint32, (nnz,))
+                tval = cache(tp / "tv", np.float64, (nnz,))
+                try:
+                    cy.transpose(ptr, col, val, tptr, tcol, tval, threads)
+                    with Path(path).open("wb") as dst:
+                        for beg in range(0, N, s_tile):
+                            end = min(beg + s_tile, N)
+                            n = cy.sparseGramBlock(
+                                ptr,
+                                col,
+                                val,
+                                tptr,
+                                tcol,
+                                tval,
+                                r_vec,
+                                c_val,
+                                scale,
+                                beg,
+                                end,
+                                buf,
+                                threads,
+                            )
+                            buf[:n].astype("<f4", copy=False).tofile(dst)
+                finally:
+                    del tcol, tval
+        return
+
+    if tile is None:
+        tile = max(1, min(256, 64 * 1024**2 // (8 * max(N, 1))))
+    tile = min(N, tile)
+    ld_row = N + (8 if N >= 512 and N % 512 == 0 else 0)
     neg = np.ascontiguousarray(0.0 - mean, dtype=np.float64)
     use_par = threads > 1
     buf = np.empty(tile * N, dtype=np.float32)
 
     # Expand the centered matrix once when it fits comfortably in 128 MiB
-    if 8 * N * N <= 128 * 1024**2:
-        X = np.empty((N, N), dtype=np.float64)
-        cy.rows(*data[0], 0, mean, X, neg, use_par)
+    if 8 * N * ld_row <= 128 * 1024**2:
+        X = np.empty((N, ld_row), dtype=np.float64)
+        cy.rows(ptr, col, val, 0, mean, X, neg, use_par, threads)
         with Path(path).open("wb") as dst:
             for beg in range(0, N, tile):
                 end = min(beg + tile, N)
                 cur = buf[: (end - beg) * end].reshape(end - beg, end)
-                cy.gramBlock(X[beg:end], X[:end], cur, scale, 0, beg, threads)
+                cy.gramBlock(X[beg:end], X[:end], cur, scale, 0, beg, threads, N)
                 n = cy.pack(cur, beg)
                 cur.reshape(-1)[:n].astype("<f4", copy=False).tofile(dst)
     else:
-        A = np.empty((tile, N), dtype=np.float64)
-        Y = np.empty((tile, N), dtype=np.float64) if tile < N else None
+        A = np.empty((tile, ld_row), dtype=np.float64)
+        Y = np.empty((tile, ld_row), dtype=np.float64) if tile < N else None
         with Path(path).open("wb") as dst:
             for beg in range(0, N, tile):
                 end = min(beg + tile, N)
                 m = end - beg
                 Ai = A[:m]
                 cur = buf[: m * end].reshape(m, end)
-                cy.rows(*data[0], beg, mean, Ai, neg, use_par)
+                cy.rows(ptr, col, val, beg, mean, Ai, neg, use_par, threads)
                 for b in range(0, beg, tile):
-                    cy.rows(*data[0], b, mean, Y, neg, use_par)
-                    cy.gramBlock(Ai, Y, cur, scale, b, -1, threads)
-                cy.gramBlock(Ai, Ai, cur, scale, beg, beg, threads)
+                    cy.rows(ptr, col, val, b, mean, Y, neg, use_par, threads)
+                    cy.gramBlock(Ai, Y, cur, scale, b, -1, threads, N)
+                cy.gramBlock(Ai, Ai, cur, scale, beg, beg, threads, N)
                 n = cy.pack(cur, beg)
                 cur.reshape(-1)[:n].astype("<f4", copy=False).tofile(dst)
 
@@ -389,7 +506,7 @@ def product(data, Q, transpose=False):
         raise ValueError("Sharing sketch dimensions differ from the sample count")
     if transpose:
         Q = Q - Q.mean(axis=0)
-    out = np.zeros_like(Q)
+    out = np.empty_like(Q)
     cy.product(*data[int(transpose)], Q, out)
     if not transpose:
         out -= out.mean(axis=0)
@@ -415,7 +532,8 @@ def pca(data, K, power, seed, strict=True, extra=0):
         if low > shift:
             shift = 0.5 * (low + shift)
     A = product(data, Q, True)
-    _, S, R = np.linalg.svd(A, full_matrices=False)
+    R_qr = np.linalg.qr(A, mode="r")
+    _, S, R = np.linalg.svd(R_qr, full_matrices=False)
     rank = int(np.count_nonzero(S > np.finfo(float).eps * N * S[0]))
     if strict and K > rank:
         raise ValueError(f"Requested {K} sharing PCs but the profiles support only {rank}")

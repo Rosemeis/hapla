@@ -10,13 +10,13 @@ from hapla import local_cy as cy
 from hapla.runtime import printTiming
 
 SAMPLES = 200  # individuals decoded for the estimate, spread evenly over the input order
-SPAN = 1.5e6  # autocorrelation horizon in BP (at least MIN_LAG windows); runs span 3 horizons
+SPAN = 1.5e6  # autocorrelation horizon in bp
 MIN_LAG = 20  # minimum autocorrelation lag horizon in windows
 MAX_LAG = 4096  # upper bound on autocorrelation lag horizon in windows
 FLOOR = -20.0  # log-probability floor for exact zero frequencies
-INIT = 0.2  # initial emission weight for the pilot step
 PILOT = 20.0  # generations for the pilot fits before dating
-FIRST = 5  # iterations of the pilot step at INIT
+ROUNDS, TOLERANCE = 6, 0.005  # refit until the weight changes less than the tolerance
+FIRST = 5  # iterations of the first fit (weight one), which only sets the starting weight
 SUBSET = 5000  # larger cohorts fit the weight and/or date on an even spread of this many samples
 
 
@@ -42,27 +42,23 @@ def horizon(spacing):
 
 ### Decode the sampled individuals in memory with the current model
 def calls(data, P, Q, rate, dist, args, ew, pick):
-    cols = (2 * pick[:, None] + [0, 1]).ravel()
+    cols = np.ascontiguousarray((2 * pick[:, None] + [0, 1]).ravel(), dtype=np.int64)
     q, out = Q[pick], []
     for f, ((Z, c, use, regions, size), p) in enumerate(zip(data, P)):
-        z = np.ascontiguousarray(Z[:, cols].T)
-        table = cy.emissionTable(p, c, Q.shape[1])
-        weighted = table if ew == 1.0 else table * ew
-        cache = None if args.viterbi else cy.scaleTable(weighted, c, q)
+        z = np.empty((len(cols), len(Z)), np.uint8)
+        cy.transposeSubset(Z, cols, z)
+        table = cy.emissionTable(p, c, Q.shape[1], ew=ew)
+        cache = None if args.viterbi else cy.scaleTable(table, c, q, P=p if ew == 1.0 else None)
         D, ll, work = np.empty(z.shape, np.uint8), np.zeros(len(z)), {}
-        if not len(z):
-            out.append((z, None, D, p))
-            continue
-        step_h = max(2, (size // 2) * 2) if size and size < len(z) else len(z)
-        for h0 in range(0, len(z), step_h):
-            h1 = min(len(z), h0 + step_h)
+        for h0 in range(0, len(z), size):
+            h1 = min(len(z), h0 + size)
             z_sub, q_sub = z[h0:h1], q[h0 // 2 : h1 // 2]
             D_sub, ll_sub = D[h0:h1], ll[h0:h1]
             for beg, end in regions:
                 step = dist[f][beg:end] if dist is not None else None
                 cy.decodeRegion(
                     z_sub,
-                    weighted,
+                    table,
                     cache,
                     q_sub,
                     c,
@@ -77,7 +73,7 @@ def calls(data, P, Q, rate, dist, args, ew, pick):
                     ll_sub,
                     work,
                 )
-        del table, weighted, cache
+        del table, cache
         out.append((z, None, D, p))
     return out
 
@@ -87,9 +83,6 @@ def calls(data, P, Q, rate, dist, args, ew, pick):
 ### Haplotypes run in parallel and are reduced in input order, so the result is thread-invariant
 def tau(decoded, data, K, L, threads=1):
     if K < 2 or L < 1:
-        return 1.0, 0, float("nan")
-    max_w = max((end - beg for _, _, _, regions, _ in data for beg, end in regions), default=0)
-    if max_w < 3 * L:
         return 1.0, 0, float("nan")
     num, den, runs = np.zeros(L + 1), np.zeros(L + 1), 0
     for item, (_, c, use, regions, _) in zip(decoded, data):
@@ -110,8 +103,8 @@ def tau(decoded, data, K, L, threads=1):
             t_a = np.ascontiguousarray(table, np.float64).ravel()
         for beg, end in regions:
             if end - beg >= 3 * L:
-                runs += cy.tauRegion(z_a, t_a, d_a, c_a, u_a, beg, end, K, L, num, den, p, threads)
-    if not runs or num[0] <= 0:
+                runs += cy.tauRegion(z_a, t_a, d_a, c_a, u_a, beg, end, K, L, num, den, threads)
+    if not runs or num[0] <= 1e-24 * den[0]:
         return 1.0, runs, float("nan")
     rho = num / den
     rho /= rho[0]
@@ -124,42 +117,57 @@ def tau(decoded, data, K, L, threads=1):
     return t, runs, float(rho[1])
 
 
-### Estimate the emission weight in two steps: a pilot fit at INIT, then a full fit at 1/tau
-def estimate(data, P, Q, rate, dist, args, L, fit):
+### Fit, decode a sample, and set the weight to 1/tau; repeat from weight 1.0 until it settles
+def estimate(data, Q, rate, dist, args, L, fit):
     K = Q.shape[1]
     pick = spread(len(Q), SAMPLES)
-    ew = INIT
+    ew, done, last = 1.0, False, None
     info = dict(samples=len(pick), max_lag=L, runs=[], lag1=[], tau=[], weights=[])
-    last = None
-    for step, iters in enumerate((min(args.iter, FIRST), None), 1):
+    fallback = "No called run is long enough to estimate the weight. Using weight 1.0."
+    # Even the shortest lag needs three horizons within one chain
+    span = 3 * min(L, MIN_LAG)
+    if not any(end - beg >= span for _, _, _, regions, _ in data for beg, end in regions):
+        info["runs"].append(0)
+        info["converged"] = False
+        print(fallback, flush=True)
+        return 1.0, info, None
+    for r in range(ROUNDS):
         tick = perf_counter()
-        print(f"\nEmission weight, step {step} (weight {ew:.3f}):", flush=True)
+        iters = min(args.iter, FIRST) if r == 0 else None
+        print(f"\nEmission weight, round {r + 1} (weight {ew:.3f}):", flush=True)
         Pr, Qr = fit(ew, iters)
         decoded = calls(data, Pr, Qr, rate, dist, args, ew, pick)
         lag = L
-        t, runs, rho1 = tau(decoded, data, K, lag, args.threads)
-        while not runs and lag > MIN_LAG:
-            lag = max(MIN_LAG, lag // 2)
+        while True:
             t, runs, rho1 = tau(decoded, data, K, lag, args.threads)
+            if runs or lag <= MIN_LAG:
+                break
+            lag = max(MIN_LAG, lag // 2)
+        del decoded
         info["runs"].append(runs)
         if not runs or not np.isfinite(rho1):
-            if step == 1:
-                print(
-                    "No called run is long enough to estimate the weight. Using weight 1.0.",
-                    flush=True,
-                )
+            if r == 0:
+                print(fallback, flush=True)
+                info["converged"] = False
                 return 1.0, info, None
             print(
                 f"No called run is long enough to refine the weight. Keeping weight {ew:.3f}.",
                 flush=True,
             )
-            return ew, info, (Pr, Qr)
+            info["converged"] = False
+            return ew, info, None
+        L = lag
         info["max_lag"] = lag
-        ew = float(1.0 / t)
+        nxt = float(1.0 / t)
+        done = abs(nxt - ew) < TOLERANCE
+        ew = nxt
         info["lag1"].append(round(rho1, 4))
         info["tau"].append(round(float(t), 4))
         info["weights"].append(round(ew, 4))
         printTiming(f"Runs: {runs:,}, tau: {t:.3f}, weight: {ew:.3f}.", perf_counter() - tick)
-        if step == 2:
-            last = (Pr, Qr)
+        if done:
+            last = (Pr, Qr) if (r > 0 or args.iter <= FIRST) else None
+            break
+        del Pr, Qr
+    info["converged"] = done
     return ew, info, last

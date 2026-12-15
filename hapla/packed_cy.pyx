@@ -6,9 +6,14 @@
 __author__ = "Jonas Meisner"
 
 import math
+import sys
+from hashlib import sha256
 
 import numpy as np
 
+from cpython.buffer cimport PyBUF_READ
+from cpython.bytes cimport PyBytes_FromStringAndSize
+from cpython.memoryview cimport PyMemoryView_FromMemory
 from cpython.unicode cimport PyUnicode_FromStringAndSize
 from libc.math cimport ceil, lgamma, log, log2
 from libc.stdint cimport int32_t, int64_t, uint8_t, uint16_t, uint32_t, uint64_t
@@ -30,6 +35,7 @@ ctypedef uint64_t u64
 cdef u32 EMPTY = <u32>0xFFFFFFFF
 cdef double LOG_1E5 = log(1e-5)
 cdef double LOG_1M1E5 = log(1.0 - 1e-5)
+cdef bint _LITTLE = sys.byteorder == "little"
 
 
 cdef extern from *:
@@ -245,35 +251,160 @@ cdef extern from *:
         uint8_t *__restrict hit_dst, Py_ssize_t U, Py_ssize_t Q
     ) {
         Py_ssize_t n_hit = 0;
-        if (Q == 1 && changed == 1) {
-            uint64_t r0 = R_chg[0];
-            uint8_t k0 = c_idx[0];
+        if (Q == 1) {
+            if (changed == 1) {
+                uint64_t r0 = R_chg[0];
+                uint8_t k0 = c_idx[0];
+                Py_ssize_t i = 0;
+                for (; i + 4 <= U; i += 4) {
+                    uint32x4_t d4 = hapla_pop4_q1_neon(r0, X + i);
+                    uint32x4_t b4 = vld1q_u32(d_vec + i);
+                    if (vmaxvq_u32(vcleq_u32(d4, b4))) {
+                        uint32_t ds[4];
+                        vst1q_u32(ds, d4);
+                        for (int t = 0; t < 4; t++) {
+                            Py_ssize_t idx = i + t;
+                            uint32_t d = ds[t], bi = d_vec[idx];
+                            if (is_max ? (d <= bi && z[idx] != k0) : (d < bi || (d == bi && k0 > z[idx]))) {
+                                d_vec[idx] = d;
+                                hit_idx[n_hit] = (uint32_t)idx;
+                                hit_dst[n_hit] = k0;
+                                n_hit++;
+                            }
+                        }
+                    }
+                }
+                for (; i < U; i++) {
+                    uint32_t d = (unsigned)__builtin_popcountll(X[i] ^ r0), bi = d_vec[i];
+                    if (is_max ? (d <= bi && z[i] != k0) : (d < bi || (d == bi && k0 > z[i]))) {
+                        d_vec[i] = d;
+                        hit_idx[n_hit] = (uint32_t)i;
+                        hit_dst[n_hit] = k0;
+                        n_hit++;
+                    }
+                }
+                return n_hit;
+            }
+            uint32_t inv_k[256];
+            for (int m = 0; m < changed; m++) inv_k[m] = 255u - (uint32_t)c_idx[m];
+            uint32x4_t v255 = vdupq_n_u32(255u);
             Py_ssize_t i = 0;
             for (; i + 4 <= U; i += 4) {
-                uint32x4_t d4 = hapla_pop4_q1_neon(r0, X + i);
                 uint32x4_t b4 = vld1q_u32(d_vec + i);
-                if (vmaxvq_u32(vcleq_u32(d4, b4))) {
-                    uint32_t ds[4];
-                    vst1q_u32(ds, d4);
+                uint32_t ztmp[4] = { z[i], z[i + 1], z[i + 2], z[i + 3] };
+                uint32x4_t z4 = vld1q_u32(ztmp);
+                uint32x4_t vinit = vorrq_u32(vshlq_n_u32(b4, 8), vsubq_u32(v255, z4));
+                uint32x4_t vbest = vinit;
+                for (int m = 0; m < changed; m++) {
+                    uint32x4_t d4 = hapla_pop4_q1_neon(R_chg[m], X + i);
+                    uint32x4_t vc = vorrq_u32(vshlq_n_u32(d4, 8), vdupq_n_u32(inv_k[m]));
+                    vbest = vminq_u32(vbest, vc);
+                }
+                if (vmaxvq_u32(vcgtq_u32(vinit, vbest))) {
+                    uint32_t out[4], ini[4];
+                    vst1q_u32(out, vbest);
+                    vst1q_u32(ini, vinit);
                     for (int t = 0; t < 4; t++) {
-                        Py_ssize_t idx = i + t;
-                        uint32_t d = ds[t], bi = d_vec[idx];
-                        if (is_max ? (d <= bi && z[idx] != k0) : (d < bi || (d == bi && k0 > z[idx]))) {
-                            d_vec[idx] = d;
+                        if (out[t] < ini[t]) {
+                            Py_ssize_t idx = i + t;
+                            d_vec[idx] = out[t] >> 8;
                             hit_idx[n_hit] = (uint32_t)idx;
-                            hit_dst[n_hit] = k0;
-                            n_hit++;
+                            hit_dst[n_hit++] = (uint8_t)(255u - (out[t] & 255u));
                         }
                     }
                 }
             }
             for (; i < U; i++) {
-                uint32_t d = (unsigned)__builtin_popcountll(X[i] ^ r0), bi = d_vec[i];
-                if (is_max ? (d <= bi && z[i] != k0) : (d < bi || (d == bi && k0 > z[i]))) {
-                    d_vec[i] = d;
+                uint32_t init = (d_vec[i] << 8) | (255u - (uint32_t)z[i]), best = init;
+                uint64_t x0 = X[i];
+                for (int m = 0; m < changed; m++) {
+                    uint32_t c0 = ((unsigned)__builtin_popcountll(x0 ^ R_chg[m]) << 8) | inv_k[m];
+                    if (c0 < best) best = c0;
+                }
+                if (best < init) {
+                    d_vec[i] = best >> 8;
                     hit_idx[n_hit] = (uint32_t)i;
-                    hit_dst[n_hit] = k0;
-                    n_hit++;
+                    hit_dst[n_hit++] = (uint8_t)(255u - (best & 255u));
+                }
+            }
+            return n_hit;
+        }
+        if (Q == 2) {
+            if (changed == 1) {
+                uint8x16_t vr0 = vreinterpretq_u8_u64(vld1q_u64(R_chg));
+                uint8_t k0 = c_idx[0];
+                Py_ssize_t i = 0;
+                for (; i + 4 <= U; i += 4) {
+                    uint32x4_t d4 = hapla_pop4_q2_neon(vr0, X + i * 2);
+                    uint32x4_t b4 = vld1q_u32(d_vec + i);
+                    if (vmaxvq_u32(vcleq_u32(d4, b4))) {
+                        uint32_t ds[4];
+                        vst1q_u32(ds, d4);
+                        for (int t = 0; t < 4; t++) {
+                            Py_ssize_t idx = i + t;
+                            uint32_t d = ds[t], bi = d_vec[idx];
+                            if (is_max ? (d <= bi && z[idx] != k0) : (d < bi || (d == bi && k0 > z[idx]))) {
+                                d_vec[idx] = d;
+                                hit_idx[n_hit] = (uint32_t)idx;
+                                hit_dst[n_hit++] = k0;
+                            }
+                        }
+                    }
+                }
+                for (; i < U; i++) {
+                    uint32_t d = (uint32_t)vaddlvq_u8(hapla_xor_cnt2_neon(X + i * 2, R_chg));
+                    uint32_t bi = d_vec[i];
+                    if (is_max ? (d <= bi && z[i] != k0) : (d < bi || (d == bi && k0 > z[i]))) {
+                        d_vec[i] = d;
+                        hit_idx[n_hit] = (uint32_t)i;
+                        hit_dst[n_hit++] = k0;
+                    }
+                }
+                return n_hit;
+            }
+            uint32_t inv_k[256];
+            for (int m = 0; m < changed; m++) inv_k[m] = 255u - (uint32_t)c_idx[m];
+            uint32x4_t v255 = vdupq_n_u32(255u);
+            Py_ssize_t i = 0;
+            for (; i + 4 <= U; i += 4) {
+                uint32x4_t b4 = vld1q_u32(d_vec + i);
+                uint32_t ztmp[4] = { z[i], z[i + 1], z[i + 2], z[i + 3] };
+                uint32x4_t z4 = vld1q_u32(ztmp);
+                uint32x4_t vinit = vorrq_u32(vshlq_n_u32(b4, 8), vsubq_u32(v255, z4));
+                uint32x4_t vbest = vinit;
+                for (int m = 0; m < changed; m++) {
+                    uint8x16_t vr = vreinterpretq_u8_u64(vld1q_u64(R_chg + (Py_ssize_t)m * 2));
+                    uint32x4_t d4 = hapla_pop4_q2_neon(vr, X + i * 2);
+                    uint32x4_t vc = vorrq_u32(vshlq_n_u32(d4, 8), vdupq_n_u32(inv_k[m]));
+                    vbest = vminq_u32(vbest, vc);
+                }
+                if (vmaxvq_u32(vcgtq_u32(vinit, vbest))) {
+                    uint32_t out[4], ini[4];
+                    vst1q_u32(out, vbest);
+                    vst1q_u32(ini, vinit);
+                    for (int t = 0; t < 4; t++) {
+                        if (out[t] < ini[t]) {
+                            Py_ssize_t idx = i + t;
+                            d_vec[idx] = out[t] >> 8;
+                            hit_idx[n_hit] = (uint32_t)idx;
+                            hit_dst[n_hit++] = (uint8_t)(255u - (out[t] & 255u));
+                        }
+                    }
+                }
+            }
+            for (; i < U; i++) {
+                uint32_t init = (d_vec[i] << 8) | (255u - (uint32_t)z[i]), best = init;
+                for (int m = 0; m < changed; m++) {
+                    uint32_t d = (uint32_t)vaddlvq_u8(
+                        hapla_xor_cnt2_neon(X + i * 2, R_chg + (Py_ssize_t)m * 2)
+                    );
+                    uint32_t c0 = (d << 8) | inv_k[m];
+                    if (c0 < best) best = c0;
+                }
+                if (best < init) {
+                    d_vec[i] = best >> 8;
+                    hit_idx[n_hit] = (uint32_t)i;
+                    hit_dst[n_hit++] = (uint8_t)(255u - (best & 255u));
                 }
             }
             return n_hit;
@@ -289,9 +420,7 @@ cdef extern from *:
                     uint32_t lb = px >= pr ? px - pr : pr - px;
                     if (lb > best || (lb == best && k <= dst)) continue;
                 }
-                uint32_t d = Q == 1
-                    ? (unsigned)__builtin_popcountll(xi[0] ^ R_chg[m])
-                    : hapla_dist_lim_nat(xi, R_chg + (Py_ssize_t)m * Q, Q, best);
+                uint32_t d = hapla_dist_lim_nat(xi, R_chg + (Py_ssize_t)m * Q, Q, best);
                 if (d < best || (d == best && k > dst)) { best = d; dst = k; }
             }
             if (dst != old) {
@@ -302,6 +431,96 @@ cdef extern from *:
             }
         }
         return n_hit;
+    }
+
+    static void hapla_best4_neon(
+        const uint64_t *__restrict X, const uint32_t *__restrict m_idx, Py_ssize_t n_m,
+        const uint64_t *__restrict R, int K, Py_ssize_t Q, uint32_t B, uint8_t *__restrict out_dst
+    ) {
+        uint64_t init = ((uint64_t)(B + 1) << 8) | 255u;
+        Py_ssize_t t = 0;
+        if (Q == 2) {
+            for (; t + 4 <= n_m; t += 4) {
+                uint8x16_t x0 = vreinterpretq_u8_u64(vld1q_u64(X + (Py_ssize_t)m_idx[t + 0] * 2));
+                uint8x16_t x1 = vreinterpretq_u8_u64(vld1q_u64(X + (Py_ssize_t)m_idx[t + 1] * 2));
+                uint8x16_t x2 = vreinterpretq_u8_u64(vld1q_u64(X + (Py_ssize_t)m_idx[t + 2] * 2));
+                uint8x16_t x3 = vreinterpretq_u8_u64(vld1q_u64(X + (Py_ssize_t)m_idx[t + 3] * 2));
+                uint32x4_t vbest = vdupq_n_u32(((B + 1) << 8) | 255u);
+                for (int k = 0; k < K; k++) {
+                    uint8x16_t vr = vreinterpretq_u8_u64(vld1q_u64(R + (Py_ssize_t)k * 2));
+                    uint8x16_t c0 = vcntq_u8(veorq_u8(x0, vr));
+                    uint8x16_t c1 = vcntq_u8(veorq_u8(x1, vr));
+                    uint8x16_t c2 = vcntq_u8(veorq_u8(x2, vr));
+                    uint8x16_t c3 = vcntq_u8(veorq_u8(x3, vr));
+                    uint32x4_t d4 = vpaddlq_u16(vpaddlq_u8(vpaddq_u8(vpaddq_u8(c0, c1), vpaddq_u8(c2, c3))));
+                    uint32x4_t vc = vorrq_u32(vshlq_n_u32(d4, 8), vdupq_n_u32(255u - (uint32_t)k));
+                    vbest = vminq_u32(vbest, vc);
+                }
+                uint32_t bs[4];
+                vst1q_u32(bs, vbest);
+                out_dst[t + 0] = (uint8_t)(255u - (bs[0] & 255u));
+                out_dst[t + 1] = (uint8_t)(255u - (bs[1] & 255u));
+                out_dst[t + 2] = (uint8_t)(255u - (bs[2] & 255u));
+                out_dst[t + 3] = (uint8_t)(255u - (bs[3] & 255u));
+            }
+        } else {
+            for (; t + 4 <= n_m; t += 4) {
+                const uint64_t *__restrict p0 = X + (Py_ssize_t)m_idx[t + 0] * Q;
+                const uint64_t *__restrict p1 = X + (Py_ssize_t)m_idx[t + 1] * Q;
+                const uint64_t *__restrict p2 = X + (Py_ssize_t)m_idx[t + 2] * Q;
+                const uint64_t *__restrict p3 = X + (Py_ssize_t)m_idx[t + 3] * Q;
+                uint64_t b0 = init, b1 = init, b2 = init, b3 = init;
+                for (int k = 0; k < K; k++) {
+                    const uint64_t *__restrict rk = R + (Py_ssize_t)k * Q;
+                    uint64_t ik = (uint64_t)(255u - (uint32_t)k);
+                    uint32_t d0 = 0, d1 = 0, d2 = 0, d3 = 0;
+                    Py_ssize_t q = 0;
+                    while (q + 2 <= Q) {
+                        Py_ssize_t q_end = q + 60 < Q ? q + 60 : Q;
+                        uint8x16_t a0 = vdupq_n_u8(0), a1 = vdupq_n_u8(0);
+                        uint8x16_t a2 = vdupq_n_u8(0), a3 = vdupq_n_u8(0);
+                        for (; q + 2 <= q_end; q += 2) {
+                            uint8x16_t vr = vreinterpretq_u8_u64(vld1q_u64(rk + q));
+                            a0 = vaddq_u8(a0, vcntq_u8(veorq_u8(vreinterpretq_u8_u64(vld1q_u64(p0 + q)), vr)));
+                            a1 = vaddq_u8(a1, vcntq_u8(veorq_u8(vreinterpretq_u8_u64(vld1q_u64(p1 + q)), vr)));
+                            a2 = vaddq_u8(a2, vcntq_u8(veorq_u8(vreinterpretq_u8_u64(vld1q_u64(p2 + q)), vr)));
+                            a3 = vaddq_u8(a3, vcntq_u8(veorq_u8(vreinterpretq_u8_u64(vld1q_u64(p3 + q)), vr)));
+                        }
+                        d0 += (uint32_t)vaddlvq_u8(a0);
+                        d1 += (uint32_t)vaddlvq_u8(a1);
+                        d2 += (uint32_t)vaddlvq_u8(a2);
+                        d3 += (uint32_t)vaddlvq_u8(a3);
+                    }
+                    if (q < Q) {
+                        uint64_t rv = rk[q];
+                        d0 += (unsigned)__builtin_popcountll(p0[q] ^ rv);
+                        d1 += (unsigned)__builtin_popcountll(p1[q] ^ rv);
+                        d2 += (unsigned)__builtin_popcountll(p2[q] ^ rv);
+                        d3 += (unsigned)__builtin_popcountll(p3[q] ^ rv);
+                    }
+                    uint64_t c0 = ((uint64_t)d0 << 8) | ik, c1 = ((uint64_t)d1 << 8) | ik;
+                    uint64_t c2 = ((uint64_t)d2 << 8) | ik, c3 = ((uint64_t)d3 << 8) | ik;
+                    if (c0 < b0) b0 = c0;
+                    if (c1 < b1) b1 = c1;
+                    if (c2 < b2) b2 = c2;
+                    if (c3 < b3) b3 = c3;
+                }
+                out_dst[t + 0] = (uint8_t)(255u - (b0 & 255u));
+                out_dst[t + 1] = (uint8_t)(255u - (b1 & 255u));
+                out_dst[t + 2] = (uint8_t)(255u - (b2 & 255u));
+                out_dst[t + 3] = (uint8_t)(255u - (b3 & 255u));
+            }
+        }
+        for (; t < n_m; t++) {
+            const uint64_t *__restrict p0 = X + (Py_ssize_t)m_idx[t] * Q;
+            uint64_t b0 = init;
+            for (int k = 0; k < K; k++) {
+                uint32_t d0 = hapla_dist_words_nat(p0, R + (Py_ssize_t)k * Q, Q);
+                uint64_t c0 = ((uint64_t)d0 << 8) | (uint64_t)(255u - (uint32_t)k);
+                if (c0 < b0) b0 = c0;
+            }
+            out_dst[t] = (uint8_t)(255u - (b0 & 255u));
+        }
     }
 
     static inline uint64_t hapla_median_word(
@@ -1099,17 +1318,27 @@ cdef extern from *:
             int m = 0;
             if (n_act >= 4) {
                 __m512i vx = _mm512_broadcast_i32x4(_mm_loadu_si128((const __m128i *)x));
+                const __m512i perm_ev = _mm512_setr_epi64(0, 2, 4, 6, 0, 2, 4, 6);
+                const __m512i perm_od = _mm512_setr_epi64(1, 3, 5, 7, 1, 3, 5, 7);
+                const __m256i v255 = _mm256_set1_epi64x(255);
+                __m256i vbest = _mm256_set1_epi64x((long long)best);
                 for (; m + 4 <= n_act; m += 4) {
                     __m512i vp = _mm512_popcnt_epi64(
                         _mm512_xor_si512(vx, _mm512_loadu_si512((const void *)(R_act + (Py_ssize_t)m * 2)))
                     );
-                    uint64_t cnt[8];
-                    _mm512_storeu_si512((void *)cnt, vp);
-                    for (int t = 0; t < 4; t++) {
-                        uint64_t c = ((cnt[2 * t] + cnt[2 * t + 1]) << 8) | (uint64_t)(255u - act_idx[m + t]);
-                        if (c < best) best = c;
-                    }
+                    __m256i vd = _mm256_add_epi64(
+                        _mm512_castsi512_si256(_mm512_permutexvar_epi64(perm_ev, vp)),
+                        _mm512_castsi512_si256(_mm512_permutexvar_epi64(perm_od, vp))
+                    );
+                    int k4i;
+                    memcpy(&k4i, act_idx + m, 4);
+                    __m256i vk = _mm256_cvtepu8_epi64(_mm_cvtsi32_si128(k4i));
+                    __m256i vc = _mm256_or_si256(_mm256_slli_epi64(vd, 8), _mm256_sub_epi64(v255, vk));
+                    vbest = _mm256_min_epu64(vbest, vc);
                 }
+                __m128i b128 = _mm_min_epu64(_mm256_castsi256_si128(vbest), _mm256_extracti128_si256(vbest, 1));
+                b128 = _mm_min_epu64(b128, _mm_unpackhi_epi64(b128, b128));
+                best = (uint64_t)_mm_cvtsi128_si64(b128);
             }
             uint64_t x0 = x[0], x1 = x[1];
             for (; m < n_act; m++) {
@@ -1270,6 +1499,108 @@ cdef extern from *:
             }
             return n_hit;
         }
+        if (Q == 2) {
+            if (changed == 1) {
+                __m512i vr0 = _mm512_broadcast_i32x4(_mm_loadu_si128((const __m128i *)R_chg));
+                uint8_t k0 = c_idx[0];
+                const __m512i perm_ev = _mm512_setr_epi64(0, 2, 4, 6, 0, 2, 4, 6);
+                const __m512i perm_od = _mm512_setr_epi64(1, 3, 5, 7, 1, 3, 5, 7);
+                Py_ssize_t i = 0;
+                for (; i + 4 <= U; i += 4) {
+                    __m512i vp = _mm512_popcnt_epi64(
+                        _mm512_xor_si512(_mm512_loadu_si512((const void *)(X + i * 2)), vr0)
+                    );
+                    __m256i sum64 = _mm256_add_epi64(
+                        _mm512_castsi512_si256(_mm512_permutexvar_epi64(perm_ev, vp)),
+                        _mm512_castsi512_si256(_mm512_permutexvar_epi64(perm_od, vp))
+                    );
+                    __m128i vd = _mm256_cvtepi64_epi32(sum64);
+                    __m128i vb = _mm_loadu_si128((const __m128i *)(d_vec + i));
+                    __mmask8 hm = _mm_cmple_epu32_mask(vd, vb);
+                    if (__builtin_expect(hm != 0, 0)) {
+                        uint32_t ds[4];
+                        _mm_storeu_si128((__m128i *)ds, vd);
+                        unsigned mask = (unsigned)hm;
+                        while (mask) {
+                            unsigned t = (unsigned)__builtin_ctz(mask);
+                            mask &= mask - 1u;
+                            Py_ssize_t idx = i + (Py_ssize_t)t;
+                            uint32_t d = ds[t], bi = d_vec[idx];
+                            if (is_max ? (z[idx] != k0) : (d < bi || k0 > z[idx])) {
+                                d_vec[idx] = d;
+                                hit_idx[n_hit] = (uint32_t)idx;
+                                hit_dst[n_hit++] = k0;
+                            }
+                        }
+                    }
+                }
+                uint64_t r0 = R_chg[0], r1 = R_chg[1];
+                for (; i < U; i++) {
+                    uint32_t d = (unsigned)__builtin_popcountll(X[2 * i] ^ r0)
+                               + (unsigned)__builtin_popcountll(X[2 * i + 1] ^ r1);
+                    uint32_t bi = d_vec[i];
+                    if (__builtin_expect(d <= bi, 0) && (is_max ? (z[i] != k0) : (d < bi || k0 > z[i]))) {
+                        d_vec[i] = d; hit_idx[n_hit] = (uint32_t)i; hit_dst[n_hit++] = k0;
+                    }
+                }
+                return n_hit;
+            }
+            uint64_t inv_k[256];
+            for (int m = 0; m < changed; m++) inv_k[m] = (uint64_t)(255u - c_idx[m]);
+            const __m512i perm_ev = _mm512_setr_epi64(0, 2, 4, 6, 0, 2, 4, 6);
+            const __m512i perm_od = _mm512_setr_epi64(1, 3, 5, 7, 1, 3, 5, 7);
+            const __m256i v255 = _mm256_set1_epi64x(255);
+            Py_ssize_t i = 0;
+            for (; i + 4 <= U; i += 4) {
+                __m512i vx = _mm512_loadu_si512((const void *)(X + i * 2));
+                __m256i vb = _mm256_cvtepu32_epi64(_mm_loadu_si128((const __m128i *)(d_vec + i)));
+                int z4i;
+                memcpy(&z4i, z + i, 4);
+                __m256i vz = _mm256_cvtepu8_epi64(_mm_cvtsi32_si128(z4i));
+                __m256i vinit = _mm256_or_si256(_mm256_slli_epi64(vb, 8), _mm256_sub_epi64(v255, vz));
+                __m256i vbest = vinit;
+                for (int m = 0; m < changed; m++) {
+                    __m512i vr = _mm512_broadcast_i32x4(_mm_loadu_si128((const __m128i *)(R_chg + (Py_ssize_t)m * 2)));
+                    __m512i vp = _mm512_popcnt_epi64(_mm512_xor_si512(vx, vr));
+                    __m256i vd = _mm256_add_epi64(
+                        _mm512_castsi512_si256(_mm512_permutexvar_epi64(perm_ev, vp)),
+                        _mm512_castsi512_si256(_mm512_permutexvar_epi64(perm_od, vp))
+                    );
+                    __m256i vc = _mm256_or_si256(_mm256_slli_epi64(vd, 8), _mm256_set1_epi64x((long long)inv_k[m]));
+                    vbest = _mm256_min_epu64(vbest, vc);
+                }
+                __mmask8 hm = _mm256_cmpneq_epu64_mask(vbest, vinit);
+                if (__builtin_expect(hm != 0, 0)) {
+                    uint64_t out[4];
+                    _mm256_storeu_si256((__m256i *)out, vbest);
+                    unsigned mask = (unsigned)hm;
+                    while (mask) {
+                        unsigned t = (unsigned)__builtin_ctz(mask);
+                        mask &= mask - 1u;
+                        Py_ssize_t idx = i + (Py_ssize_t)t;
+                        d_vec[idx] = (uint32_t)(out[t] >> 8);
+                        hit_idx[n_hit] = (uint32_t)idx;
+                        hit_dst[n_hit++] = (uint8_t)(255u - (out[t] & 255u));
+                    }
+                }
+            }
+            for (; i < U; i++) {
+                uint64_t x0 = X[2 * i], x1 = X[2 * i + 1];
+                uint64_t init = ((uint64_t)d_vec[i] << 8) | (uint64_t)(255u - z[i]), best = init;
+                for (int m = 0; m < changed; m++) {
+                    const uint64_t *r = R_chg + (Py_ssize_t)m * 2;
+                    uint64_t d = (uint64_t)(__builtin_popcountll(x0 ^ r[0]) + __builtin_popcountll(x1 ^ r[1]));
+                    uint64_t c0 = (d << 8) | inv_k[m];
+                    if (c0 < best) best = c0;
+                }
+                if (__builtin_expect(best < init, 0)) {
+                    d_vec[i] = (uint32_t)(best >> 8);
+                    hit_idx[n_hit] = (uint32_t)i;
+                    hit_dst[n_hit++] = (uint8_t)(255u - (best & 255u));
+                }
+            }
+            return n_hit;
+        }
         for (Py_ssize_t i = 0; i < U; i++) {
             uint32_t best = d_vec[i], px = Q > 16 ? pop_X[i] : 0;
             uint8_t old = z[i], dst = old;
@@ -1326,15 +1657,216 @@ cdef extern from *:
     #endif
     #endif
 
+    #if HAPLA_AVX2 && HAPLA_POPCNT
+    #if !(HAPLA_AVX2_NATIVE && HAPLA_POPCNT_NATIVE)
+    #define HAPLA_TARGET_AVX2_POP_INL __attribute__((target("avx2,popcnt"), always_inline))
+    #define HAPLA_TARGET_AVX2_POP __attribute__((target("avx2,popcnt"), noinline))
+    #else
+    #define HAPLA_TARGET_AVX2_POP_INL
+    #define HAPLA_TARGET_AVX2_POP
+    #endif
+
+    HAPLA_TARGET_AVX2_POP_INL
+    static inline __m256i hapla_popcnt256_vpshufb(__m256i v) {
+        const __m256i lut = _mm256_setr_epi8(
+            0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4,
+            0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4
+        );
+        const __m256i lm = _mm256_set1_epi8(0x0F);
+        __m256i lo = _mm256_and_si256(v, lm);
+        __m256i hi = _mm256_and_si256(_mm256_srli_epi16(v, 4), lm);
+        return _mm256_sad_epu8(
+            _mm256_add_epi8(_mm256_shuffle_epi8(lut, lo), _mm256_shuffle_epi8(lut, hi)),
+            _mm256_setzero_si256()
+        );
+    }
+
+    HAPLA_TARGET_AVX2_POP_INL
+    static inline void hapla_csa256(__m256i *h, __m256i *l, __m256i a, __m256i b, __m256i c) {
+        __m256i u = _mm256_xor_si256(a, b);
+        *h = _mm256_or_si256(_mm256_and_si256(a, b), _mm256_and_si256(u, c));
+        *l = _mm256_xor_si256(u, c);
+    }
+
+    HAPLA_TARGET_AVX2_POP_INL
+    static inline uint32_t hapla_hsum_u64_avx2(__m256i v) {
+        __m128i s = _mm_add_epi64(_mm256_castsi256_si128(v), _mm256_extracti128_si256(v, 1));
+        return (uint32_t)_mm_cvtsi128_si32(_mm_add_epi64(s, _mm_unpackhi_epi64(s, s)));
+    }
+
+    HAPLA_TARGET_AVX2_POP_INL
+    static inline uint32_t hapla_dist_words_avx2(
+        const uint64_t *__restrict a, const uint64_t *__restrict b, Py_ssize_t Q
+    ) {
+        if (Q < 8) {
+            uint32_t d = 0;
+            for (Py_ssize_t q = 0; q < Q; q++) d += (unsigned)__builtin_popcountll(a[q] ^ b[q]);
+            return d;
+        }
+        __m256i total = _mm256_setzero_si256();
+        __m256i ones = _mm256_setzero_si256();
+        __m256i twos = _mm256_setzero_si256();
+        __m256i fours = _mm256_setzero_si256();
+        __m256i eights = _mm256_setzero_si256();
+        Py_ssize_t q = 0;
+        for (; q + 32 <= Q; q += 32) {
+            __m256i x0 = _mm256_xor_si256(_mm256_loadu_si256((const __m256i *)(a + q +  0)), _mm256_loadu_si256((const __m256i *)(b + q +  0)));
+            __m256i x1 = _mm256_xor_si256(_mm256_loadu_si256((const __m256i *)(a + q +  4)), _mm256_loadu_si256((const __m256i *)(b + q +  4)));
+            __m256i x2 = _mm256_xor_si256(_mm256_loadu_si256((const __m256i *)(a + q +  8)), _mm256_loadu_si256((const __m256i *)(b + q +  8)));
+            __m256i x3 = _mm256_xor_si256(_mm256_loadu_si256((const __m256i *)(a + q + 12)), _mm256_loadu_si256((const __m256i *)(b + q + 12)));
+            __m256i x4 = _mm256_xor_si256(_mm256_loadu_si256((const __m256i *)(a + q + 16)), _mm256_loadu_si256((const __m256i *)(b + q + 16)));
+            __m256i x5 = _mm256_xor_si256(_mm256_loadu_si256((const __m256i *)(a + q + 20)), _mm256_loadu_si256((const __m256i *)(b + q + 20)));
+            __m256i x6 = _mm256_xor_si256(_mm256_loadu_si256((const __m256i *)(a + q + 24)), _mm256_loadu_si256((const __m256i *)(b + q + 24)));
+            __m256i x7 = _mm256_xor_si256(_mm256_loadu_si256((const __m256i *)(a + q + 28)), _mm256_loadu_si256((const __m256i *)(b + q + 28)));
+            __m256i ta, tb, fa, fb, ea;
+            hapla_csa256(&ta, &ones, ones, x0, x1);
+            hapla_csa256(&tb, &ones, ones, x2, x3);
+            hapla_csa256(&fa, &twos, twos, ta, tb);
+            hapla_csa256(&ta, &ones, ones, x4, x5);
+            hapla_csa256(&tb, &ones, ones, x6, x7);
+            hapla_csa256(&fb, &twos, twos, ta, tb);
+            hapla_csa256(&ea, &fours, fours, fa, fb);
+            hapla_csa256(&ta, &eights, eights, ea, _mm256_setzero_si256());
+            total = _mm256_add_epi64(total, hapla_popcnt256_vpshufb(ta));
+        }
+        total = _mm256_slli_epi64(total, 4);
+        total = _mm256_add_epi64(total, _mm256_slli_epi64(hapla_popcnt256_vpshufb(eights), 3));
+        total = _mm256_add_epi64(total, _mm256_slli_epi64(hapla_popcnt256_vpshufb(fours), 2));
+        total = _mm256_add_epi64(total, _mm256_slli_epi64(hapla_popcnt256_vpshufb(twos), 1));
+        total = _mm256_add_epi64(total, hapla_popcnt256_vpshufb(ones));
+        for (; q + 4 <= Q; q += 4) {
+            __m256i xv = _mm256_xor_si256(
+                _mm256_loadu_si256((const __m256i *)(a + q)),
+                _mm256_loadu_si256((const __m256i *)(b + q))
+            );
+            total = _mm256_add_epi64(total, hapla_popcnt256_vpshufb(xv));
+        }
+        uint32_t d = hapla_hsum_u64_avx2(total);
+        for (; q < Q; q++) d += (unsigned)__builtin_popcountll(a[q] ^ b[q]);
+        return d;
+    }
+
+    HAPLA_TARGET_AVX2_POP_INL
+    static inline uint32_t hapla_dist_lim_avx2(
+        const uint64_t *__restrict a, const uint64_t *__restrict b, Py_ssize_t Q, uint32_t best
+    ) {
+        if (Q <= 16) return hapla_dist_words_avx2(a, b, Q);
+        uint32_t d = 0;
+        Py_ssize_t q = 0;
+        for (; q + 16 <= Q; q += 16) {
+            d += hapla_dist_words_avx2(a + q, b + q, 16);
+            if (d > best) return d;
+        }
+        if (q < Q) d += hapla_dist_words_avx2(a + q, b + q, Q - q);
+        return d;
+    }
+
+    HAPLA_TARGET_AVX2_POP
+    static void hapla_pop_rows_avx2_wide(
+        const uint64_t *__restrict X, uint32_t *__restrict pop_X, Py_ssize_t U, Py_ssize_t Q
+    ) {
+        for (Py_ssize_t i = 0; i < U; i++) {
+            const uint64_t *__restrict xi = X + i * Q;
+            __m256i total = _mm256_setzero_si256();
+            __m256i ones = _mm256_setzero_si256();
+            __m256i twos = _mm256_setzero_si256();
+            __m256i fours = _mm256_setzero_si256();
+            Py_ssize_t q = 0;
+            for (; q + 16 <= Q; q += 16) {
+                __m256i ta, tb, fa;
+                hapla_csa256(&ta, &ones, ones, _mm256_loadu_si256((const __m256i *)(xi + q + 0)), _mm256_loadu_si256((const __m256i *)(xi + q + 4)));
+                hapla_csa256(&tb, &ones, ones, _mm256_loadu_si256((const __m256i *)(xi + q + 8)), _mm256_loadu_si256((const __m256i *)(xi + q + 12)));
+                hapla_csa256(&fa, &twos, twos, ta, tb);
+                hapla_csa256(&ta, &fours, fours, fa, _mm256_setzero_si256());
+                total = _mm256_add_epi64(total, hapla_popcnt256_vpshufb(ta));
+            }
+            total = _mm256_slli_epi64(total, 3);
+            total = _mm256_add_epi64(total, _mm256_slli_epi64(hapla_popcnt256_vpshufb(fours), 2));
+            total = _mm256_add_epi64(total, _mm256_slli_epi64(hapla_popcnt256_vpshufb(twos), 1));
+            total = _mm256_add_epi64(total, hapla_popcnt256_vpshufb(ones));
+            for (; q + 4 <= Q; q += 4) {
+                total = _mm256_add_epi64(total, hapla_popcnt256_vpshufb(_mm256_loadu_si256((const __m256i *)(xi + q))));
+            }
+            uint32_t s = hapla_hsum_u64_avx2(total);
+            for (; q < Q; q++) s += (unsigned)__builtin_popcountll(xi[q]);
+            pop_X[i] = s;
+        }
+    }
+
+    HAPLA_TARGET_AVX2_POP
+    static uint8_t hapla_best_center_avx2_wide(
+        const uint64_t *__restrict x, uint32_t px, const uint64_t *__restrict R_act,
+        const uint32_t *__restrict pop_R_act, const uint8_t *__restrict act_idx,
+        int n_act, Py_ssize_t Q, uint32_t B, uint32_t *__restrict best_out
+    ) {
+        uint64_t best = ((uint64_t)(B + 1) << 8) | 255u;
+        for (int m = 0; m < n_act; m++) {
+            uint32_t bd = (uint32_t)(best >> 8);
+            if (Q > 16) {
+                uint32_t pr = pop_R_act[m];
+                uint32_t lb = px >= pr ? px - pr : pr - px;
+                if (lb > bd) continue;
+            }
+            uint64_t d = (uint64_t)hapla_dist_lim_avx2(x, R_act + (Py_ssize_t)m * Q, Q, bd);
+            uint64_t c = (d << 8) | (uint64_t)(255u - act_idx[m]);
+            if (c < best) best = c;
+        }
+        *best_out = (uint32_t)(best >> 8);
+        return (uint8_t)(255u - (best & 255u));
+    }
+
+    HAPLA_TARGET_AVX2_POP
+    static Py_ssize_t hapla_scan_chg_avx2_wide(
+        const uint64_t *__restrict X, const uint32_t *__restrict pop_X,
+        uint32_t *__restrict d_vec, const uint8_t *__restrict z,
+        const uint64_t *__restrict R_chg, const uint32_t *__restrict pop_R_chg,
+        const uint8_t *__restrict c_idx, int changed, int is_max,
+        uint32_t *__restrict hit_idx, uint8_t *__restrict hit_dst, Py_ssize_t U, Py_ssize_t Q
+    ) {
+        (void)is_max;
+        Py_ssize_t n_hit = 0;
+        for (Py_ssize_t i = 0; i < U; i++) {
+            uint32_t best = d_vec[i], px = Q > 16 ? pop_X[i] : 0;
+            uint8_t old = z[i], dst = old;
+            const uint64_t *__restrict xi = X + i * Q;
+            for (int m = 0; m < changed; m++) {
+                uint8_t k = c_idx[m];
+                if (Q > 16) {
+                    uint32_t pr = pop_R_chg[m];
+                    uint32_t lb = px >= pr ? px - pr : pr - px;
+                    if (lb > best || (lb == best && k <= dst)) continue;
+                }
+                uint32_t d = hapla_dist_lim_avx2(xi, R_chg + (Py_ssize_t)m * Q, Q, best);
+                if (d < best || (d == best && k > dst)) { best = d; dst = k; }
+            }
+            if (dst != old) {
+                d_vec[i] = best; hit_idx[n_hit] = (uint32_t)i; hit_dst[n_hit++] = dst;
+            }
+        }
+        return n_hit;
+    }
+    #endif
+
     static inline void hapla_pop_rows(
         const uint64_t *X, uint32_t *pop_X, Py_ssize_t U, Py_ssize_t Q
     ) {
+        #if HAPLA_AVX2 && HAPLA_POPCNT
+        if (Q >= 8 && !hapla_has_avx512_popcnt() && hapla_has_avx2() && hapla_has_popcnt()) {
+            hapla_pop_rows_avx2_wide(X, pop_X, U, Q);
+            return;
+        }
+        #endif
         HAPLA_CALL(hapla_pop_rows, X, pop_X, U, Q);
     }
     static inline uint8_t hapla_best_center(
         const uint64_t *x, uint32_t px, const uint64_t *R_act, const uint32_t *pop_R_act,
         const uint8_t *act_idx, int n_act, Py_ssize_t Q, uint32_t B, uint32_t *best_out
     ) {
+        #if HAPLA_AVX2 && HAPLA_POPCNT
+        if (Q >= 8 && !hapla_has_avx512_popcnt() && hapla_has_avx2() && hapla_has_popcnt()) {
+            return hapla_best_center_avx2_wide(x, px, R_act, pop_R_act, act_idx, n_act, Q, B, best_out);
+        }
+        #endif
         return HAPLA_CALL(hapla_best_center, x, px, R_act, pop_R_act, act_idx, n_act, Q, B, best_out);
     }
     static inline void hapla_best_batch(
@@ -1348,6 +1880,13 @@ cdef extern from *:
         const uint64_t *R_chg, const uint32_t *pop_R_chg, const uint8_t *c_idx, int changed,
         int is_max, uint32_t *hit_idx, uint8_t *hit_dst, Py_ssize_t U, Py_ssize_t Q
     ) {
+        #if HAPLA_AVX2 && HAPLA_POPCNT
+        if (Q >= 8 && !hapla_has_avx512_popcnt() && hapla_has_avx2() && hapla_has_popcnt()) {
+            return hapla_scan_chg_avx2_wide(
+                X, pop_X, d_vec, z, R_chg, pop_R_chg, c_idx, changed, is_max, hit_idx, hit_dst, U, Q
+            );
+        }
+        #endif
         return HAPLA_CALL(
             hapla_scan_chg, X, pop_X, d_vec, z, R_chg, pop_R_chg, c_idx, changed, is_max,
             hit_idx, hit_dst, U, Q
@@ -1402,7 +1941,133 @@ cdef extern from *:
         return 0;
     }
 
+    #if HAPLA_AVX512
+    HAPLA_TARGET_AVX512
+    static uint32_t hapla_max_u32_avx512(const uint32_t *__restrict d, Py_ssize_t U) {
+        __m512i m0 = _mm512_setzero_si512(), m1 = _mm512_setzero_si512();
+        Py_ssize_t i = 0;
+        for (; i + 32 <= U; i += 32) {
+            m0 = _mm512_max_epu32(m0, _mm512_loadu_si512((const void *)(d + i)));
+            m1 = _mm512_max_epu32(m1, _mm512_loadu_si512((const void *)(d + i + 16)));
+        }
+        m0 = _mm512_max_epu32(m0, m1);
+        for (; i + 16 <= U; i += 16) {
+            m0 = _mm512_max_epu32(m0, _mm512_loadu_si512((const void *)(d + i)));
+        }
+        uint32_t mx = _mm512_reduce_max_epu32(m0);
+        for (; i < U; i++) if (d[i] > mx) mx = d[i];
+        return mx;
+    }
+
+    HAPLA_TARGET_AVX512
+    static void hapla_furthest_blk_avx512(
+        const uint64_t *__restrict X, const uint32_t *__restrict w,
+        const uint32_t *__restrict d, Py_ssize_t beg, Py_ssize_t end,
+        Py_ssize_t Q, uint32_t best_d, Py_ssize_t *io_best, uint32_t *io_w
+    ) {
+        Py_ssize_t best = *io_best, i = beg;
+        uint32_t best_w = *io_w;
+        __m512i vb = _mm512_set1_epi32((int)best_d);
+        for (; i + 16 <= end; i += 16) {
+            __mmask16 hm = _mm512_cmpeq_epi32_mask(_mm512_loadu_si512((const void *)(d + i)), vb);
+            if (__builtin_expect(hm != 0, 0)) {
+                unsigned mask = (unsigned)hm;
+                while (mask) {
+                    unsigned t = (unsigned)__builtin_ctz(mask);
+                    mask &= mask - 1u;
+                    Py_ssize_t idx = i + (Py_ssize_t)t;
+                    uint32_t wi = w[idx];
+                    if (best < 0 || wi > best_w || (wi == best_w && (
+                        Q == 1 ? (X[idx] < X[best]) : hapla_precedes_c(X + idx * Q, X + best * Q, Q)
+                    ))) {
+                        best = idx; best_w = wi;
+                    }
+                }
+            }
+        }
+        for (; i < end; i++) {
+            if (d[i] != best_d) continue;
+            uint32_t wi = w[i];
+            if (best < 0 || wi > best_w || (wi == best_w && (
+                Q == 1 ? (X[i] < X[best]) : hapla_precedes_c(X + i * Q, X + best * Q, Q)
+            ))) {
+                best = i; best_w = wi;
+            }
+        }
+        *io_best = best;
+        *io_w = best_w;
+    }
+    #endif
+
+    #if HAPLA_AVX2
+    HAPLA_TARGET_AVX2
+    static uint32_t hapla_max_u32_avx2(const uint32_t *__restrict d, Py_ssize_t U) {
+        __m256i m0 = _mm256_setzero_si256(), m1 = _mm256_setzero_si256();
+        Py_ssize_t i = 0;
+        for (; i + 16 <= U; i += 16) {
+            m0 = _mm256_max_epu32(m0, _mm256_loadu_si256((const __m256i *)(d + i)));
+            m1 = _mm256_max_epu32(m1, _mm256_loadu_si256((const __m256i *)(d + i + 8)));
+        }
+        m0 = _mm256_max_epu32(m0, m1);
+        for (; i + 8 <= U; i += 8) {
+            m0 = _mm256_max_epu32(m0, _mm256_loadu_si256((const __m256i *)(d + i)));
+        }
+        __m128i lo = _mm_max_epu32(_mm256_castsi256_si128(m0), _mm256_extracti128_si256(m0, 1));
+        uint32_t tmp[4];
+        _mm_storeu_si128((__m128i *)tmp, lo);
+        uint32_t mx = tmp[0] > tmp[1] ? tmp[0] : tmp[1];
+        if (tmp[2] > mx) mx = tmp[2];
+        if (tmp[3] > mx) mx = tmp[3];
+        for (; i < U; i++) if (d[i] > mx) mx = d[i];
+        return mx;
+    }
+
+    HAPLA_TARGET_AVX2
+    static void hapla_furthest_blk_avx2(
+        const uint64_t *__restrict X, const uint32_t *__restrict w,
+        const uint32_t *__restrict d, Py_ssize_t beg, Py_ssize_t end,
+        Py_ssize_t Q, uint32_t best_d, Py_ssize_t *io_best, uint32_t *io_w
+    ) {
+        Py_ssize_t best = *io_best, i = beg;
+        uint32_t best_w = *io_w;
+        __m256i vb = _mm256_set1_epi32((int)best_d);
+        for (; i + 16 <= end; i += 16) {
+            __m256i e0 = _mm256_cmpeq_epi32(_mm256_loadu_si256((const __m256i *)(d + i)), vb);
+            __m256i e1 = _mm256_cmpeq_epi32(_mm256_loadu_si256((const __m256i *)(d + i + 8)), vb);
+            if (__builtin_expect(_mm256_movemask_epi8(_mm256_or_si256(e0, e1)) != 0, 0)) {
+                for (int t = 0; t < 16; t++) {
+                    Py_ssize_t idx = i + t;
+                    if (d[idx] != best_d) continue;
+                    uint32_t wi = w[idx];
+                    if (best < 0 || wi > best_w || (wi == best_w && (
+                        Q == 1 ? (X[idx] < X[best]) : hapla_precedes_c(X + idx * Q, X + best * Q, Q)
+                    ))) {
+                        best = idx; best_w = wi;
+                    }
+                }
+            }
+        }
+        for (; i < end; i++) {
+            if (d[i] != best_d) continue;
+            uint32_t wi = w[i];
+            if (best < 0 || wi > best_w || (wi == best_w && (
+                Q == 1 ? (X[i] < X[best]) : hapla_precedes_c(X + i * Q, X + best * Q, Q)
+            ))) {
+                best = i; best_w = wi;
+            }
+        }
+        *io_best = best;
+        *io_w = best_w;
+    }
+    #endif
+
     static uint32_t hapla_max_u32(const uint32_t *__restrict d, Py_ssize_t U) {
+        #if HAPLA_AVX512
+        if (U >= 16 && hapla_has_avx512()) return hapla_max_u32_avx512(d, U);
+        #endif
+        #if HAPLA_AVX2
+        if (U >= 8 && hapla_has_avx2()) return hapla_max_u32_avx2(d, U);
+        #endif
         uint32_t mx = 0;
         Py_ssize_t i = 0;
         #if HAPLA_SSE2
@@ -1427,13 +2092,95 @@ cdef extern from *:
         }
         #elif HAPLA_NEON
         if (U >= 4) {
-            uint32x4_t vm = vdupq_n_u32(0);
-            for (; i + 4 <= U; i += 4) vm = vmaxq_u32(vm, vld1q_u32(d + i));
-            mx = vmaxvq_u32(vm);
+            uint32x4_t m0 = vdupq_n_u32(0), m1 = vdupq_n_u32(0);
+            uint32x4_t m2 = vdupq_n_u32(0), m3 = vdupq_n_u32(0);
+            for (; i + 16 <= U; i += 16) {
+                m0 = vmaxq_u32(m0, vld1q_u32(d + i + 0));
+                m1 = vmaxq_u32(m1, vld1q_u32(d + i + 4));
+                m2 = vmaxq_u32(m2, vld1q_u32(d + i + 8));
+                m3 = vmaxq_u32(m3, vld1q_u32(d + i + 12));
+            }
+            m0 = vmaxq_u32(vmaxq_u32(m0, m1), vmaxq_u32(m2, m3));
+            for (; i + 4 <= U; i += 4) m0 = vmaxq_u32(m0, vld1q_u32(d + i));
+            mx = vmaxvq_u32(m0);
         }
         #endif
         for (; i < U; i++) if (d[i] > mx) mx = d[i];
         return mx;
+    }
+
+    static inline void hapla_furthest_scan_blk(
+        const uint64_t *__restrict X, const uint32_t *__restrict w,
+        const uint32_t *__restrict d, Py_ssize_t beg, Py_ssize_t end,
+        Py_ssize_t Q, uint32_t best_d, Py_ssize_t *io_best, uint32_t *io_w
+    ) {
+        #if HAPLA_AVX512
+        if (end - beg >= 16 && hapla_has_avx512()) {
+            hapla_furthest_blk_avx512(X, w, d, beg, end, Q, best_d, io_best, io_w);
+            return;
+        }
+        #endif
+        #if HAPLA_AVX2
+        if (end - beg >= 16 && hapla_has_avx2()) {
+            hapla_furthest_blk_avx2(X, w, d, beg, end, Q, best_d, io_best, io_w);
+            return;
+        }
+        #endif
+        Py_ssize_t best = *io_best, i = beg;
+        uint32_t best_w = *io_w;
+        #if HAPLA_SSE2
+        __m128i vb = _mm_set1_epi32((int)best_d);
+        for (; i + 16 <= end; i += 16) {
+            __m128i e0 = _mm_cmpeq_epi32(_mm_loadu_si128((const __m128i *)(d + i + 0)), vb);
+            __m128i e1 = _mm_cmpeq_epi32(_mm_loadu_si128((const __m128i *)(d + i + 4)), vb);
+            __m128i e2 = _mm_cmpeq_epi32(_mm_loadu_si128((const __m128i *)(d + i + 8)), vb);
+            __m128i e3 = _mm_cmpeq_epi32(_mm_loadu_si128((const __m128i *)(d + i + 12)), vb);
+            __m128i any = _mm_or_si128(_mm_or_si128(e0, e1), _mm_or_si128(e2, e3));
+            if (__builtin_expect(_mm_movemask_epi8(any) != 0, 0)) {
+                for (int t = 0; t < 16; t++) {
+                    Py_ssize_t idx = i + t;
+                    if (d[idx] != best_d) continue;
+                    uint32_t wi = w[idx];
+                    if (best < 0 || wi > best_w || (wi == best_w && (
+                        Q == 1 ? (X[idx] < X[best]) : hapla_precedes_c(X + idx * Q, X + best * Q, Q)
+                    ))) {
+                        best = idx; best_w = wi;
+                    }
+                }
+            }
+        }
+        #elif HAPLA_NEON
+        uint32x4_t vb = vdupq_n_u32(best_d);
+        for (; i + 16 <= end; i += 16) {
+            uint32x4_t e0 = vceqq_u32(vld1q_u32(d + i + 0), vb);
+            uint32x4_t e1 = vceqq_u32(vld1q_u32(d + i + 4), vb);
+            uint32x4_t e2 = vceqq_u32(vld1q_u32(d + i + 8), vb);
+            uint32x4_t e3 = vceqq_u32(vld1q_u32(d + i + 12), vb);
+            if (vmaxvq_u32(vorrq_u32(vorrq_u32(e0, e1), vorrq_u32(e2, e3)))) {
+                for (int t = 0; t < 16; t++) {
+                    Py_ssize_t idx = i + t;
+                    if (d[idx] != best_d) continue;
+                    uint32_t wi = w[idx];
+                    if (best < 0 || wi > best_w || (wi == best_w && (
+                        Q == 1 ? (X[idx] < X[best]) : hapla_precedes_c(X + idx * Q, X + best * Q, Q)
+                    ))) {
+                        best = idx; best_w = wi;
+                    }
+                }
+            }
+        }
+        #endif
+        for (; i < end; i++) {
+            if (d[i] != best_d) continue;
+            uint32_t wi = w[i];
+            if (best < 0 || wi > best_w || (wi == best_w && (
+                Q == 1 ? (X[i] < X[best]) : hapla_precedes_c(X + i * Q, X + best * Q, Q)
+            ))) {
+                best = i; best_w = wi;
+            }
+        }
+        *io_best = best;
+        *io_w = best_w;
     }
 
     static Py_ssize_t hapla_furthest(
@@ -1443,60 +2190,31 @@ cdef extern from *:
         Py_ssize_t best = -1, i = 0;
         uint32_t best_w = 0;
         #if HAPLA_SSE2 || HAPLA_NEON
+        if (U >= 1024) {
+            Py_ssize_t blk_sz = (U <= 65536) ? 256 : (((U + 255) / 256 + 15) & ~(Py_ssize_t)15);
+            Py_ssize_t n_blk = (U + blk_sz - 1) / blk_sz;
+            uint32_t bmax[256];
+            uint32_t best_d = 0;
+            for (Py_ssize_t b = 0; b < n_blk; b++) {
+                Py_ssize_t beg = b * blk_sz;
+                Py_ssize_t len = (beg + blk_sz <= U) ? blk_sz : (U - beg);
+                uint32_t bm = hapla_max_u32(d + beg, len);
+                bmax[b] = bm;
+                if (bm > best_d) best_d = bm;
+            }
+            if (best_d < limit) return -1;
+            for (Py_ssize_t b = 0; b < n_blk; b++) {
+                if (bmax[b] != best_d) continue;
+                Py_ssize_t beg = b * blk_sz;
+                Py_ssize_t end = (beg + blk_sz <= U) ? (beg + blk_sz) : U;
+                hapla_furthest_scan_blk(X, w, d, beg, end, Q, best_d, &best, &best_w);
+            }
+            return best;
+        }
         if (U >= 32) {
             uint32_t best_d = hapla_max_u32(d, U);
             if (best_d < limit) return -1;
-            #if HAPLA_SSE2
-            __m128i vb = _mm_set1_epi32((int)best_d);
-            for (; i + 16 <= U; i += 16) {
-                __m128i e0 = _mm_cmpeq_epi32(_mm_loadu_si128((const __m128i *)(d + i + 0)), vb);
-                __m128i e1 = _mm_cmpeq_epi32(_mm_loadu_si128((const __m128i *)(d + i + 4)), vb);
-                __m128i e2 = _mm_cmpeq_epi32(_mm_loadu_si128((const __m128i *)(d + i + 8)), vb);
-                __m128i e3 = _mm_cmpeq_epi32(_mm_loadu_si128((const __m128i *)(d + i + 12)), vb);
-                __m128i any = _mm_or_si128(_mm_or_si128(e0, e1), _mm_or_si128(e2, e3));
-                if (__builtin_expect(_mm_movemask_epi8(any) != 0, 0)) {
-                    for (int t = 0; t < 16; t++) {
-                        Py_ssize_t idx = i + t;
-                        if (d[idx] != best_d) continue;
-                        uint32_t wi = w[idx];
-                        if (best < 0 || wi > best_w || (wi == best_w && (
-                            Q == 1 ? (X[idx] < X[best]) : hapla_precedes_c(X + idx * Q, X + best * Q, Q)
-                        ))) {
-                            best = idx; best_w = wi;
-                        }
-                    }
-                }
-            }
-            #else
-            uint32x4_t vb = vdupq_n_u32(best_d);
-            for (; i + 16 <= U; i += 16) {
-                uint32x4_t e0 = vceqq_u32(vld1q_u32(d + i + 0), vb);
-                uint32x4_t e1 = vceqq_u32(vld1q_u32(d + i + 4), vb);
-                uint32x4_t e2 = vceqq_u32(vld1q_u32(d + i + 8), vb);
-                uint32x4_t e3 = vceqq_u32(vld1q_u32(d + i + 12), vb);
-                if (vmaxvq_u32(vorrq_u32(vorrq_u32(e0, e1), vorrq_u32(e2, e3)))) {
-                    for (int t = 0; t < 16; t++) {
-                        Py_ssize_t idx = i + t;
-                        if (d[idx] != best_d) continue;
-                        uint32_t wi = w[idx];
-                        if (best < 0 || wi > best_w || (wi == best_w && (
-                            Q == 1 ? (X[idx] < X[best]) : hapla_precedes_c(X + idx * Q, X + best * Q, Q)
-                        ))) {
-                            best = idx; best_w = wi;
-                        }
-                    }
-                }
-            }
-            #endif
-            for (; i < U; i++) {
-                if (d[i] != best_d) continue;
-                uint32_t wi = w[i];
-                if (best < 0 || wi > best_w || (wi == best_w && (
-                    Q == 1 ? (X[i] < X[best]) : hapla_precedes_c(X + i * Q, X + best * Q, Q)
-                ))) {
-                    best = i; best_w = wi;
-                }
-            }
+            hapla_furthest_scan_blk(X, w, d, 0, U, Q, best_d, &best, &best_w);
             return best;
         }
         #endif
@@ -1520,39 +2238,99 @@ cdef extern from *:
 
     #if HAPLA_AVX512
     HAPLA_TARGET_AVX512_INL
-    static inline void hapla_scatter64_avx512(uint64_t *__restrict out, __m512i vp, Py_ssize_t j) {
-        __m128i l0 = _mm512_castsi512_si128(vp);
-        __m128i l1 = _mm512_extracti32x4_epi32(vp, 1);
-        __m128i l2 = _mm512_extracti32x4_epi32(vp, 2);
-        __m128i l3 = _mm512_extracti32x4_epi32(vp, 3);
-        __m512i w0 = _mm512_cvtepu8_epi64(l0);
-        __m512i w1 = _mm512_cvtepu8_epi64(_mm_srli_si128(l0, 8));
-        __m512i w2 = _mm512_cvtepu8_epi64(l1);
-        __m512i w3 = _mm512_cvtepu8_epi64(_mm_srli_si128(l1, 8));
-        __m512i w4 = _mm512_cvtepu8_epi64(l2);
-        __m512i w5 = _mm512_cvtepu8_epi64(_mm_srli_si128(l2, 8));
-        __m512i w6 = _mm512_cvtepu8_epi64(l3);
-        __m512i w7 = _mm512_cvtepu8_epi64(_mm_srli_si128(l3, 8));
-        if (j == 0) {
-            _mm512_storeu_si512((void *)(out +  0), w0);
-            _mm512_storeu_si512((void *)(out +  8), w1);
-            _mm512_storeu_si512((void *)(out + 16), w2);
-            _mm512_storeu_si512((void *)(out + 24), w3);
-            _mm512_storeu_si512((void *)(out + 32), w4);
-            _mm512_storeu_si512((void *)(out + 40), w5);
-            _mm512_storeu_si512((void *)(out + 48), w6);
-            _mm512_storeu_si512((void *)(out + 56), w7);
-        } else {
-            unsigned int sh = (unsigned int)j;
-            _mm512_storeu_si512((void *)(out +  0), _mm512_or_si512(_mm512_loadu_si512((const void *)(out +  0)), _mm512_slli_epi64(w0, sh)));
-            _mm512_storeu_si512((void *)(out +  8), _mm512_or_si512(_mm512_loadu_si512((const void *)(out +  8)), _mm512_slli_epi64(w1, sh)));
-            _mm512_storeu_si512((void *)(out + 16), _mm512_or_si512(_mm512_loadu_si512((const void *)(out + 16)), _mm512_slli_epi64(w2, sh)));
-            _mm512_storeu_si512((void *)(out + 24), _mm512_or_si512(_mm512_loadu_si512((const void *)(out + 24)), _mm512_slli_epi64(w3, sh)));
-            _mm512_storeu_si512((void *)(out + 32), _mm512_or_si512(_mm512_loadu_si512((const void *)(out + 32)), _mm512_slli_epi64(w4, sh)));
-            _mm512_storeu_si512((void *)(out + 40), _mm512_or_si512(_mm512_loadu_si512((const void *)(out + 40)), _mm512_slli_epi64(w5, sh)));
-            _mm512_storeu_si512((void *)(out + 48), _mm512_or_si512(_mm512_loadu_si512((const void *)(out + 48)), _mm512_slli_epi64(w6, sh)));
-            _mm512_storeu_si512((void *)(out + 56), _mm512_or_si512(_mm512_loadu_si512((const void *)(out + 56)), _mm512_slli_epi64(w7, sh)));
+    static inline __m512i hapla_pack_rows_avx512(
+        const uint8_t *__restrict G, Py_ssize_t H, Py_ssize_t j0, Py_ssize_t nr,
+        Py_ssize_t h0, Py_ssize_t t, __m512i *vbad
+    ) {
+        __m512i a0 = _mm512_loadu_si512((const void *)(G + (j0 + 0) * H + h0 + t));
+        if (nr == 1) { *vbad = _mm512_or_si512(*vbad, a0); return a0; }
+        __m512i a1 = _mm512_loadu_si512((const void *)(G + (j0 + 1) * H + h0 + t));
+        __m512i any = _mm512_or_si512(a0, a1);
+        __m512i p01 = _mm512_or_si512(a0, _mm512_add_epi8(a1, a1));
+        if (nr == 2) { *vbad = _mm512_or_si512(*vbad, any); return p01; }
+        __m512i a2 = _mm512_loadu_si512((const void *)(G + (j0 + 2) * H + h0 + t));
+        any = _mm512_or_si512(any, a2);
+        __m512i p23 = a2;
+        if (nr >= 4) {
+            __m512i a3 = _mm512_loadu_si512((const void *)(G + (j0 + 3) * H + h0 + t));
+            any = _mm512_or_si512(any, a3);
+            p23 = _mm512_or_si512(a2, _mm512_add_epi8(a3, a3));
         }
+        __m512i p03 = _mm512_or_si512(p01, _mm512_slli_epi16(p23, 2));
+        if (nr <= 4) { *vbad = _mm512_or_si512(*vbad, any); return p03; }
+        __m512i a4 = _mm512_loadu_si512((const void *)(G + (j0 + 4) * H + h0 + t));
+        any = _mm512_or_si512(any, a4);
+        __m512i p45 = a4;
+        if (nr >= 6) {
+            __m512i a5 = _mm512_loadu_si512((const void *)(G + (j0 + 5) * H + h0 + t));
+            any = _mm512_or_si512(any, a5);
+            p45 = _mm512_or_si512(a4, _mm512_add_epi8(a5, a5));
+        }
+        __m512i p47 = p45;
+        if (nr >= 7) {
+            __m512i a6 = _mm512_loadu_si512((const void *)(G + (j0 + 6) * H + h0 + t));
+            any = _mm512_or_si512(any, a6);
+            __m512i p67 = a6;
+            if (nr == 8) {
+                __m512i a7 = _mm512_loadu_si512((const void *)(G + (j0 + 7) * H + h0 + t));
+                any = _mm512_or_si512(any, a7);
+                p67 = _mm512_or_si512(a6, _mm512_add_epi8(a7, a7));
+            }
+            p47 = _mm512_or_si512(p45, _mm512_slli_epi16(p67, 2));
+        }
+        *vbad = _mm512_or_si512(*vbad, any);
+        return _mm512_or_si512(p03, _mm512_slli_epi16(p47, 4));
+    }
+
+    HAPLA_TARGET_AVX512_INL
+    static inline void hapla_store_lanes_avx512(uint64_t *__restrict dst, __m512i w) {
+        _mm_storeu_si128((__m128i *)(dst +  0), _mm512_castsi512_si128(w));
+        _mm_storeu_si128((__m128i *)(dst + 16), _mm512_extracti32x4_epi32(w, 1));
+        _mm_storeu_si128((__m128i *)(dst + 32), _mm512_extracti32x4_epi32(w, 2));
+        _mm_storeu_si128((__m128i *)(dst + 48), _mm512_extracti32x4_epi32(w, 3));
+    }
+
+    HAPLA_TARGET_AVX512_INL
+    static inline void hapla_transpose64_avx512(const __m512i b[8], Py_ssize_t nb, uint64_t *__restrict out) {
+        if (nb == 1) {
+            __m128i l0 = _mm512_castsi512_si128(b[0]);
+            __m128i l1 = _mm512_extracti32x4_epi32(b[0], 1);
+            __m128i l2 = _mm512_extracti32x4_epi32(b[0], 2);
+            __m128i l3 = _mm512_extracti32x4_epi32(b[0], 3);
+            _mm512_storeu_si512((void *)(out +  0), _mm512_cvtepu8_epi64(l0));
+            _mm512_storeu_si512((void *)(out +  8), _mm512_cvtepu8_epi64(_mm_srli_si128(l0, 8)));
+            _mm512_storeu_si512((void *)(out + 16), _mm512_cvtepu8_epi64(l1));
+            _mm512_storeu_si512((void *)(out + 24), _mm512_cvtepu8_epi64(_mm_srli_si128(l1, 8)));
+            _mm512_storeu_si512((void *)(out + 32), _mm512_cvtepu8_epi64(l2));
+            _mm512_storeu_si512((void *)(out + 40), _mm512_cvtepu8_epi64(_mm_srli_si128(l2, 8)));
+            _mm512_storeu_si512((void *)(out + 48), _mm512_cvtepu8_epi64(l3));
+            _mm512_storeu_si512((void *)(out + 56), _mm512_cvtepu8_epi64(_mm_srli_si128(l3, 8)));
+            return;
+        }
+        __m512i u01_0 = _mm512_unpacklo_epi8(b[0], b[1]);
+        __m512i u01_1 = _mm512_unpackhi_epi8(b[0], b[1]);
+        __m512i u23_0 = _mm512_unpacklo_epi8(b[2], b[3]);
+        __m512i u23_1 = _mm512_unpackhi_epi8(b[2], b[3]);
+        __m512i u45_0 = _mm512_unpacklo_epi8(b[4], b[5]);
+        __m512i u45_1 = _mm512_unpackhi_epi8(b[4], b[5]);
+        __m512i u67_0 = _mm512_unpacklo_epi8(b[6], b[7]);
+        __m512i u67_1 = _mm512_unpackhi_epi8(b[6], b[7]);
+        __m512i q03_0 = _mm512_unpacklo_epi16(u01_0, u23_0);
+        __m512i q03_1 = _mm512_unpackhi_epi16(u01_0, u23_0);
+        __m512i q03_2 = _mm512_unpacklo_epi16(u01_1, u23_1);
+        __m512i q03_3 = _mm512_unpackhi_epi16(u01_1, u23_1);
+        __m512i q47_0 = _mm512_unpacklo_epi16(u45_0, u67_0);
+        __m512i q47_1 = _mm512_unpackhi_epi16(u45_0, u67_0);
+        __m512i q47_2 = _mm512_unpacklo_epi16(u45_1, u67_1);
+        __m512i q47_3 = _mm512_unpackhi_epi16(u45_1, u67_1);
+        hapla_store_lanes_avx512(out +  0, _mm512_unpacklo_epi32(q03_0, q47_0));
+        hapla_store_lanes_avx512(out +  2, _mm512_unpackhi_epi32(q03_0, q47_0));
+        hapla_store_lanes_avx512(out +  4, _mm512_unpacklo_epi32(q03_1, q47_1));
+        hapla_store_lanes_avx512(out +  6, _mm512_unpackhi_epi32(q03_1, q47_1));
+        hapla_store_lanes_avx512(out +  8, _mm512_unpacklo_epi32(q03_2, q47_2));
+        hapla_store_lanes_avx512(out + 10, _mm512_unpackhi_epi32(q03_2, q47_2));
+        hapla_store_lanes_avx512(out + 12, _mm512_unpacklo_epi32(q03_3, q47_3));
+        hapla_store_lanes_avx512(out + 14, _mm512_unpackhi_epi32(q03_3, q47_3));
     }
 
     HAPLA_TARGET_AVX512
@@ -1561,136 +2339,73 @@ cdef extern from *:
         Py_ssize_t h0, Py_ssize_t T, uint64_t *__restrict out
     ) {
         uint8_t bad = 0;
-        if (bits < 8) memset(out, 0, (size_t)T * sizeof(uint64_t));
-        Py_ssize_t j = 0;
+        Py_ssize_t nb = (bits + 7) >> 3;
         __m512i vbad = _mm512_setzero_si512();
+        const __m512i zero = _mm512_setzero_si512();
         const __m512i vfe = _mm512_set1_epi8((char)0xFEu);
-        for (; j + 8 <= bits; j += 8) {
-            const uint8_t *__restrict r0 = G + (j_beg + j + 0) * H + h0;
-            const uint8_t *__restrict r1 = G + (j_beg + j + 1) * H + h0;
-            const uint8_t *__restrict r2 = G + (j_beg + j + 2) * H + h0;
-            const uint8_t *__restrict r3 = G + (j_beg + j + 3) * H + h0;
-            const uint8_t *__restrict r4 = G + (j_beg + j + 4) * H + h0;
-            const uint8_t *__restrict r5 = G + (j_beg + j + 5) * H + h0;
-            const uint8_t *__restrict r6 = G + (j_beg + j + 6) * H + h0;
-            const uint8_t *__restrict r7 = G + (j_beg + j + 7) * H + h0;
-            Py_ssize_t t = 0;
-            for (; t + 64 <= T; t += 64) {
-                __m512i a0 = _mm512_loadu_si512((const void *)(r0 + t));
-                __m512i a1 = _mm512_loadu_si512((const void *)(r1 + t));
-                __m512i a2 = _mm512_loadu_si512((const void *)(r2 + t));
-                __m512i a3 = _mm512_loadu_si512((const void *)(r3 + t));
-                __m512i a4 = _mm512_loadu_si512((const void *)(r4 + t));
-                __m512i a5 = _mm512_loadu_si512((const void *)(r5 + t));
-                __m512i a6 = _mm512_loadu_si512((const void *)(r6 + t));
-                __m512i a7 = _mm512_loadu_si512((const void *)(r7 + t));
-                __m512i any = _mm512_or_si512(
-                    _mm512_or_si512(_mm512_or_si512(a0, a1), _mm512_or_si512(a2, a3)),
-                    _mm512_or_si512(_mm512_or_si512(a4, a5), _mm512_or_si512(a6, a7))
-                );
-                vbad = _mm512_or_si512(vbad, any);
-                __m512i p01 = _mm512_or_si512(a0, _mm512_add_epi8(a1, a1));
-                __m512i p23 = _mm512_or_si512(a2, _mm512_add_epi8(a3, a3));
-                __m512i p45 = _mm512_or_si512(a4, _mm512_add_epi8(a5, a5));
-                __m512i p67 = _mm512_or_si512(a6, _mm512_add_epi8(a7, a7));
-                __m512i p03 = _mm512_or_si512(p01, _mm512_slli_epi16(p23, 2));
-                __m512i p47 = _mm512_or_si512(p45, _mm512_slli_epi16(p67, 2));
-                __m512i vp = _mm512_or_si512(p03, _mm512_slli_epi16(p47, 4));
-                hapla_scatter64_avx512(out + t, vp, j);
+        Py_ssize_t t = 0;
+        for (; t + 64 <= T; t += 64) {
+            __m512i b[8];
+            for (Py_ssize_t g = 0; g < nb; g++) {
+                Py_ssize_t nr = bits - (g << 3);
+                if (nr > 8) nr = 8;
+                b[g] = hapla_pack_rows_avx512(G, H, j_beg + (g << 3), nr, h0, t, &vbad);
             }
-            for (; t < T; t++) {
-                uint8_t b0 = r0[t], b1 = r1[t], b2 = r2[t], b3 = r3[t];
-                uint8_t b4 = r4[t], b5 = r5[t], b6 = r6[t], b7 = r7[t];
-                bad |= (uint8_t)((b0 | b1 | b2 | b3 | b4 | b5 | b6 | b7) & 0xFEu);
-                uint64_t byte_val = (uint64_t)(
-                    (b0 & 1u) | ((b1 & 1u) << 1) | ((b2 & 1u) << 2) | ((b3 & 1u) << 3) |
-                    ((b4 & 1u) << 4) | ((b5 & 1u) << 5) | ((b6 & 1u) << 6) | ((b7 & 1u) << 7)
-                );
-                if (j == 0) out[t] = byte_val;
-                else out[t] |= byte_val << j;
-            }
+            for (Py_ssize_t g = nb; g < 8; g++) b[g] = zero;
+            hapla_transpose64_avx512(b, nb, out + t);
         }
-        for (; j < bits; j++) {
-            const uint8_t *__restrict rj = G + (j_beg + j) * H + h0;
-            for (Py_ssize_t t = 0; t < T; t++) {
-                uint8_t v = rj[t];
-                bad |= (uint8_t)(v & 0xFEu);
-                out[t] |= (uint64_t)(v & 1u) << j;
+        for (; t < T; t++) {
+            uint64_t w = 0;
+            uint8_t any = 0;
+            for (Py_ssize_t j = 0; j < bits; j++) {
+                uint8_t v = G[(j_beg + j) * H + h0 + t];
+                any |= v;
+                w |= (uint64_t)(v & 1u) << j;
             }
+            bad |= (uint8_t)(any & 0xFEu);
+            out[t] = w;
         }
         if (_mm512_test_epi8_mask(vbad, vfe) != 0) bad = 1;
         return bad != 0;
     }
 
     HAPLA_TARGET_AVX512
-    static int hapla_pack_b16_u16_avx512(
-        const uint8_t *__restrict G, Py_ssize_t H, uint16_t *__restrict out
+    static int hapla_pack_b8_u8_avx512(
+        const uint8_t *__restrict G, Py_ssize_t H, Py_ssize_t bits, uint8_t *__restrict out
     ) {
-        const uint8_t *__restrict r0 = G + 0 * H, *__restrict r1 = G + 1 * H;
-        const uint8_t *__restrict r2 = G + 2 * H, *__restrict r3 = G + 3 * H;
-        const uint8_t *__restrict r4 = G + 4 * H, *__restrict r5 = G + 5 * H;
-        const uint8_t *__restrict r6 = G + 6 * H, *__restrict r7 = G + 7 * H;
-        const uint8_t *__restrict r8 = G + 8 * H, *__restrict r9 = G + 9 * H;
-        const uint8_t *__restrict ra = G + 10 * H, *__restrict rb = G + 11 * H;
-        const uint8_t *__restrict rc = G + 12 * H, *__restrict rd = G + 13 * H;
-        const uint8_t *__restrict re = G + 14 * H, *__restrict rf = G + 15 * H;
+        __m512i vbad = _mm512_setzero_si512();
+        const __m512i vfe = _mm512_set1_epi8((char)0xFEu);
+        Py_ssize_t h = 0;
+        for (; h + 64 <= H; h += 64) {
+            _mm512_storeu_si512((void *)(out + h), hapla_pack_rows_avx512(G, H, 0, bits, 0, h, &vbad));
+        }
+        uint8_t bad = (_mm512_test_epi8_mask(vbad, vfe) != 0);
+        for (; h < H; h++) {
+            uint8_t v = 0, any = 0;
+            for (Py_ssize_t b = 0; b < bits; b++) {
+                uint8_t x = G[b * H + h];
+                any |= x;
+                v |= (uint8_t)((x & 1u) << b);
+            }
+            bad |= (uint8_t)((any & 0xFEu) != 0);
+            out[h] = v;
+        }
+        return bad != 0;
+    }
+
+    HAPLA_TARGET_AVX512
+    static int hapla_pack_b16_u16_avx512(
+        const uint8_t *__restrict G, Py_ssize_t H, Py_ssize_t bits, uint16_t *__restrict out
+    ) {
         __m512i vbad = _mm512_setzero_si512();
         const __m512i vfe = _mm512_set1_epi8((char)0xFEu);
         const __m512i p_lo = _mm512_setr_epi64(0, 1, 8, 9, 2, 3, 10, 11);
         const __m512i p_hi = _mm512_setr_epi64(4, 5, 12, 13, 6, 7, 14, 15);
+        Py_ssize_t hi_nr = bits - 8;
         Py_ssize_t h = 0;
         for (; h + 64 <= H; h += 64) {
-            __m512i a0 = _mm512_loadu_si512((const void *)(r0 + h));
-            __m512i a1 = _mm512_loadu_si512((const void *)(r1 + h));
-            __m512i a2 = _mm512_loadu_si512((const void *)(r2 + h));
-            __m512i a3 = _mm512_loadu_si512((const void *)(r3 + h));
-            __m512i a4 = _mm512_loadu_si512((const void *)(r4 + h));
-            __m512i a5 = _mm512_loadu_si512((const void *)(r5 + h));
-            __m512i a6 = _mm512_loadu_si512((const void *)(r6 + h));
-            __m512i a7 = _mm512_loadu_si512((const void *)(r7 + h));
-            __m512i any0 = _mm512_or_si512(
-                _mm512_or_si512(_mm512_or_si512(a0, a1), _mm512_or_si512(a2, a3)),
-                _mm512_or_si512(_mm512_or_si512(a4, a5), _mm512_or_si512(a6, a7))
-            );
-            __m512i lo = _mm512_or_si512(
-                _mm512_or_si512(
-                    _mm512_or_si512(a0, _mm512_add_epi8(a1, a1)),
-                    _mm512_slli_epi16(_mm512_or_si512(a2, _mm512_add_epi8(a3, a3)), 2)
-                ),
-                _mm512_slli_epi16(
-                    _mm512_or_si512(
-                        _mm512_or_si512(a4, _mm512_add_epi8(a5, a5)),
-                        _mm512_slli_epi16(_mm512_or_si512(a6, _mm512_add_epi8(a7, a7)), 2)
-                    ),
-                    4
-                )
-            );
-            __m512i b0 = _mm512_loadu_si512((const void *)(r8 + h));
-            __m512i b1 = _mm512_loadu_si512((const void *)(r9 + h));
-            __m512i b2 = _mm512_loadu_si512((const void *)(ra + h));
-            __m512i b3 = _mm512_loadu_si512((const void *)(rb + h));
-            __m512i b4 = _mm512_loadu_si512((const void *)(rc + h));
-            __m512i b5 = _mm512_loadu_si512((const void *)(rd + h));
-            __m512i b6 = _mm512_loadu_si512((const void *)(re + h));
-            __m512i b7 = _mm512_loadu_si512((const void *)(rf + h));
-            __m512i any1 = _mm512_or_si512(
-                _mm512_or_si512(_mm512_or_si512(b0, b1), _mm512_or_si512(b2, b3)),
-                _mm512_or_si512(_mm512_or_si512(b4, b5), _mm512_or_si512(b6, b7))
-            );
-            vbad = _mm512_or_si512(vbad, _mm512_or_si512(any0, any1));
-            __m512i hi = _mm512_or_si512(
-                _mm512_or_si512(
-                    _mm512_or_si512(b0, _mm512_add_epi8(b1, b1)),
-                    _mm512_slli_epi16(_mm512_or_si512(b2, _mm512_add_epi8(b3, b3)), 2)
-                ),
-                _mm512_slli_epi16(
-                    _mm512_or_si512(
-                        _mm512_or_si512(b4, _mm512_add_epi8(b5, b5)),
-                        _mm512_slli_epi16(_mm512_or_si512(b6, _mm512_add_epi8(b7, b7)), 2)
-                    ),
-                    4
-                )
-            );
+            __m512i lo = hapla_pack_rows_avx512(G, H, 0, 8, 0, h, &vbad);
+            __m512i hi = hapla_pack_rows_avx512(G, H, 8, hi_nr, 0, h, &vbad);
             __m512i u_lo = _mm512_unpacklo_epi8(lo, hi);
             __m512i u_hi = _mm512_unpackhi_epi8(lo, hi);
             _mm512_storeu_si512((void *)(out + h +  0), _mm512_permutex2var_epi64(u_lo, p_lo, u_hi));
@@ -1700,8 +2415,8 @@ cdef extern from *:
         for (; h < H; h++) {
             uint16_t v = 0;
             uint8_t any = 0;
-            for (int b = 0; b < 16; b++) {
-                uint8_t x = G[(Py_ssize_t)b * H + h];
+            for (Py_ssize_t b = 0; b < bits; b++) {
+                uint8_t x = G[b * H + h];
                 any |= x;
                 v |= (uint16_t)(x & 1u) << b;
             }
@@ -1718,244 +2433,248 @@ cdef extern from *:
         uint64_t *__restrict mask_out, uint8_t *__restrict miss_flag
     ) {
         int bad = 0;
-        memset(out, 0, (size_t)T * sizeof(uint64_t));
-        if (mask_out != NULL) memset(mask_out, 0, (size_t)T * sizeof(uint64_t));
+        Py_ssize_t nb = (bits + 7) >> 3;
+        const __m512i zero = _mm512_setzero_si512();
         const __m512i vfe = _mm512_set1_epi8((char)0xFEu);
-        Py_ssize_t j = 0;
-        for (; j + 8 <= bits; j += 8) {
-            const uint8_t *__restrict r0 = G + (j_beg + j + 0) * H + h0;
-            const uint8_t *__restrict r1 = G + (j_beg + j + 1) * H + h0;
-            const uint8_t *__restrict r2 = G + (j_beg + j + 2) * H + h0;
-            const uint8_t *__restrict r3 = G + (j_beg + j + 3) * H + h0;
-            const uint8_t *__restrict r4 = G + (j_beg + j + 4) * H + h0;
-            const uint8_t *__restrict r5 = G + (j_beg + j + 5) * H + h0;
-            const uint8_t *__restrict r6 = G + (j_beg + j + 6) * H + h0;
-            const uint8_t *__restrict r7 = G + (j_beg + j + 7) * H + h0;
-            Py_ssize_t t = 0;
-            for (; t + 64 <= T; t += 64) {
-                __m512i a0 = _mm512_loadu_si512((const void *)(r0 + t));
-                __m512i a1 = _mm512_loadu_si512((const void *)(r1 + t));
-                __m512i a2 = _mm512_loadu_si512((const void *)(r2 + t));
-                __m512i a3 = _mm512_loadu_si512((const void *)(r3 + t));
-                __m512i a4 = _mm512_loadu_si512((const void *)(r4 + t));
-                __m512i a5 = _mm512_loadu_si512((const void *)(r5 + t));
-                __m512i a6 = _mm512_loadu_si512((const void *)(r6 + t));
-                __m512i a7 = _mm512_loadu_si512((const void *)(r7 + t));
-                __m512i any = _mm512_or_si512(
-                    _mm512_or_si512(_mm512_or_si512(a0, a1), _mm512_or_si512(a2, a3)),
-                    _mm512_or_si512(_mm512_or_si512(a4, a5), _mm512_or_si512(a6, a7))
-                );
-                if (__builtin_expect(_mm512_test_epi8_mask(any, vfe) == 0, 1)) {
-                    __m512i p01 = _mm512_or_si512(a0, _mm512_add_epi8(a1, a1));
-                    __m512i p23 = _mm512_or_si512(a2, _mm512_add_epi8(a3, a3));
-                    __m512i p45 = _mm512_or_si512(a4, _mm512_add_epi8(a5, a5));
-                    __m512i p67 = _mm512_or_si512(a6, _mm512_add_epi8(a7, a7));
-                    __m512i p03 = _mm512_or_si512(p01, _mm512_slli_epi16(p23, 2));
-                    __m512i p47 = _mm512_or_si512(p45, _mm512_slli_epi16(p67, 2));
-                    __m512i vp = _mm512_or_si512(p03, _mm512_slli_epi16(p47, 4));
-                    hapla_scatter64_avx512(out + t, vp, j);
+        const __m512i vff = _mm512_set1_epi8((char)0xFFu);
+        const __m512i v1 = _mm512_set1_epi8(1);
+        Py_ssize_t t = 0;
+        for (; t + 64 <= T; t += 64) {
+            __m512i b[8], mb[8];
+            __m512i vmiss_all = zero;
+            int any_m = 0;
+            for (Py_ssize_t g = 0; g < nb; g++) {
+                Py_ssize_t nr = bits - (g << 3);
+                if (nr > 8) nr = 8;
+                __m512i vany = zero;
+                __m512i pg = hapla_pack_rows_avx512(G, H, j_beg + (g << 3), nr, h0, t, &vany);
+                if (__builtin_expect(_mm512_test_epi8_mask(vany, vfe) == 0, 1)) {
+                    b[g] = pg;
+                    mb[g] = zero;
                 } else {
-                    for (int u = 0; u < 64; u++) {
-                        Py_ssize_t k = t + u;
-                        uint8_t vals[8] = {
-                            r0[k], r1[k], r2[k], r3[k], r4[k], r5[k], r6[k], r7[k]
-                        };
-                        uint64_t xw = 0, mw = 0;
-                        for (int b = 0; b < 8; b++) {
-                            if (vals[b] <= 1u) xw |= (uint64_t)vals[b] << b;
-                            else if (vals[b] == 255u) {
-                                mw |= 1ULL << b;
-                                if (miss_flag != NULL) miss_flag[k] = 1;
-                            } else bad = 1;
+                    any_m = 1;
+                    __m512i x_acc = zero, m_acc = zero;
+                    for (Py_ssize_t r = 0; r < nr; r++) {
+                        __m512i vr = _mm512_loadu_si512((const void *)(G + (j_beg + (g << 3) + r) * H + h0 + t));
+                        __mmask64 is_ff = _mm512_cmpeq_epi8_mask(vr, vff);
+                        __mmask64 hi = _mm512_test_epi8_mask(vr, vfe);
+                        if (hi & ~is_ff) bad = 1;
+                        __m512i c = _mm512_maskz_mov_epi8((__mmask64)~is_ff, vr);
+                        __m512i m = _mm512_maskz_mov_epi8(is_ff, v1);
+                        vmiss_all = _mm512_or_si512(vmiss_all, m);
+                        if (r == 0) { x_acc = c; m_acc = m; }
+                        else {
+                            x_acc = _mm512_or_si512(x_acc, _mm512_slli_epi16(c, (unsigned int)r));
+                            m_acc = _mm512_or_si512(m_acc, _mm512_slli_epi16(m, (unsigned int)r));
                         }
-                        out[k] |= xw << j;
-                        if (mask_out != NULL) mask_out[k] |= mw << j;
                     }
+                    b[g] = x_acc;
+                    mb[g] = m_acc;
                 }
             }
-            for (; t < T; t++) {
-                uint8_t vals[8] = {
-                    r0[t], r1[t], r2[t], r3[t], r4[t], r5[t], r6[t], r7[t]
-                };
-                uint64_t xw = 0, mw = 0;
-                for (int b = 0; b < 8; b++) {
-                    if (vals[b] <= 1u) xw |= (uint64_t)vals[b] << b;
-                    else if (vals[b] == 255u) {
-                        mw |= 1ULL << b;
-                        if (miss_flag != NULL) miss_flag[t] = 1;
-                    } else bad = 1;
-                }
-                out[t] |= xw << j;
-                if (mask_out != NULL) mask_out[t] |= mw << j;
+            for (Py_ssize_t g = nb; g < 8; g++) { b[g] = zero; mb[g] = zero; }
+            hapla_transpose64_avx512(b, nb, out + t);
+            if (mask_out != NULL) {
+                if (any_m) hapla_transpose64_avx512(mb, nb, mask_out + t);
+                else memset(mask_out + t, 0, 64 * sizeof(uint64_t));
+            }
+            if (any_m && miss_flag != NULL) {
+                __m512i prev = _mm512_loadu_si512((const void *)(miss_flag + t));
+                _mm512_storeu_si512((void *)(miss_flag + t), _mm512_or_si512(prev, vmiss_all));
             }
         }
-        for (; j < bits; j++) {
-            const uint8_t *__restrict rj = G + (j_beg + j) * H + h0;
-            for (Py_ssize_t t = 0; t < T; t++) {
-                uint8_t v = rj[t];
-                if (v <= 1u) out[t] |= (uint64_t)v << j;
+        for (; t < T; t++) {
+            uint64_t xw = 0, mw = 0;
+            for (Py_ssize_t j = 0; j < bits; j++) {
+                uint8_t v = G[(j_beg + j) * H + h0 + t];
+                if (v <= 1u) xw |= (uint64_t)v << j;
                 else if (v == 255u) {
-                    if (mask_out != NULL) mask_out[t] |= 1ULL << j;
+                    mw |= 1ULL << j;
                     if (miss_flag != NULL) miss_flag[t] = 1;
                 } else bad = 1;
             }
+            out[t] = xw;
+            if (mask_out != NULL) mask_out[t] = mw;
         }
         return bad;
     }
     #endif
 
     #if HAPLA_AVX2
+    HAPLA_TARGET_AVX2_INL
+    static inline __m256i hapla_pack_rows_avx2(
+        const uint8_t *__restrict G, Py_ssize_t H, Py_ssize_t j0, Py_ssize_t nr,
+        Py_ssize_t h0, Py_ssize_t t, __m256i *vbad
+    ) {
+        __m256i a0 = _mm256_loadu_si256((const __m256i *)(G + (j0 + 0) * H + h0 + t));
+        if (nr == 1) { *vbad = _mm256_or_si256(*vbad, a0); return a0; }
+        __m256i a1 = _mm256_loadu_si256((const __m256i *)(G + (j0 + 1) * H + h0 + t));
+        __m256i any = _mm256_or_si256(a0, a1);
+        __m256i p01 = _mm256_or_si256(a0, _mm256_add_epi8(a1, a1));
+        if (nr == 2) { *vbad = _mm256_or_si256(*vbad, any); return p01; }
+        __m256i a2 = _mm256_loadu_si256((const __m256i *)(G + (j0 + 2) * H + h0 + t));
+        any = _mm256_or_si256(any, a2);
+        __m256i p23 = a2;
+        if (nr >= 4) {
+            __m256i a3 = _mm256_loadu_si256((const __m256i *)(G + (j0 + 3) * H + h0 + t));
+            any = _mm256_or_si256(any, a3);
+            p23 = _mm256_or_si256(a2, _mm256_add_epi8(a3, a3));
+        }
+        __m256i p03 = _mm256_or_si256(p01, _mm256_slli_epi16(p23, 2));
+        if (nr <= 4) { *vbad = _mm256_or_si256(*vbad, any); return p03; }
+        __m256i a4 = _mm256_loadu_si256((const __m256i *)(G + (j0 + 4) * H + h0 + t));
+        any = _mm256_or_si256(any, a4);
+        __m256i p45 = a4;
+        if (nr >= 6) {
+            __m256i a5 = _mm256_loadu_si256((const __m256i *)(G + (j0 + 5) * H + h0 + t));
+            any = _mm256_or_si256(any, a5);
+            p45 = _mm256_or_si256(a4, _mm256_add_epi8(a5, a5));
+        }
+        __m256i p47 = p45;
+        if (nr >= 7) {
+            __m256i a6 = _mm256_loadu_si256((const __m256i *)(G + (j0 + 6) * H + h0 + t));
+            any = _mm256_or_si256(any, a6);
+            __m256i p67 = a6;
+            if (nr == 8) {
+                __m256i a7 = _mm256_loadu_si256((const __m256i *)(G + (j0 + 7) * H + h0 + t));
+                any = _mm256_or_si256(any, a7);
+                p67 = _mm256_or_si256(a6, _mm256_add_epi8(a7, a7));
+            }
+            p47 = _mm256_or_si256(p45, _mm256_slli_epi16(p67, 2));
+        }
+        *vbad = _mm256_or_si256(*vbad, any);
+        return _mm256_or_si256(p03, _mm256_slli_epi16(p47, 4));
+    }
+
+    HAPLA_TARGET_AVX2_INL
+    static inline void hapla_store_lanes_avx2(uint64_t *__restrict dst, __m256i w) {
+        _mm_storeu_si128((__m128i *)(dst +  0), _mm256_castsi256_si128(w));
+        _mm_storeu_si128((__m128i *)(dst + 16), _mm256_extracti128_si256(w, 1));
+    }
+
+    HAPLA_TARGET_AVX2_INL
+    static inline void hapla_transpose32_avx2(const __m256i b[8], Py_ssize_t nb, uint64_t *__restrict out) {
+        if (nb == 1) {
+            __m128i l0 = _mm256_castsi256_si128(b[0]);
+            __m128i l1 = _mm256_extracti128_si256(b[0], 1);
+            _mm256_storeu_si256((__m256i *)(out +  0), _mm256_cvtepu8_epi64(l0));
+            _mm256_storeu_si256((__m256i *)(out +  4), _mm256_cvtepu8_epi64(_mm_srli_si128(l0, 4)));
+            _mm256_storeu_si256((__m256i *)(out +  8), _mm256_cvtepu8_epi64(_mm_srli_si128(l0, 8)));
+            _mm256_storeu_si256((__m256i *)(out + 12), _mm256_cvtepu8_epi64(_mm_srli_si128(l0, 12)));
+            _mm256_storeu_si256((__m256i *)(out + 16), _mm256_cvtepu8_epi64(l1));
+            _mm256_storeu_si256((__m256i *)(out + 20), _mm256_cvtepu8_epi64(_mm_srli_si128(l1, 4)));
+            _mm256_storeu_si256((__m256i *)(out + 24), _mm256_cvtepu8_epi64(_mm_srli_si128(l1, 8)));
+            _mm256_storeu_si256((__m256i *)(out + 28), _mm256_cvtepu8_epi64(_mm_srli_si128(l1, 12)));
+            return;
+        }
+        __m256i u01_0 = _mm256_unpacklo_epi8(b[0], b[1]);
+        __m256i u01_1 = _mm256_unpackhi_epi8(b[0], b[1]);
+        __m256i u23_0 = _mm256_unpacklo_epi8(b[2], b[3]);
+        __m256i u23_1 = _mm256_unpackhi_epi8(b[2], b[3]);
+        __m256i u45_0 = _mm256_unpacklo_epi8(b[4], b[5]);
+        __m256i u45_1 = _mm256_unpackhi_epi8(b[4], b[5]);
+        __m256i u67_0 = _mm256_unpacklo_epi8(b[6], b[7]);
+        __m256i u67_1 = _mm256_unpackhi_epi8(b[6], b[7]);
+        __m256i q03_0 = _mm256_unpacklo_epi16(u01_0, u23_0);
+        __m256i q03_1 = _mm256_unpackhi_epi16(u01_0, u23_0);
+        __m256i q03_2 = _mm256_unpacklo_epi16(u01_1, u23_1);
+        __m256i q03_3 = _mm256_unpackhi_epi16(u01_1, u23_1);
+        __m256i q47_0 = _mm256_unpacklo_epi16(u45_0, u67_0);
+        __m256i q47_1 = _mm256_unpackhi_epi16(u45_0, u67_0);
+        __m256i q47_2 = _mm256_unpacklo_epi16(u45_1, u67_1);
+        __m256i q47_3 = _mm256_unpackhi_epi16(u45_1, u67_1);
+        hapla_store_lanes_avx2(out +  0, _mm256_unpacklo_epi32(q03_0, q47_0));
+        hapla_store_lanes_avx2(out +  2, _mm256_unpackhi_epi32(q03_0, q47_0));
+        hapla_store_lanes_avx2(out +  4, _mm256_unpacklo_epi32(q03_1, q47_1));
+        hapla_store_lanes_avx2(out +  6, _mm256_unpackhi_epi32(q03_1, q47_1));
+        hapla_store_lanes_avx2(out +  8, _mm256_unpacklo_epi32(q03_2, q47_2));
+        hapla_store_lanes_avx2(out + 10, _mm256_unpackhi_epi32(q03_2, q47_2));
+        hapla_store_lanes_avx2(out + 12, _mm256_unpacklo_epi32(q03_3, q47_3));
+        hapla_store_lanes_avx2(out + 14, _mm256_unpackhi_epi32(q03_3, q47_3));
+    }
+
     HAPLA_TARGET_AVX2
     static int hapla_pack_word_complete_avx2(
         const uint8_t *__restrict G, Py_ssize_t H, Py_ssize_t j_beg, Py_ssize_t bits,
         Py_ssize_t h0, Py_ssize_t T, uint64_t *__restrict out
     ) {
         uint8_t bad = 0;
-        if (bits < 8) memset(out, 0, (size_t)T * sizeof(uint64_t));
-        Py_ssize_t j = 0;
+        Py_ssize_t nb = (bits + 7) >> 3;
+        __m256i vbad = _mm256_setzero_si256();
+        const __m256i zero = _mm256_setzero_si256();
+        const __m256i vfe = _mm256_set1_epi8((char)0xFEu);
+        Py_ssize_t t = 0;
+        for (; t + 32 <= T; t += 32) {
+            __m256i b[8];
+            for (Py_ssize_t g = 0; g < nb; g++) {
+                Py_ssize_t nr = bits - (g << 3);
+                if (nr > 8) nr = 8;
+                b[g] = hapla_pack_rows_avx2(G, H, j_beg + (g << 3), nr, h0, t, &vbad);
+            }
+            for (Py_ssize_t g = nb; g < 8; g++) b[g] = zero;
+            hapla_transpose32_avx2(b, nb, out + t);
+        }
+        for (; t < T; t++) {
+            uint64_t w = 0;
+            uint8_t any = 0;
+            for (Py_ssize_t j = 0; j < bits; j++) {
+                uint8_t v = G[(j_beg + j) * H + h0 + t];
+                any |= v;
+                w |= (uint64_t)(v & 1u) << j;
+            }
+            bad |= (uint8_t)(any & 0xFEu);
+            out[t] = w;
+        }
+        if (!_mm256_testz_si256(vbad, vfe)) bad = 1;
+        return bad != 0;
+    }
+
+    HAPLA_TARGET_AVX2
+    static int hapla_pack_b8_u8_avx2(
+        const uint8_t *__restrict G, Py_ssize_t H, Py_ssize_t bits, uint8_t *__restrict out
+    ) {
         __m256i vbad = _mm256_setzero_si256();
         const __m256i vfe = _mm256_set1_epi8((char)0xFEu);
-        for (; j + 8 <= bits; j += 8) {
-            const uint8_t *__restrict r0 = G + (j_beg + j + 0) * H + h0;
-            const uint8_t *__restrict r1 = G + (j_beg + j + 1) * H + h0;
-            const uint8_t *__restrict r2 = G + (j_beg + j + 2) * H + h0;
-            const uint8_t *__restrict r3 = G + (j_beg + j + 3) * H + h0;
-            const uint8_t *__restrict r4 = G + (j_beg + j + 4) * H + h0;
-            const uint8_t *__restrict r5 = G + (j_beg + j + 5) * H + h0;
-            const uint8_t *__restrict r6 = G + (j_beg + j + 6) * H + h0;
-            const uint8_t *__restrict r7 = G + (j_beg + j + 7) * H + h0;
-            Py_ssize_t t = 0;
-            for (; t + 32 <= T; t += 32) {
-                __m256i a0 = _mm256_loadu_si256((const __m256i *)(r0 + t));
-                __m256i a1 = _mm256_loadu_si256((const __m256i *)(r1 + t));
-                __m256i a2 = _mm256_loadu_si256((const __m256i *)(r2 + t));
-                __m256i a3 = _mm256_loadu_si256((const __m256i *)(r3 + t));
-                __m256i a4 = _mm256_loadu_si256((const __m256i *)(r4 + t));
-                __m256i a5 = _mm256_loadu_si256((const __m256i *)(r5 + t));
-                __m256i a6 = _mm256_loadu_si256((const __m256i *)(r6 + t));
-                __m256i a7 = _mm256_loadu_si256((const __m256i *)(r7 + t));
-                __m256i any = _mm256_or_si256(
-                    _mm256_or_si256(_mm256_or_si256(a0, a1), _mm256_or_si256(a2, a3)),
-                    _mm256_or_si256(_mm256_or_si256(a4, a5), _mm256_or_si256(a6, a7))
-                );
-                vbad = _mm256_or_si256(vbad, _mm256_and_si256(any, vfe));
-                __m256i p01 = _mm256_or_si256(a0, _mm256_add_epi8(a1, a1));
-                __m256i p23 = _mm256_or_si256(a2, _mm256_add_epi8(a3, a3));
-                __m256i p45 = _mm256_or_si256(a4, _mm256_add_epi8(a5, a5));
-                __m256i p67 = _mm256_or_si256(a6, _mm256_add_epi8(a7, a7));
-                __m256i p03 = _mm256_or_si256(p01, _mm256_slli_epi16(p23, 2));
-                __m256i p47 = _mm256_or_si256(p45, _mm256_slli_epi16(p67, 2));
-                __m256i vp = _mm256_or_si256(p03, _mm256_slli_epi16(p47, 4));
-                uint8_t tmp[32];
-                _mm256_storeu_si256((__m256i *)tmp, vp);
-                if (j == 0) {
-                    for (int u = 0; u < 32; u++) out[t + u] = (uint64_t)tmp[u];
-                } else {
-                    for (int u = 0; u < 32; u++) out[t + u] |= (uint64_t)tmp[u] << j;
-                }
-            }
-            for (; t < T; t++) {
-                uint8_t b0 = r0[t], b1 = r1[t], b2 = r2[t], b3 = r3[t];
-                uint8_t b4 = r4[t], b5 = r5[t], b6 = r6[t], b7 = r7[t];
-                bad |= (uint8_t)((b0 | b1 | b2 | b3 | b4 | b5 | b6 | b7) & 0xFEu);
-                uint64_t byte_val = (uint64_t)(
-                    (b0 & 1u) | ((b1 & 1u) << 1) | ((b2 & 1u) << 2) | ((b3 & 1u) << 3) |
-                    ((b4 & 1u) << 4) | ((b5 & 1u) << 5) | ((b6 & 1u) << 6) | ((b7 & 1u) << 7)
-                );
-                if (j == 0) out[t] = byte_val;
-                else out[t] |= byte_val << j;
-            }
+        Py_ssize_t h = 0;
+        for (; h + 32 <= H; h += 32) {
+            _mm256_storeu_si256((__m256i *)(out + h), hapla_pack_rows_avx2(G, H, 0, bits, 0, h, &vbad));
         }
-        for (; j < bits; j++) {
-            const uint8_t *__restrict rj = G + (j_beg + j) * H + h0;
-            for (Py_ssize_t t = 0; t < T; t++) {
-                uint8_t v = rj[t];
-                bad |= (uint8_t)(v & 0xFEu);
-                out[t] |= (uint64_t)(v & 1u) << j;
+        uint8_t bad = (!_mm256_testz_si256(vbad, vfe));
+        for (; h < H; h++) {
+            uint8_t v = 0, any = 0;
+            for (Py_ssize_t b = 0; b < bits; b++) {
+                uint8_t x = G[b * H + h];
+                any |= x;
+                v |= (uint8_t)((x & 1u) << b);
             }
+            bad |= (uint8_t)((any & 0xFEu) != 0);
+            out[h] = v;
         }
-        if (_mm256_movemask_epi8(_mm256_cmpeq_epi8(vbad, _mm256_setzero_si256())) != -1) bad = 1;
         return bad != 0;
     }
 
     HAPLA_TARGET_AVX2
     static int hapla_pack_b16_u16_avx2(
-        const uint8_t *__restrict G, Py_ssize_t H, uint16_t *__restrict out
+        const uint8_t *__restrict G, Py_ssize_t H, Py_ssize_t bits, uint16_t *__restrict out
     ) {
-        const uint8_t *__restrict r0 = G + 0 * H, *__restrict r1 = G + 1 * H;
-        const uint8_t *__restrict r2 = G + 2 * H, *__restrict r3 = G + 3 * H;
-        const uint8_t *__restrict r4 = G + 4 * H, *__restrict r5 = G + 5 * H;
-        const uint8_t *__restrict r6 = G + 6 * H, *__restrict r7 = G + 7 * H;
-        const uint8_t *__restrict r8 = G + 8 * H, *__restrict r9 = G + 9 * H;
-        const uint8_t *__restrict ra = G + 10 * H, *__restrict rb = G + 11 * H;
-        const uint8_t *__restrict rc = G + 12 * H, *__restrict rd = G + 13 * H;
-        const uint8_t *__restrict re = G + 14 * H, *__restrict rf = G + 15 * H;
         __m256i vbad = _mm256_setzero_si256();
         const __m256i vfe = _mm256_set1_epi8((char)0xFEu);
+        Py_ssize_t hi_nr = bits - 8;
         Py_ssize_t h = 0;
         for (; h + 32 <= H; h += 32) {
-            __m256i a0 = _mm256_loadu_si256((const __m256i *)(r0 + h));
-            __m256i a1 = _mm256_loadu_si256((const __m256i *)(r1 + h));
-            __m256i a2 = _mm256_loadu_si256((const __m256i *)(r2 + h));
-            __m256i a3 = _mm256_loadu_si256((const __m256i *)(r3 + h));
-            __m256i a4 = _mm256_loadu_si256((const __m256i *)(r4 + h));
-            __m256i a5 = _mm256_loadu_si256((const __m256i *)(r5 + h));
-            __m256i a6 = _mm256_loadu_si256((const __m256i *)(r6 + h));
-            __m256i a7 = _mm256_loadu_si256((const __m256i *)(r7 + h));
-            __m256i any0 = _mm256_or_si256(
-                _mm256_or_si256(_mm256_or_si256(a0, a1), _mm256_or_si256(a2, a3)),
-                _mm256_or_si256(_mm256_or_si256(a4, a5), _mm256_or_si256(a6, a7))
-            );
-            __m256i lo = _mm256_or_si256(
-                _mm256_or_si256(
-                    _mm256_or_si256(a0, _mm256_add_epi8(a1, a1)),
-                    _mm256_slli_epi16(_mm256_or_si256(a2, _mm256_add_epi8(a3, a3)), 2)
-                ),
-                _mm256_slli_epi16(
-                    _mm256_or_si256(
-                        _mm256_or_si256(a4, _mm256_add_epi8(a5, a5)),
-                        _mm256_slli_epi16(_mm256_or_si256(a6, _mm256_add_epi8(a7, a7)), 2)
-                    ),
-                    4
-                )
-            );
-            __m256i b0 = _mm256_loadu_si256((const __m256i *)(r8 + h));
-            __m256i b1 = _mm256_loadu_si256((const __m256i *)(r9 + h));
-            __m256i b2 = _mm256_loadu_si256((const __m256i *)(ra + h));
-            __m256i b3 = _mm256_loadu_si256((const __m256i *)(rb + h));
-            __m256i b4 = _mm256_loadu_si256((const __m256i *)(rc + h));
-            __m256i b5 = _mm256_loadu_si256((const __m256i *)(rd + h));
-            __m256i b6 = _mm256_loadu_si256((const __m256i *)(re + h));
-            __m256i b7 = _mm256_loadu_si256((const __m256i *)(rf + h));
-            __m256i any1 = _mm256_or_si256(
-                _mm256_or_si256(_mm256_or_si256(b0, b1), _mm256_or_si256(b2, b3)),
-                _mm256_or_si256(_mm256_or_si256(b4, b5), _mm256_or_si256(b6, b7))
-            );
-            vbad = _mm256_or_si256(vbad, _mm256_and_si256(_mm256_or_si256(any0, any1), vfe));
-            __m256i hi = _mm256_or_si256(
-                _mm256_or_si256(
-                    _mm256_or_si256(b0, _mm256_add_epi8(b1, b1)),
-                    _mm256_slli_epi16(_mm256_or_si256(b2, _mm256_add_epi8(b3, b3)), 2)
-                ),
-                _mm256_slli_epi16(
-                    _mm256_or_si256(
-                        _mm256_or_si256(b4, _mm256_add_epi8(b5, b5)),
-                        _mm256_slli_epi16(_mm256_or_si256(b6, _mm256_add_epi8(b7, b7)), 2)
-                    ),
-                    4
-                )
-            );
+            __m256i lo = hapla_pack_rows_avx2(G, H, 0, 8, 0, h, &vbad);
+            __m256i hi = hapla_pack_rows_avx2(G, H, 8, hi_nr, 0, h, &vbad);
             __m256i u_lo = _mm256_unpacklo_epi8(lo, hi);
             __m256i u_hi = _mm256_unpackhi_epi8(lo, hi);
             _mm256_storeu_si256((__m256i *)(out + h), _mm256_permute2x128_si256(u_lo, u_hi, 0x20));
             _mm256_storeu_si256((__m256i *)(out + h + 16), _mm256_permute2x128_si256(u_lo, u_hi, 0x31));
         }
-        uint8_t bad = (_mm256_movemask_epi8(_mm256_cmpeq_epi8(vbad, _mm256_setzero_si256())) != -1);
+        uint8_t bad = (!_mm256_testz_si256(vbad, vfe));
         for (; h < H; h++) {
             uint16_t v = 0;
             uint8_t any = 0;
-            for (int b = 0; b < 16; b++) {
-                uint8_t x = G[(Py_ssize_t)b * H + h];
+            for (Py_ssize_t b = 0; b < bits; b++) {
+                uint8_t x = G[b * H + h];
                 any |= x;
                 v |= (uint16_t)(x & 1u) << b;
             }
@@ -1972,108 +2691,329 @@ cdef extern from *:
         uint64_t *__restrict mask_out, uint8_t *__restrict miss_flag
     ) {
         int bad = 0;
-        memset(out, 0, (size_t)T * sizeof(uint64_t));
-        if (mask_out != NULL) memset(mask_out, 0, (size_t)T * sizeof(uint64_t));
-        const __m256i vfe = _mm256_set1_epi8((char)0xFEu);
+        Py_ssize_t nb = (bits + 7) >> 3;
         const __m256i zero = _mm256_setzero_si256();
-        Py_ssize_t j = 0;
-        for (; j + 8 <= bits; j += 8) {
-            const uint8_t *__restrict r0 = G + (j_beg + j + 0) * H + h0;
-            const uint8_t *__restrict r1 = G + (j_beg + j + 1) * H + h0;
-            const uint8_t *__restrict r2 = G + (j_beg + j + 2) * H + h0;
-            const uint8_t *__restrict r3 = G + (j_beg + j + 3) * H + h0;
-            const uint8_t *__restrict r4 = G + (j_beg + j + 4) * H + h0;
-            const uint8_t *__restrict r5 = G + (j_beg + j + 5) * H + h0;
-            const uint8_t *__restrict r6 = G + (j_beg + j + 6) * H + h0;
-            const uint8_t *__restrict r7 = G + (j_beg + j + 7) * H + h0;
-            Py_ssize_t t = 0;
-            for (; t + 32 <= T; t += 32) {
-                __m256i a0 = _mm256_loadu_si256((const __m256i *)(r0 + t));
-                __m256i a1 = _mm256_loadu_si256((const __m256i *)(r1 + t));
-                __m256i a2 = _mm256_loadu_si256((const __m256i *)(r2 + t));
-                __m256i a3 = _mm256_loadu_si256((const __m256i *)(r3 + t));
-                __m256i a4 = _mm256_loadu_si256((const __m256i *)(r4 + t));
-                __m256i a5 = _mm256_loadu_si256((const __m256i *)(r5 + t));
-                __m256i a6 = _mm256_loadu_si256((const __m256i *)(r6 + t));
-                __m256i a7 = _mm256_loadu_si256((const __m256i *)(r7 + t));
-                __m256i any = _mm256_or_si256(
-                    _mm256_or_si256(_mm256_or_si256(a0, a1), _mm256_or_si256(a2, a3)),
-                    _mm256_or_si256(_mm256_or_si256(a4, a5), _mm256_or_si256(a6, a7))
-                );
-                if (__builtin_expect(
-                    _mm256_movemask_epi8(_mm256_cmpeq_epi8(_mm256_and_si256(any, vfe), zero)) == -1, 1
-                )) {
-                    __m256i p01 = _mm256_or_si256(a0, _mm256_add_epi8(a1, a1));
-                    __m256i p23 = _mm256_or_si256(a2, _mm256_add_epi8(a3, a3));
-                    __m256i p45 = _mm256_or_si256(a4, _mm256_add_epi8(a5, a5));
-                    __m256i p67 = _mm256_or_si256(a6, _mm256_add_epi8(a7, a7));
-                    __m256i p03 = _mm256_or_si256(p01, _mm256_slli_epi16(p23, 2));
-                    __m256i p47 = _mm256_or_si256(p45, _mm256_slli_epi16(p67, 2));
-                    __m256i vp = _mm256_or_si256(p03, _mm256_slli_epi16(p47, 4));
-                    uint8_t tmp[32];
-                    _mm256_storeu_si256((__m256i *)tmp, vp);
-                    for (int u = 0; u < 32; u++) out[t + u] |= (uint64_t)tmp[u] << j;
+        const __m256i vfe = _mm256_set1_epi8((char)0xFEu);
+        const __m256i vff = _mm256_set1_epi8((char)0xFFu);
+        const __m256i v1 = _mm256_set1_epi8(1);
+        __m256i vbad_all = zero;
+        Py_ssize_t t = 0;
+        for (; t + 32 <= T; t += 32) {
+            __m256i b[8], mb[8];
+            __m256i vmiss_all = zero;
+            int any_m = 0;
+            for (Py_ssize_t g = 0; g < nb; g++) {
+                Py_ssize_t nr = bits - (g << 3);
+                if (nr > 8) nr = 8;
+                __m256i vany = zero;
+                __m256i pg = hapla_pack_rows_avx2(G, H, j_beg + (g << 3), nr, h0, t, &vany);
+                if (__builtin_expect(_mm256_testz_si256(vany, vfe), 1)) {
+                    b[g] = pg;
+                    mb[g] = zero;
                 } else {
-                    for (int u = 0; u < 32; u++) {
-                        Py_ssize_t k = t + u;
-                        uint8_t vals[8] = {
-                            r0[k], r1[k], r2[k], r3[k], r4[k], r5[k], r6[k], r7[k]
-                        };
-                        uint64_t xw = 0, mw = 0;
-                        for (int b = 0; b < 8; b++) {
-                            if (vals[b] <= 1u) xw |= (uint64_t)vals[b] << b;
-                            else if (vals[b] == 255u) {
-                                mw |= 1ULL << b;
-                                if (miss_flag != NULL) miss_flag[k] = 1;
-                            } else bad = 1;
+                    any_m = 1;
+                    __m256i x_acc = zero, m_acc = zero;
+                    for (Py_ssize_t r = 0; r < nr; r++) {
+                        __m256i vr = _mm256_loadu_si256((const __m256i *)(G + (j_beg + (g << 3) + r) * H + h0 + t));
+                        __m256i is_ff = _mm256_cmpeq_epi8(vr, vff);
+                        vbad_all = _mm256_or_si256(vbad_all, _mm256_andnot_si256(is_ff, _mm256_and_si256(vr, vfe)));
+                        __m256i c = _mm256_andnot_si256(is_ff, vr);
+                        __m256i m = _mm256_and_si256(is_ff, v1);
+                        vmiss_all = _mm256_or_si256(vmiss_all, m);
+                        if (r == 0) { x_acc = c; m_acc = m; }
+                        else {
+                            x_acc = _mm256_or_si256(x_acc, _mm256_slli_epi16(c, (int)r));
+                            m_acc = _mm256_or_si256(m_acc, _mm256_slli_epi16(m, (int)r));
                         }
-                        out[k] |= xw << j;
-                        if (mask_out != NULL) mask_out[k] |= mw << j;
                     }
+                    b[g] = x_acc;
+                    mb[g] = m_acc;
                 }
             }
-            for (; t < T; t++) {
-                uint8_t vals[8] = {
-                    r0[t], r1[t], r2[t], r3[t], r4[t], r5[t], r6[t], r7[t]
-                };
-                uint64_t xw = 0, mw = 0;
-                for (int b = 0; b < 8; b++) {
-                    if (vals[b] <= 1u) xw |= (uint64_t)vals[b] << b;
-                    else if (vals[b] == 255u) {
-                        mw |= 1ULL << b;
-                        if (miss_flag != NULL) miss_flag[t] = 1;
-                    } else bad = 1;
-                }
-                out[t] |= xw << j;
-                if (mask_out != NULL) mask_out[t] |= mw << j;
+            for (Py_ssize_t g = nb; g < 8; g++) { b[g] = zero; mb[g] = zero; }
+            hapla_transpose32_avx2(b, nb, out + t);
+            if (mask_out != NULL) {
+                if (any_m) hapla_transpose32_avx2(mb, nb, mask_out + t);
+                else memset(mask_out + t, 0, 32 * sizeof(uint64_t));
+            }
+            if (any_m && miss_flag != NULL) {
+                __m256i prev = _mm256_loadu_si256((const __m256i *)(miss_flag + t));
+                _mm256_storeu_si256((__m256i *)(miss_flag + t), _mm256_or_si256(prev, vmiss_all));
             }
         }
-        for (; j < bits; j++) {
-            const uint8_t *__restrict rj = G + (j_beg + j) * H + h0;
-            for (Py_ssize_t t = 0; t < T; t++) {
-                uint8_t v = rj[t];
-                if (v <= 1u) out[t] |= (uint64_t)v << j;
+        if (!_mm256_testz_si256(vbad_all, vbad_all)) bad = 1;
+        for (; t < T; t++) {
+            uint64_t xw = 0, mw = 0;
+            for (Py_ssize_t j = 0; j < bits; j++) {
+                uint8_t v = G[(j_beg + j) * H + h0 + t];
+                if (v <= 1u) xw |= (uint64_t)v << j;
                 else if (v == 255u) {
-                    if (mask_out != NULL) mask_out[t] |= 1ULL << j;
+                    mw |= 1ULL << j;
                     if (miss_flag != NULL) miss_flag[t] = 1;
                 } else bad = 1;
             }
+            out[t] = xw;
+            if (mask_out != NULL) mask_out[t] = mw;
         }
         return bad;
     }
     #endif
 
-    static inline int hapla_pack_b16_u16(
-        const uint8_t *__restrict G, Py_ssize_t H, uint16_t *__restrict out
+    #if HAPLA_NEON
+    static inline uint8x16_t hapla_pack_rows_neon(
+        const uint8_t *__restrict G, Py_ssize_t H, Py_ssize_t j0, Py_ssize_t nr,
+        Py_ssize_t h0, Py_ssize_t t, uint8x16_t *vbad
+    ) {
+        uint8x16_t a0 = vld1q_u8(G + (j0 + 0) * H + h0 + t);
+        if (nr == 1) { *vbad = vorrq_u8(*vbad, a0); return a0; }
+        uint8x16_t a1 = vld1q_u8(G + (j0 + 1) * H + h0 + t);
+        uint8x16_t any = vorrq_u8(a0, a1);
+        uint8x16_t p01 = vsliq_n_u8(a0, a1, 1);
+        if (nr == 2) { *vbad = vorrq_u8(*vbad, any); return p01; }
+        uint8x16_t a2 = vld1q_u8(G + (j0 + 2) * H + h0 + t);
+        any = vorrq_u8(any, a2);
+        uint8x16_t p23 = a2;
+        if (nr >= 4) {
+            uint8x16_t a3 = vld1q_u8(G + (j0 + 3) * H + h0 + t);
+            any = vorrq_u8(any, a3);
+            p23 = vsliq_n_u8(a2, a3, 1);
+        }
+        uint8x16_t p03 = vsliq_n_u8(p01, p23, 2);
+        if (nr <= 4) { *vbad = vorrq_u8(*vbad, any); return p03; }
+        uint8x16_t a4 = vld1q_u8(G + (j0 + 4) * H + h0 + t);
+        any = vorrq_u8(any, a4);
+        uint8x16_t p45 = a4;
+        if (nr >= 6) {
+            uint8x16_t a5 = vld1q_u8(G + (j0 + 5) * H + h0 + t);
+            any = vorrq_u8(any, a5);
+            p45 = vsliq_n_u8(a4, a5, 1);
+        }
+        uint8x16_t p47 = p45;
+        if (nr >= 7) {
+            uint8x16_t a6 = vld1q_u8(G + (j0 + 6) * H + h0 + t);
+            any = vorrq_u8(any, a6);
+            uint8x16_t p67 = a6;
+            if (nr == 8) {
+                uint8x16_t a7 = vld1q_u8(G + (j0 + 7) * H + h0 + t);
+                any = vorrq_u8(any, a7);
+                p67 = vsliq_n_u8(a6, a7, 1);
+            }
+            p47 = vsliq_n_u8(p45, p67, 2);
+        }
+        *vbad = vorrq_u8(*vbad, any);
+        return vsliq_n_u8(p03, p47, 4);
+    }
+
+    static inline void hapla_transpose16_neon(const uint8x16_t b[8], Py_ssize_t nb, uint64_t *__restrict out) {
+        if (nb == 1) {
+            uint16x8_t w0 = vmovl_u8(vget_low_u8(b[0]));
+            uint16x8_t w1 = vmovl_high_u8(b[0]);
+            uint32x4_t d0 = vmovl_u16(vget_low_u16(w0)), d1 = vmovl_high_u16(w0);
+            uint32x4_t d2 = vmovl_u16(vget_low_u16(w1)), d3 = vmovl_high_u16(w1);
+            vst1q_u64(out +  0, vmovl_u32(vget_low_u32(d0)));
+            vst1q_u64(out +  2, vmovl_high_u32(d0));
+            vst1q_u64(out +  4, vmovl_u32(vget_low_u32(d1)));
+            vst1q_u64(out +  6, vmovl_high_u32(d1));
+            vst1q_u64(out +  8, vmovl_u32(vget_low_u32(d2)));
+            vst1q_u64(out + 10, vmovl_high_u32(d2));
+            vst1q_u64(out + 12, vmovl_u32(vget_low_u32(d3)));
+            vst1q_u64(out + 14, vmovl_high_u32(d3));
+            return;
+        }
+        uint16x8_t u01_0 = vreinterpretq_u16_u8(vzip1q_u8(b[0], b[1]));
+        uint16x8_t u01_1 = vreinterpretq_u16_u8(vzip2q_u8(b[0], b[1]));
+        if (nb == 2) {
+            uint32x4_t d0 = vmovl_u16(vget_low_u16(u01_0)), d1 = vmovl_high_u16(u01_0);
+            uint32x4_t d2 = vmovl_u16(vget_low_u16(u01_1)), d3 = vmovl_high_u16(u01_1);
+            vst1q_u64(out +  0, vmovl_u32(vget_low_u32(d0)));
+            vst1q_u64(out +  2, vmovl_high_u32(d0));
+            vst1q_u64(out +  4, vmovl_u32(vget_low_u32(d1)));
+            vst1q_u64(out +  6, vmovl_high_u32(d1));
+            vst1q_u64(out +  8, vmovl_u32(vget_low_u32(d2)));
+            vst1q_u64(out + 10, vmovl_high_u32(d2));
+            vst1q_u64(out + 12, vmovl_u32(vget_low_u32(d3)));
+            vst1q_u64(out + 14, vmovl_high_u32(d3));
+            return;
+        }
+        uint16x8_t u23_0 = vreinterpretq_u16_u8(vzip1q_u8(b[2], b[3]));
+        uint16x8_t u23_1 = vreinterpretq_u16_u8(vzip2q_u8(b[2], b[3]));
+        uint32x4_t q03_0 = vreinterpretq_u32_u16(vzip1q_u16(u01_0, u23_0));
+        uint32x4_t q03_1 = vreinterpretq_u32_u16(vzip2q_u16(u01_0, u23_0));
+        uint32x4_t q03_2 = vreinterpretq_u32_u16(vzip1q_u16(u01_1, u23_1));
+        uint32x4_t q03_3 = vreinterpretq_u32_u16(vzip2q_u16(u01_1, u23_1));
+        if (nb <= 4) {
+            vst1q_u64(out +  0, vmovl_u32(vget_low_u32(q03_0)));
+            vst1q_u64(out +  2, vmovl_high_u32(q03_0));
+            vst1q_u64(out +  4, vmovl_u32(vget_low_u32(q03_1)));
+            vst1q_u64(out +  6, vmovl_high_u32(q03_1));
+            vst1q_u64(out +  8, vmovl_u32(vget_low_u32(q03_2)));
+            vst1q_u64(out + 10, vmovl_high_u32(q03_2));
+            vst1q_u64(out + 12, vmovl_u32(vget_low_u32(q03_3)));
+            vst1q_u64(out + 14, vmovl_high_u32(q03_3));
+            return;
+        }
+        uint16x8_t u45_0 = vreinterpretq_u16_u8(vzip1q_u8(b[4], b[5]));
+        uint16x8_t u45_1 = vreinterpretq_u16_u8(vzip2q_u8(b[4], b[5]));
+        uint16x8_t u67_0 = vreinterpretq_u16_u8(vzip1q_u8(b[6], b[7]));
+        uint16x8_t u67_1 = vreinterpretq_u16_u8(vzip2q_u8(b[6], b[7]));
+        uint32x4_t q47_0 = vreinterpretq_u32_u16(vzip1q_u16(u45_0, u67_0));
+        uint32x4_t q47_1 = vreinterpretq_u32_u16(vzip2q_u16(u45_0, u67_0));
+        uint32x4_t q47_2 = vreinterpretq_u32_u16(vzip1q_u16(u45_1, u67_1));
+        uint32x4_t q47_3 = vreinterpretq_u32_u16(vzip2q_u16(u45_1, u67_1));
+        vst1q_u64(out +  0, vreinterpretq_u64_u32(vzip1q_u32(q03_0, q47_0)));
+        vst1q_u64(out +  2, vreinterpretq_u64_u32(vzip2q_u32(q03_0, q47_0)));
+        vst1q_u64(out +  4, vreinterpretq_u64_u32(vzip1q_u32(q03_1, q47_1)));
+        vst1q_u64(out +  6, vreinterpretq_u64_u32(vzip2q_u32(q03_1, q47_1)));
+        vst1q_u64(out +  8, vreinterpretq_u64_u32(vzip1q_u32(q03_2, q47_2)));
+        vst1q_u64(out + 10, vreinterpretq_u64_u32(vzip2q_u32(q03_2, q47_2)));
+        vst1q_u64(out + 12, vreinterpretq_u64_u32(vzip1q_u32(q03_3, q47_3)));
+        vst1q_u64(out + 14, vreinterpretq_u64_u32(vzip2q_u32(q03_3, q47_3)));
+    }
+    #elif HAPLA_SSE2
+    static inline __m128i hapla_pack_rows_sse2(
+        const uint8_t *__restrict G, Py_ssize_t H, Py_ssize_t j0, Py_ssize_t nr,
+        Py_ssize_t h0, Py_ssize_t t, __m128i *vbad
+    ) {
+        __m128i a0 = _mm_loadu_si128((const __m128i *)(G + (j0 + 0) * H + h0 + t));
+        if (nr == 1) { *vbad = _mm_or_si128(*vbad, a0); return a0; }
+        __m128i a1 = _mm_loadu_si128((const __m128i *)(G + (j0 + 1) * H + h0 + t));
+        __m128i any = _mm_or_si128(a0, a1);
+        __m128i p01 = _mm_or_si128(a0, _mm_add_epi8(a1, a1));
+        if (nr == 2) { *vbad = _mm_or_si128(*vbad, any); return p01; }
+        __m128i a2 = _mm_loadu_si128((const __m128i *)(G + (j0 + 2) * H + h0 + t));
+        any = _mm_or_si128(any, a2);
+        __m128i p23 = a2;
+        if (nr >= 4) {
+            __m128i a3 = _mm_loadu_si128((const __m128i *)(G + (j0 + 3) * H + h0 + t));
+            any = _mm_or_si128(any, a3);
+            p23 = _mm_or_si128(a2, _mm_add_epi8(a3, a3));
+        }
+        __m128i p03 = _mm_or_si128(p01, _mm_slli_epi16(p23, 2));
+        if (nr <= 4) { *vbad = _mm_or_si128(*vbad, any); return p03; }
+        __m128i a4 = _mm_loadu_si128((const __m128i *)(G + (j0 + 4) * H + h0 + t));
+        any = _mm_or_si128(any, a4);
+        __m128i p45 = a4;
+        if (nr >= 6) {
+            __m128i a5 = _mm_loadu_si128((const __m128i *)(G + (j0 + 5) * H + h0 + t));
+            any = _mm_or_si128(any, a5);
+            p45 = _mm_or_si128(a4, _mm_add_epi8(a5, a5));
+        }
+        __m128i p47 = p45;
+        if (nr >= 7) {
+            __m128i a6 = _mm_loadu_si128((const __m128i *)(G + (j0 + 6) * H + h0 + t));
+            any = _mm_or_si128(any, a6);
+            __m128i p67 = a6;
+            if (nr == 8) {
+                __m128i a7 = _mm_loadu_si128((const __m128i *)(G + (j0 + 7) * H + h0 + t));
+                any = _mm_or_si128(any, a7);
+                p67 = _mm_or_si128(a6, _mm_add_epi8(a7, a7));
+            }
+            p47 = _mm_or_si128(p45, _mm_slli_epi16(p67, 2));
+        }
+        *vbad = _mm_or_si128(*vbad, any);
+        return _mm_or_si128(p03, _mm_slli_epi16(p47, 4));
+    }
+
+    static inline void hapla_transpose16_sse2(const __m128i b[8], uint64_t *__restrict out) {
+        __m128i u01_0 = _mm_unpacklo_epi8(b[0], b[1]), u01_1 = _mm_unpackhi_epi8(b[0], b[1]);
+        __m128i u23_0 = _mm_unpacklo_epi8(b[2], b[3]), u23_1 = _mm_unpackhi_epi8(b[2], b[3]);
+        __m128i u45_0 = _mm_unpacklo_epi8(b[4], b[5]), u45_1 = _mm_unpackhi_epi8(b[4], b[5]);
+        __m128i u67_0 = _mm_unpacklo_epi8(b[6], b[7]), u67_1 = _mm_unpackhi_epi8(b[6], b[7]);
+        __m128i q03_0 = _mm_unpacklo_epi16(u01_0, u23_0), q03_1 = _mm_unpackhi_epi16(u01_0, u23_0);
+        __m128i q03_2 = _mm_unpacklo_epi16(u01_1, u23_1), q03_3 = _mm_unpackhi_epi16(u01_1, u23_1);
+        __m128i q47_0 = _mm_unpacklo_epi16(u45_0, u67_0), q47_1 = _mm_unpackhi_epi16(u45_0, u67_0);
+        __m128i q47_2 = _mm_unpacklo_epi16(u45_1, u67_1), q47_3 = _mm_unpackhi_epi16(u45_1, u67_1);
+        _mm_storeu_si128((__m128i *)(out +  0), _mm_unpacklo_epi32(q03_0, q47_0));
+        _mm_storeu_si128((__m128i *)(out +  2), _mm_unpackhi_epi32(q03_0, q47_0));
+        _mm_storeu_si128((__m128i *)(out +  4), _mm_unpacklo_epi32(q03_1, q47_1));
+        _mm_storeu_si128((__m128i *)(out +  6), _mm_unpackhi_epi32(q03_1, q47_1));
+        _mm_storeu_si128((__m128i *)(out +  8), _mm_unpacklo_epi32(q03_2, q47_2));
+        _mm_storeu_si128((__m128i *)(out + 10), _mm_unpackhi_epi32(q03_2, q47_2));
+        _mm_storeu_si128((__m128i *)(out + 12), _mm_unpacklo_epi32(q03_3, q47_3));
+        _mm_storeu_si128((__m128i *)(out + 14), _mm_unpackhi_epi32(q03_3, q47_3));
+    }
+    #endif
+
+    static inline int hapla_pack_b8_u8(
+        const uint8_t *__restrict G, Py_ssize_t H, Py_ssize_t bits, uint8_t *__restrict out
     ) {
         #if HAPLA_AVX512
-        if (hapla_has_avx512() && H >= 64) return hapla_pack_b16_u16_avx512(G, H, out);
+        if (hapla_has_avx512() && H >= 64) return hapla_pack_b8_u8_avx512(G, H, bits, out);
         #endif
         #if HAPLA_AVX2
-        if (hapla_has_avx2()) return hapla_pack_b16_u16_avx2(G, H, out);
+        if (hapla_has_avx2() && H >= 32) return hapla_pack_b8_u8_avx2(G, H, bits, out);
         #endif
-        (void)G; (void)H; (void)out;
-        return 0;
+        uint8_t bad = 0;
+        Py_ssize_t h = 0;
+        #if HAPLA_NEON
+        uint8x16_t vbad = vdupq_n_u8(0);
+        for (; h + 16 <= H; h += 16) {
+            vst1q_u8(out + h, hapla_pack_rows_neon(G, H, 0, bits, 0, h, &vbad));
+        }
+        if (vmaxvq_u8(vandq_u8(vbad, vdupq_n_u8(0xFEu))) != 0) bad = 1;
+        #elif HAPLA_SSE2
+        __m128i vbad = _mm_setzero_si128();
+        for (; h + 16 <= H; h += 16) {
+            _mm_storeu_si128((__m128i *)(out + h), hapla_pack_rows_sse2(G, H, 0, bits, 0, h, &vbad));
+        }
+        if (_mm_movemask_epi8(_mm_cmpeq_epi8(_mm_and_si128(vbad, _mm_set1_epi8((char)0xFEu)), _mm_setzero_si128())) != 0xFFFF) bad = 1;
+        #endif
+        for (; h < H; h++) {
+            uint8_t v = 0, any = 0;
+            for (Py_ssize_t b = 0; b < bits; b++) {
+                uint8_t x = G[b * H + h];
+                any |= x;
+                v |= (uint8_t)((x & 1u) << b);
+            }
+            bad |= (uint8_t)((any & 0xFEu) != 0);
+            out[h] = v;
+        }
+        return bad != 0;
+    }
+
+    static inline int hapla_pack_b16_u16(
+        const uint8_t *__restrict G, Py_ssize_t H, Py_ssize_t bits, uint16_t *__restrict out
+    ) {
+        #if HAPLA_AVX512
+        if (hapla_has_avx512() && H >= 64) return hapla_pack_b16_u16_avx512(G, H, bits, out);
+        #endif
+        #if HAPLA_AVX2
+        if (hapla_has_avx2() && H >= 32) return hapla_pack_b16_u16_avx2(G, H, bits, out);
+        #endif
+        uint8_t bad = 0;
+        Py_ssize_t hi_nr = bits - 8;
+        Py_ssize_t h = 0;
+        #if HAPLA_NEON
+        uint8x16_t vbad = vdupq_n_u8(0);
+        for (; h + 16 <= H; h += 16) {
+            uint8x16_t lo = hapla_pack_rows_neon(G, H, 0, 8, 0, h, &vbad);
+            uint8x16_t hi = hapla_pack_rows_neon(G, H, 8, hi_nr, 0, h, &vbad);
+            vst1q_u16(out + h + 0, vreinterpretq_u16_u8(vzip1q_u8(lo, hi)));
+            vst1q_u16(out + h + 8, vreinterpretq_u16_u8(vzip2q_u8(lo, hi)));
+        }
+        if (vmaxvq_u8(vandq_u8(vbad, vdupq_n_u8(0xFEu))) != 0) bad = 1;
+        #elif HAPLA_SSE2
+        __m128i vbad = _mm_setzero_si128();
+        for (; h + 16 <= H; h += 16) {
+            __m128i lo = hapla_pack_rows_sse2(G, H, 0, 8, 0, h, &vbad);
+            __m128i hi = hapla_pack_rows_sse2(G, H, 8, hi_nr, 0, h, &vbad);
+            _mm_storeu_si128((__m128i *)(out + h + 0), _mm_unpacklo_epi8(lo, hi));
+            _mm_storeu_si128((__m128i *)(out + h + 8), _mm_unpackhi_epi8(lo, hi));
+        }
+        if (_mm_movemask_epi8(_mm_cmpeq_epi8(_mm_and_si128(vbad, _mm_set1_epi8((char)0xFEu)), _mm_setzero_si128())) != 0xFFFF) bad = 1;
+        #endif
+        for (; h < H; h++) {
+            uint16_t v = 0;
+            uint8_t any = 0;
+            for (Py_ssize_t b = 0; b < bits; b++) {
+                uint8_t x = G[b * H + h];
+                any |= x;
+                v |= (uint16_t)(x & 1u) << b;
+            }
+            bad |= (uint8_t)((any & 0xFEu) != 0);
+            out[h] = v;
+        }
+        return bad != 0;
     }
 
     static inline int hapla_pack_word_complete(
@@ -2081,113 +3021,58 @@ cdef extern from *:
         Py_ssize_t h0, Py_ssize_t T, uint64_t *__restrict out
     ) {
         #if HAPLA_AVX512
-        if (hapla_has_avx512() && T >= 64 && bits >= 8) {
+        if (hapla_has_avx512() && T >= 64) {
             return hapla_pack_word_complete_avx512(G, H, j_beg, bits, h0, T, out);
         }
         #endif
         #if HAPLA_AVX2
-        if (hapla_has_avx2() && T >= 32 && bits >= 8) {
+        if (hapla_has_avx2() && T >= 32) {
             return hapla_pack_word_complete_avx2(G, H, j_beg, bits, h0, T, out);
         }
         #endif
         uint8_t bad = 0;
-        if (bits < 8) memset(out, 0, (size_t)T * sizeof(uint64_t));
-        Py_ssize_t j = 0;
+        Py_ssize_t nb = (bits + 7) >> 3;
+        Py_ssize_t t = 0;
         #if HAPLA_NEON
         uint8x16_t vbad = vdupq_n_u8(0);
-        const uint8x16_t vfe = vdupq_n_u8(0xFEu);
+        const uint8x16_t zero = vdupq_n_u8(0);
+        for (; t + 16 <= T; t += 16) {
+            uint8x16_t b[8];
+            for (Py_ssize_t g = 0; g < nb; g++) {
+                Py_ssize_t nr = bits - (g << 3);
+                if (nr > 8) nr = 8;
+                b[g] = hapla_pack_rows_neon(G, H, j_beg + (g << 3), nr, h0, t, &vbad);
+            }
+            for (Py_ssize_t g = nb; g < 8; g++) b[g] = zero;
+            hapla_transpose16_neon(b, nb, out + t);
+        }
+        if (vmaxvq_u8(vandq_u8(vbad, vdupq_n_u8(0xFEu))) != 0) bad = 1;
         #elif HAPLA_SSE2
         __m128i vbad = _mm_setzero_si128();
-        const __m128i vfe = _mm_set1_epi8((char)0xFEu);
-        #endif
-        for (; j + 8 <= bits; j += 8) {
-            const uint8_t *__restrict r0 = G + (j_beg + j + 0) * H + h0;
-            const uint8_t *__restrict r1 = G + (j_beg + j + 1) * H + h0;
-            const uint8_t *__restrict r2 = G + (j_beg + j + 2) * H + h0;
-            const uint8_t *__restrict r3 = G + (j_beg + j + 3) * H + h0;
-            const uint8_t *__restrict r4 = G + (j_beg + j + 4) * H + h0;
-            const uint8_t *__restrict r5 = G + (j_beg + j + 5) * H + h0;
-            const uint8_t *__restrict r6 = G + (j_beg + j + 6) * H + h0;
-            const uint8_t *__restrict r7 = G + (j_beg + j + 7) * H + h0;
-            Py_ssize_t t = 0;
-            #if HAPLA_NEON
-            for (; t + 16 <= T; t += 16) {
-                uint8x16_t a0 = vld1q_u8(r0 + t), a1 = vld1q_u8(r1 + t);
-                uint8x16_t a2 = vld1q_u8(r2 + t), a3 = vld1q_u8(r3 + t);
-                uint8x16_t a4 = vld1q_u8(r4 + t), a5 = vld1q_u8(r5 + t);
-                uint8x16_t a6 = vld1q_u8(r6 + t), a7 = vld1q_u8(r7 + t);
-                uint8x16_t any = vorrq_u8(
-                    vorrq_u8(vorrq_u8(a0, a1), vorrq_u8(a2, a3)),
-                    vorrq_u8(vorrq_u8(a4, a5), vorrq_u8(a6, a7))
-                );
-                vbad = vorrq_u8(vbad, vandq_u8(any, vfe));
-                uint8x16_t p01 = vsliq_n_u8(a0, a1, 1), p23 = vsliq_n_u8(a2, a3, 1);
-                uint8x16_t p45 = vsliq_n_u8(a4, a5, 1), p67 = vsliq_n_u8(a6, a7, 1);
-                uint8x16_t vp = vsliq_n_u8(vsliq_n_u8(p01, p23, 2), vsliq_n_u8(p45, p67, 2), 4);
-                uint8_t tmp[16];
-                vst1q_u8(tmp, vp);
-                if (j == 0) {
-                    for (int u = 0; u < 16; u++) out[t + u] = (uint64_t)tmp[u];
-                } else {
-                    for (int u = 0; u < 16; u++) out[t + u] |= (uint64_t)tmp[u] << j;
-                }
+        const __m128i zero = _mm_setzero_si128();
+        for (; t + 16 <= T; t += 16) {
+            __m128i b[8];
+            for (Py_ssize_t g = 0; g < nb; g++) {
+                Py_ssize_t nr = bits - (g << 3);
+                if (nr > 8) nr = 8;
+                b[g] = hapla_pack_rows_sse2(G, H, j_beg + (g << 3), nr, h0, t, &vbad);
             }
-            #elif HAPLA_SSE2
-            for (; t + 16 <= T; t += 16) {
-                __m128i a0 = _mm_loadu_si128((const __m128i *)(r0 + t));
-                __m128i a1 = _mm_loadu_si128((const __m128i *)(r1 + t));
-                __m128i a2 = _mm_loadu_si128((const __m128i *)(r2 + t));
-                __m128i a3 = _mm_loadu_si128((const __m128i *)(r3 + t));
-                __m128i a4 = _mm_loadu_si128((const __m128i *)(r4 + t));
-                __m128i a5 = _mm_loadu_si128((const __m128i *)(r5 + t));
-                __m128i a6 = _mm_loadu_si128((const __m128i *)(r6 + t));
-                __m128i a7 = _mm_loadu_si128((const __m128i *)(r7 + t));
-                __m128i any = _mm_or_si128(
-                    _mm_or_si128(_mm_or_si128(a0, a1), _mm_or_si128(a2, a3)),
-                    _mm_or_si128(_mm_or_si128(a4, a5), _mm_or_si128(a6, a7))
-                );
-                vbad = _mm_or_si128(vbad, _mm_and_si128(any, vfe));
-                __m128i p01 = _mm_or_si128(a0, _mm_add_epi8(a1, a1));
-                __m128i p23 = _mm_or_si128(a2, _mm_add_epi8(a3, a3));
-                __m128i p45 = _mm_or_si128(a4, _mm_add_epi8(a5, a5));
-                __m128i p67 = _mm_or_si128(a6, _mm_add_epi8(a7, a7));
-                __m128i p03 = _mm_or_si128(p01, _mm_slli_epi16(p23, 2));
-                __m128i p47 = _mm_or_si128(p45, _mm_slli_epi16(p67, 2));
-                __m128i vp = _mm_or_si128(p03, _mm_slli_epi16(p47, 4));
-                uint8_t tmp[16];
-                _mm_storeu_si128((__m128i *)tmp, vp);
-                if (j == 0) {
-                    for (int u = 0; u < 16; u++) out[t + u] = (uint64_t)tmp[u];
-                } else {
-                    for (int u = 0; u < 16; u++) out[t + u] |= (uint64_t)tmp[u] << j;
-                }
-            }
-            #endif
-            for (; t < T; t++) {
-                uint8_t b0 = r0[t], b1 = r1[t], b2 = r2[t], b3 = r3[t];
-                uint8_t b4 = r4[t], b5 = r5[t], b6 = r6[t], b7 = r7[t];
-                bad |= (uint8_t)((b0 | b1 | b2 | b3 | b4 | b5 | b6 | b7) & 0xFEu);
-                uint64_t byte_val = (uint64_t)(
-                    (b0 & 1u) | ((b1 & 1u) << 1) | ((b2 & 1u) << 2) | ((b3 & 1u) << 3) |
-                    ((b4 & 1u) << 4) | ((b5 & 1u) << 5) | ((b6 & 1u) << 6) | ((b7 & 1u) << 7)
-                );
-                if (j == 0) out[t] = byte_val;
-                else out[t] |= byte_val << j;
-            }
+            for (Py_ssize_t g = nb; g < 8; g++) b[g] = zero;
+            hapla_transpose16_sse2(b, out + t);
         }
-        for (; j < bits; j++) {
-            const uint8_t *__restrict rj = G + (j_beg + j) * H + h0;
-            for (Py_ssize_t t = 0; t < T; t++) {
-                uint8_t v = rj[t];
-                bad |= (uint8_t)(v & 0xFEu);
-                out[t] |= (uint64_t)(v & 1u) << j;
-            }
-        }
-        #if HAPLA_NEON
-        if (vmaxvq_u8(vbad) != 0) bad = 1;
-        #elif HAPLA_SSE2
-        if (_mm_movemask_epi8(_mm_cmpeq_epi8(vbad, _mm_setzero_si128())) != 0xFFFF) bad = 1;
+        if (_mm_movemask_epi8(_mm_cmpeq_epi8(_mm_and_si128(vbad, _mm_set1_epi8((char)0xFEu)), zero)) != 0xFFFF) bad = 1;
         #endif
+        for (; t < T; t++) {
+            uint64_t w = 0;
+            uint8_t any = 0;
+            for (Py_ssize_t j = 0; j < bits; j++) {
+                uint8_t v = G[(j_beg + j) * H + h0 + t];
+                any |= v;
+                w |= (uint64_t)(v & 1u) << j;
+            }
+            bad |= (uint8_t)(any & 0xFEu);
+            out[t] = w;
+        }
         return bad != 0;
     }
 
@@ -2197,96 +3082,201 @@ cdef extern from *:
         uint64_t *__restrict mask_out, uint8_t *__restrict miss_flag
     ) {
         #if HAPLA_AVX512
-        if (hapla_has_avx512() && T >= 64 && bits >= 8) {
+        if (hapla_has_avx512() && T >= 64) {
             return hapla_pack_word_missing_avx512(G, H, j_beg, bits, h0, T, out, mask_out, miss_flag);
         }
         #endif
         #if HAPLA_AVX2
-        if (hapla_has_avx2() && T >= 32 && bits >= 8) {
+        if (hapla_has_avx2() && T >= 32) {
             return hapla_pack_word_missing_avx2(G, H, j_beg, bits, h0, T, out, mask_out, miss_flag);
         }
         #endif
         int bad = 0;
-        memset(out, 0, (size_t)T * sizeof(uint64_t));
-        if (mask_out != NULL) memset(mask_out, 0, (size_t)T * sizeof(uint64_t));
-        Py_ssize_t j = 0;
-        for (; j + 8 <= bits; j += 8) {
-            const uint8_t *__restrict r0 = G + (j_beg + j + 0) * H + h0;
-            const uint8_t *__restrict r1 = G + (j_beg + j + 1) * H + h0;
-            const uint8_t *__restrict r2 = G + (j_beg + j + 2) * H + h0;
-            const uint8_t *__restrict r3 = G + (j_beg + j + 3) * H + h0;
-            const uint8_t *__restrict r4 = G + (j_beg + j + 4) * H + h0;
-            const uint8_t *__restrict r5 = G + (j_beg + j + 5) * H + h0;
-            const uint8_t *__restrict r6 = G + (j_beg + j + 6) * H + h0;
-            const uint8_t *__restrict r7 = G + (j_beg + j + 7) * H + h0;
-            uint8_t hi_any = 0;
-            for (Py_ssize_t t = 0; t < T; t++) {
-                uint8_t b0 = r0[t], b1 = r1[t], b2 = r2[t], b3 = r3[t];
-                uint8_t b4 = r4[t], b5 = r5[t], b6 = r6[t], b7 = r7[t];
-                hi_any |= (uint8_t)((b0 | b1 | b2 | b3 | b4 | b5 | b6 | b7) & 0xFEu);
-                uint64_t byte_val = (uint64_t)(
-                    (b0 & 1u) | ((b1 & 1u) << 1) | ((b2 & 1u) << 2) | ((b3 & 1u) << 3) |
-                    ((b4 & 1u) << 4) | ((b5 & 1u) << 5) | ((b6 & 1u) << 6) | ((b7 & 1u) << 7)
-                );
-                out[t] |= byte_val << j;
-            }
-            if (hi_any) {
-                uint64_t clear_mask = ~(0xFFULL << j);
-                for (Py_ssize_t t = 0; t < T; t++) {
-                    uint8_t vals[8] = {
-                        r0[t], r1[t], r2[t], r3[t], r4[t], r5[t], r6[t], r7[t]
-                    };
-                    if ((vals[0] | vals[1] | vals[2] | vals[3]
-                       | vals[4] | vals[5] | vals[6] | vals[7]) & 0xFEu) {
-                        uint64_t xw = 0, mw = 0;
-                        for (int u = 0; u < 8; u++) {
-                            if (vals[u] <= 1u) {
-                                xw |= (uint64_t)vals[u] << u;
-                            } else if (vals[u] == 255u) {
-                                mw |= 1ULL << u;
-                                if (miss_flag != NULL) miss_flag[t] = 1;
-                            } else {
-                                bad = 1;
-                            }
-                        }
-                        out[t] = (out[t] & clear_mask) | (xw << j);
-                        if (mask_out != NULL) mask_out[t] |= mw << j;
+        Py_ssize_t nb = (bits + 7) >> 3;
+        Py_ssize_t t = 0;
+        #if HAPLA_NEON
+        const uint8x16_t zero = vdupq_n_u8(0);
+        const uint8x16_t vfe = vdupq_n_u8(0xFEu);
+        const uint8x16_t vff = vdupq_n_u8(0xFFu);
+        const uint8x16_t v1 = vdupq_n_u8(1);
+        uint8x16_t vbad_all = zero;
+        for (; t + 16 <= T; t += 16) {
+            uint8x16_t b[8], mb[8];
+            uint8x16_t vmiss_all = zero;
+            int any_m = 0;
+            for (Py_ssize_t g = 0; g < nb; g++) {
+                Py_ssize_t nr = bits - (g << 3);
+                if (nr > 8) nr = 8;
+                uint8x16_t vany = zero;
+                uint8x16_t pg = hapla_pack_rows_neon(G, H, j_beg + (g << 3), nr, h0, t, &vany);
+                if (__builtin_expect(vmaxvq_u8(vandq_u8(vany, vfe)) == 0, 1)) {
+                    b[g] = pg;
+                    mb[g] = zero;
+                } else {
+                    any_m = 1;
+                    uint8x16_t x_acc = zero, m_acc = zero;
+                    for (Py_ssize_t r = 0; r < nr; r++) {
+                        uint8x16_t vr = vld1q_u8(G + (j_beg + (g << 3) + r) * H + h0 + t);
+                        uint8x16_t is_ff = vceqq_u8(vr, vff);
+                        vbad_all = vorrq_u8(vbad_all, vbicq_u8(vandq_u8(vr, vfe), is_ff));
+                        uint8x16_t c = vbicq_u8(vr, is_ff);
+                        uint8x16_t m = vandq_u8(is_ff, v1);
+                        vmiss_all = vorrq_u8(vmiss_all, m);
+                        uint8x16_t sh = vdupq_n_s8((int8_t)r);
+                        x_acc = vorrq_u8(x_acc, vshlq_u8(c, vreinterpretq_s8_u8(sh)));
+                        m_acc = vorrq_u8(m_acc, vshlq_u8(m, vreinterpretq_s8_u8(sh)));
                     }
+                    b[g] = x_acc;
+                    mb[g] = m_acc;
                 }
+            }
+            for (Py_ssize_t g = nb; g < 8; g++) { b[g] = zero; mb[g] = zero; }
+            hapla_transpose16_neon(b, nb, out + t);
+            if (mask_out != NULL) {
+                if (any_m) hapla_transpose16_neon(mb, nb, mask_out + t);
+                else memset(mask_out + t, 0, 16 * sizeof(uint64_t));
+            }
+            if (any_m && miss_flag != NULL) {
+                vst1q_u8(miss_flag + t, vorrq_u8(vld1q_u8(miss_flag + t), vmiss_all));
             }
         }
-        for (; j < bits; j++) {
-            const uint8_t *__restrict rj = G + (j_beg + j) * H + h0;
-            uint8_t hi_any = 0;
-            for (Py_ssize_t t = 0; t < T; t++) {
-                uint8_t v = rj[t];
-                hi_any |= (uint8_t)(v & 0xFEu);
-                out[t] |= (uint64_t)(v & 1u) << j;
-            }
-            if (hi_any) {
-                uint64_t clear_bit = ~(1ULL << j);
-                for (Py_ssize_t t = 0; t < T; t++) {
-                    uint8_t v = rj[t];
-                    if (v & 0xFEu) {
-                        out[t] &= clear_bit;
-                        if (v == 255u) {
-                            if (mask_out != NULL) mask_out[t] |= 1ULL << j;
-                            if (miss_flag != NULL) miss_flag[t] = 1;
-                        } else {
-                            bad = 1;
+        if (vmaxvq_u8(vbad_all) != 0) bad = 1;
+        #elif HAPLA_SSE2
+        const __m128i zero = _mm_setzero_si128();
+        const __m128i vfe = _mm_set1_epi8((char)0xFEu);
+        const __m128i vff = _mm_set1_epi8((char)0xFFu);
+        const __m128i v1 = _mm_set1_epi8(1);
+        __m128i vbad_all = zero;
+        for (; t + 16 <= T; t += 16) {
+            __m128i b[8], mb[8];
+            __m128i vmiss_all = zero;
+            int any_m = 0;
+            for (Py_ssize_t g = 0; g < nb; g++) {
+                Py_ssize_t nr = bits - (g << 3);
+                if (nr > 8) nr = 8;
+                __m128i vany = zero;
+                __m128i pg = hapla_pack_rows_sse2(G, H, j_beg + (g << 3), nr, h0, t, &vany);
+                if (__builtin_expect(
+                    _mm_movemask_epi8(_mm_cmpeq_epi8(_mm_and_si128(vany, vfe), zero)) == 0xFFFF, 1
+                )) {
+                    b[g] = pg;
+                    mb[g] = zero;
+                } else {
+                    any_m = 1;
+                    __m128i x_acc = zero, m_acc = zero;
+                    for (Py_ssize_t r = 0; r < nr; r++) {
+                        __m128i vr = _mm_loadu_si128((const __m128i *)(G + (j_beg + (g << 3) + r) * H + h0 + t));
+                        __m128i is_ff = _mm_cmpeq_epi8(vr, vff);
+                        vbad_all = _mm_or_si128(vbad_all, _mm_andnot_si128(is_ff, _mm_and_si128(vr, vfe)));
+                        __m128i c = _mm_andnot_si128(is_ff, vr);
+                        __m128i m = _mm_and_si128(is_ff, v1);
+                        vmiss_all = _mm_or_si128(vmiss_all, m);
+                        if (r == 0) { x_acc = c; m_acc = m; }
+                        else {
+                            x_acc = _mm_or_si128(x_acc, _mm_slli_epi16(c, (int)r));
+                            m_acc = _mm_or_si128(m_acc, _mm_slli_epi16(m, (int)r));
                         }
                     }
+                    b[g] = x_acc;
+                    mb[g] = m_acc;
                 }
             }
+            for (Py_ssize_t g = nb; g < 8; g++) { b[g] = zero; mb[g] = zero; }
+            hapla_transpose16_sse2(b, out + t);
+            if (mask_out != NULL) {
+                if (any_m) hapla_transpose16_sse2(mb, mask_out + t);
+                else memset(mask_out + t, 0, 16 * sizeof(uint64_t));
+            }
+            if (any_m && miss_flag != NULL) {
+                __m128i prev = _mm_loadu_si128((const __m128i *)(miss_flag + t));
+                _mm_storeu_si128((__m128i *)(miss_flag + t), _mm_or_si128(prev, vmiss_all));
+            }
+        }
+        if (_mm_movemask_epi8(_mm_cmpeq_epi8(vbad_all, zero)) != 0xFFFF) bad = 1;
+        #endif
+        for (; t < T; t++) {
+            uint64_t xw = 0, mw = 0;
+            for (Py_ssize_t j = 0; j < bits; j++) {
+                uint8_t v = G[(j_beg + j) * H + h0 + t];
+                if (v <= 1u) xw |= (uint64_t)v << j;
+                else if (v == 255u) {
+                    mw |= 1ULL << j;
+                    if (miss_flag != NULL) miss_flag[t] = 1;
+                } else bad = 1;
+            }
+            out[t] = xw;
+            if (mask_out != NULL) mask_out[t] = mw;
         }
         return bad;
     }
+
+    #if HAPLA_AVX2
+    HAPLA_TARGET_AVX2
+    static void hapla_lik_accum_avx2(
+        double *__restrict acc, const uint8_t *__restrict r_row,
+        Py_ssize_t K, double o_j, double z_j
+    ) {
+        __m256d vo = _mm256_set1_pd(o_j), vz = _mm256_set1_pd(z_j);
+        __m256i v0 = _mm256_setzero_si256();
+        Py_ssize_t a = 0;
+        for (; a + 4 <= K; a += 4) {
+            int r4;
+            memcpy(&r4, r_row + a, 4);
+            __m256i m = _mm256_cmpgt_epi64(_mm256_cvtepu8_epi64(_mm_cvtsi32_si128(r4)), v0);
+            __m256d add = _mm256_blendv_pd(vz, vo, _mm256_castsi256_pd(m));
+            _mm256_storeu_pd(acc + a, _mm256_add_pd(_mm256_loadu_pd(acc + a), add));
+        }
+        for (; a < K; a++) acc[a] += r_row[a] ? o_j : z_j;
+    }
+    #endif
 
     static inline void hapla_lik_accum(
         double *__restrict acc, const uint8_t *__restrict r_row,
         Py_ssize_t K, double o_j, double z_j
     ) {
-        for (Py_ssize_t a = 0; a < K; a++) acc[a] += r_row[a] ? o_j : z_j;
+        #if HAPLA_AVX2
+        if (K >= 8 && hapla_has_avx2()) {
+            hapla_lik_accum_avx2(acc, r_row, K, o_j, z_j);
+            return;
+        }
+        #endif
+        Py_ssize_t a = 0;
+        #if HAPLA_NEON
+        float64x2_t vo = vdupq_n_f64(o_j), vz = vdupq_n_f64(z_j);
+        for (; a + 2 <= K; a += 2) {
+            uint64_t m0 = r_row[a] ? ~0ULL : 0ULL;
+            uint64_t m1 = r_row[a + 1] ? ~0ULL : 0ULL;
+            uint64x2_t mask = { m0, m1 };
+            float64x2_t add = vbslq_f64(mask, vo, vz);
+            vst1q_f64(acc + a, vaddq_f64(vld1q_f64(acc + a), add));
+        }
+        #endif
+        for (; a < K; a++) acc[a] += r_row[a] ? o_j : z_j;
+    }
+
+    static inline void hapla_lik_mono_init(
+        double *__restrict acc, const uint64_t *__restrict R_bits,
+        const uint64_t *__restrict maj_bits, const uint64_t *__restrict mono_mask,
+        Py_ssize_t K, Py_ssize_t Q, Py_ssize_t n_mono, double log_min, double log_max
+    ) {
+        double base = (double)n_mono * log_max;
+        double diff = log_min - log_max;
+        if (Q == 1) {
+            uint64_t mb = maj_bits[0], mm = mono_mask[0];
+            for (Py_ssize_t a = 0; a < K; a++) {
+                uint32_t mism = hapla_popcount((R_bits[a] ^ mb) & mm);
+                acc[a] = base + (double)mism * diff;
+            }
+        } else {
+            for (Py_ssize_t a = 0; a < K; a++) {
+                const uint64_t *__restrict ra = R_bits + a * Q;
+                uint32_t mism = 0;
+                for (Py_ssize_t q = 0; q < Q; q++) {
+                    mism += hapla_popcount((ra[q] ^ maj_bits[q]) & mono_mask[q]);
+                }
+                acc[a] = base + (double)mism * diff;
+            }
+        }
     }
 
     static inline int hapla_pack_medians(
@@ -2572,6 +3562,31 @@ cdef extern from *:
     }
     #endif
 
+    static Py_ssize_t hapla_predict_direct_b8_u8(
+        const uint8_t *__restrict X8, const uint64_t *__restrict R,
+        const uint8_t *__restrict act_idx, int K, Py_ssize_t H, uint32_t B,
+        uint16_t *__restrict dir_gv, uint8_t cur_gen, uint8_t *__restrict labels
+    ) {
+        uint32_t best_d;
+        uint16_t gen_hi = (uint16_t)cur_gen << 8;
+        for (int k = 0; k < K; k++) {
+            dir_gv[R[k]] = gen_hi | (uint16_t)k;
+        }
+        for (Py_ssize_t h = 0; h < H; h++) {
+            uint8_t key = X8[h];
+            uint16_t gv = dir_gv[key];
+            if (__builtin_expect((uint8_t)(gv >> 8) == cur_gen, 1)) {
+                labels[h] = (uint8_t)(gv & 0xFFu);
+            } else {
+                uint64_t word = (uint64_t)key;
+                uint8_t dst = hapla_best_center(&word, 0, R, NULL, act_idx, K, 1, B, &best_d);
+                dir_gv[key] = gen_hi | (uint16_t)dst;
+                labels[h] = dst;
+            }
+        }
+        return 0;
+    }
+
     static Py_ssize_t hapla_predict_direct_b16_u16(
         const uint16_t *__restrict X16, const uint64_t *__restrict R,
         const uint8_t *__restrict act_idx, int K, Py_ssize_t H, uint32_t B,
@@ -2627,48 +3642,83 @@ cdef extern from *:
     static Py_ssize_t hapla_predict_hashed_q1(
         const uint64_t *__restrict X, const uint8_t *__restrict miss,
         const uint64_t *__restrict R, const uint8_t *__restrict act_idx,
-        int K, Py_ssize_t H, uint32_t B, hapla_slot64_t *__restrict ht,
-        uint32_t cur_gen, uint8_t *__restrict labels
+        int K, Py_ssize_t H, uint32_t B,
+        hapla_slot64_t *__restrict ht, uint32_t ht_mask, int ht_shift,
+        uint32_t *__restrict miss_h, uint32_t *__restrict dup_h,
+        uint32_t *__restrict dup_u, uint8_t *__restrict miss_dst,
+        uint32_t *__restrict tmp_d, uint32_t cur_gen, uint8_t *__restrict labels
     ) {
-        Py_ssize_t used = 0, n_miss = 0;
-        uint32_t best_d, gen_hi = cur_gen << 8;
+        Py_ssize_t used = 0, n_miss = 0, n_miss_u = 0, n_dup = 0;
+        Py_ssize_t cap_lim = (Py_ssize_t)(ht_mask + 1u) >> 1;
+        uint32_t gen_hi = cur_gen << 8;
         for (int k = 0; k < K; k++) {
             uint64_t word = R[k];
-            uint32_t key = (uint32_t)(((word ^ (word >> 32)) * 11400714819323198485ULL) >> 52);
+            uint32_t key = (uint32_t)(((word ^ (word >> 32)) * 11400714819323198485ULL) >> ht_shift);
             for (int probe = 0; probe < 32; probe++) {
                 uint32_t gv = ht[key].gv;
                 if ((gv >> 8) != cur_gen) {
-                    ht[key].gv = gen_hi | (uint32_t)k; ht[key].key = word; used++; break;
+                    ht[key].gv = gen_hi | (uint32_t)k;
+                    ht[key].key = word;
+                    ht[key].pad = 0x80000000u | (uint32_t)k;
+                    used++;
+                    break;
                 }
-                if (ht[key].key == word) { ht[key].gv = gen_hi | (uint32_t)k; break; }
-                key = (key + 1u) & 4095u;
+                if (ht[key].key == word) {
+                    ht[key].gv = gen_hi | (uint32_t)k;
+                    ht[key].pad = 0x80000000u | (uint32_t)k;
+                    break;
+                }
+                key = (key + 1u) & ht_mask;
             }
         }
         for (Py_ssize_t h = 0; h < H; h++) {
             if (miss != NULL && miss[h]) { labels[h] = 255; n_miss++; continue; }
             uint64_t word = X[h];
-            uint32_t key = (uint32_t)(((word ^ (word >> 32)) * 11400714819323198485ULL) >> 52);
+            uint32_t key = (uint32_t)(((word ^ (word >> 32)) * 11400714819323198485ULL) >> ht_shift);
             uint32_t gv0 = ht[key].gv;
             if (__builtin_expect((gv0 >> 8) == cur_gen && ht[key].key == word, 1)) {
-                labels[h] = (uint8_t)(gv0 & 0xFFu);
+                uint32_t idx = ht[key].pad;
+                if (idx & 0x80000000u) {
+                    labels[h] = (uint8_t)(gv0 & 0xFFu);
+                } else {
+                    dup_h[n_dup] = (uint32_t)h;
+                    dup_u[n_dup++] = idx;
+                }
                 continue;
             }
             int probe = 0, found = 0;
-            uint8_t dst = 0;
             while (probe < 32) {
                 uint32_t gv = ht[key].gv;
                 if ((gv >> 8) != cur_gen) break;
-                if (ht[key].key == word) { dst = (uint8_t)(gv & 0xFFu); found = 1; break; }
-                key = (key + 1u) & 4095u;
+                if (ht[key].key == word) {
+                    uint32_t idx = ht[key].pad;
+                    if (idx & 0x80000000u) {
+                        labels[h] = (uint8_t)(gv & 0xFFu);
+                    } else {
+                        dup_h[n_dup] = (uint32_t)h;
+                        dup_u[n_dup++] = idx;
+                    }
+                    found = 1;
+                    break;
+                }
+                key = (key + 1u) & ht_mask;
                 probe++;
             }
             if (!found) {
-                dst = hapla_best_center(&word, 0, R, NULL, act_idx, K, 1, B, &best_d);
-                if (probe < 32 && (ht[key].gv >> 8) != cur_gen && used < 2048) {
-                    ht[key].gv = gen_hi | (uint32_t)dst; ht[key].key = word; used++;
+                uint32_t u = (uint32_t)n_miss_u++;
+                miss_h[u] = (uint32_t)h;
+                if (probe < 32 && (ht[key].gv >> 8) != cur_gen && used < cap_lim) {
+                    ht[key].gv = gen_hi;
+                    ht[key].key = word;
+                    ht[key].pad = u;
+                    used++;
                 }
             }
-            labels[h] = dst;
+        }
+        if (n_miss_u > 0) {
+            hapla_best_batch(X, miss_h, n_miss_u, R, act_idx, K, B, tmp_d, miss_dst);
+            for (Py_ssize_t u = 0; u < n_miss_u; u++) labels[miss_h[u]] = miss_dst[u];
+            for (Py_ssize_t d = 0; d < n_dup; d++) labels[dup_h[d]] = miss_dst[dup_u[d]];
         }
         return n_miss;
     }
@@ -2763,6 +3813,11 @@ cdef extern from *:
                 hapla_best4_popcnt(X, miss_h, n_miss_u, R, K, Q, B, miss_dst);
             } else
             #endif
+            #if HAPLA_NEON
+            if (Q >= 2) {
+                hapla_best4_neon(X, miss_h, n_miss_u, R, K, Q, B, miss_dst);
+            } else
+            #endif
             {
                 for (Py_ssize_t u = 0; u < n_miss_u; u++) {
                     const uint64_t *xh = X + (Py_ssize_t)miss_h[u] * Q;
@@ -2777,6 +3832,83 @@ cdef extern from *:
         return n_miss;
     }
 
+    #if HAPLA_AVX512_POPCNT
+    HAPLA_TARGET_AVX512_POPCNT
+    static void hapla_predict_scan_k23_q1_avx512(
+        const uint64_t *__restrict X, const uint64_t *__restrict R, int K,
+        Py_ssize_t H, uint8_t *__restrict labels
+    ) {
+        __m512i vr0 = _mm512_set1_epi64((long long)R[0]);
+        __m512i vr1 = _mm512_set1_epi64((long long)R[1]);
+        Py_ssize_t h = 0;
+        if (K == 2) {
+            for (; h + 8 <= H; h += 8) {
+                __m512i vx = _mm512_loadu_si512((const void *)(X + h));
+                __m512i d0 = _mm512_popcnt_epi64(_mm512_xor_si512(vx, vr0));
+                __m512i d1 = _mm512_popcnt_epi64(_mm512_xor_si512(vx, vr1));
+                __mmask8 m1 = _mm512_cmple_epu64_mask(d1, d0);
+                uint64_t mask = (uint64_t)m1;
+                for (int t = 0; t < 8; t++) labels[h + t] = (uint8_t)((mask >> t) & 1u);
+            }
+            for (; h < H; h++) {
+                uint32_t d0 = (unsigned)__builtin_popcountll(X[h] ^ R[0]);
+                uint32_t d1 = (unsigned)__builtin_popcountll(X[h] ^ R[1]);
+                labels[h] = d1 <= d0 ? 1 : 0;
+            }
+        } else {
+            __m512i vr2 = _mm512_set1_epi64((long long)R[2]);
+            for (; h + 8 <= H; h += 8) {
+                __m512i vx = _mm512_loadu_si512((const void *)(X + h));
+                __m512i d0 = _mm512_popcnt_epi64(_mm512_xor_si512(vx, vr0));
+                __m512i d1 = _mm512_popcnt_epi64(_mm512_xor_si512(vx, vr1));
+                __m512i d2 = _mm512_popcnt_epi64(_mm512_xor_si512(vx, vr2));
+                __m512i m01 = _mm512_min_epu64(d0, d1);
+                __mmask8 w1 = _mm512_cmple_epu64_mask(d1, d0);
+                __mmask8 w2 = _mm512_cmple_epu64_mask(d2, m01);
+                unsigned b1 = (unsigned)w1, b2 = (unsigned)w2;
+                for (int t = 0; t < 8; t++) {
+                    labels[h + t] = ((b2 >> t) & 1u) ? 2 : (uint8_t)((b1 >> t) & 1u);
+                }
+            }
+            for (; h < H; h++) {
+                uint32_t d0 = (unsigned)__builtin_popcountll(X[h] ^ R[0]);
+                uint32_t d1 = (unsigned)__builtin_popcountll(X[h] ^ R[1]);
+                uint32_t d2 = (unsigned)__builtin_popcountll(X[h] ^ R[2]);
+                uint32_t bd = d1 <= d0 ? d1 : d0;
+                uint8_t dst = d1 <= d0 ? 1 : 0;
+                labels[h] = d2 <= bd ? 2 : dst;
+            }
+        }
+    }
+    #endif
+
+    #if HAPLA_POPCNT
+    HAPLA_TARGET_POPCNT
+    static void hapla_predict_scan_k23_q1_popcnt(
+        const uint64_t *__restrict X, const uint64_t *__restrict R, int K,
+        Py_ssize_t H, uint8_t *__restrict labels
+    ) {
+        uint64_t r0 = R[0], r1 = R[1];
+        if (K == 2) {
+            for (Py_ssize_t h = 0; h < H; h++) {
+                uint64_t x = X[h];
+                labels[h] = (uint8_t)(__builtin_popcountll(x ^ r1) <= __builtin_popcountll(x ^ r0));
+            }
+        } else {
+            uint64_t r2 = R[2];
+            for (Py_ssize_t h = 0; h < H; h++) {
+                uint64_t x = X[h];
+                int d0 = __builtin_popcountll(x ^ r0);
+                int d1 = __builtin_popcountll(x ^ r1);
+                int d2 = __builtin_popcountll(x ^ r2);
+                int bd = d1 <= d0 ? d1 : d0;
+                uint8_t dst = d1 <= d0 ? 1 : 0;
+                labels[h] = d2 <= bd ? 2 : dst;
+            }
+        }
+    }
+    #endif
+
     static Py_ssize_t hapla_predict_scan(
         const uint64_t *__restrict X, const uint8_t *__restrict miss,
         const uint64_t *__restrict R, const uint32_t *__restrict pop_R,
@@ -2785,6 +3917,122 @@ cdef extern from *:
     ) {
         uint32_t best_d;
         Py_ssize_t n_miss = 0;
+        if (Q == 1 && (K == 2 || K == 3)) {
+            if (miss == NULL) {
+                #if HAPLA_AVX512_POPCNT
+                if (hapla_has_avx512_popcnt() && H >= 8) {
+                    hapla_predict_scan_k23_q1_avx512(X, R, K, H, labels);
+                    return 0;
+                }
+                #endif
+                #if HAPLA_POPCNT
+                if (hapla_has_popcnt()) {
+                    hapla_predict_scan_k23_q1_popcnt(X, R, K, H, labels);
+                    return 0;
+                }
+                #endif
+                #if HAPLA_NEON
+                Py_ssize_t h = 0;
+                if (K == 2) {
+                    for (; h + 4 <= H; h += 4) {
+                        uint32x4_t d0 = hapla_pop4_q1_neon(R[0], X + h);
+                        uint32x4_t d1 = hapla_pop4_q1_neon(R[1], X + h);
+                        uint32_t w[4];
+                        vst1q_u32(w, vandq_u32(vcleq_u32(d1, d0), vdupq_n_u32(1)));
+                        labels[h + 0] = (uint8_t)w[0];
+                        labels[h + 1] = (uint8_t)w[1];
+                        labels[h + 2] = (uint8_t)w[2];
+                        labels[h + 3] = (uint8_t)w[3];
+                    }
+                    for (; h < H; h++) {
+                        labels[h] = (uint8_t)(
+                            __builtin_popcountll(X[h] ^ R[1]) <= __builtin_popcountll(X[h] ^ R[0])
+                        );
+                    }
+                    return 0;
+                } else {
+                    for (; h + 4 <= H; h += 4) {
+                        uint32x4_t d0 = hapla_pop4_q1_neon(R[0], X + h);
+                        uint32x4_t d1 = hapla_pop4_q1_neon(R[1], X + h);
+                        uint32x4_t d2 = hapla_pop4_q1_neon(R[2], X + h);
+                        uint32x4_t m01 = vminq_u32(d0, d1);
+                        uint32x4_t w01 = vandq_u32(vcleq_u32(d1, d0), vdupq_n_u32(1));
+                        uint32x4_t dst = vbslq_u32(vcleq_u32(d2, m01), vdupq_n_u32(2), w01);
+                        uint32_t w[4];
+                        vst1q_u32(w, dst);
+                        labels[h + 0] = (uint8_t)w[0];
+                        labels[h + 1] = (uint8_t)w[1];
+                        labels[h + 2] = (uint8_t)w[2];
+                        labels[h + 3] = (uint8_t)w[3];
+                    }
+                    for (; h < H; h++) {
+                        int d0 = __builtin_popcountll(X[h] ^ R[0]);
+                        int d1 = __builtin_popcountll(X[h] ^ R[1]);
+                        int d2 = __builtin_popcountll(X[h] ^ R[2]);
+                        int bd = d1 <= d0 ? d1 : d0;
+                        uint8_t dst = d1 <= d0 ? 1 : 0;
+                        labels[h] = d2 <= bd ? 2 : dst;
+                    }
+                    return 0;
+                }
+                #endif
+            } else {
+                uint64_t r0 = R[0], r1 = R[1], r2 = K == 3 ? R[2] : 0;
+                for (Py_ssize_t h = 0; h < H; h++) {
+                    if (miss[h]) { labels[h] = 255; n_miss++; continue; }
+                    uint64_t x = X[h];
+                    uint32_t d0 = hapla_popcount(x ^ r0);
+                    uint32_t d1 = hapla_popcount(x ^ r1);
+                    uint32_t bd = d1 <= d0 ? d1 : d0;
+                    uint8_t dst = d1 <= d0 ? 1 : 0;
+                    if (K == 3 && hapla_popcount(x ^ r2) <= bd) dst = 2;
+                    labels[h] = dst;
+                }
+                return n_miss;
+            }
+        }
+        if (Q >= 2 && miss == NULL && H >= 4) {
+            static const uint32_t idx_blk[64] = {
+                 0,  1,  2,  3,  4,  5,  6,  7,  8,  9, 10, 11, 12, 13, 14, 15,
+                16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31,
+                32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47,
+                48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63,
+            };
+            for (Py_ssize_t h0 = 0; h0 < H; h0 += 64) {
+                Py_ssize_t len = (h0 + 64 <= H) ? 64 : (H - h0);
+                const uint64_t *X0 = X + h0 * Q;
+                #if HAPLA_AVX512_POPCNT
+                if (Q >= 4 && hapla_has_avx512_popcnt()) {
+                    hapla_best4_avx512(X0, idx_blk, len, R, K, Q, B, labels + h0);
+                    continue;
+                }
+                #endif
+                #if HAPLA_AVX2 && HAPLA_POPCNT
+                if (Q >= 4 && hapla_has_avx2() && hapla_has_popcnt()) {
+                    hapla_best4_avx2(X0, idx_blk, len, R, K, Q, B, labels + h0);
+                    continue;
+                }
+                #endif
+                #if HAPLA_POPCNT
+                if ((Q == 2 || Q == 3) && hapla_has_popcnt()) {
+                    hapla_best4_popcnt(X0, idx_blk, len, R, K, Q, B, labels + h0);
+                    continue;
+                }
+                #endif
+                #if HAPLA_NEON
+                hapla_best4_neon(X0, idx_blk, len, R, K, Q, B, labels + h0);
+                #else
+                (void)idx_blk;
+                for (Py_ssize_t t = 0; t < len; t++) {
+                    const uint64_t *xh = X0 + t * Q;
+                    uint32_t px = 0;
+                    if (Q > 16) hapla_pop_rows(xh, &px, 1, Q);
+                    labels[h0 + t] = hapla_best_center(xh, px, R, pop_R, act_idx, K, Q, B, &best_d);
+                }
+                #endif
+            }
+            return 0;
+        }
         for (Py_ssize_t h = 0; h < H; h++) {
             if (miss != NULL && miss[h]) { labels[h] = 255; n_miss++; continue; }
             const uint64_t *xh = X + h * Q;
@@ -2902,13 +4150,21 @@ cdef extern from *:
     int hapla_pack_word_complete(
         const u8*, Py_ssize_t, Py_ssize_t, Py_ssize_t, Py_ssize_t, Py_ssize_t, u64*
     ) noexcept nogil
-    int hapla_pack_b16_u16(const u8*, Py_ssize_t, uint16_t*) noexcept nogil
+    int hapla_pack_b8_u8(const u8*, Py_ssize_t, Py_ssize_t, u8*) noexcept nogil
+    int hapla_pack_b16_u16(const u8*, Py_ssize_t, Py_ssize_t, uint16_t*) noexcept nogil
     int hapla_pack_word_missing(
         const u8*, Py_ssize_t, Py_ssize_t, Py_ssize_t, Py_ssize_t, Py_ssize_t,
         u64*, u64*, u8*
     ) noexcept nogil
     void hapla_lik_accum(double*, const u8*, Py_ssize_t, double, double) noexcept nogil
+    void hapla_lik_mono_init(
+        double*, const u64*, const u64*, const u64*, Py_ssize_t, Py_ssize_t, Py_ssize_t,
+        double, double
+    ) noexcept nogil
     int hapla_pack_medians(const u8*, Py_ssize_t, Py_ssize_t, Py_ssize_t, u64*) noexcept nogil
+    Py_ssize_t hapla_predict_direct_b8_u8(
+        const u8*, const u64*, const u8*, int, Py_ssize_t, u32, uint16_t*, u8, u8*
+    ) noexcept nogil
     Py_ssize_t hapla_predict_direct_b16_u16(
         const uint16_t*, const u64*, const u8*, int, Py_ssize_t, u32, uint16_t*, u8, u8*
     ) noexcept nogil
@@ -2918,7 +4174,7 @@ cdef extern from *:
     ) noexcept nogil
     Py_ssize_t hapla_predict_hashed_q1(
         const u64*, const u8*, const u64*, const u8*, int, Py_ssize_t, u32,
-        hapla_slot64_t*, u32, u8*
+        hapla_slot64_t*, u32, int, u32*, u32*, u32*, u8*, u32*, u32, u8*
     ) noexcept nogil
     Py_ssize_t hapla_predict_hashed_multi(
         const u64*, const u8*, const u64*, const u32*, const u8*, int, Py_ssize_t,
@@ -2972,6 +4228,27 @@ ctypedef struct AdaptiveNode:
     bint exact
 
 
+### Per-window output metadata recorded during fused batch clustering
+ctypedef struct BatchWinInfo:
+    Py_ssize_t block_i
+    Py_ssize_t beg
+    Py_ssize_t end
+    Py_ssize_t r_off
+    Py_ssize_t c_off
+    Py_ssize_t n_off
+    Py_ssize_t miss
+    int K
+    bint capped
+    bint exact
+
+
+### Per-input window bounds prepared before releasing the GIL
+ctypedef struct BatchJobSpec:
+    Py_ssize_t s0
+    Py_ssize_t s1
+    bint miss
+
+
 ### Grow-only native workspace reused across windows on one worker thread
 cdef class ClusterScratch:
     cdef:
@@ -3006,7 +4283,7 @@ cdef class ClusterScratch:
         u64* tile_x
         Py_ssize_t cap_tile
 
-        # Root-block cache and nogil arena for adaptive partitioning
+        # Root-block cache, parent-dedup stack, and nogil arena for adaptive partitioning
         u64* root_X
         Py_ssize_t cap_root_X
         u32* root_w
@@ -3020,6 +4297,15 @@ cdef class ClusterScratch:
         u64* miss_X
         u64* miss_M
         Py_ssize_t cap_miss_words
+        u64* par_X
+        Py_ssize_t cap_par_X
+        Py_ssize_t par_X_n
+        u32* par_w
+        Py_ssize_t cap_par_w
+        Py_ssize_t par_w_n
+        u32* par_map
+        Py_ssize_t cap_par_map
+        Py_ssize_t par_map_n
         AdaptiveNode* an_nodes
         Py_ssize_t cap_an_nodes
         Py_ssize_t an_n
@@ -3032,6 +4318,34 @@ cdef class ClusterScratch:
         u64* an_u64
         Py_ssize_t cap_an_u64
         Py_ssize_t an_u64_n
+
+        # Reusable likelihood scratch buffers
+        u64* lik_rb
+        Py_ssize_t cap_lik_rb
+        u8* lik_rt
+        Py_ssize_t cap_lik_rt
+        u32* lik_pj
+        double* lik_po
+        double* lik_pz
+        Py_ssize_t cap_lik_B
+
+        # Fused batch clustering staging buffers
+        BatchJobSpec* bat_jobs
+        Py_ssize_t cap_bat_jobs
+        BatchWinInfo* bat_win
+        Py_ssize_t cap_bat_win
+        u8* bat_R
+        Py_ssize_t cap_bat_R
+        u64* bat_C
+        Py_ssize_t cap_bat_C
+        u64* bat_n
+        Py_ssize_t cap_bat_n
+        float* bat_blk
+        Py_ssize_t cap_bat_blk
+        u8* bat_bed
+        Py_ssize_t cap_bat_bed
+        u8* bat_z
+        Py_ssize_t cap_bat_z
 
         # Reusable Python-visible export buffers for zero-allocation batch hashing
         object exp_R
@@ -3070,10 +4384,26 @@ cdef class ClusterScratch:
         self.miss_to_child = NULL
         self.miss_X = NULL
         self.miss_M = NULL
+        self.par_X = NULL
+        self.par_w = NULL
+        self.par_map = NULL
         self.an_nodes = NULL
         self.an_u8 = NULL
         self.an_u32 = NULL
         self.an_u64 = NULL
+        self.lik_rb = NULL
+        self.lik_rt = NULL
+        self.lik_pj = NULL
+        self.lik_po = NULL
+        self.lik_pz = NULL
+        self.bat_jobs = NULL
+        self.bat_win = NULL
+        self.bat_R = NULL
+        self.bat_C = NULL
+        self.bat_n = NULL
+        self.bat_blk = NULL
+        self.bat_bed = NULL
+        self.bat_z = NULL
         self.exp_R = np.empty(0, dtype=np.uint8)
         self.exp_C = np.empty(0, dtype=np.uint64)
         self.exp_n = np.empty(256, dtype=np.uint64)
@@ -3110,10 +4440,26 @@ cdef class ClusterScratch:
         free(self.miss_to_child)
         free(self.miss_X)
         free(self.miss_M)
+        free(self.par_X)
+        free(self.par_w)
+        free(self.par_map)
         free(self.an_nodes)
         free(self.an_u8)
         free(self.an_u32)
         free(self.an_u64)
+        free(self.lik_rb)
+        free(self.lik_rt)
+        free(self.lik_pj)
+        free(self.lik_po)
+        free(self.lik_pz)
+        free(self.bat_jobs)
+        free(self.bat_win)
+        free(self.bat_R)
+        free(self.bat_C)
+        free(self.bat_n)
+        free(self.bat_blk)
+        free(self.bat_bed)
+        free(self.bat_z)
 
     ### Ensure unique-pattern buffer capacities
     cdef int ensureUnique(self, Py_ssize_t cap_u, Py_ssize_t Q) noexcept nogil:
@@ -3277,6 +4623,126 @@ cdef class ClusterScratch:
                 else max(<Py_ssize_t>1024, self.cap_an_u64 << 1)
             )
             if _grow(<void**>&self.an_u64, &self.cap_an_u64, max(need, dbl), sizeof(u64)) < 0:
+                return -1
+        return 0
+
+    ### Ensure adaptive parent-dedup stack capacities with geometric growth
+    cdef int ensurePar(
+        self, Py_ssize_t add_x, Py_ssize_t add_w, Py_ssize_t add_m
+    ) noexcept nogil:
+        cdef Py_ssize_t need, dbl
+        if (
+            add_x < 0 or add_w < 0 or add_m < 0
+            or add_x > SSIZE_MAX_VAL - self.par_X_n
+            or add_w > SSIZE_MAX_VAL - self.par_w_n
+            or add_m > SSIZE_MAX_VAL - self.par_map_n
+        ):
+            return -1
+        need = self.par_X_n + add_x
+        if need > self.cap_par_X:
+            dbl = (
+                SSIZE_MAX_VAL if self.cap_par_X > (SSIZE_MAX_VAL >> 1)
+                else max(<Py_ssize_t>1024, self.cap_par_X << 1)
+            )
+            if _grow(<void**>&self.par_X, &self.cap_par_X, max(need, dbl), sizeof(u64)) < 0:
+                return -1
+        need = self.par_w_n + add_w
+        if need > self.cap_par_w:
+            dbl = (
+                SSIZE_MAX_VAL if self.cap_par_w > (SSIZE_MAX_VAL >> 1)
+                else max(<Py_ssize_t>1024, self.cap_par_w << 1)
+            )
+            if _grow(<void**>&self.par_w, &self.cap_par_w, max(need, dbl), sizeof(u32)) < 0:
+                return -1
+        need = self.par_map_n + add_m
+        if need > self.cap_par_map:
+            dbl = (
+                SSIZE_MAX_VAL if self.cap_par_map > (SSIZE_MAX_VAL >> 1)
+                else max(<Py_ssize_t>1024, self.cap_par_map << 1)
+            )
+            if _grow(<void**>&self.par_map, &self.cap_par_map, max(need, dbl), sizeof(u32)) < 0:
+                return -1
+        return 0
+
+    ### Ensure likelihood scratch buffers for K clusters and B sites
+    cdef int ensureLik(self, Py_ssize_t K, Py_ssize_t B, Py_ssize_t Q) noexcept nogil:
+        cdef Py_ssize_t c
+        if K < 0 or B < 0 or Q < 0 or (Q > 0 and K + 2 > SSIZE_MAX_VAL // Q):
+            return -1
+        if _grow(<void**>&self.lik_rb, &self.cap_lik_rb, (K + 2) * Q, sizeof(u64)) < 0:
+            return -1
+        if B > self.cap_lik_B:
+            c = self.cap_lik_B
+            if _grow(<void**>&self.lik_pj, &c, B, sizeof(u32)) < 0:
+                return -1
+            c = self.cap_lik_B
+            if _grow(<void**>&self.lik_po, &c, B, sizeof(double)) < 0:
+                return -1
+            c = self.cap_lik_B
+            if _grow(<void**>&self.lik_pz, &c, B, sizeof(double)) < 0:
+                return -1
+            self.cap_lik_B = B
+        return 0
+
+    ### Ensure fused batch staging capacities with geometric growth
+    cdef int ensureBat(
+        self,
+        Py_ssize_t need_win,
+        Py_ssize_t need_r,
+        Py_ssize_t need_n,
+        Py_ssize_t need_blk,
+        Py_ssize_t need_bed,
+        Py_ssize_t need_z,
+    ) noexcept nogil:
+        cdef Py_ssize_t dbl
+        if need_win > self.cap_bat_win:
+            dbl = (
+                SSIZE_MAX_VAL if self.cap_bat_win > (SSIZE_MAX_VAL >> 1)
+                else max(<Py_ssize_t>64, self.cap_bat_win << 1)
+            )
+            if _grow(<void**>&self.bat_win, &self.cap_bat_win, max(need_win, dbl), sizeof(BatchWinInfo)) < 0:
+                return -1
+        if need_r > self.cap_bat_R:
+            dbl = (
+                SSIZE_MAX_VAL if self.cap_bat_R > (SSIZE_MAX_VAL >> 1)
+                else max(<Py_ssize_t>4096, self.cap_bat_R << 1)
+            )
+            if _grow(<void**>&self.bat_R, &self.cap_bat_R, max(need_r, dbl), sizeof(u8)) < 0:
+                return -1
+        if need_r > self.cap_bat_C:
+            dbl = (
+                SSIZE_MAX_VAL if self.cap_bat_C > (SSIZE_MAX_VAL >> 1)
+                else max(<Py_ssize_t>4096, self.cap_bat_C << 1)
+            )
+            if _grow(<void**>&self.bat_C, &self.cap_bat_C, max(need_r, dbl), sizeof(u64)) < 0:
+                return -1
+        if need_n > self.cap_bat_n:
+            dbl = (
+                SSIZE_MAX_VAL if self.cap_bat_n > (SSIZE_MAX_VAL >> 1)
+                else max(<Py_ssize_t>256, self.cap_bat_n << 1)
+            )
+            if _grow(<void**>&self.bat_n, &self.cap_bat_n, max(need_n, dbl), sizeof(u64)) < 0:
+                return -1
+        if need_blk > self.cap_bat_blk:
+            dbl = (
+                SSIZE_MAX_VAL if self.cap_bat_blk > (SSIZE_MAX_VAL >> 1)
+                else max(<Py_ssize_t>4096, self.cap_bat_blk << 1)
+            )
+            if _grow(<void**>&self.bat_blk, &self.cap_bat_blk, max(need_blk, dbl), sizeof(float)) < 0:
+                return -1
+        if need_bed > self.cap_bat_bed:
+            dbl = (
+                SSIZE_MAX_VAL if self.cap_bat_bed > (SSIZE_MAX_VAL >> 1)
+                else max(<Py_ssize_t>4096, self.cap_bat_bed << 1)
+            )
+            if _grow(<void**>&self.bat_bed, &self.cap_bat_bed, max(need_bed, dbl), sizeof(u8)) < 0:
+                return -1
+        if need_z > self.cap_bat_z:
+            dbl = (
+                SSIZE_MAX_VAL if self.cap_bat_z > (SSIZE_MAX_VAL >> 1)
+                else max(<Py_ssize_t>4096, self.cap_bat_z << 1)
+            )
+            if _grow(<void**>&self.bat_z, &self.cap_bat_z, max(need_z, dbl), sizeof(u8)) < 0:
                 return -1
         return 0
 
@@ -4447,6 +5913,8 @@ cdef int packAndDedupDirect(
             if missing:
                 memset(tile_miss, 0, <size_t>T)
                 bad |= hapla_pack_word_missing(g_ptr, H, 0, B, h0, T, tile_q1, NULL, tile_miss)
+                if bad:
+                    return -2
                 if direct:
                     for t in range(T):
                         h = h0 + t
@@ -4472,6 +5940,8 @@ cdef int packAndDedupDirect(
                             inverse[h] = <u32>u
             else:
                 bad |= hapla_pack_word_complete(g_ptr, H, 0, B, h0, T, tile_q1)
+                if bad:
+                    return -2
                 if first < 0:
                     first = 0
                 H_obs += T
@@ -4503,6 +5973,8 @@ cdef int packAndDedupDirect(
                     )
                 else:
                     bad |= hapla_pack_word_complete(g_ptr, H, j_beg, bits, h0, T, tile_q1)
+                if bad:
+                    return -2
                 for t in range(T):
                     tile_x[t * Q + q] = tile_q1[t]
             for t in range(T):
@@ -5141,6 +6613,13 @@ cdef inline double codeLengthFromCluster(
     return bits
 
 
+### Exact lower bound on MDL bits for any feasible partition of length B
+cdef inline double adaptiveLowerBound(Py_ssize_t B, Py_ssize_t H_miss) noexcept nogil:
+    if H_miss == 0:
+        return gammaBits(<u64>B) + <double>B + 4.0
+    return gammaBits(<u64>B) + 1.0
+
+
 ### Fit one adaptive interval [beg, end) purely nogil and push compact state onto sc's arena
 ### Returns: 1 feasible (pushed), 0 infeasible, -1 OOM, -2 growth limit, -3 prune limit
 cdef int fitAdaptiveNode(
@@ -5154,6 +6633,13 @@ cdef int fitAdaptiveNode(
     Py_ssize_t first_complete,
     Py_ssize_t beg,
     Py_ssize_t end,
+    Py_ssize_t par_x_off,
+    Py_ssize_t par_w_off,
+    Py_ssize_t par_m_off,
+    Py_ssize_t par_beg,
+    Py_ssize_t par_Q,
+    Py_ssize_t U_par,
+    bint can_split,
     double alpha,
     double min_freq,
     u64 min_mac,
@@ -5162,17 +6648,29 @@ cdef int fitAdaptiveNode(
     double* out_cost,
     u64* out_lost,
     bint* out_stop_early,
+    bint* out_pushed,
+    Py_ssize_t* out_cx_off,
+    Py_ssize_t* out_cw_off,
+    Py_ssize_t* out_cm_off,
+    Py_ssize_t* out_U_c,
 ) noexcept nogil:
     cdef:
-        Py_ssize_t B = end - beg, Q = (B + 63) >> 6, start = beg >> 6
-        int shift = <int>(beg & 63), ht_shift = 0, K = 0, mode = 0, status = 0, k
+        Py_ssize_t B = end - beg, Q = (B + 63) >> 6, r_start = beg >> 6
+        Py_ssize_t p_rel = beg - par_beg, p_start = p_rel >> 6
+        int r_shift = <int>(beg & 63), p_shift = <int>(p_rel & 63)
+        int ht_shift = 0, K = 0, mode = 0, status = 0, k
         u64 tail = (<u64>1 << (B & 63)) - 1 if B & 63 else <u64>-1
-        Py_ssize_t U = 0, H_obs = 0, first = first_complete, u, m, q, i, ht_cap = 0, cu
+        Py_ssize_t U = 0, U_c = 0, H_obs = 0, first = first_complete, u, m, q, i, ht_cap = 0, cu
+        Py_ssize_t cx_off = 0, cw_off = 0, cm_off = 0
         u64 word, mword, lost = 0, freq_min
         u8[256] out_kept
         u64[256] out_n
         u32 d_lim, n_min, mc
         bint capped = False, exact = False, direct = (B <= 10), is_root = (beg == 0 and end == B_root)
+        bint pushed = False
+        const u64* par_X
+        const u32* par_w
+        const u32* par_map
         u32* slots
         u64* tmp_w = NULL
         double cost
@@ -5183,6 +6681,7 @@ cdef int fitAdaptiveNode(
         AdaptiveNode* node
 
     out_stop_early[0] = False
+    out_pushed[0] = False
     if is_root:
         U = U_root
         H_obs = H - H_miss
@@ -5197,58 +6696,85 @@ cdef int fitAdaptiveNode(
             else:
                 mc = maskCount(sc.miss_M + m * Q_root, Q_root, 0, 0, tail, Q)
                 lost += <u64>(B - mc)
-    elif U_root + H_miss > 0:
-        if initDedupTable(sc, B, Q, (U_root + H_miss) * 2, direct, &ht_cap, &ht_shift) < 0:
+    elif U_par + H_miss > 0:
+        if initDedupTable(sc, B, Q, (U_par + H_miss) * 2, direct, &ht_cap, &ht_shift) < 0:
             return -1
         if Q > 1:
             if _grow(<void**>&sc.tile_x, &sc.cap_tile, Q, sizeof(u64)) < 0:
                 return -1
             tmp_w = sc.tile_x
         slots = sc.ht_slots
+        par_X = sc.root_X if par_x_off < 0 else (sc.par_X + par_x_off)
+        par_w = sc.root_w if par_w_off < 0 else (sc.par_w + par_w_off)
 
-        if Q == 1 and Q_root == 1:
+        if Q == 1 and par_Q == 1:
             if direct:
-                for u in range(U_root):
-                    word = (sc.root_X[u] >> shift) & tail
-                    H_obs += sc.root_w[u]
-                    sc.root_to_child[u] = insertDirect(sc, slots, word, sc.root_w[u], &U)
+                for u in range(U_par):
+                    word = (par_X[u] >> p_shift) & tail
+                    H_obs += par_w[u]
+                    sc.root_to_child[u] = insertDirect(sc, slots, word, par_w[u], &U)
             else:
-                for u in range(U_root):
-                    word = (sc.root_X[u] >> shift) & tail
-                    H_obs += sc.root_w[u]
-                    cu = insertQ1(sc, word, sc.root_w[u], &U, &ht_cap, &ht_shift)
+                for u in range(U_par):
+                    word = (par_X[u] >> p_shift) & tail
+                    H_obs += par_w[u]
+                    cu = insertQ1(sc, word, par_w[u], &U, &ht_cap, &ht_shift)
                     if cu < 0:
                         return -1
                     sc.root_to_child[u] = <u32>cu
         elif Q == 1:
-            for u in range(U_root):
-                word = sliceOneWord(sc.root_X + u * Q_root, Q_root, start, shift, tail)
-                H_obs += sc.root_w[u]
+            for u in range(U_par):
+                word = sliceOneWord(par_X + u * par_Q, par_Q, p_start, p_shift, tail)
+                H_obs += par_w[u]
                 if direct:
-                    sc.root_to_child[u] = insertDirect(sc, slots, word, sc.root_w[u], &U)
+                    sc.root_to_child[u] = insertDirect(sc, slots, word, par_w[u], &U)
                 else:
-                    cu = insertQ1(sc, word, sc.root_w[u], &U, &ht_cap, &ht_shift)
+                    cu = insertQ1(sc, word, par_w[u], &U, &ht_cap, &ht_shift)
                     if cu < 0:
                         return -1
                     sc.root_to_child[u] = <u32>cu
         else:
-            for u in range(U_root):
-                sliceWords(sc.root_X + u * Q_root, Q_root, start, shift, tail, Q, tmp_w)
-                H_obs += sc.root_w[u]
-                cu = insertMulti(sc, tmp_w, Q, sc.root_w[u], &U, &ht_cap, &ht_shift)
+            for u in range(U_par):
+                sliceWords(par_X + u * par_Q, par_Q, p_start, p_shift, tail, Q, tmp_w)
+                H_obs += par_w[u]
+                cu = insertMulti(sc, tmp_w, Q, par_w[u], &U, &ht_cap, &ht_shift)
                 if cu < 0:
                     return -1
                 sc.root_to_child[u] = <u32>cu
 
+        U_c = U
+        if can_split and U_c > 0 and (U_c <= ((U_par * 3) >> 2) or Q < par_Q):
+            if sc.ensurePar(U_c * Q, U_c, U_root) < 0:
+                return -1
+            cx_off = sc.par_X_n
+            cw_off = sc.par_w_n
+            cm_off = sc.par_map_n
+            memcpy(sc.par_X + cx_off, sc.X, <size_t>(U_c * Q) * sizeof(u64))
+            memcpy(sc.par_w + cw_off, sc.w, <size_t>U_c * sizeof(u32))
+            if par_m_off < 0:
+                memcpy(sc.par_map + cm_off, sc.root_to_child, <size_t>U_root * sizeof(u32))
+            else:
+                par_map = sc.par_map + par_m_off
+                for u in range(U_root):
+                    sc.par_map[cm_off + u] = sc.root_to_child[par_map[u]]
+            sc.par_X_n += U_c * Q
+            sc.par_w_n += U_c
+            sc.par_map_n += U_root
+            pushed = True
+            out_pushed[0] = True
+            out_cx_off[0] = cx_off
+            out_cw_off[0] = cw_off
+            out_cm_off[0] = cm_off
+            out_U_c[0] = U_c
+
         for m in range(H_miss):
             if Q_root == 1:
-                mword = (sc.miss_M[m] >> shift) & tail
+                mword = (sc.miss_M[m] >> r_shift) & tail
                 if mword:
                     sc.miss_to_child[m] = EMPTY
                     lost += <u64>B - hapla_popcount(mword)
                     continue
             else:
-                mc = maskCount(sc.miss_M + m * Q_root, Q_root, start, shift, tail, Q)
+                mc = maskCount(sc.miss_M + m * Q_root, Q_root, r_start, r_shift, tail, Q)
                 if mc:
                     sc.miss_to_child[m] = EMPTY
                     lost += <u64>(B - mc)
@@ -5258,9 +6784,9 @@ cdef int fitAdaptiveNode(
             H_obs += 1
             if Q == 1:
                 word = (
-                    (sc.miss_X[m] >> shift) & tail
+                    (sc.miss_X[m] >> r_shift) & tail
                     if Q_root == 1
-                    else sliceOneWord(sc.miss_X + m * Q_root, Q_root, start, shift, tail)
+                    else sliceOneWord(sc.miss_X + m * Q_root, Q_root, r_start, r_shift, tail)
                 )
                 if direct:
                     sc.miss_to_child[m] = insertDirect(sc, slots, word, 1, &U)
@@ -5270,7 +6796,7 @@ cdef int fitAdaptiveNode(
                         return -1
                     sc.miss_to_child[m] = <u32>cu
             else:
-                sliceWords(sc.miss_X + m * Q_root, Q_root, start, shift, tail, Q, tmp_w)
+                sliceWords(sc.miss_X + m * Q_root, Q_root, r_start, r_shift, tail, Q, tmp_w)
                 cu = insertMulti(sc, tmp_w, Q, 1, &U, &ht_cap, &ht_shift)
                 if cu < 0:
                     return -1
@@ -5334,8 +6860,17 @@ cdef int fitAdaptiveNode(
         if H_miss > 0:
             memset(dst_u8 + U_root, 255, <size_t>H_miss)
     else:
-        for u in range(U_root):
-            dst_u8[u] = sc.u_to_label[sc.root_to_child[u]]
+        if pushed:
+            par_map = sc.par_map + cm_off
+            for u in range(U_root):
+                dst_u8[u] = sc.u_to_label[par_map[u]]
+        elif par_m_off < 0:
+            for u in range(U_root):
+                dst_u8[u] = sc.u_to_label[sc.root_to_child[u]]
+        else:
+            par_map = sc.par_map + par_m_off
+            for u in range(U_root):
+                dst_u8[u] = sc.u_to_label[sc.root_to_child[par_map[u]]]
         for m in range(H_miss):
             cu = sc.miss_to_child[m]
             dst_u8[U_root + m] = 255 if cu == EMPTY else sc.u_to_label[cu]
@@ -5380,7 +6915,7 @@ cdef int fitAdaptiveNode(
     return 1
 
 
-### Recursively select the minimum-MDL binary partition purely nogil
+### Recursively select the minimum-MDL binary partition purely nogil with branch-and-bound
 cdef int solveAdaptiveNogil(
     ClusterScratch sc,
     const u8* g_ptr,
@@ -5392,94 +6927,156 @@ cdef int solveAdaptiveNogil(
     Py_ssize_t first_complete,
     Py_ssize_t beg,
     Py_ssize_t end,
+    Py_ssize_t par_x_off,
+    Py_ssize_t par_w_off,
+    Py_ssize_t par_m_off,
+    Py_ssize_t par_beg,
+    Py_ssize_t par_Q,
+    Py_ssize_t U_par,
     Py_ssize_t minimum,
     double alpha,
     double min_freq,
     u64 min_mac,
     int K_max,
     int n_iter,
+    double budget,
     double* out_cost,
     u64* out_lost,
     Py_ssize_t* fits,
 ) noexcept nogil:
     cdef:
-        Py_ssize_t B = end - beg, mid
+        Py_ssize_t B = end - beg, Q = (B + 63) >> 6, mid
         Py_ssize_t mark_n = sc.an_n, mark_u8 = sc.an_u8_n
         Py_ssize_t mark_u32 = sc.an_u32_n, mark_u64 = sc.an_u64_n
+        Py_ssize_t mark_px = sc.par_X_n, mark_pw = sc.par_w_n, mark_pm = sc.par_map_n
         Py_ssize_t child_n, child_u8, child_u32, child_u64
         Py_ssize_t cnt_n, cnt_u8, cnt_u32, cnt_u64, du8, du32, du64, i
+        Py_ssize_t cx_off = par_x_off, cw_off = par_w_off, cm_off = par_m_off
+        Py_ssize_t c_beg = par_beg, c_Q = par_Q, c_U = U_par
         int p_ok, l_ok, r_ok
-        double p_cost = 0.0, lc = 0.0, rc = 0.0
+        double p_cost = 0.0, lc = 0.0, rc = 0.0, cur_budget, lb_l, lb_r, tol
         u64 p_lost = 0, ll = 0, rl = 0
-        bint stop_early = False
+        bint stop_early = False, pushed = False, can_split = ((B >> 1) >= minimum)
+
+    tol = 1e-9 * (1.0 + budget) if budget < 1e200 else 1e-9
+    if budget < 1e200 and adaptiveLowerBound(B, H_miss) > budget + tol:
+        return 0
 
     p_ok = fitAdaptiveNode(
         sc, g_ptr, B_root, H, Q_root, U_root, H_miss, first_complete, beg, end,
+        par_x_off, par_w_off, par_m_off, par_beg, par_Q, U_par, can_split,
         alpha, min_freq, min_mac, K_max, n_iter, &p_cost, &p_lost, &stop_early,
+        &pushed, &cx_off, &cw_off, &cm_off, &c_U,
     )
     if p_ok < 0:
+        sc.par_X_n = mark_px
+        sc.par_w_n = mark_pw
+        sc.par_map_n = mark_pm
         return p_ok
+    if pushed:
+        c_beg = beg
+        c_Q = Q
     if p_ok == 1:
         fits[0] += 1
         if stop_early:
-            out_cost[0] = p_cost
-            out_lost[0] = p_lost
-            return 1
+            sc.par_X_n = mark_px
+            sc.par_w_n = mark_pw
+            sc.par_map_n = mark_pm
+            if budget >= 1e200 or p_cost <= budget + tol:
+                out_cost[0] = p_cost
+                out_lost[0] = p_lost
+                return 1
+            sc.an_n = mark_n
+            sc.an_u8_n = mark_u8
+            sc.an_u32_n = mark_u32
+            sc.an_u64_n = mark_u64
+            return 0
 
     child_n = sc.an_n
     child_u8 = sc.an_u8_n
     child_u32 = sc.an_u32_n
     child_u64 = sc.an_u64_n
+    cur_budget = p_cost if (p_ok == 1 and p_cost < budget) else budget
+    tol = 1e-9 * (1.0 + cur_budget) if cur_budget < 1e200 else 1e-9
 
-    if B >= 2 * minimum:
+    if can_split:
         mid = beg + (B >> 1)
-        l_ok = solveAdaptiveNogil(
-            sc, g_ptr, B_root, H, Q_root, U_root, H_miss, first_complete, beg, mid,
-            minimum, alpha, min_freq, min_mac, K_max, n_iter, &lc, &ll, fits,
-        )
-        if l_ok < 0:
-            return l_ok
-        r_ok = solveAdaptiveNogil(
-            sc, g_ptr, B_root, H, Q_root, U_root, H_miss, first_complete, mid, end,
-            minimum, alpha, min_freq, min_mac, K_max, n_iter, &rc, &rl, fits,
-        )
-        if r_ok < 0:
-            return r_ok
-        if l_ok == 1 and r_ok == 1 and (
-            p_ok == 0 or p_cost > lc + rc or (p_cost == lc + rc and p_lost > ll + rl)
-        ):
-            if child_n > mark_n:
-                cnt_n = sc.an_n - child_n
-                cnt_u8 = sc.an_u8_n - child_u8
-                cnt_u32 = sc.an_u32_n - child_u32
-                cnt_u64 = sc.an_u64_n - child_u64
-                du8 = child_u8 - mark_u8
-                du32 = child_u32 - mark_u32
-                du64 = child_u64 - mark_u64
-                memmove(sc.an_nodes + mark_n, sc.an_nodes + child_n, <size_t>cnt_n * sizeof(AdaptiveNode))
-                if cnt_u8 > 0 and du8 > 0:
-                    memmove(sc.an_u8 + mark_u8, sc.an_u8 + child_u8, <size_t>cnt_u8)
-                if cnt_u32 > 0 and du32 > 0:
-                    memmove(sc.an_u32 + mark_u32, sc.an_u32 + child_u32, <size_t>cnt_u32 * sizeof(u32))
-                if cnt_u64 > 0 and du64 > 0:
-                    memmove(sc.an_u64 + mark_u64, sc.an_u64 + child_u64, <size_t>cnt_u64 * sizeof(u64))
-                for i in range(mark_n, mark_n + cnt_n):
-                    sc.an_nodes[i].u8_off -= du8
-                    sc.an_nodes[i].u32_off -= du32
-                    sc.an_nodes[i].u64_off -= du64
-                sc.an_n = mark_n + cnt_n
-                sc.an_u8_n = mark_u8 + cnt_u8
-                sc.an_u32_n = mark_u32 + cnt_u32
-                sc.an_u64_n = mark_u64 + cnt_u64
-            out_cost[0] = lc + rc
-            out_lost[0] = ll + rl
-            return 1
-        sc.an_n = child_n
-        sc.an_u8_n = child_u8
-        sc.an_u32_n = child_u32
-        sc.an_u64_n = child_u64
+        lb_l = adaptiveLowerBound(mid - beg, H_miss)
+        lb_r = adaptiveLowerBound(end - mid, H_miss)
+        if cur_budget >= 1e200 or lb_l + lb_r <= cur_budget + tol:
+            l_ok = solveAdaptiveNogil(
+                sc, g_ptr, B_root, H, Q_root, U_root, H_miss, first_complete, beg, mid,
+                cx_off, cw_off, cm_off, c_beg, c_Q, c_U,
+                minimum, alpha, min_freq, min_mac, K_max, n_iter,
+                cur_budget - lb_r if cur_budget < 1e200 else 1e300, &lc, &ll, fits,
+            )
+            if l_ok < 0:
+                sc.par_X_n = mark_px
+                sc.par_w_n = mark_pw
+                sc.par_map_n = mark_pm
+                return l_ok
+            if l_ok == 1 and (cur_budget >= 1e200 or lc + lb_r <= cur_budget + tol):
+                r_ok = solveAdaptiveNogil(
+                    sc, g_ptr, B_root, H, Q_root, U_root, H_miss, first_complete, mid, end,
+                    cx_off, cw_off, cm_off, c_beg, c_Q, c_U,
+                    minimum, alpha, min_freq, min_mac, K_max, n_iter,
+                    cur_budget - lc if cur_budget < 1e200 else 1e300, &rc, &rl, fits,
+                )
+                if r_ok < 0:
+                    sc.par_X_n = mark_px
+                    sc.par_w_n = mark_pw
+                    sc.par_map_n = mark_pm
+                    return r_ok
+                if r_ok == 1 and (
+                    p_ok == 0 or p_cost > lc + rc or (p_cost == lc + rc and p_lost > ll + rl)
+                ):
+                    if child_n > mark_n:
+                        cnt_n = sc.an_n - child_n
+                        cnt_u8 = sc.an_u8_n - child_u8
+                        cnt_u32 = sc.an_u32_n - child_u32
+                        cnt_u64 = sc.an_u64_n - child_u64
+                        du8 = child_u8 - mark_u8
+                        du32 = child_u32 - mark_u32
+                        du64 = child_u64 - mark_u64
+                        memmove(
+                            sc.an_nodes + mark_n, sc.an_nodes + child_n,
+                            <size_t>cnt_n * sizeof(AdaptiveNode),
+                        )
+                        if cnt_u8 > 0 and du8 > 0:
+                            memmove(sc.an_u8 + mark_u8, sc.an_u8 + child_u8, <size_t>cnt_u8)
+                        if cnt_u32 > 0 and du32 > 0:
+                            memmove(
+                                sc.an_u32 + mark_u32, sc.an_u32 + child_u32,
+                                <size_t>cnt_u32 * sizeof(u32),
+                            )
+                        if cnt_u64 > 0 and du64 > 0:
+                            memmove(
+                                sc.an_u64 + mark_u64, sc.an_u64 + child_u64,
+                                <size_t>cnt_u64 * sizeof(u64),
+                            )
+                        for i in range(mark_n, mark_n + cnt_n):
+                            sc.an_nodes[i].u8_off -= du8
+                            sc.an_nodes[i].u32_off -= du32
+                            sc.an_nodes[i].u64_off -= du64
+                        sc.an_n = mark_n + cnt_n
+                        sc.an_u8_n = mark_u8 + cnt_u8
+                        sc.an_u32_n = mark_u32 + cnt_u32
+                        sc.an_u64_n = mark_u64 + cnt_u64
+                    sc.par_X_n = mark_px
+                    sc.par_w_n = mark_pw
+                    sc.par_map_n = mark_pm
+                    out_cost[0] = lc + rc
+                    out_lost[0] = ll + rl
+                    return 1
+            sc.an_n = child_n
+            sc.an_u8_n = child_u8
+            sc.an_u32_n = child_u32
+            sc.an_u64_n = child_u64
 
-    if p_ok == 1:
+    sc.par_X_n = mark_px
+    sc.par_w_n = mark_pw
+    sc.par_map_n = mark_pm
+    if p_ok == 1 and (budget >= 1e200 or p_cost <= budget + (1e-9 * (1.0 + budget))):
         out_cost[0] = p_cost
         out_lost[0] = p_lost
         return 1
@@ -5605,13 +7202,17 @@ def adaptiveCluster(
         sc.an_u8_n = 0
         sc.an_u32_n = 0
         sc.an_u64_n = 0
+        sc.par_X_n = 0
+        sc.par_w_n = 0
+        sc.par_map_n = 0
         build_status = buildAdaptiveRoot(
             sc, g_ptr, B_root, H, Q_root, missing, &U_root, &H_miss, &first_c
         )
         if build_status == 0:
             solve_status = solveAdaptiveNogil(
                 sc, g_ptr, B_root, H, Q_root, U_root, H_miss, first_c, 0, B_root,
-                minimum, alpha, min_freq, min_mac_u, K_max, max_iter,
+                -1, -1, -1, 0, Q_root, U_root,
+                minimum, alpha, min_freq, min_mac_u, K_max, max_iter, 1e300,
                 &total_cost, &total_lost, &fits,
             )
 
@@ -5671,21 +7272,140 @@ def adaptiveCluster(
 ##### Soft Likelihoods, PLINK Export, and Prediction
 
 
-### Score medians under clipped within-cluster allele frequencies (exact j-order sum)
+### Core nogil likelihood calculation: popcount monomorphic sites, SIMD polymorphic sites
+cdef int likelihoodsCore(
+    const u8* R,
+    const u64* C,
+    const u64* n,
+    Py_ssize_t K,
+    Py_ssize_t B,
+    float* out,
+    double* acc,
+    u64* R_bits,
+    u64* maj_bits,
+    u64* mono_mask,
+    u32* poly_j,
+    double* poly_o,
+    double* poly_z,
+    u8** rt_ptr,
+    Py_ssize_t* rt_cap,
+    bint rt_stack_fixed,
+) noexcept nogil:
+    cdef:
+        Py_ssize_t Q = (B + 63) >> 6, a, b, j, q, j0, j1, n_mono, n_poly, pi
+        u64 nb, half, c_val, minor, mm, mb, bit
+        double p, l_min, l_max
+        const u64* cb
+        u8* rt = rt_ptr[0]
+        bint rt_ready = False
+    if Q > 0:
+        hapla_pack_medians(R, K, B, Q, R_bits)
+    for b in range(K):
+        nb = n[b]
+        half = nb >> 1
+        cb = C + b * B
+        n_mono = 0
+        n_poly = 0
+        for q in range(Q):
+            j0 = q << 6
+            j1 = B if B < j0 + 64 else j0 + 64
+            mm = 0
+            mb = 0
+            for j in range(j0, j1):
+                c_val = cb[j]
+                minor = c_val if c_val <= nb - c_val else nb - c_val
+                if minor == 0 or (<double>minor / <double>nb) <= 1e-5:
+                    bit = <u64>1 << (j - j0)
+                    mm |= bit
+                    if c_val > half:
+                        mb |= bit
+                    n_mono += 1
+                else:
+                    p = <double>minor / <double>nb
+                    l_min = log(p)
+                    l_max = log(1.0 - p)
+                    poly_j[n_poly] = <u32>j
+                    if c_val > half:
+                        poly_o[n_poly] = l_max
+                        poly_z[n_poly] = l_min
+                    else:
+                        poly_o[n_poly] = l_min
+                        poly_z[n_poly] = l_max
+                    n_poly += 1
+            mono_mask[q] = mm
+            maj_bits[q] = mb
+        if n_mono > 0:
+            hapla_lik_mono_init(acc, R_bits, maj_bits, mono_mask, K, Q, n_mono, LOG_1E5, LOG_1M1E5)
+        else:
+            memset(acc, 0, <size_t>K * sizeof(double))
+        if n_poly > 0:
+            if not rt_ready:
+                if not rt_stack_fixed:
+                    if _grow(<void**>rt_ptr, rt_cap, K * B, sizeof(u8)) < 0:
+                        return -1
+                    rt = rt_ptr[0]
+                for a in range(K):
+                    for j in range(B):
+                        rt[j * K + a] = R[a * B + j]
+                rt_ready = True
+            for pi in range(n_poly):
+                hapla_lik_accum(acc, rt + <Py_ssize_t>poly_j[pi] * K, K, poly_o[pi], poly_z[pi])
+        for a in range(K):
+            out[a * K + b] = <float>acc[a]
+    return 0
+
+
+### Internal nogil likelihood helper reusing ClusterScratch buffers (K <= 255)
+cdef inline int likelihoodsInto(
+    ClusterScratch sc,
+    const u8* R,
+    const u64* C,
+    const u64* n,
+    Py_ssize_t K,
+    Py_ssize_t B,
+    float* out,
+) noexcept nogil:
+    cdef:
+        Py_ssize_t Q = (B + 63) >> 6
+        double[256] acc_stack
+    if K == 0:
+        return 0
+    if sc.ensureLik(K, B, Q) < 0:
+        return -1
+    return likelihoodsCore(
+        R, C, n, K, B, out, acc_stack,
+        sc.lik_rb, sc.lik_rb + K * Q, sc.lik_rb + (K + 1) * Q,
+        sc.lik_pj, sc.lik_po, sc.lik_pz,
+        &sc.lik_rt, &sc.cap_lik_rt, False,
+    )
+
+
+### Score medians under clipped within-cluster allele frequencies (exact flip-invariant sum)
 def likelihoods(const u8[:, ::1] R, const u64[:, ::1] C, const u64[::1] n):
     cdef:
-        Py_ssize_t K = R.shape[0], B = R.shape[1], a, b, j
-        u64 nb, half, c_val, minor
-        double p, l_min, l_max, o_j, z_j
+        Py_ssize_t K = R.shape[0], B = R.shape[1], Q = (B + 63) >> 6, a, j
         double[256] acc_stack
+        u64[1024] rb_stack
+        u64[4] maj_stack
+        u64[4] mm_stack
+        u32[256] pj_stack
+        double[256] po_stack
+        double[256] pz_stack
         u8[16384] rt_stack
         double* acc = NULL
+        u64* rb = NULL
+        u64* maj = NULL
+        u64* mm = NULL
+        u32* pj = NULL
+        double* po = NULL
+        double* pz = NULL
         u8* rt = NULL
-        bint alloc_acc = False, alloc_rt = False
+        Py_ssize_t rt_cap = 0
+        bint alloc_acc = False, alloc_rb = False, alloc_b = False, rt_fixed = False
+        int err = 0, mem_err = 0
     if C.shape[0] != K or C.shape[1] != B or n.shape[0] != K:
         raise ValueError("Median and count dimensions differ")
     cdef float[:, ::1] result = np.empty((K, K), dtype=np.float32)
-    cdef int err = 0
     if K == 0:
         return np.asarray(result)
     with nogil:
@@ -5710,43 +7430,69 @@ def likelihoods(const u8[:, ::1] R, const u64[:, ::1] C, const u64[::1] n):
         if acc == NULL:
             raise MemoryError("Cannot allocate likelihood accumulator")
         alloc_acc = True
-    if B * K <= 16384:
-        rt = rt_stack
-    else:
-        rt = <u8*>malloc(<size_t>(B * K))
-        if rt == NULL:
-            if alloc_acc:
-                free(acc)
-            raise MemoryError("Cannot allocate transposed medians")
-        alloc_rt = True
     try:
+        if Q <= 4 and K * Q <= 1024:
+            rb = rb_stack
+            maj = maj_stack
+            mm = mm_stack
+        else:
+            rb = <u64*>malloc(<size_t>(K + 2) * <size_t>max(<Py_ssize_t>1, Q) * sizeof(u64))
+            if rb == NULL:
+                raise MemoryError("Cannot allocate packed medians")
+            maj = rb + K * Q
+            mm = maj + Q
+            alloc_rb = True
+        if B <= 256:
+            pj = pj_stack
+            po = po_stack
+            pz = pz_stack
+        else:
+            pj = <u32*>malloc(<size_t>B * sizeof(u32))
+            po = <double*>malloc(<size_t>B * sizeof(double))
+            pz = <double*>malloc(<size_t>B * sizeof(double))
+            if pj == NULL or po == NULL or pz == NULL:
+                free(pj)
+                free(po)
+                free(pz)
+                pj = NULL
+                po = NULL
+                pz = NULL
+                raise MemoryError("Cannot allocate site workspace")
+            alloc_b = True
+        if K * B <= 16384:
+            rt = rt_stack
+            rt_fixed = True
         with nogil:
-            for a in range(K):
-                for j in range(B):
-                    rt[j * K + a] = R[a, j]
-            for b in range(K):
-                memset(acc, 0, <size_t>K * sizeof(double))
-                nb = n[b]
-                half = nb >> 1
-                for j in range(B):
-                    c_val = C[b, j]
-                    minor = c_val if c_val <= nb - c_val else nb - c_val
-                    if minor == 0:
-                        l_min, l_max = LOG_1E5, LOG_1M1E5
-                    else:
-                        p = <double>minor / <double>nb
-                        if p <= 1e-5:
-                            l_min, l_max = LOG_1E5, LOG_1M1E5
-                        else:
-                            l_min, l_max = log(p), log(1.0 - p)
-                    o_j, z_j = (l_max, l_min) if c_val > half else (l_min, l_max)
-                    hapla_lik_accum(acc, rt + j * K, K, o_j, z_j)
-                for a in range(K):
-                    result[a, b] = <float>acc[a]
+            mem_err = likelihoodsCore(
+                &R[0, 0] if B > 0 else NULL,
+                &C[0, 0] if B > 0 else NULL,
+                &n[0],
+                K,
+                B,
+                &result[0, 0],
+                acc,
+                rb,
+                maj,
+                mm,
+                pj,
+                po,
+                pz,
+                &rt,
+                &rt_cap,
+                rt_fixed,
+            )
+        if mem_err:
+            raise MemoryError("Cannot allocate transposed medians")
     finally:
         if alloc_acc:
             free(acc)
-        if alloc_rt:
+        if alloc_rb:
+            free(rb)
+        if alloc_b:
+            free(pj)
+            free(po)
+            free(pz)
+        if not rt_fixed and rt != NULL:
             free(rt)
     return np.asarray(result)
 
@@ -5761,9 +7507,73 @@ cdef void plinkEncode(
     u8* res_ptr,
 ) noexcept nogil:
     cdef:
-        Py_ssize_t i, k, bi
+        Py_ssize_t i, k, bi, b0, tb, tile_b, i0, i1
         u8 a, b, eq, code, byte_val, tail
         int sh, rem
+        u8[32768] tile
+
+    if K > 16 and row_bytes > 512:
+        tile_b = 32768 // K
+        if tile_b > row_bytes:
+            tile_b = row_bytes
+        rem = <int>(N & 3)
+        tail = <u8>((1u << (2 * rem)) - 1u) if rem else 0xFF
+        b0 = 0
+        while b0 < row_bytes:
+            tb = tile_b if b0 + tile_b <= row_bytes else (row_bytes - b0)
+            i0 = b0 << 2
+            i1 = (b0 + tb) << 2
+            if i1 > N:
+                i1 = N
+            if not any_miss:
+                memset(tile, 0xFF, <size_t>K * <size_t>tb)
+                if b0 + tb == row_bytes and rem:
+                    for k in range(K):
+                        tile[(k + 1) * tb - 1] = tail
+                for i in range(i0, i1):
+                    a = lbl_ptr[2 * i]
+                    b = lbl_ptr[2 * i + 1]
+                    bi = (i >> 2) - b0
+                    sh = <int>((i & 3) << 1)
+                    eq = <u8>(a == b)
+                    tile[<Py_ssize_t>a * tb + bi] ^= <u8>((1u + (eq << 1)) << sh)
+                    tile[<Py_ssize_t>b * tb + bi] ^= <u8>((1u - eq) << sh)
+            else:
+                i = i0
+                bi = 0
+                while i + 4 <= i1:
+                    byte_val = 1 if (lbl_ptr[2 * i] == 255 or lbl_ptr[2 * i + 1] == 255) else 3
+                    byte_val |= (1 if (lbl_ptr[2 * i + 2] == 255 or lbl_ptr[2 * i + 3] == 255) else 3) << 2
+                    byte_val |= (1 if (lbl_ptr[2 * i + 4] == 255 or lbl_ptr[2 * i + 5] == 255) else 3) << 4
+                    byte_val |= (1 if (lbl_ptr[2 * i + 6] == 255 or lbl_ptr[2 * i + 7] == 255) else 3) << 6
+                    tile[bi] = byte_val
+                    i += 4
+                    bi += 1
+                if i < i1:
+                    byte_val = 0
+                    sh = 0
+                    while i < i1:
+                        code = 1 if (lbl_ptr[2 * i] == 255 or lbl_ptr[2 * i + 1] == 255) else 3
+                        byte_val |= code << sh
+                        sh += 2
+                        i += 1
+                    tile[bi] = byte_val
+                for k in range(1, K):
+                    memcpy(tile + k * tb, tile, <size_t>tb)
+                for i in range(i0, i1):
+                    a = lbl_ptr[2 * i]
+                    b = lbl_ptr[2 * i + 1]
+                    if a != 255 and b != 255:
+                        bi = (i >> 2) - b0
+                        sh = <int>((i & 3) << 1)
+                        eq = <u8>(a == b)
+                        tile[<Py_ssize_t>a * tb + bi] ^= <u8>((1u + (eq << 1)) << sh)
+                        tile[<Py_ssize_t>b * tb + bi] ^= <u8>((1u - eq) << sh)
+            for k in range(K):
+                memcpy(res_ptr + k * row_bytes + b0, tile + k * tb, <size_t>tb)
+            b0 += tb
+        return
+
     if not any_miss:
         memset(res_ptr, 0xFF, <size_t>K * <size_t>row_bytes)
         rem = <int>(N & 3)
@@ -5851,6 +7661,502 @@ def plinkWindowInto(const u8[::1] labels, int K, u8[:, ::1] out, bint missing = 
         raise ValueError("Invalid haplotype cluster assignment")
 
 
+### Update cumulative fit_key digest for one fitted window without copying R, C, or n
+cdef inline void hashWindowFit(
+    bytearray fit_key,
+    int64_t idx,
+    const u8* R_ptr,
+    const u64* C_ptr,
+    const u64* n_ptr,
+    int K,
+    Py_ssize_t B,
+):
+    cdef Py_ssize_t kb = <Py_ssize_t>K * B
+    h = sha256()
+    if K > 0:
+        if kb > 0:
+            with PyMemoryView_FromMemory(<char*>R_ptr, kb, PyBUF_READ) as mv_r:
+                h.update(mv_r)
+            with PyMemoryView_FromMemory(
+                <char*>C_ptr, kb * <Py_ssize_t>sizeof(u64), PyBUF_READ
+            ) as mv_c:
+                h.update(
+                    mv_c
+                    if _LITTLE
+                    else np.frombuffer(mv_c, dtype=np.uint64).astype("<u8", copy=False)
+                )
+        with PyMemoryView_FromMemory(
+            <char*>n_ptr, <Py_ssize_t>K * <Py_ssize_t>sizeof(u64), PyBUF_READ
+        ) as mv_n:
+            h.update(
+                mv_n
+                if _LITTLE
+                else np.frombuffer(mv_n, dtype=np.uint64).astype("<u8", copy=False)
+            )
+    fit_key.extend(int(idx).to_bytes(8, "little"))
+    fit_key.extend(h.digest())
+
+
+### Raise formatted window-scoped batch error matching cluster.py contract
+cdef void raiseBatchError(int err_code, object meta, object n_iter):
+    _, chrom, beg, end, _ = meta
+    pfx = f"{chrom}:{beg}-{end}: "
+    if err_code == -1:
+        raise MemoryError(f"{pfx}Cannot allocate clustering workspace")
+    if err_code == -2:
+        raise ValueError(
+            f"{pfx}Expected binary GT (or 255 for missing). Complete-data flag must be valid"
+        )
+    if err_code == -3:
+        raise ValueError(
+            f"{pfx}Minimum cluster count exceeds the observed haplotypes in this window"
+        )
+    if err_code == -4:
+        raise ValueError(f"{pfx}Missing GT encountered with --missing error")
+    if err_code == 1:
+        raise RuntimeError(f"{pfx}Growth did not converge within {n_iter} iterations")
+    if err_code == 2:
+        raise RuntimeError(f"{pfx}Pruning did not converge within {n_iter} iterations")
+    raise RuntimeError(f"{pfx}Unexpected clustering error")
+
+
+### Fit an entire batch of fixed/physical/predefined windows in one nogil call
+def fitBatchInto(
+    const u8[:, ::1] block,
+    list specs,
+    list flags,
+    u8[:, ::1] z_buf,
+    double alpha = 0,
+    double min_freq = 0.001,
+    min_mac=5,
+    int K_max = 255,
+    n_iter=1000,
+    bint err_on_miss = False,
+    bint do_medians = False,
+    bint do_plink = False,
+    ClusterScratch scratch = None,
+):
+    cdef:
+        Py_ssize_t W_b = len(specs), M = block.shape[0], H = block.shape[1], N = H >> 1
+        Py_ssize_t row_bytes = (N + 3) >> 2, i, s0, s1, B, Q, H_obs = 0
+        Py_ssize_t tot_r = 0, tot_n = 0, tot_blk = 0, tot_bed = 0, kb, kk, k_bed
+        Py_ssize_t n_clus = 0, n_miss = 0, n_all_miss = 0, n_cap = 0, n_exact = 0
+        int K = 0, mode = 0, status = 0, err_code = 0, max_iter
+        Py_ssize_t err_idx = -1
+        u64 min_mac_u
+        u8[256] out_kept
+        u64[256] out_n
+        bint capped = False, exact = False, miss_f
+        const u8* blk_ptr = &block[0, 0] if M > 0 and H > 0 else NULL
+        u8* z_base = &z_buf[0, 0] if W_b > 0 and H > 0 else NULL
+        ClusterScratch sc = ClusterScratch() if scratch is None else scratch
+        BatchJobSpec* job
+        BatchWinInfo* wi
+        u8* r_dst
+        u64* c_dst
+        u64* n_dst
+
+    if z_buf.shape[0] < W_b or z_buf.shape[1] != H:
+        raise ValueError("Output label buffer dimensions differ from batch")
+    if do_plink and (H & 1):
+        raise ValueError("PLINK output requires diploid samples and 0..255 clusters")
+    if W_b == 0:
+        return (
+            (0, 0, 0, 0, 0, 0, 0, 1 << 30, 0),
+            b"",
+            bytearray(),
+            b"" if do_medians else None,
+            b"" if do_medians else None,
+            b"" if do_medians else None,
+            b"" if do_plink else None,
+            [] if do_plink else None,
+        )
+    validateClusterParams(1, H, alpha, min_freq, min_mac, K_max, n_iter)
+    max_iter = int(n_iter)
+    min_mac_u = <u64>(H + 1) if min_mac > H else <u64>int(min_mac)
+    if _grow(<void**>&sc.bat_jobs, &sc.cap_bat_jobs, W_b, sizeof(BatchJobSpec)) < 0:
+        raise MemoryError("Cannot allocate batch job array")
+    if sc.ensureBat(W_b, 0, 0, 0, 0, 0) < 0:
+        raise MemoryError("Cannot allocate batch metadata array")
+    if flags is not None and len(flags) != W_b:
+        raise ValueError("Missing-flag list length differs from batch")
+    for i in range(W_b):
+        meta, s0, s1 = specs[i]
+        B = s1 - s0
+        if s0 < 0 or s1 <= s0 or s1 > M or B >= 2**32 - 1:
+            raise ValueError("A window must have positive dimensions below uint32 limits")
+        if len(meta) != 5 or meta[4] != B:
+            raise ValueError("Window metadata width differs from slice dimensions")
+        sc.bat_jobs[i].s0 = s0
+        sc.bat_jobs[i].s1 = s1
+        sc.bat_jobs[i].miss = flags is not None and bool(flags[i])
+
+    with nogil:
+        for i in range(W_b):
+            job = &sc.bat_jobs[i]
+            s0 = job.s0
+            s1 = job.s1
+            B = s1 - s0
+            Q = (B + 63) >> 6
+            miss_f = job.miss
+            if miss_f and err_on_miss:
+                err_code = -4
+                err_idx = i
+                break
+            status = fitCoreNogil(
+                sc, blk_ptr + s0 * H, B, H, miss_f, NULL, NULL, 0, 0,
+                alpha, min_freq, min_mac_u, K_max, max_iter, z_base + i * H,
+                out_kept, out_n, &K, &mode, &H_obs, &capped, &exact,
+            )
+            if status != 0:
+                err_code = status
+                err_idx = i
+                break
+            kb = <Py_ssize_t>K * B
+            kk = (<Py_ssize_t>K * K) if (do_medians and K > 0) else 0
+            k_bed = (<Py_ssize_t>K * row_bytes) if (do_plink and K > 0) else 0
+            if (
+                kb > SSIZE_MAX_VAL - tot_r
+                or K > SSIZE_MAX_VAL - tot_n
+                or kk > SSIZE_MAX_VAL - tot_blk
+                or k_bed > SSIZE_MAX_VAL - tot_bed
+                or sc.ensureBat(W_b, tot_r + kb, tot_n + K, tot_blk + kk, tot_bed + k_bed, 0) < 0
+            ):
+                err_code = -1
+                err_idx = i
+                break
+            wi = &sc.bat_win[i]
+            wi.block_i = i
+            wi.beg = 0
+            wi.end = B
+            wi.r_off = tot_r
+            wi.c_off = tot_r
+            wi.n_off = tot_n
+            wi.miss = H - H_obs
+            wi.K = K
+            wi.capped = capped
+            wi.exact = exact
+            if K > 0:
+                r_dst = sc.bat_R + tot_r
+                c_dst = sc.bat_C + tot_r
+                n_dst = sc.bat_n + tot_n
+                exportClusterOutput(sc, B, Q, K, mode, out_kept, out_n, r_dst, c_dst)
+                memcpy(n_dst, out_n, <size_t>K * sizeof(u64))
+                if do_medians:
+                    if likelihoodsInto(sc, r_dst, c_dst, n_dst, K, B, sc.bat_blk + tot_blk) < 0:
+                        err_code = -1
+                        err_idx = i
+                        break
+                if do_plink and row_bytes > 0:
+                    plinkEncode(
+                        z_base + i * H, N, K, row_bytes, (H - H_obs) > 0, sc.bat_bed + tot_bed
+                    )
+            tot_r += kb
+            tot_n += K
+            tot_blk += kk
+            tot_bed += k_bed
+
+    if err_code != 0:
+        raiseBatchError(err_code, specs[err_idx][0], n_iter)
+
+    win_parts = []
+    fit_key = bytearray()
+    wix_parts = [] if do_medians else None
+    bim = [] if do_plink else None
+    for i in range(W_b):
+        meta = specs[i][0]
+        idx, chrom, beg, end, B = meta
+        wi = &sc.bat_win[i]
+        K = wi.K
+        n_clus += K
+        n_miss += wi.miss
+        if K == 0:
+            n_all_miss += 1
+        if wi.capped:
+            n_cap += 1
+        if wi.exact:
+            n_exact += 1
+        hashWindowFit(
+            fit_key, idx,
+            sc.bat_R + wi.r_off if K > 0 else NULL,
+            sc.bat_C + wi.c_off if K > 0 else NULL,
+            sc.bat_n + wi.n_off if K > 0 else NULL,
+            K, B,
+        )
+        win_parts.append(f"{chrom}\t{beg}\t{end}\t{end - beg}\t{B}\t{K}\n")
+        if do_medians:
+            wix_parts.append(f"{idx}\n")
+        if do_plink:
+            bim.append((meta, idx, idx + B, K))
+
+    bcm = PyBytes_FromStringAndSize(<const char*>sc.bat_R, tot_r) if do_medians else None
+    blk = (
+        PyBytes_FromStringAndSize(<const char*>sc.bat_blk, tot_blk * <Py_ssize_t>sizeof(float))
+        if do_medians
+        else None
+    )
+    bed = PyBytes_FromStringAndSize(<const char*>sc.bat_bed, tot_bed) if do_plink else None
+    counts = (W_b, n_clus, n_miss, n_all_miss, n_cap, n_exact, 0, 1 << 30, 0)
+    win = "".join(win_parts).encode()
+    wix = "".join(wix_parts).encode() if do_medians else None
+    return counts, win, fit_key, bcm, blk, wix, bed, bim
+
+
+### Fit an entire batch of adaptive search blocks in one nogil call into pooled buffers
+def adaptiveBatchInto(
+    const u8[:, ::1] block,
+    const int64_t[::1] pos,
+    list specs,
+    list flags,
+    Py_ssize_t minimum,
+    double alpha = 0,
+    double min_freq = 0.001,
+    min_mac=5,
+    int K_max = 255,
+    n_iter=1000,
+    bint err_on_miss = False,
+    bint do_medians = False,
+    bint do_plink = False,
+    object z_pool = None,
+    ClusterScratch scratch = None,
+):
+    from hapla.windows import acquireBuffer
+
+    cdef:
+        Py_ssize_t W_b = len(specs), M = block.shape[0], H = block.shape[1], N = H >> 1
+        Py_ssize_t row_bytes = (N + 3) >> 2, bi, s0, s1, B_root, Q_root
+        Py_ssize_t U_root = 0, H_miss = 0, first_c = -1, fits = 0, n_fits = 0
+        Py_ssize_t n_win = 0, tot_r = 0, tot_n = 0, tot_blk = 0, tot_bed = 0, tot_z = 0
+        Py_ssize_t a_idx, B, kb, kk, k_bed, w
+        Py_ssize_t n_clus = 0, n_miss = 0, n_all_miss = 0, n_cap = 0, n_exact = 0
+        Py_ssize_t min_B = 1 << 30, max_B = 0
+        int build_status = 0, solve_status = 0, err_code = 0, max_iter, K
+        Py_ssize_t err_idx = -1
+        u64 min_mac_u, total_lost = 0
+        double total_cost = 0.0
+        bint miss_f
+        const u8* blk_ptr = &block[0, 0] if M > 0 and H > 0 else NULL
+        ClusterScratch sc = ClusterScratch() if scratch is None else scratch
+        BatchJobSpec* job
+        AdaptiveNode* node
+        BatchWinInfo* wi
+        u8* z_dst
+        u8* r_dst
+        u64* c_dst
+        u64* n_dst
+        u8[:, ::1] z_view
+
+    if pos.shape[0] != M:
+        raise ValueError("Adaptive bounds require positive minimum and matching variant positions")
+    if minimum < 1:
+        raise ValueError("Adaptive bounds require positive minimum and matching variant positions")
+    if do_plink and (H & 1):
+        raise ValueError("PLINK output requires diploid samples and 0..255 clusters")
+    if W_b == 0:
+        return (
+            (0, 0, 0, 0, 0, 0, 0, 1 << 30, 0),
+            np.empty((0, H), dtype=np.uint8),
+            None,
+            b"",
+            bytearray(),
+            b"" if do_medians else None,
+            b"" if do_medians else None,
+            b"" if do_medians else None,
+            b"" if do_plink else None,
+            [] if do_plink else None,
+        )
+    validateClusterParams(1, H, alpha, min_freq, min_mac, K_max, n_iter)
+    max_iter = int(n_iter)
+    min_mac_u = <u64>(H + 1) if min_mac > H else <u64>int(min_mac)
+    if _grow(<void**>&sc.bat_jobs, &sc.cap_bat_jobs, W_b, sizeof(BatchJobSpec)) < 0:
+        raise MemoryError("Cannot allocate batch job array")
+    if flags is not None and len(flags) != W_b:
+        raise ValueError("Missing-flag list length differs from batch")
+    for bi in range(W_b):
+        _, s0, s1 = specs[bi]
+        B_root = s1 - s0
+        if s0 < 0 or s1 <= s0 or s1 > M or B_root >= 2**32 - 1:
+            raise ValueError("A window must have positive dimensions below uint32 limits")
+        sc.bat_jobs[bi].s0 = s0
+        sc.bat_jobs[bi].s1 = s1
+        sc.bat_jobs[bi].miss = flags is not None and bool(flags[bi])
+
+    with nogil:
+        for bi in range(W_b):
+            job = &sc.bat_jobs[bi]
+            s0 = job.s0
+            s1 = job.s1
+            B_root = s1 - s0
+            Q_root = (B_root + 63) >> 6
+            miss_f = job.miss
+            if miss_f and err_on_miss:
+                err_code = -4
+                err_idx = bi
+                break
+            sc.an_n = 0
+            sc.an_u8_n = 0
+            sc.an_u32_n = 0
+            sc.an_u64_n = 0
+            sc.par_X_n = 0
+            sc.par_w_n = 0
+            sc.par_map_n = 0
+            fits = 0
+            build_status = buildAdaptiveRoot(
+                sc, blk_ptr + s0 * H, B_root, H, Q_root, miss_f, &U_root, &H_miss, &first_c
+            )
+            if build_status < 0:
+                err_code = build_status
+                err_idx = bi
+                break
+            solve_status = solveAdaptiveNogil(
+                sc, blk_ptr + s0 * H, B_root, H, Q_root, U_root, H_miss, first_c, 0, B_root,
+                -1, -1, -1, 0, Q_root, U_root,
+                minimum, alpha, min_freq, min_mac_u, K_max, max_iter, 1e300,
+                &total_cost, &total_lost, &fits,
+            )
+            if solve_status == -1:
+                err_code = -1
+                err_idx = bi
+                break
+            if solve_status == -2:
+                err_code = 1
+                err_idx = bi
+                break
+            if solve_status == -3:
+                err_code = 2
+                err_idx = bi
+                break
+            if solve_status == 0:
+                err_code = -3
+                err_idx = bi
+                break
+            n_fits += fits
+            for a_idx in range(sc.an_n):
+                node = &sc.an_nodes[a_idx]
+                B = node.end - node.beg
+                K = node.K
+                kb = <Py_ssize_t>K * B
+                kk = (<Py_ssize_t>K * K) if (do_medians and K > 0) else 0
+                k_bed = (<Py_ssize_t>K * row_bytes) if (do_plink and K > 0) else 0
+                if (
+                    kb > SSIZE_MAX_VAL - tot_r
+                    or K > SSIZE_MAX_VAL - tot_n
+                    or kk > SSIZE_MAX_VAL - tot_blk
+                    or k_bed > SSIZE_MAX_VAL - tot_bed
+                    or H > SSIZE_MAX_VAL - tot_z
+                    or sc.ensureBat(
+                        n_win + 1, tot_r + kb, tot_n + K, tot_blk + kk, tot_bed + k_bed, tot_z + H
+                    ) < 0
+                ):
+                    err_code = -1
+                    err_idx = bi
+                    break
+                z_dst = sc.bat_z + tot_z
+                r_dst = sc.bat_R + tot_r if K > 0 else NULL
+                c_dst = sc.bat_C + tot_r if K > 0 else NULL
+                n_dst = sc.bat_n + tot_n if K > 0 else NULL
+                exportAdaptiveNode(sc, node, H, U_root, H_miss, z_dst, r_dst, c_dst, n_dst)
+                if K > 0:
+                    if do_medians:
+                        if likelihoodsInto(
+                            sc, r_dst, c_dst, n_dst, K, B, sc.bat_blk + tot_blk
+                        ) < 0:
+                            err_code = -1
+                            err_idx = bi
+                            break
+                    if do_plink and row_bytes > 0:
+                        plinkEncode(
+                            z_dst, N, K, row_bytes, (H - node.H_obs) > 0, sc.bat_bed + tot_bed
+                        )
+                wi = &sc.bat_win[n_win]
+                wi.block_i = bi
+                wi.beg = node.beg
+                wi.end = node.end
+                wi.r_off = tot_r
+                wi.c_off = tot_r
+                wi.n_off = tot_n
+                wi.miss = H - node.H_obs
+                wi.K = K
+                wi.capped = node.capped
+                wi.exact = node.exact
+                n_win += 1
+                tot_r += kb
+                tot_n += K
+                tot_blk += kk
+                tot_bed += k_bed
+                tot_z += H
+            if err_code != 0:
+                break
+
+    if err_code != 0:
+        raiseBatchError(err_code, specs[err_idx][0], n_iter)
+
+    if z_pool is not None:
+        z_raw = acquireBuffer(z_pool, n_win, H, np.uint8)
+        z_buf = z_raw[:n_win]
+    else:
+        z_raw = None
+        z_buf = np.empty((n_win, H), dtype=np.uint8)
+    if n_win > 0 and H > 0:
+        z_view = z_buf
+        if z_view.shape[0] != n_win or z_view.shape[1] != H:
+            raise ValueError("Adaptive output buffer dimensions differ from batch")
+        memcpy(&z_view[0, 0], sc.bat_z, <size_t>tot_z)
+
+    win_parts = []
+    fit_key = bytearray()
+    wix_parts = [] if do_medians else None
+    bim = [] if do_plink else None
+    for w in range(n_win):
+        wi = &sc.bat_win[w]
+        bi = wi.block_i
+        base_meta = specs[bi][0]
+        s0 = sc.bat_jobs[bi].s0
+        B = wi.end - wi.beg
+        win_idx = base_meta[0] + wi.beg
+        chrom = base_meta[1]
+        win_beg = int(pos[s0 + wi.beg])
+        win_end = int(pos[s0 + wi.end - 1])
+        win_meta = (win_idx, chrom, win_beg, win_end, B)
+        K = wi.K
+        n_clus += K
+        n_miss += wi.miss
+        if K == 0:
+            n_all_miss += 1
+        if wi.capped:
+            n_cap += 1
+        if wi.exact:
+            n_exact += 1
+        if B < min_B:
+            min_B = B
+        if B > max_B:
+            max_B = B
+        hashWindowFit(
+            fit_key, win_idx,
+            sc.bat_R + wi.r_off if K > 0 else NULL,
+            sc.bat_C + wi.c_off if K > 0 else NULL,
+            sc.bat_n + wi.n_off if K > 0 else NULL,
+            K, B,
+        )
+        win_parts.append(f"{chrom}\t{win_beg}\t{win_end}\t{win_end - win_beg}\t{B}\t{K}\n")
+        if do_medians:
+            wix_parts.append(f"{win_idx}\n")
+        if do_plink:
+            bim.append((win_meta, win_idx, win_idx + B, K))
+
+    bcm = PyBytes_FromStringAndSize(<const char*>sc.bat_R, tot_r) if do_medians else None
+    blk = (
+        PyBytes_FromStringAndSize(<const char*>sc.bat_blk, tot_blk * <Py_ssize_t>sizeof(float))
+        if do_medians
+        else None
+    )
+    bed = PyBytes_FromStringAndSize(<const char*>sc.bat_bed, tot_bed) if do_plink else None
+    counts = (n_win, n_clus, n_miss, n_all_miss, n_cap, n_exact, n_fits, min_B, max_B)
+    win = "".join(win_parts).encode()
+    wix = "".join(wix_parts).encode() if do_medians else None
+    return counts, z_buf, z_raw, win, fit_key, bcm, blk, wix, bed, bim
+
+
 ### Reusable per-worker prediction scratch with O(1)-reset generation lookup tables
 cdef class PredictScratch:
     cdef:
@@ -5858,19 +8164,24 @@ cdef class PredictScratch:
         u64* R
         u8* miss
         uint16_t* dir_gv
+        uint16_t[256] dir8_gv
         hapla_slot64_t* ht64
         hapla_slot32_t* ht32
         u32* miss_h
         u32* dup_h
         u32* dup_u
         u8* miss_dst
+        u32* tmp_d
         u32[256] pop_R
         u8[256] act_idx
         Py_ssize_t cap_x
         Py_ssize_t cap_r
         Py_ssize_t cap_h
         Py_ssize_t cap_m
+        Py_ssize_t cap_ht64
+        Py_ssize_t cap_tmp_d
         u8 cur_dir_gen
+        u8 cur_dir8_gen
         u32 cur_ht64_gen
         u32 cur_ht32_gen
 
@@ -5887,6 +8198,14 @@ cdef class PredictScratch:
         self.dup_h = NULL
         self.dup_u = NULL
         self.miss_dst = NULL
+        self.tmp_d = NULL
+        self.cap_ht64 = 0
+        self.cap_tmp_d = 0
+        self.cur_dir_gen = 0
+        self.cur_dir8_gen = 0
+        self.cur_ht64_gen = 0
+        self.cur_ht32_gen = 0
+        memset(self.dir8_gv, 0, sizeof(self.dir8_gv))
         for k in range(256):
             self.act_idx[k] = <u8>k
 
@@ -5902,6 +8221,7 @@ cdef class PredictScratch:
         free(self.dup_h)
         free(self.dup_u)
         free(self.miss_dst)
+        free(self.tmp_d)
 
     ### Ensure packed haplotype, median, and missing-flag capacities
     cdef int ensure(
@@ -5925,48 +8245,56 @@ cdef class PredictScratch:
             self.cur_dir_gen = 0
         return 0
 
-    ### Allocate Q==1 4096-slot interleaved hash table on first use
-    cdef int ensureHash64(self) noexcept nogil:
-        if self.ht64 == NULL:
-            self.ht64 = <hapla_slot64_t*>malloc(4096 * sizeof(hapla_slot64_t))
-            if self.ht64 == NULL:
+    ### Ensure miss/duplicate batch buffers for hashed prediction
+    cdef int ensureMissBufs(self, Py_ssize_t H, bint need_tmp) noexcept nogil:
+        cdef Py_ssize_t c
+        if H > self.cap_m:
+            c = self.cap_m
+            if _grow(<void**>&self.miss_h, &c, H, sizeof(u32)) < 0:
                 return -1
-            memset(self.ht64, 0, 4096 * sizeof(hapla_slot64_t))
+            c = self.cap_m
+            if _grow(<void**>&self.dup_h, &c, H, sizeof(u32)) < 0:
+                return -1
+            c = self.cap_m
+            if _grow(<void**>&self.dup_u, &c, H, sizeof(u32)) < 0:
+                return -1
+            c = self.cap_m
+            if _grow(<void**>&self.miss_dst, &c, H, sizeof(u8)) < 0:
+                return -1
+            self.cap_m = H
+        if need_tmp and _grow(<void**>&self.tmp_d, &self.cap_tmp_d, H, sizeof(u32)) < 0:
+            return -1
+        return 0
+
+    ### Allocate or grow Q==1 interleaved hash table (4K..64K slots) and miss buffers
+    cdef int ensureHash64(self, Py_ssize_t H, u32* out_mask, int* out_shift) noexcept nogil:
+        cdef Py_ssize_t cap = 4096
+        cdef void* p
+        while cap < 65536 and cap < (H << 1):
+            cap <<= 1
+        if cap > self.cap_ht64:
+            p = realloc(self.ht64, <size_t>cap * sizeof(hapla_slot64_t))
+            if p == NULL:
+                return -1
+            self.ht64 = <hapla_slot64_t*>p
+            memset(self.ht64, 0, <size_t>cap * sizeof(hapla_slot64_t))
+            self.cap_ht64 = cap
             self.cur_ht64_gen = 0
+        if self.ensureMissBufs(H, True) < 0:
+            return -1
+        out_mask[0] = <u32>(self.cap_ht64 - 1)
+        out_shift[0] = hashShift(self.cap_ht64)
         return 0
 
     ### Allocate Q>=2 16384-slot interleaved hash table and miss buffers on first use
     cdef int ensureHashMulti(self, Py_ssize_t H) noexcept nogil:
-        cdef:
-            void* p0
-            void* p1
-            void* p2
-            void* p3
         if self.ht32 == NULL:
             self.ht32 = <hapla_slot32_t*>malloc(16384 * sizeof(hapla_slot32_t))
             if self.ht32 == NULL:
                 return -1
             memset(self.ht32, 0, 16384 * sizeof(hapla_slot32_t))
             self.cur_ht32_gen = 0
-        if H > self.cap_m:
-            p0 = realloc(self.miss_h, <size_t>H * sizeof(u32))
-            if p0 == NULL:
-                return -1
-            self.miss_h = <u32*>p0
-            p1 = realloc(self.dup_h, <size_t>H * sizeof(u32))
-            if p1 == NULL:
-                return -1
-            self.dup_h = <u32*>p1
-            p2 = realloc(self.dup_u, <size_t>H * sizeof(u32))
-            if p2 == NULL:
-                return -1
-            self.dup_u = <u32*>p2
-            p3 = realloc(self.miss_dst, <size_t>H * sizeof(u8))
-            if p3 == NULL:
-                return -1
-            self.miss_dst = <u8*>p3
-            self.cap_m = H
-        return 0
+        return self.ensureMissBufs(H, False)
 
 
 ### Core GIL-free nearest-median prediction into a preallocated label buffer
@@ -5984,9 +8312,9 @@ cdef Py_ssize_t predictInto(
 ) noexcept nogil:
     cdef:
         Py_ssize_t Q = (B + 63) >> 6, h0, T, q, j_beg, bits, t, n_miss = 0
-        int bad = 0, mem_err = 0
-        bint fast_b16 = False
-        u64[64] tile_x
+        int bad = 0, mem_err = 0, fast_pack = 0, ht_shift = 0
+        u32 ht_mask = 0
+        u64[1024] tile_x
         u8* miss_ptr = NULL
         u64* x_ptr
         u64* r_ptr
@@ -5996,16 +8324,20 @@ cdef Py_ssize_t predictInto(
         return 0
     x_ptr = sc.X
     r_ptr = sc.R
-    if not missing and B == 16 and H >= 64 and K >= 2 and hapla_has_avx2():
-        bad = hapla_pack_b16_u16(g_ptr, H, <uint16_t*>x_ptr)
-        fast_b16 = True
+    if not missing and B <= 16 and H >= 64 and K >= 2:
+        if B <= 8:
+            bad = hapla_pack_b8_u8(g_ptr, H, B, <u8*>x_ptr)
+            fast_pack = 1
+        else:
+            bad = hapla_pack_b16_u16(g_ptr, H, B, <uint16_t*>x_ptr)
+            fast_pack = 2
     else:
         if missing:
             miss_ptr = sc.miss
             memset(miss_ptr, 0, <size_t>H)
         h0 = 0
         while h0 < H and not bad:
-            T = min(<Py_ssize_t>64, H - h0)
+            T = min(<Py_ssize_t>1024, H - h0)
             if Q == 1:
                 if missing:
                     bad = hapla_pack_word_missing(
@@ -6046,6 +8378,21 @@ cdef Py_ssize_t predictInto(
                         lbl_ptr[t] = 0
             else:
                 memset(lbl_ptr, 0, <size_t>H)
+        elif B <= 8 and H >= 64:
+            sc.cur_dir8_gen = <u8>(sc.cur_dir8_gen + 1)
+            if sc.cur_dir8_gen == 0:
+                memset(sc.dir8_gv, 0, 256 * sizeof(uint16_t))
+                sc.cur_dir8_gen = 1
+            if fast_pack == 1:
+                n_miss = hapla_predict_direct_b8_u8(
+                    <const u8*>x_ptr, r_ptr, sc.act_idx, <int>K, H, <u32>B,
+                    sc.dir8_gv, sc.cur_dir8_gen, lbl_ptr,
+                )
+            else:
+                n_miss = hapla_predict_direct_b16(
+                    x_ptr, miss_ptr, r_ptr, sc.act_idx, <int>K, H, <u32>B,
+                    sc.dir8_gv, sc.cur_dir8_gen, lbl_ptr,
+                )
         elif B <= 16 and H >= 64:
             if sc.ensureDirect() != 0:
                 mem_err = 1
@@ -6054,7 +8401,7 @@ cdef Py_ssize_t predictInto(
                 if sc.cur_dir_gen == 0:
                     memset(sc.dir_gv, 0, 65536 * sizeof(uint16_t))
                     sc.cur_dir_gen = 1
-                if fast_b16:
+                if fast_pack == 2:
                     n_miss = hapla_predict_direct_b16_u16(
                         <const uint16_t*>x_ptr, r_ptr, sc.act_idx, <int>K, H, <u32>B,
                         sc.dir_gv, sc.cur_dir_gen, lbl_ptr,
@@ -6066,16 +8413,17 @@ cdef Py_ssize_t predictInto(
                     )
         elif H >= 64 and H < <Py_ssize_t>0x7FFFFFFF and K >= 4:
             if Q == 1:
-                if sc.ensureHash64() != 0:
+                if sc.ensureHash64(H, &ht_mask, &ht_shift) != 0:
                     mem_err = 1
                 else:
                     sc.cur_ht64_gen = (sc.cur_ht64_gen + 1) & 0xFFFFFFu
                     if sc.cur_ht64_gen == 0:
-                        memset(sc.ht64, 0, 4096 * sizeof(hapla_slot64_t))
+                        memset(sc.ht64, 0, <size_t>sc.cap_ht64 * sizeof(hapla_slot64_t))
                         sc.cur_ht64_gen = 1
                     n_miss = hapla_predict_hashed_q1(
                         x_ptr, miss_ptr, r_ptr, sc.act_idx, <int>K, H, <u32>B,
-                        sc.ht64, sc.cur_ht64_gen, lbl_ptr,
+                        sc.ht64, ht_mask, ht_shift, sc.miss_h, sc.dup_h, sc.dup_u,
+                        sc.miss_dst, sc.tmp_d, sc.cur_ht64_gen, lbl_ptr,
                     )
             else:
                 if sc.ensureHashMulti(H) != 0:

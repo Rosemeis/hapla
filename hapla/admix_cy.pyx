@@ -13,9 +13,9 @@ from libc.math cimport fmaxf, fminf, isfinite, sqrt
 from libc.stddef cimport size_t
 from libc.stdint cimport int64_t, uint8_t, uint32_t
 from libc.stdlib cimport calloc, free, malloc
-from libc.string cimport memset
+from libc.string cimport memcpy, memset
 
-from hapla._simd cimport hapla_has_avx2_fma, hapla_has_avx512, hapla_omp_barrier
+from hapla._simd cimport hapla_has_avx2_fma, hapla_has_avx512, hapla_has_neon, hapla_omp_barrier
 
 ctypedef uint8_t u8
 ctypedef uint32_t u32
@@ -53,7 +53,26 @@ cdef extern from *:
         return _mm_cvtsd_f64(_mm_add_sd(s, _mm_unpackhi_pd(s, s)));
     }
     HAPLA_TARGET_AVX2_FMA_INL HAPLA_ALWAYS_INLINE
+    static inline __m256d hapla_hsum4_256_pd(__m256d v0, __m256d v1, __m256d v2, __m256d v3) {
+        const __m256d t01 = _mm256_hadd_pd(v0, v1);
+        const __m256d t23 = _mm256_hadd_pd(v2, v3);
+        const __m256d lo = _mm256_permute2f128_pd(t01, t23, 0x20);
+        const __m256d hi = _mm256_permute2f128_pd(t01, t23, 0x31);
+        return _mm256_add_pd(lo, hi);
+    }
+    HAPLA_TARGET_AVX2_FMA_INL HAPLA_ALWAYS_INLINE
     static inline double hapla_dot_f64_avx2(const double *a, const double *b, int K) {
+        if (K < 4) {
+            double s = 0.0;
+            if (K >= 2) {
+                const __m128d p = _mm_mul_pd(_mm_loadu_pd(a), _mm_loadu_pd(b));
+                s = _mm_cvtsd_f64(_mm_add_sd(p, _mm_unpackhi_pd(p, p)));
+                if (K == 3) s += a[2] * b[2];
+            } else if (K == 1) {
+                s = a[0] * b[0];
+            }
+            return s;
+        }
         int k = 0;
         __m256d acc = _mm256_setzero_pd();
         for (; k + 4 <= K; k += 4)
@@ -66,6 +85,30 @@ cdef extern from *:
     static inline void hapla_dot2_f64_avx2(
             const double *a0, const double *a1, const double *b, int K,
             double *out0, double *out1) {
+        if (K < 4) {
+            if (K >= 2) {
+                const __m128d bv = _mm_loadu_pd(b);
+                const __m128d p0 = _mm_mul_pd(_mm_loadu_pd(a0), bv);
+                const __m128d p1 = _mm_mul_pd(_mm_loadu_pd(a1), bv);
+                const __m128d s01 = _mm_hadd_pd(p0, p1);
+                double s0 = _mm_cvtsd_f64(s01);
+                double s1 = _mm_cvtsd_f64(_mm_unpackhi_pd(s01, s01));
+                if (K == 3) {
+                    const double b2 = b[2];
+                    s0 += a0[2] * b2;
+                    s1 += a1[2] * b2;
+                }
+                *out0 = s0;
+                *out1 = s1;
+            } else if (K == 1) {
+                *out0 = a0[0] * b[0];
+                *out1 = a1[0] * b[0];
+            } else {
+                *out0 = 0.0;
+                *out1 = 0.0;
+            }
+            return;
+        }
         int k = 0;
         __m256d v0 = _mm256_setzero_pd(), v1 = _mm256_setzero_pd();
         for (; k + 4 <= K; k += 4) {
@@ -81,6 +124,57 @@ cdef extern from *:
         }
         *out0 = s0;
         *out1 = s1;
+    }
+    HAPLA_TARGET_AVX2_FMA_INL HAPLA_ALWAYS_INLINE
+    static inline __m256d hapla_dot4_avx2(
+            const double *p0, const double *p1, const double *p2, const double *p3,
+            const double *qi, int KK) {
+        if (KK == 2) {
+            const __m128d q0 = _mm_loadu_pd(qi);
+            const __m128d a0 = _mm_mul_pd(q0, _mm_loadu_pd(p0));
+            const __m128d a1 = _mm_mul_pd(q0, _mm_loadu_pd(p1));
+            const __m128d a2 = _mm_mul_pd(q0, _mm_loadu_pd(p2));
+            const __m128d a3 = _mm_mul_pd(q0, _mm_loadu_pd(p3));
+            return _mm256_insertf128_pd(
+                _mm256_castpd128_pd256(_mm_hadd_pd(a0, a1)), _mm_hadd_pd(a2, a3), 1);
+        }
+        if (KK == 3) {
+            const __m128d q0 = _mm_loadu_pd(qi);
+            const __m128d a0 = _mm_mul_pd(q0, _mm_loadu_pd(p0));
+            const __m128d a1 = _mm_mul_pd(q0, _mm_loadu_pd(p1));
+            const __m128d a2 = _mm_mul_pd(q0, _mm_loadu_pd(p2));
+            const __m128d a3 = _mm_mul_pd(q0, _mm_loadu_pd(p3));
+            const __m256d s01 = _mm256_insertf128_pd(
+                _mm256_castpd128_pd256(_mm_hadd_pd(a0, a1)), _mm_hadd_pd(a2, a3), 1);
+            return _mm256_fmadd_pd(
+                _mm256_set1_pd(qi[2]), _mm256_set_pd(p3[2], p2[2], p1[2], p0[2]), s01);
+        }
+        __m256d s0 = _mm256_setzero_pd(), s1 = _mm256_setzero_pd();
+        __m256d s2 = _mm256_setzero_pd(), s3 = _mm256_setzero_pd();
+        int k = 0;
+        for (; k + 4 <= KK; k += 4) {
+            const __m256d qv = _mm256_loadu_pd(qi + k);
+            s0 = _mm256_fmadd_pd(qv, _mm256_loadu_pd(p0 + k), s0);
+            s1 = _mm256_fmadd_pd(qv, _mm256_loadu_pd(p1 + k), s1);
+            s2 = _mm256_fmadd_pd(qv, _mm256_loadu_pd(p2 + k), s2);
+            s3 = _mm256_fmadd_pd(qv, _mm256_loadu_pd(p3 + k), s3);
+        }
+        __m256d res = hapla_hsum4_256_pd(s0, s1, s2, s3);
+        if (k + 2 <= KK) {
+            const __m128d qv = _mm_loadu_pd(qi + k);
+            const __m128d a0 = _mm_mul_pd(qv, _mm_loadu_pd(p0 + k));
+            const __m128d a1 = _mm_mul_pd(qv, _mm_loadu_pd(p1 + k));
+            const __m128d a2 = _mm_mul_pd(qv, _mm_loadu_pd(p2 + k));
+            const __m128d a3 = _mm_mul_pd(qv, _mm_loadu_pd(p3 + k));
+            res = _mm256_add_pd(res, _mm256_insertf128_pd(
+                _mm256_castpd128_pd256(_mm_hadd_pd(a0, a1)), _mm_hadd_pd(a2, a3), 1));
+            k += 2;
+        }
+        if (k < KK) {
+            res = _mm256_fmadd_pd(
+                _mm256_set1_pd(qi[k]), _mm256_set_pd(p3[k], p2[k], p1[k], p0[k]), res);
+        }
+        return res;
     }
     HAPLA_TARGET_AVX2_FMA_INL HAPLA_ALWAYS_INLINE
     static inline void hapla_axpy1_f64_avx2(
@@ -196,6 +290,88 @@ cdef extern from *:
         }
         for (; t < n; ++t) dst[t] += a0 * s0[t] + a1 * s1[t];
     }
+    HAPLA_TARGET_AVX2_FMA_INL HAPLA_ALWAYS_INLINE
+    static inline void hapla_axpy8_f64_avx2(
+            double *__restrict dst,
+            const double *p0, const double *p1, const double *p2, const double *p3,
+            const double *q0, const double *q1, const double *q2, const double *q3,
+            const double *a, const double *b, int n) {
+        const __m256d g0 = _mm256_set1_pd(a[0]), g1 = _mm256_set1_pd(b[0]);
+        const __m256d g2 = _mm256_set1_pd(a[1]), g3 = _mm256_set1_pd(b[1]);
+        const __m256d g4 = _mm256_set1_pd(a[2]), g5 = _mm256_set1_pd(b[2]);
+        const __m256d g6 = _mm256_set1_pd(a[3]), g7 = _mm256_set1_pd(b[3]);
+        int t = 0;
+        for (; t + 4 <= n; t += 4) {
+            __m256d d0 = _mm256_loadu_pd(dst + t);
+            __m256d d1 = _mm256_mul_pd(g1, _mm256_loadu_pd(q0 + t));
+            d0 = _mm256_fmadd_pd(g0, _mm256_loadu_pd(p0 + t), d0);
+            d1 = _mm256_fmadd_pd(g3, _mm256_loadu_pd(q1 + t), d1);
+            d0 = _mm256_fmadd_pd(g2, _mm256_loadu_pd(p1 + t), d0);
+            d1 = _mm256_fmadd_pd(g5, _mm256_loadu_pd(q2 + t), d1);
+            d0 = _mm256_fmadd_pd(g4, _mm256_loadu_pd(p2 + t), d0);
+            d1 = _mm256_fmadd_pd(g7, _mm256_loadu_pd(q3 + t), d1);
+            d0 = _mm256_fmadd_pd(g6, _mm256_loadu_pd(p3 + t), d0);
+            _mm256_storeu_pd(dst + t, _mm256_add_pd(d0, d1));
+        }
+        if (t + 2 <= n) {
+            __m128d d0 = _mm_loadu_pd(dst + t);
+            __m128d d1 = _mm_mul_pd(_mm256_castpd256_pd128(g1), _mm_loadu_pd(q0 + t));
+            d0 = _mm_fmadd_pd(_mm256_castpd256_pd128(g0), _mm_loadu_pd(p0 + t), d0);
+            d1 = _mm_fmadd_pd(_mm256_castpd256_pd128(g3), _mm_loadu_pd(q1 + t), d1);
+            d0 = _mm_fmadd_pd(_mm256_castpd256_pd128(g2), _mm_loadu_pd(p1 + t), d0);
+            d1 = _mm_fmadd_pd(_mm256_castpd256_pd128(g5), _mm_loadu_pd(q2 + t), d1);
+            d0 = _mm_fmadd_pd(_mm256_castpd256_pd128(g4), _mm_loadu_pd(p2 + t), d0);
+            d1 = _mm_fmadd_pd(_mm256_castpd256_pd128(g7), _mm_loadu_pd(q3 + t), d1);
+            d0 = _mm_fmadd_pd(_mm256_castpd256_pd128(g6), _mm_loadu_pd(p3 + t), d0);
+            _mm_storeu_pd(dst + t, _mm_add_pd(d0, d1));
+            t += 2;
+        }
+        for (; t < n; ++t) {
+            dst[t] += a[0] * p0[t] + b[0] * q0[t] + a[1] * p1[t] + b[1] * q1[t]
+                    + a[2] * p2[t] + b[2] * q2[t] + a[3] * p3[t] + b[3] * q3[t];
+        }
+    }
+    HAPLA_TARGET_AVX2_FMA_INL HAPLA_ALWAYS_INLINE
+    static inline void hapla_axpy8_f32_avx2(
+            float *__restrict dst,
+            const float *p0, const float *p1, const float *p2, const float *p3,
+            const float *q0, const float *q1, const float *q2, const float *q3,
+            const float *a, const float *b, int n) {
+        const __m256 w0 = _mm256_set1_ps(a[0]), w1 = _mm256_set1_ps(b[0]);
+        const __m256 w2 = _mm256_set1_ps(a[1]), w3 = _mm256_set1_ps(b[1]);
+        const __m256 w4 = _mm256_set1_ps(a[2]), w5 = _mm256_set1_ps(b[2]);
+        const __m256 w6 = _mm256_set1_ps(a[3]), w7 = _mm256_set1_ps(b[3]);
+        int t = 0;
+        for (; t + 8 <= n; t += 8) {
+            __m256 d0 = _mm256_loadu_ps(dst + t);
+            __m256 d1 = _mm256_mul_ps(w1, _mm256_loadu_ps(q0 + t));
+            d0 = _mm256_fmadd_ps(w0, _mm256_loadu_ps(p0 + t), d0);
+            d1 = _mm256_fmadd_ps(w3, _mm256_loadu_ps(q1 + t), d1);
+            d0 = _mm256_fmadd_ps(w2, _mm256_loadu_ps(p1 + t), d0);
+            d1 = _mm256_fmadd_ps(w5, _mm256_loadu_ps(q2 + t), d1);
+            d0 = _mm256_fmadd_ps(w4, _mm256_loadu_ps(p2 + t), d0);
+            d1 = _mm256_fmadd_ps(w7, _mm256_loadu_ps(q3 + t), d1);
+            d0 = _mm256_fmadd_ps(w6, _mm256_loadu_ps(p3 + t), d0);
+            _mm256_storeu_ps(dst + t, _mm256_add_ps(d0, d1));
+        }
+        if (t + 4 <= n) {
+            __m128 d0 = _mm_loadu_ps(dst + t);
+            __m128 d1 = _mm_mul_ps(_mm256_castps256_ps128(w1), _mm_loadu_ps(q0 + t));
+            d0 = _mm_fmadd_ps(_mm256_castps256_ps128(w0), _mm_loadu_ps(p0 + t), d0);
+            d1 = _mm_fmadd_ps(_mm256_castps256_ps128(w3), _mm_loadu_ps(q1 + t), d1);
+            d0 = _mm_fmadd_ps(_mm256_castps256_ps128(w2), _mm_loadu_ps(p1 + t), d0);
+            d1 = _mm_fmadd_ps(_mm256_castps256_ps128(w5), _mm_loadu_ps(q2 + t), d1);
+            d0 = _mm_fmadd_ps(_mm256_castps256_ps128(w4), _mm_loadu_ps(p2 + t), d0);
+            d1 = _mm_fmadd_ps(_mm256_castps256_ps128(w7), _mm_loadu_ps(q3 + t), d1);
+            d0 = _mm_fmadd_ps(_mm256_castps256_ps128(w6), _mm_loadu_ps(p3 + t), d0);
+            _mm_storeu_ps(dst + t, _mm_add_ps(d0, d1));
+            t += 4;
+        }
+        for (; t < n; ++t) {
+            dst[t] += a[0] * p0[t] + b[0] * q0[t] + a[1] * p1[t] + b[1] * q1[t]
+                    + a[2] * p2[t] + b[2] * q2[t] + a[3] * p3[t] + b[3] * q3[t];
+        }
+    }
     #endif
 
     #if HAPLA_AVX512
@@ -204,6 +380,41 @@ cdef extern from *:
         __m256d s4 = _mm256_add_pd(_mm512_castpd512_pd256(v), _mm512_extractf64x4_pd(v, 1));
         __m128d s2 = _mm_add_pd(_mm256_castpd256_pd128(s4), _mm256_extractf128_pd(s4, 1));
         return _mm_cvtsd_f64(_mm_add_sd(s2, _mm_unpackhi_pd(s2, s2)));
+    }
+    HAPLA_TARGET_AVX512_INL HAPLA_ALWAYS_INLINE
+    static inline __m256d hapla_hsum4_512_pd(__m512d v0, __m512d v1, __m512d v2, __m512d v3) {
+        const __m256d s0 = _mm256_add_pd(_mm512_castpd512_pd256(v0), _mm512_extractf64x4_pd(v0, 1));
+        const __m256d s1 = _mm256_add_pd(_mm512_castpd512_pd256(v1), _mm512_extractf64x4_pd(v1, 1));
+        const __m256d s2 = _mm256_add_pd(_mm512_castpd512_pd256(v2), _mm512_extractf64x4_pd(v2, 1));
+        const __m256d s3 = _mm256_add_pd(_mm512_castpd512_pd256(v3), _mm512_extractf64x4_pd(v3, 1));
+        const __m256d t01 = _mm256_hadd_pd(s0, s1);
+        const __m256d t23 = _mm256_hadd_pd(s2, s3);
+        return _mm256_add_pd(
+            _mm256_permute2f128_pd(t01, t23, 0x20), _mm256_permute2f128_pd(t01, t23, 0x31));
+    }
+    HAPLA_TARGET_AVX512_INL HAPLA_ALWAYS_INLINE
+    static inline __m256d hapla_dot4_avx512(
+            const double *p0, const double *p1, const double *p2, const double *p3,
+            const double *qi, int KK) {
+        __m512d s0 = _mm512_setzero_pd(), s1 = _mm512_setzero_pd();
+        __m512d s2 = _mm512_setzero_pd(), s3 = _mm512_setzero_pd();
+        int k = 0;
+        for (; k + 8 <= KK; k += 8) {
+            const __m512d qv = _mm512_loadu_pd(qi + k);
+            s0 = _mm512_fmadd_pd(qv, _mm512_loadu_pd(p0 + k), s0);
+            s1 = _mm512_fmadd_pd(qv, _mm512_loadu_pd(p1 + k), s1);
+            s2 = _mm512_fmadd_pd(qv, _mm512_loadu_pd(p2 + k), s2);
+            s3 = _mm512_fmadd_pd(qv, _mm512_loadu_pd(p3 + k), s3);
+        }
+        if (k < KK) {
+            const __mmask8 m = (__mmask8)((1U << (KK - k)) - 1U);
+            const __m512d qv = _mm512_maskz_loadu_pd(m, qi + k);
+            s0 = _mm512_fmadd_pd(qv, _mm512_maskz_loadu_pd(m, p0 + k), s0);
+            s1 = _mm512_fmadd_pd(qv, _mm512_maskz_loadu_pd(m, p1 + k), s1);
+            s2 = _mm512_fmadd_pd(qv, _mm512_maskz_loadu_pd(m, p2 + k), s2);
+            s3 = _mm512_fmadd_pd(qv, _mm512_maskz_loadu_pd(m, p3 + k), s3);
+        }
+        return hapla_hsum4_512_pd(s0, s1, s2, s3);
     }
     HAPLA_TARGET_AVX512_INL HAPLA_ALWAYS_INLINE
     static inline double hapla_dot_f64_avx512(const double *a, const double *b, int K) {
@@ -340,6 +551,162 @@ cdef extern from *:
             d = _mm512_fmadd_ps(v0, _mm512_maskz_loadu_ps(m, s0 + t), d);
             d = _mm512_fmadd_ps(v1, _mm512_maskz_loadu_ps(m, s1 + t), d);
             _mm512_mask_storeu_ps(dst + t, m, d);
+        }
+    }
+    HAPLA_TARGET_AVX512_INL HAPLA_ALWAYS_INLINE
+    static inline void hapla_axpy8_f64_avx512(
+            double *__restrict dst,
+            const double *p0, const double *p1, const double *p2, const double *p3,
+            const double *q0, const double *q1, const double *q2, const double *q3,
+            const double *a, const double *b, int n) {
+        const __m512d g0 = _mm512_set1_pd(a[0]), g1 = _mm512_set1_pd(b[0]);
+        const __m512d g2 = _mm512_set1_pd(a[1]), g3 = _mm512_set1_pd(b[1]);
+        const __m512d g4 = _mm512_set1_pd(a[2]), g5 = _mm512_set1_pd(b[2]);
+        const __m512d g6 = _mm512_set1_pd(a[3]), g7 = _mm512_set1_pd(b[3]);
+        int t = 0;
+        for (; t + 8 <= n; t += 8) {
+            __m512d d0 = _mm512_loadu_pd(dst + t);
+            __m512d d1 = _mm512_mul_pd(g1, _mm512_loadu_pd(q0 + t));
+            d0 = _mm512_fmadd_pd(g0, _mm512_loadu_pd(p0 + t), d0);
+            d1 = _mm512_fmadd_pd(g3, _mm512_loadu_pd(q1 + t), d1);
+            d0 = _mm512_fmadd_pd(g2, _mm512_loadu_pd(p1 + t), d0);
+            d1 = _mm512_fmadd_pd(g5, _mm512_loadu_pd(q2 + t), d1);
+            d0 = _mm512_fmadd_pd(g4, _mm512_loadu_pd(p2 + t), d0);
+            d1 = _mm512_fmadd_pd(g7, _mm512_loadu_pd(q3 + t), d1);
+            d0 = _mm512_fmadd_pd(g6, _mm512_loadu_pd(p3 + t), d0);
+            _mm512_storeu_pd(dst + t, _mm512_add_pd(d0, d1));
+        }
+        if (t < n) {
+            const __mmask8 m = (__mmask8)((1U << (n - t)) - 1U);
+            __m512d d0 = _mm512_maskz_loadu_pd(m, dst + t);
+            __m512d d1 = _mm512_mul_pd(g1, _mm512_maskz_loadu_pd(m, q0 + t));
+            d0 = _mm512_fmadd_pd(g0, _mm512_maskz_loadu_pd(m, p0 + t), d0);
+            d1 = _mm512_fmadd_pd(g3, _mm512_maskz_loadu_pd(m, q1 + t), d1);
+            d0 = _mm512_fmadd_pd(g2, _mm512_maskz_loadu_pd(m, p1 + t), d0);
+            d1 = _mm512_fmadd_pd(g5, _mm512_maskz_loadu_pd(m, q2 + t), d1);
+            d0 = _mm512_fmadd_pd(g4, _mm512_maskz_loadu_pd(m, p2 + t), d0);
+            d1 = _mm512_fmadd_pd(g7, _mm512_maskz_loadu_pd(m, q3 + t), d1);
+            d0 = _mm512_fmadd_pd(g6, _mm512_maskz_loadu_pd(m, p3 + t), d0);
+            _mm512_mask_storeu_pd(dst + t, m, _mm512_add_pd(d0, d1));
+        }
+    }
+    HAPLA_TARGET_AVX512_INL HAPLA_ALWAYS_INLINE
+    static inline void hapla_axpy8_f32_avx512(
+            float *__restrict dst,
+            const float *p0, const float *p1, const float *p2, const float *p3,
+            const float *q0, const float *q1, const float *q2, const float *q3,
+            const float *a, const float *b, int n) {
+        const __m512 w0 = _mm512_set1_ps(a[0]), w1 = _mm512_set1_ps(b[0]);
+        const __m512 w2 = _mm512_set1_ps(a[1]), w3 = _mm512_set1_ps(b[1]);
+        const __m512 w4 = _mm512_set1_ps(a[2]), w5 = _mm512_set1_ps(b[2]);
+        const __m512 w6 = _mm512_set1_ps(a[3]), w7 = _mm512_set1_ps(b[3]);
+        int t = 0;
+        for (; t + 16 <= n; t += 16) {
+            __m512 d0 = _mm512_loadu_ps(dst + t);
+            __m512 d1 = _mm512_mul_ps(w1, _mm512_loadu_ps(q0 + t));
+            d0 = _mm512_fmadd_ps(w0, _mm512_loadu_ps(p0 + t), d0);
+            d1 = _mm512_fmadd_ps(w3, _mm512_loadu_ps(q1 + t), d1);
+            d0 = _mm512_fmadd_ps(w2, _mm512_loadu_ps(p1 + t), d0);
+            d1 = _mm512_fmadd_ps(w5, _mm512_loadu_ps(q2 + t), d1);
+            d0 = _mm512_fmadd_ps(w4, _mm512_loadu_ps(p2 + t), d0);
+            d1 = _mm512_fmadd_ps(w7, _mm512_loadu_ps(q3 + t), d1);
+            d0 = _mm512_fmadd_ps(w6, _mm512_loadu_ps(p3 + t), d0);
+            _mm512_storeu_ps(dst + t, _mm512_add_ps(d0, d1));
+        }
+        if (t < n) {
+            const __mmask16 m = (__mmask16)((1U << (n - t)) - 1U);
+            __m512 d0 = _mm512_maskz_loadu_ps(m, dst + t);
+            __m512 d1 = _mm512_mul_ps(w1, _mm512_maskz_loadu_ps(m, q0 + t));
+            d0 = _mm512_fmadd_ps(w0, _mm512_maskz_loadu_ps(m, p0 + t), d0);
+            d1 = _mm512_fmadd_ps(w3, _mm512_maskz_loadu_ps(m, q1 + t), d1);
+            d0 = _mm512_fmadd_ps(w2, _mm512_maskz_loadu_ps(m, p1 + t), d0);
+            d1 = _mm512_fmadd_ps(w5, _mm512_maskz_loadu_ps(m, q2 + t), d1);
+            d0 = _mm512_fmadd_ps(w4, _mm512_maskz_loadu_ps(m, p2 + t), d0);
+            d1 = _mm512_fmadd_ps(w7, _mm512_maskz_loadu_ps(m, q3 + t), d1);
+            d0 = _mm512_fmadd_ps(w6, _mm512_maskz_loadu_ps(m, p3 + t), d0);
+            _mm512_mask_storeu_ps(dst + t, m, _mm512_add_ps(d0, d1));
+        }
+    }
+    #endif
+
+    #if HAPLA_NEON
+    static inline HAPLA_ALWAYS_INLINE void hapla_dot4_neon(
+            const double *p0, const double *p1, const double *p2, const double *p3,
+            const double *qi, int KK, float64x2_t *out01, float64x2_t *out23) {
+        float64x2_t s0 = vdupq_n_f64(0.0), s1 = vdupq_n_f64(0.0);
+        float64x2_t s2 = vdupq_n_f64(0.0), s3 = vdupq_n_f64(0.0);
+        int k = 0;
+        for (; k + 2 <= KK; k += 2) {
+            const float64x2_t qv = vld1q_f64(qi + k);
+            s0 = vfmaq_f64(s0, qv, vld1q_f64(p0 + k));
+            s1 = vfmaq_f64(s1, qv, vld1q_f64(p1 + k));
+            s2 = vfmaq_f64(s2, qv, vld1q_f64(p2 + k));
+            s3 = vfmaq_f64(s3, qv, vld1q_f64(p3 + k));
+        }
+        float64x2_t v01 = vpaddq_f64(s0, s1);
+        float64x2_t v23 = vpaddq_f64(s2, s3);
+        if (k < KK) {
+            const float64x2_t qk = vdupq_n_f64(qi[k]);
+            const float64x2_t t01 = { p0[k], p1[k] };
+            const float64x2_t t23 = { p2[k], p3[k] };
+            v01 = vfmaq_f64(v01, qk, t01);
+            v23 = vfmaq_f64(v23, qk, t23);
+        }
+        *out01 = v01;
+        *out23 = v23;
+    }
+    static inline HAPLA_ALWAYS_INLINE void hapla_axpy8_f64_neon(
+            double *__restrict dst,
+            const double *p0, const double *p1, const double *p2, const double *p3,
+            const double *q0, const double *q1, const double *q2, const double *q3,
+            const double *a, const double *b, int n) {
+        const float64x2_t g0 = vdupq_n_f64(a[0]), g1 = vdupq_n_f64(b[0]);
+        const float64x2_t g2 = vdupq_n_f64(a[1]), g3 = vdupq_n_f64(b[1]);
+        const float64x2_t g4 = vdupq_n_f64(a[2]), g5 = vdupq_n_f64(b[2]);
+        const float64x2_t g6 = vdupq_n_f64(a[3]), g7 = vdupq_n_f64(b[3]);
+        int t = 0;
+        for (; t + 2 <= n; t += 2) {
+            float64x2_t d0 = vld1q_f64(dst + t);
+            float64x2_t d1 = vmulq_f64(g1, vld1q_f64(q0 + t));
+            d0 = vfmaq_f64(d0, g0, vld1q_f64(p0 + t));
+            d1 = vfmaq_f64(d1, g3, vld1q_f64(q1 + t));
+            d0 = vfmaq_f64(d0, g2, vld1q_f64(p1 + t));
+            d1 = vfmaq_f64(d1, g5, vld1q_f64(q2 + t));
+            d0 = vfmaq_f64(d0, g4, vld1q_f64(p2 + t));
+            d1 = vfmaq_f64(d1, g7, vld1q_f64(q3 + t));
+            d0 = vfmaq_f64(d0, g6, vld1q_f64(p3 + t));
+            vst1q_f64(dst + t, vaddq_f64(d0, d1));
+        }
+        if (t < n) {
+            dst[t] += a[0] * p0[t] + b[0] * q0[t] + a[1] * p1[t] + b[1] * q1[t]
+                    + a[2] * p2[t] + b[2] * q2[t] + a[3] * p3[t] + b[3] * q3[t];
+        }
+    }
+    static inline HAPLA_ALWAYS_INLINE void hapla_axpy8_f32_neon(
+            float *__restrict dst,
+            const float *p0, const float *p1, const float *p2, const float *p3,
+            const float *q0, const float *q1, const float *q2, const float *q3,
+            const float *a, const float *b, int n) {
+        const float32x4_t w0 = vdupq_n_f32(a[0]), w1 = vdupq_n_f32(b[0]);
+        const float32x4_t w2 = vdupq_n_f32(a[1]), w3 = vdupq_n_f32(b[1]);
+        const float32x4_t w4 = vdupq_n_f32(a[2]), w5 = vdupq_n_f32(b[2]);
+        const float32x4_t w6 = vdupq_n_f32(a[3]), w7 = vdupq_n_f32(b[3]);
+        int t = 0;
+        for (; t + 4 <= n; t += 4) {
+            float32x4_t d0 = vld1q_f32(dst + t);
+            float32x4_t d1 = vmulq_f32(w1, vld1q_f32(q0 + t));
+            d0 = vfmaq_f32(d0, w0, vld1q_f32(p0 + t));
+            d1 = vfmaq_f32(d1, w3, vld1q_f32(q1 + t));
+            d0 = vfmaq_f32(d0, w2, vld1q_f32(p1 + t));
+            d1 = vfmaq_f32(d1, w5, vld1q_f32(q2 + t));
+            d0 = vfmaq_f32(d0, w4, vld1q_f32(p2 + t));
+            d1 = vfmaq_f32(d1, w7, vld1q_f32(q3 + t));
+            d0 = vfmaq_f32(d0, w6, vld1q_f32(p3 + t));
+            vst1q_f32(dst + t, vaddq_f32(d0, d1));
+        }
+        for (; t < n; ++t) {
+            dst[t] += a[0] * p0[t] + b[0] * q0[t] + a[1] * p1[t] + b[1] * q1[t]
+                    + a[2] * p2[t] + b[2] * q2[t] + a[3] * p3[t] + b[3] * q3[t];
         }
     }
     #endif
@@ -810,120 +1177,6 @@ cdef extern from *:
         }
     }
 
-    // Exact K-variable box QP: min 0.5 d'Hd - g'd s.t. lo <= d <= hi (H SPD KxK, already ridged)
-    static inline void hapla_qp_box2(
-            int K, const double *H, const double *g, const double *lo, const double *hi,
-            double mtol, double *d, int *state, int *fr, double *A, double *b, double *r) {
-        for (int i = 0; i < K; ++i) state[i] = 0;
-        // Primal-dual active set first
-        for (int it = 0; it < 10; ++it) {
-            int nf = 0;
-            for (int i = 0; i < K; ++i) {
-                if (state[i] == 0) fr[nf++] = i;
-                else d[i] = state[i] < 0 ? lo[i] : hi[i];
-            }
-            if (nf > 0) {
-                for (int a = 0; a < nf; ++a) {
-                    const int ia = fr[a];
-                    double s = g[ia];
-                    for (int i = 0; i < K; ++i)
-                        if (state[i] != 0) s -= H[ia * K + i] * d[i];
-                    b[a] = s;
-                    for (int c = a; c < nf; ++c) A[a * nf + c] = H[ia * K + fr[c]];
-                }
-                if (!hapla_chol_upper(nf, A, nf)) goto fallback_box;
-                hapla_chol_solve(nf, A, nf, b);
-                for (int a = 0; a < nf; ++a) d[fr[a]] = b[a];
-            }
-            int kkt = 1;
-            for (int i = 0; i < K; ++i) {
-                int ns = 0;
-                if (state[i] == 0) {
-                    if (d[i] < lo[i] - 1e-13) ns = -1;
-                    else if (d[i] > hi[i] + 1e-13) ns = 1;
-                    if (ns != 0) kkt = 0;
-                } else {
-                    double mu = -g[i];
-                    for (int k = 0; k < K; ++k) mu += H[i * K + k] * d[k];
-                    const double viol = state[i] < 0 ? -mu : mu;
-                    ns = viol > mtol ? 0 : state[i];
-                    if (ns == 0) kkt = 0;
-                }
-                if (ns != state[i]) {
-                    state[i] = ns;
-                }
-            }
-            if (kkt) return;
-        }
-    fallback_box:
-        for (int i = 0; i < K; ++i) {
-            state[i] = 0;
-            d[i] = 0.0;
-            if (lo[i] >= 0.0) { state[i] = -1; d[i] = lo[i]; }
-            else if (hi[i] <= 0.0) { state[i] = 1; d[i] = hi[i]; }
-        }
-        for (int iter = 0; iter < 10 * K + 20; ++iter) {
-            int nf = 0;
-            for (int i = 0; i < K; ++i) if (state[i] == 0) fr[nf++] = i;
-            if (nf > 0) {
-                for (int a = 0; a < nf; ++a) {
-                    const int ia = fr[a];
-                    double s = g[ia];
-                    for (int i = 0; i < K; ++i)
-                        if (state[i] != 0) s -= H[ia * K + i] * d[i];
-                    b[a] = s;
-                    for (int c = a; c < nf; ++c) A[a * nf + c] = H[ia * K + fr[c]];
-                }
-                if (hapla_chol_upper(nf, A, nf)) {
-                    hapla_chol_solve(nf, A, nf, b);
-                } else {
-                    for (int a = 0; a < nf; ++a) {
-                        const int ia = fr[a];
-                        double s = g[ia];
-                        for (int i = 0; i < K; ++i)
-                            if (state[i] != 0) s -= H[ia * K + i] * d[i];
-                        b[a] = s;
-                        for (int c = 0; c < nf; ++c) A[a * nf + c] = H[ia * K + fr[c]];
-                    }
-                    if (!hapla_solve_lu(nf, A, b)) break;
-                }
-                double t = 1.0;
-                int blk = -1, bside = 0;
-                for (int a = 0; a < nf; ++a) {
-                    const int i = fr[a];
-                    const double p = b[a] - d[i];
-                    if (p < 0.0 && d[i] + p < lo[i]) {
-                        const double ti = fmax(0.0, (lo[i] - d[i]) / p);
-                        if (ti < t) { t = ti; blk = i; bside = -1; }
-                    } else if (p > 0.0 && d[i] + p > hi[i]) {
-                        const double ti = fmax(0.0, (hi[i] - d[i]) / p);
-                        if (ti < t) { t = ti; blk = i; bside = 1; }
-                    }
-                }
-                for (int a = 0; a < nf; ++a) d[fr[a]] += t * (b[a] - d[fr[a]]);
-                if (blk >= 0) {
-                    state[blk] = bside;
-                    d[blk] = bside < 0 ? lo[blk] : hi[blk];
-                    continue;
-                }
-            }
-            for (int i = 0; i < K; ++i) {
-                double s = -g[i];
-                for (int k = 0; k < K; ++k) s += H[i * K + k] * d[k];
-                r[i] = s;
-            }
-            int rel = -1;
-            double worst = mtol;
-            for (int i = 0; i < K; ++i) {
-                if (state[i] == 0) continue;
-                const double viol = state[i] < 0 ? -r[i] : r[i];
-                if (viol > worst) { worst = viol; rel = i; }
-            }
-            if (rel < 0) break;
-            state[rel] = 0;
-        }
-    }
-
     static inline HAPLA_ALWAYS_INLINE double hapla_dot_f64_base(const double *a, const double *b, int n) {
         #if HAPLA_NEON
         int k = 0;
@@ -940,34 +1193,173 @@ cdef extern from *:
         #endif
     }
 
-    // Exact K-variable lower-bounded QP: min 0.5 d'Hd - g'd s.t. d >= lo (H SPD KxK)
+    // Exact K-variable lower-bounded and box-constrained QP solvers (compiled for base, AVX2, AVX-512)
     // Returns bitmask: bit 0 = KKT reached with active residuals in r[], bit 1 = valid Cholesky in A
     #define HAPLA_DEFINE_SOLVE_P_SET(SFX, FN_ATTR, INL_ATTR, DOT_FN)                         \
-    INL_ATTR static inline int hapla_chol_upper_##SFX(int n, double *A, int ld) {            \
+    INL_ATTR static inline int hapla_chol_upper_##SFX(int n, double *__restrict A, int ld) { \
         for (int j = 0; j < n; ++j) {                                                        \
-            double *uj = A + (ptrdiff_t)j * ld;                                              \
+            double *__restrict uj = A + (ptrdiff_t)j * ld;                                   \
             if (!(uj[j] > 0.0)) return 0;                                                    \
             const double il = 1.0 / sqrt(uj[j]);                                             \
             uj[j] = il;                                                                      \
             for (int k = j + 1; k < n; ++k) uj[k] *= il;                                     \
             for (int i = j + 1; i < n; ++i) {                                                \
-                double *ai = A + (ptrdiff_t)i * ld;                                          \
+                double *__restrict ai = A + (ptrdiff_t)i * ld;                               \
                 const double u = uj[i];                                                      \
                 for (int k = i; k < n; ++k) ai[k] -= u * uj[k];                              \
             }                                                                                \
         }                                                                                    \
         return 1;                                                                            \
     }                                                                                        \
-    INL_ATTR static inline void hapla_chol_solve_##SFX(int n, const double *U, int ld, double *b) { \
+    INL_ATTR static inline void hapla_chol_solve_##SFX(                                      \
+            int n, const double *__restrict U, int ld, double *__restrict b) {               \
         for (int i = 0; i < n; ++i) {                                                        \
-            const double *ui = U + (ptrdiff_t)i * ld;                                        \
+            const double *__restrict ui = U + (ptrdiff_t)i * ld;                             \
             const double y = (b[i] *= ui[i]);                                                \
             for (int k = i + 1; k < n; ++k) b[k] -= ui[k] * y;                               \
         }                                                                                    \
         for (int i = n - 1; i >= 0; --i) {                                                   \
-            const double *ui = U + (ptrdiff_t)i * ld;                                        \
+            const double *__restrict ui = U + (ptrdiff_t)i * ld;                             \
             const double acc = DOT_FN(ui + i + 1, b + i + 1, n - i - 1);                     \
             b[i] = (b[i] - acc) * ui[i];                                                     \
+        }                                                                                    \
+    }                                                                                        \
+    INL_ATTR static inline void hapla_qp_box2_##SFX(                                         \
+            int K, const double *__restrict H, const double *__restrict g,                   \
+            const double *__restrict lo, const double *__restrict hi, double mtol,           \
+            double *__restrict d, int *__restrict state, int *__restrict fr,                 \
+            double *__restrict A, double *__restrict b, double *__restrict r) {              \
+        for (int i = 0; i < K; ++i) {                                                        \
+            state[i] = lo[i] >= -1e-12 ? -1 : (hi[i] <= 1e-12 ? 1 : 0);                      \
+        }                                                                                    \
+        for (int it = 0; it < 10; ++it) {                                                    \
+            int nf = 0;                                                                      \
+            for (int i = 0; i < K; ++i) {                                                    \
+                if (state[i] == 0) fr[nf++] = i;                                             \
+                else d[i] = state[i] < 0 ? lo[i] : hi[i];                                    \
+            }                                                                                \
+            if (nf == 1) {                                                                   \
+                const int i0 = fr[0];                                                        \
+                const double *h0 = H + (ptrdiff_t)i0 * K;                                    \
+                double s = g[i0];                                                            \
+                for (int i = 0; i < K; ++i) if (state[i] != 0) s -= h0[i] * d[i];            \
+                d[i0] = s / h0[i0];                                                          \
+            } else if (nf == 2) {                                                            \
+                const int i0 = fr[0], i1 = fr[1];                                            \
+                const double *h0 = H + (ptrdiff_t)i0 * K, *h1 = H + (ptrdiff_t)i1 * K;       \
+                double s0 = g[i0], s1 = g[i1];                                               \
+                for (int i = 0; i < K; ++i) {                                                \
+                    if (state[i] != 0) { s0 -= h0[i] * d[i]; s1 -= h1[i] * d[i]; }           \
+                }                                                                            \
+                const double det = h0[i0] * h1[i1] - h0[i1] * h0[i1];                        \
+                if (!(det > 0.0)) goto fallback_box;                                         \
+                const double idet = 1.0 / det;                                               \
+                d[i0] = (h1[i1] * s0 - h0[i1] * s1) * idet;                                  \
+                d[i1] = (h0[i0] * s1 - h0[i1] * s0) * idet;                                  \
+            } else if (nf > 2) {                                                             \
+                if (nf == K) {                                                               \
+                    for (int a = 0; a < K; ++a) {                                            \
+                        b[a] = g[a];                                                         \
+                        const double *ha = H + (ptrdiff_t)a * K;                             \
+                        double *aa = A + (ptrdiff_t)a * K;                                   \
+                        for (int c = a; c < K; ++c) aa[c] = ha[c];                           \
+                    }                                                                        \
+                } else {                                                                     \
+                    for (int a = 0; a < nf; ++a) {                                           \
+                        const int ia = fr[a];                                                \
+                        const double *ha = H + (ptrdiff_t)ia * K;                            \
+                        double s = g[ia];                                                    \
+                        for (int i = 0; i < K; ++i) if (state[i] != 0) s -= ha[i] * d[i];    \
+                        b[a] = s;                                                            \
+                        double *aa = A + (ptrdiff_t)a * nf;                                  \
+                        for (int c = a; c < nf; ++c) aa[c] = ha[fr[c]];                      \
+                    }                                                                        \
+                }                                                                            \
+                if (!hapla_chol_upper_##SFX(nf, A, nf)) goto fallback_box;                   \
+                hapla_chol_solve_##SFX(nf, A, nf, b);                                        \
+                for (int a = 0; a < nf; ++a) d[fr[a]] = b[a];                                \
+            }                                                                                \
+            int kkt = 1;                                                                     \
+            for (int i = 0; i < K; ++i) {                                                    \
+                int ns = 0;                                                                  \
+                if (state[i] == 0) {                                                         \
+                    if (d[i] < lo[i] - 1e-13) ns = -1;                                       \
+                    else if (d[i] > hi[i] + 1e-13) ns = 1;                                   \
+                    if (ns != 0) kkt = 0;                                                    \
+                } else {                                                                     \
+                    const double mu = DOT_FN(H + (ptrdiff_t)i * K, d, K) - g[i];             \
+                    const double viol = state[i] < 0 ? -mu : mu;                             \
+                    ns = viol > mtol ? 0 : state[i];                                         \
+                    if (ns == 0) kkt = 0;                                                    \
+                }                                                                            \
+                if (ns != state[i]) state[i] = ns;                                           \
+            }                                                                                \
+            if (kkt) return;                                                                 \
+        }                                                                                    \
+    fallback_box:                                                                            \
+        for (int i = 0; i < K; ++i) {                                                        \
+            state[i] = 0;                                                                    \
+            d[i] = 0.0;                                                                      \
+            if (lo[i] >= 0.0) { state[i] = -1; d[i] = lo[i]; }                               \
+            else if (hi[i] <= 0.0) { state[i] = 1; d[i] = hi[i]; }                           \
+        }                                                                                    \
+        for (int iter = 0; iter < 10 * K + 20; ++iter) {                                     \
+            int nf = 0;                                                                      \
+            for (int i = 0; i < K; ++i) if (state[i] == 0) fr[nf++] = i;                     \
+            if (nf > 0) {                                                                    \
+                for (int a = 0; a < nf; ++a) {                                               \
+                    const int ia = fr[a];                                                    \
+                    const double *ha = H + (ptrdiff_t)ia * K;                                \
+                    double s = g[ia];                                                        \
+                    for (int i = 0; i < K; ++i) if (state[i] != 0) s -= ha[i] * d[i];        \
+                    b[a] = s;                                                                \
+                    for (int c = a; c < nf; ++c) A[a * nf + c] = ha[fr[c]];                  \
+                }                                                                            \
+                if (hapla_chol_upper_##SFX(nf, A, nf)) {                                     \
+                    hapla_chol_solve_##SFX(nf, A, nf, b);                                    \
+                } else {                                                                     \
+                    for (int a = 0; a < nf; ++a) {                                           \
+                        const int ia = fr[a];                                                \
+                        const double *ha = H + (ptrdiff_t)ia * K;                            \
+                        double s = g[ia];                                                    \
+                        for (int i = 0; i < K; ++i) if (state[i] != 0) s -= ha[i] * d[i];    \
+                        b[a] = s;                                                            \
+                        for (int c = 0; c < nf; ++c) A[a * nf + c] = ha[fr[c]];              \
+                    }                                                                        \
+                    if (!hapla_solve_lu(nf, A, b)) break;                                    \
+                }                                                                            \
+                double t = 1.0;                                                              \
+                int blk = -1, bside = 0;                                                     \
+                for (int a = 0; a < nf; ++a) {                                               \
+                    const int i = fr[a];                                                     \
+                    const double p = b[a] - d[i];                                            \
+                    if (p < 0.0 && d[i] + p < lo[i]) {                                       \
+                        const double ti = fmax(0.0, (lo[i] - d[i]) / p);                     \
+                        if (ti < t) { t = ti; blk = i; bside = -1; }                         \
+                    } else if (p > 0.0 && d[i] + p > hi[i]) {                                \
+                        const double ti = fmax(0.0, (hi[i] - d[i]) / p);                     \
+                        if (ti < t) { t = ti; blk = i; bside = 1; }                          \
+                    }                                                                        \
+                }                                                                            \
+                for (int a = 0; a < nf; ++a) d[fr[a]] += t * (b[a] - d[fr[a]]);              \
+                if (blk >= 0) {                                                              \
+                    state[blk] = bside;                                                      \
+                    d[blk] = bside < 0 ? lo[blk] : hi[blk];                                  \
+                    continue;                                                                \
+                }                                                                            \
+            }                                                                                \
+            for (int i = 0; i < K; ++i) {                                                    \
+                r[i] = DOT_FN(H + (ptrdiff_t)i * K, d, K) - g[i];                            \
+            }                                                                                \
+            int rel = -1;                                                                    \
+            double worst = mtol;                                                             \
+            for (int i = 0; i < K; ++i) {                                                    \
+                if (state[i] == 0) continue;                                                 \
+                const double viol = state[i] < 0 ? -r[i] : r[i];                             \
+                if (viol > worst) { worst = viol; rel = i; }                                 \
+            }                                                                                \
+            if (rel < 0) break;                                                              \
+            state[rel] = 0;                                                                  \
         }                                                                                    \
     }                                                                                        \
     INL_ATTR static inline int hapla_qp_lb_##SFX(                                            \
@@ -1312,18 +1704,32 @@ cdef extern from *:
                         dc[k] = lo_c[k];                                                     \
                     }                                                                        \
                 }                                                                            \
-                for (int a = 0; a < nf; ++a) {                                               \
-                    const int i = fc[a];                                                     \
-                    const double *mi = Mc + row_off[i];                                      \
-                    const double ni = nu[i];                                                 \
-                    double si = dc[i];                                                       \
-                    for (int col = a + 1; col < nf; ++col) {                                 \
-                        const int j = fc[col];                                               \
-                        const double mij = mi[j];                                            \
-                        si -= mij * nu[j];                                                   \
-                        dc[j] -= mij * ni;                                                   \
+                if (na == 0) {                                                               \
+                    for (int i = 0; i < K; ++i) {                                            \
+                        const double *mi = Mc + row_off[i];                                  \
+                        const double ni = nu[i];                                             \
+                        double si = dc[i];                                                   \
+                        for (int j = i + 1; j < K; ++j) {                                    \
+                            const double mij = mi[j];                                        \
+                            si -= mij * nu[j];                                               \
+                            dc[j] -= mij * ni;                                               \
+                        }                                                                    \
+                        dc[i] = si;                                                          \
                     }                                                                        \
-                    dc[i] = si;                                                              \
+                } else {                                                                     \
+                    for (int a = 0; a < nf; ++a) {                                           \
+                        const int i = fc[a];                                                 \
+                        const double *mi = Mc + row_off[i];                                  \
+                        const double ni = nu[i];                                             \
+                        double si = dc[i];                                                   \
+                        for (int col = a + 1; col < nf; ++col) {                             \
+                            const int j = fc[col];                                           \
+                            const double mij = mi[j];                                        \
+                            si -= mij * nu[j];                                               \
+                            dc[j] -= mij * ni;                                               \
+                        }                                                                    \
+                        dc[i] = si;                                                          \
+                    }                                                                        \
                 }                                                                            \
                 int ok = 1;                                                                  \
                 for (int a = 0; a < nf; ++a) {                                               \
@@ -1476,7 +1882,7 @@ cdef extern from *:
                 hi0[k] = (1.0 - PRO_LO) - P_w[k];                                            \
             }                                                                                \
             const double mtol = 1e-11 * (gmax + tau) + 1e-12;                                \
-            hapla_qp_box2(K, Hmat, gc, lo, hi0, mtol, dc, qp_st, fc, A, rhs, rc);            \
+            hapla_qp_box2_##SFX(K, Hmat, gc, lo, hi0, mtol, dc, qp_st, fc, A, rhs, rc);      \
             for (int k = 0; k < K; ++k) {                                                    \
                 double p0 = P_w[k] + dc[k];                                                  \
                 if (p0 < PRO_LO) p0 = PRO_LO;                                                \
@@ -2110,6 +2516,30 @@ cdef extern from *:
         }
     }
 
+    #define HAPLA_P4_UPD_F64(Gx, Hx, Ox, ax, bx, k_, KK_, KP_, AXPY_G1, AXPY_G2, AXPY_H1, AXPY_H2) do { \
+        if ((ax) == (bx)) { \
+            (Ox)[ax] += 2; \
+            AXPY_G1((Gx) + (ptrdiff_t)(ax) * (KK_), qi, ra[k_] + rb[k_], (KK_)); \
+            AXPY_H1((Hx) + (ptrdiff_t)(ax) * (KP_), qo, hapla_cap_f64(wa[k_] + wb[k_], 1e200), (KP_)); \
+        } else { \
+            (Ox)[ax] += 1; (Ox)[bx] += 1; \
+            AXPY_G2((Gx) + (ptrdiff_t)(ax) * (KK_), (Gx) + (ptrdiff_t)(bx) * (KK_), qi, ra[k_], rb[k_], (KK_)); \
+            AXPY_H2((Hx) + (ptrdiff_t)(ax) * (KP_), (Hx) + (ptrdiff_t)(bx) * (KP_), qo, wa[k_], wb[k_], (KP_)); \
+        } \
+    } while (0)
+
+    #define HAPLA_P4_UPD_F32(Gx, Fx, Ox, ax, bx, k_, KK_, KP_, AXPY_G1, AXPY_G2, AXPY_H1, AXPY_H2) do { \
+        if ((ax) == (bx)) { \
+            (Ox)[ax] += 2; \
+            AXPY_G1((Gx) + (ptrdiff_t)(ax) * (KK_), qi, ra[k_] + rb[k_], (KK_)); \
+            AXPY_H1((Fx) + (ptrdiff_t)(ax) * (KP_), qo, hapla_cap_f32((double)wa[k_] + (double)wb[k_], 1e28), (KP_)); \
+        } else { \
+            (Ox)[ax] += 1; (Ox)[bx] += 1; \
+            AXPY_G2((Gx) + (ptrdiff_t)(ax) * (KK_), (Gx) + (ptrdiff_t)(bx) * (KK_), qi, ra[k_], rb[k_], (KK_)); \
+            AXPY_H2((Fx) + (ptrdiff_t)(ax) * (KP_), (Fx) + (ptrdiff_t)(bx) * (KP_), qo, wa[k_], wb[k_], (KP_)); \
+        } \
+    } while (0)
+
     #if HAPLA_AVX2_FMA || HAPLA_AVX512
     #define HAPLA_P4_INV_OK(hprod_, hva_, hvb_) ( \
         _mm256_movemask_pd(_mm256_and_pd( \
@@ -2141,6 +2571,88 @@ cdef extern from *:
             acc_p = _mm256_loadu_pd(ap_); \
         } \
     } while (0)
+
+    #define HAPLA_ACC_P_4WIN_X86_BODY(KK_EXPR, KP_EXPR, DOT4, AXPY_G1, AXPY_G2, AXPY_H1, AXPY_H2) \
+        const int KK = (KK_EXPR), KP = (KP_EXPR); \
+        for (ptrdiff_t i = 0; i < N; ++i) { \
+            const double *qi = Q + i * KK, *qo = q_out + i * KP; \
+            const uint8_t a0 = z0[2 * i], b0 = z0[2 * i + 1]; \
+            const uint8_t a1 = z1[2 * i], b1 = z1[2 * i + 1]; \
+            const uint8_t a2 = z2[2 * i], b2 = z2[2 * i + 1]; \
+            const uint8_t a3 = z3[2 * i], b3 = z3[2 * i + 1]; \
+            const __m256d hva = DOT4( \
+                P0 + (ptrdiff_t)a0 * KK, P1 + (ptrdiff_t)a1 * KK, \
+                P2 + (ptrdiff_t)a2 * KK, P3 + (ptrdiff_t)a3 * KK, qi, KK); \
+            const __m256d hvb = DOT4( \
+                P0 + (ptrdiff_t)b0 * KK, P1 + (ptrdiff_t)b1 * KK, \
+                P2 + (ptrdiff_t)b2 * KK, P3 + (ptrdiff_t)b3 * KK, qi, KK); \
+            const __m256d hprod = _mm256_mul_pd(hva, hvb); \
+            double ra[4], rb[4], wa[4], wb[4]; \
+            if (__builtin_expect(HAPLA_P4_INV_OK(hprod, hva, hvb), 1)) { \
+                const __m256d inv = _mm256_div_pd(one4, hprod); \
+                const __m256d rva = _mm256_mul_pd(hvb, inv); \
+                const __m256d rvb = _mm256_mul_pd(hva, inv); \
+                _mm256_storeu_pd(ra, rva); \
+                _mm256_storeu_pd(rb, rvb); \
+                _mm256_storeu_pd(wa, _mm256_min_pd(_mm256_mul_pd(rva, rva), cap4)); \
+                _mm256_storeu_pd(wb, _mm256_min_pd(_mm256_mul_pd(rvb, rvb), cap4)); \
+            } else { \
+                double ha[4], hb[4]; \
+                _mm256_storeu_pd(ha, hva); _mm256_storeu_pd(hb, hvb); \
+                for (int b_ = 0; b_ < 4; ++b_) { \
+                    hapla_inv2(ha[b_], hb[b_], &ra[b_], &rb[b_]); \
+                    wa[b_] = hapla_cap_f64(ra[b_] * ra[b_], 1e200); \
+                    wb[b_] = hapla_cap_f64(rb[b_] * rb[b_], 1e200); \
+                } \
+            } \
+            if (want_ll) HAPLA_P_LL4(hprod, hva, hvb); \
+            HAPLA_P4_UPD_F64(G0, H0, O0, a0, b0, 0, KK, KP, AXPY_G1, AXPY_G2, AXPY_H1, AXPY_H2); \
+            HAPLA_P4_UPD_F64(G1, H1, O1, a1, b1, 1, KK, KP, AXPY_G1, AXPY_G2, AXPY_H1, AXPY_H2); \
+            HAPLA_P4_UPD_F64(G2, H2, O2, a2, b2, 2, KK, KP, AXPY_G1, AXPY_G2, AXPY_H1, AXPY_H2); \
+            HAPLA_P4_UPD_F64(G3, H3, O3, a3, b3, 3, KK, KP, AXPY_G1, AXPY_G2, AXPY_H1, AXPY_H2); \
+        }
+
+    #define HAPLA_ACC_P_F32_4WIN_X86_BODY(KK_EXPR, KP_EXPR, DOT4, AXPY_G1, AXPY_G2, AXPY_H1, AXPY_H2) \
+        const int KK = (KK_EXPR), KP = (KP_EXPR); \
+        for (ptrdiff_t i = i0; i < i1; ++i) { \
+            const double *qi = Q + i * KK; \
+            const float *qo = q_out + i * KP; \
+            const uint8_t a0 = z0[2 * i], b0 = z0[2 * i + 1]; \
+            const uint8_t a1 = z1[2 * i], b1 = z1[2 * i + 1]; \
+            const uint8_t a2 = z2[2 * i], b2 = z2[2 * i + 1]; \
+            const uint8_t a3 = z3[2 * i], b3 = z3[2 * i + 1]; \
+            const __m256d hva = DOT4( \
+                P0 + (ptrdiff_t)a0 * KK, P1 + (ptrdiff_t)a1 * KK, \
+                P2 + (ptrdiff_t)a2 * KK, P3 + (ptrdiff_t)a3 * KK, qi, KK); \
+            const __m256d hvb = DOT4( \
+                P0 + (ptrdiff_t)b0 * KK, P1 + (ptrdiff_t)b1 * KK, \
+                P2 + (ptrdiff_t)b2 * KK, P3 + (ptrdiff_t)b3 * KK, qi, KK); \
+            const __m256d hprod = _mm256_mul_pd(hva, hvb); \
+            double ra[4], rb[4]; \
+            float wa[4], wb[4]; \
+            if (__builtin_expect(HAPLA_P4_INV_OK(hprod, hva, hvb), 1)) { \
+                const __m256d inv = _mm256_div_pd(one4, hprod); \
+                const __m256d rva = _mm256_mul_pd(hvb, inv); \
+                const __m256d rvb = _mm256_mul_pd(hva, inv); \
+                _mm256_storeu_pd(ra, rva); \
+                _mm256_storeu_pd(rb, rvb); \
+                _mm_storeu_ps(wa, _mm256_cvtpd_ps(_mm256_min_pd(_mm256_mul_pd(rva, rva), cap4))); \
+                _mm_storeu_ps(wb, _mm256_cvtpd_ps(_mm256_min_pd(_mm256_mul_pd(rvb, rvb), cap4))); \
+            } else { \
+                double ha[4], hb[4]; \
+                _mm256_storeu_pd(ha, hva); _mm256_storeu_pd(hb, hvb); \
+                for (int b_ = 0; b_ < 4; ++b_) { \
+                    hapla_inv2(ha[b_], hb[b_], &ra[b_], &rb[b_]); \
+                    wa[b_] = hapla_cap_f32(ra[b_] * ra[b_], 1e28); \
+                    wb[b_] = hapla_cap_f32(rb[b_] * rb[b_], 1e28); \
+                } \
+            } \
+            if (want_ll) HAPLA_P_LL4(hprod, hva, hvb); \
+            HAPLA_P4_UPD_F32(G0, F0, O0, a0, b0, 0, KK, KP, AXPY_G1, AXPY_G2, AXPY_H1, AXPY_H2); \
+            HAPLA_P4_UPD_F32(G1, F1, O1, a1, b1, 1, KK, KP, AXPY_G1, AXPY_G2, AXPY_H1, AXPY_H2); \
+            HAPLA_P4_UPD_F32(G2, F2, O2, a2, b2, 2, KK, KP, AXPY_G1, AXPY_G2, AXPY_H1, AXPY_H2); \
+            HAPLA_P4_UPD_F32(G3, F3, O3, a3, b3, 3, KK, KP, AXPY_G1, AXPY_G2, AXPY_H1, AXPY_H2); \
+        }
     #endif
 
     #if HAPLA_AVX2_FMA
@@ -2198,121 +2710,18 @@ cdef extern from *:
         if (want_ll) {
             for (int b = 0; b < 4; ++b) hapla_log_init(&acc[b]);
         }
-        if (K == 5) {
-            for (ptrdiff_t i = 0; i < N; ++i) {
-                const double *qi = Q + i * 5, *qo = q_out + i * 15;
-                const __m256d qv = _mm256_loadu_pd(qi);
-                const double q4 = qi[4];
-                const __m256d qo0 = _mm256_loadu_pd(qo + 0);
-                const __m256d qo1 = _mm256_loadu_pd(qo + 4);
-                const __m256d qo2 = _mm256_loadu_pd(qo + 8);
-                const __m128d qo3 = _mm_loadu_pd(qo + 12);
-                const double qo14 = qo[14];
-                const uint8_t a0 = z0[2 * i], b0 = z0[2 * i + 1];
-                const uint8_t a1 = z1[2 * i], b1 = z1[2 * i + 1];
-                const uint8_t a2 = z2[2 * i], b2 = z2[2 * i + 1];
-                const uint8_t a3 = z3[2 * i], b3 = z3[2 * i + 1];
-                #define HAPLA_D5(Px, cx) (hapla_hsum256_pd(_mm256_mul_pd(qv, _mm256_loadu_pd((Px) + (ptrdiff_t)(cx) * 5))) + (Px)[(ptrdiff_t)(cx) * 5 + 4] * q4)
-                const __m256d hva = _mm256_set_pd(HAPLA_D5(P3, a3), HAPLA_D5(P2, a2), HAPLA_D5(P1, a1), HAPLA_D5(P0, a0));
-                const __m256d hvb = _mm256_set_pd(HAPLA_D5(P3, b3), HAPLA_D5(P2, b2), HAPLA_D5(P1, b1), HAPLA_D5(P0, b0));
-                #undef HAPLA_D5
-                const __m256d hprod = _mm256_mul_pd(hva, hvb);
-                double ra[4], rb[4], wa[4], wb[4];
-                if (__builtin_expect(HAPLA_P4_INV_OK(hprod, hva, hvb), 1)) {
-                    const __m256d inv = _mm256_div_pd(one4, hprod);
-                    const __m256d rva = _mm256_mul_pd(hvb, inv);
-                    const __m256d rvb = _mm256_mul_pd(hva, inv);
-                    _mm256_storeu_pd(ra, rva);
-                    _mm256_storeu_pd(rb, rvb);
-                    _mm256_storeu_pd(wa, _mm256_min_pd(_mm256_mul_pd(rva, rva), cap4));
-                    _mm256_storeu_pd(wb, _mm256_min_pd(_mm256_mul_pd(rvb, rvb), cap4));
-                } else {
-                    double ha[4], hb[4];
-                    _mm256_storeu_pd(ha, hva); _mm256_storeu_pd(hb, hvb);
-                    for (int b = 0; b < 4; ++b) {
-                        hapla_inv2(ha[b], hb[b], &ra[b], &rb[b]);
-                        wa[b] = hapla_cap_f64(ra[b] * ra[b], 1e200);
-                        wb[b] = hapla_cap_f64(rb[b] * rb[b], 1e200);
-                    }
-                }
-                if (want_ll) HAPLA_P_LL4(hprod, hva, hvb);
-                #define HAPLA_UPD5_ONE(Gx, Hx, cx, rv_, wv_) do { \
-                    double *ga = (Gx) + (ptrdiff_t)(cx) * 5; \
-                    _mm256_storeu_pd(ga, _mm256_fmadd_pd(_mm256_set1_pd(rv_), qv, _mm256_loadu_pd(ga))); \
-                    ga[4] += (rv_) * q4; \
-                    double *ha_ = (Hx) + (ptrdiff_t)(cx) * 15; \
-                    const __m256d fa = _mm256_set1_pd(wv_); \
-                    _mm256_storeu_pd(ha_ + 0, _mm256_fmadd_pd(fa, qo0, _mm256_loadu_pd(ha_ + 0))); \
-                    _mm256_storeu_pd(ha_ + 4, _mm256_fmadd_pd(fa, qo1, _mm256_loadu_pd(ha_ + 4))); \
-                    _mm256_storeu_pd(ha_ + 8, _mm256_fmadd_pd(fa, qo2, _mm256_loadu_pd(ha_ + 8))); \
-                    _mm_storeu_pd(ha_ + 12, _mm_fmadd_pd(_mm256_castpd256_pd128(fa), qo3, _mm_loadu_pd(ha_ + 12))); \
-                    ha_[14] += (wv_) * qo14; \
-                } while (0)
-                #define HAPLA_UPD5(Gx, Hx, Ox, ax, bx, k_) do { \
-                    if ((ax) == (bx)) { \
-                        (Ox)[ax] += 2; \
-                        HAPLA_UPD5_ONE(Gx, Hx, ax, ra[k_] + rb[k_], hapla_cap_f64(wa[k_] + wb[k_], 1e200)); \
-                    } else { \
-                        (Ox)[ax] += 1; (Ox)[bx] += 1; \
-                        HAPLA_UPD5_ONE(Gx, Hx, ax, ra[k_], wa[k_]); \
-                        HAPLA_UPD5_ONE(Gx, Hx, bx, rb[k_], wb[k_]); \
-                    } \
-                } while (0)
-                HAPLA_UPD5(G0, H0, O0, a0, b0, 0);
-                HAPLA_UPD5(G1, H1, O1, a1, b1, 1);
-                HAPLA_UPD5(G2, H2, O2, a2, b2, 2);
-                HAPLA_UPD5(G3, H3, O3, a3, b3, 3);
-                #undef HAPLA_UPD5
-                #undef HAPLA_UPD5_ONE
-            }
-        } else {
-            for (ptrdiff_t i = 0; i < N; ++i) {
-                const double *qi = Q + i * K, *qo = q_out + i * kp;
-                const uint8_t a[4] = {z0[2 * i], z1[2 * i], z2[2 * i], z3[2 * i]};
-                const uint8_t b[4] = {z0[2 * i + 1], z1[2 * i + 1], z2[2 * i + 1], z3[2 * i + 1]};
-                double ha0, hb0, ha1, hb1, ha2, hb2, ha3, hb3;
-                hapla_dot2_f64_avx2(P0 + (ptrdiff_t)a[0] * K, P0 + (ptrdiff_t)b[0] * K, qi, K, &ha0, &hb0);
-                hapla_dot2_f64_avx2(P1 + (ptrdiff_t)a[1] * K, P1 + (ptrdiff_t)b[1] * K, qi, K, &ha1, &hb1);
-                hapla_dot2_f64_avx2(P2 + (ptrdiff_t)a[2] * K, P2 + (ptrdiff_t)b[2] * K, qi, K, &ha2, &hb2);
-                hapla_dot2_f64_avx2(P3 + (ptrdiff_t)a[3] * K, P3 + (ptrdiff_t)b[3] * K, qi, K, &ha3, &hb3);
-                const __m256d hva = _mm256_set_pd(ha3, ha2, ha1, ha0);
-                const __m256d hvb = _mm256_set_pd(hb3, hb2, hb1, hb0);
-                const __m256d hprod = _mm256_mul_pd(hva, hvb);
-                double ra[4], rb[4], wa[4], wb[4];
-                if (__builtin_expect(HAPLA_P4_INV_OK(hprod, hva, hvb), 1)) {
-                    const __m256d inv = _mm256_div_pd(one4, hprod);
-                    const __m256d rva = _mm256_mul_pd(hvb, inv);
-                    const __m256d rvb = _mm256_mul_pd(hva, inv);
-                    _mm256_storeu_pd(ra, rva);
-                    _mm256_storeu_pd(rb, rvb);
-                    _mm256_storeu_pd(wa, _mm256_min_pd(_mm256_mul_pd(rva, rva), cap4));
-                    _mm256_storeu_pd(wb, _mm256_min_pd(_mm256_mul_pd(rvb, rvb), cap4));
-                } else {
-                    const double ha[4] = {ha0, ha1, ha2, ha3}, hb[4] = {hb0, hb1, hb2, hb3};
-                    for (int t = 0; t < 4; ++t) {
-                        hapla_inv2(ha[t], hb[t], &ra[t], &rb[t]);
-                        wa[t] = hapla_cap_f64(ra[t] * ra[t], 1e200);
-                        wb[t] = hapla_cap_f64(rb[t] * rb[t], 1e200);
-                    }
-                }
-                if (want_ll) HAPLA_P_LL4(hprod, hva, hvb);
-                for (int t = 0; t < 4; ++t) {
-                    if (a[t] == b[t]) {
-                        obs4[t][a[t]] += 2;
-                        hapla_axpy1_f64_avx2(g4[t] + (ptrdiff_t)a[t] * K, qi, ra[t] + rb[t], K);
-                        hapla_axpy1_f64_avx2(H4[t] + (ptrdiff_t)a[t] * kp, qo, hapla_cap_f64(wa[t] + wb[t], 1e200), kp);
-                    } else {
-                        obs4[t][a[t]] += 1;
-                        obs4[t][b[t]] += 1;
-                        hapla_axpy2_f64_avx2(
-                            g4[t] + (ptrdiff_t)a[t] * K, g4[t] + (ptrdiff_t)b[t] * K,
-                            qi, ra[t], rb[t], K);
-                        hapla_axpy2_f64_avx2(
-                            H4[t] + (ptrdiff_t)a[t] * kp, H4[t] + (ptrdiff_t)b[t] * kp,
-                            qo, wa[t], wb[t], kp);
-                    }
-                }
-            }
+        switch (K) {
+            case 2: { HAPLA_ACC_P_4WIN_X86_BODY(2, 3, hapla_dot4_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_f64_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_f64_avx2) break; }
+            case 3: { HAPLA_ACC_P_4WIN_X86_BODY(3, 6, hapla_dot4_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_f64_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_f64_avx2) break; }
+            case 4: { HAPLA_ACC_P_4WIN_X86_BODY(4, 10, hapla_dot4_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_f64_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_f64_avx2) break; }
+            case 5: { HAPLA_ACC_P_4WIN_X86_BODY(5, 15, hapla_dot4_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_f64_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_f64_avx2) break; }
+            case 6: { HAPLA_ACC_P_4WIN_X86_BODY(6, 21, hapla_dot4_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_f64_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_f64_avx2) break; }
+            case 7: { HAPLA_ACC_P_4WIN_X86_BODY(7, 28, hapla_dot4_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_f64_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_f64_avx2) break; }
+            case 8: { HAPLA_ACC_P_4WIN_X86_BODY(8, 36, hapla_dot4_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_f64_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_f64_avx2) break; }
+            case 10: { HAPLA_ACC_P_4WIN_X86_BODY(10, 55, hapla_dot4_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_f64_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_f64_avx2) break; }
+            case 12: { HAPLA_ACC_P_4WIN_X86_BODY(12, 78, hapla_dot4_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_f64_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_f64_avx2) break; }
+            case 16: { HAPLA_ACC_P_4WIN_X86_BODY(16, 136, hapla_dot4_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_f64_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_f64_avx2) break; }
+            default: { HAPLA_ACC_P_4WIN_X86_BODY(K, kp, hapla_dot4_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_f64_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_f64_avx2) break; }
         }
         if (want_ll) {
             double ap[4];
@@ -2351,184 +2760,12 @@ cdef extern from *:
             const ptrdiff_t i1 = i0 + 1024 < N ? i0 + 1024 : N;
             for (int b = 0; b < 4; ++b)
                 memset(Hf4[b], 0, (size_t)C4[b] * (size_t)kp * sizeof(float));
-            if (K == 8) {
-                for (ptrdiff_t i = i0; i < i1; ++i) {
-                    const double *qi = Q + i * 8;
-                    const float *qo = q_out + i * 36;
-                    const __m256d q0 = _mm256_loadu_pd(qi), q1 = _mm256_loadu_pd(qi + 4);
-                    const __m256 o0 = _mm256_loadu_ps(qo + 0), o1 = _mm256_loadu_ps(qo + 8);
-                    const __m256 o2 = _mm256_loadu_ps(qo + 16), o3 = _mm256_loadu_ps(qo + 24);
-                    const __m128 o4 = _mm_loadu_ps(qo + 32);
-                    const uint8_t a0 = z0[2 * i], b0 = z0[2 * i + 1];
-                    const uint8_t a1 = z1[2 * i], b1 = z1[2 * i + 1];
-                    const uint8_t a2 = z2[2 * i], b2 = z2[2 * i + 1];
-                    const uint8_t a3 = z3[2 * i], b3 = z3[2 * i + 1];
-                    #define HAPLA_D8(Px, cx) hapla_hsum256_pd(_mm256_fmadd_pd(q1, _mm256_loadu_pd((Px) + (ptrdiff_t)(cx) * 8 + 4), _mm256_mul_pd(q0, _mm256_loadu_pd((Px) + (ptrdiff_t)(cx) * 8))))
-                    const __m256d hva = _mm256_set_pd(HAPLA_D8(P3, a3), HAPLA_D8(P2, a2), HAPLA_D8(P1, a1), HAPLA_D8(P0, a0));
-                    const __m256d hvb = _mm256_set_pd(HAPLA_D8(P3, b3), HAPLA_D8(P2, b2), HAPLA_D8(P1, b1), HAPLA_D8(P0, b0));
-                    #undef HAPLA_D8
-                    const __m256d hprod = _mm256_mul_pd(hva, hvb);
-                    double ra[4], rb[4];
-                    float wa[4], wb[4];
-                    if (__builtin_expect(HAPLA_P4_INV_OK(hprod, hva, hvb), 1)) {
-                        const __m256d inv = _mm256_div_pd(one4, hprod);
-                        const __m256d rva = _mm256_mul_pd(hvb, inv);
-                        const __m256d rvb = _mm256_mul_pd(hva, inv);
-                        _mm256_storeu_pd(ra, rva);
-                        _mm256_storeu_pd(rb, rvb);
-                        _mm_storeu_ps(wa, _mm256_cvtpd_ps(_mm256_min_pd(_mm256_mul_pd(rva, rva), cap4)));
-                        _mm_storeu_ps(wb, _mm256_cvtpd_ps(_mm256_min_pd(_mm256_mul_pd(rvb, rvb), cap4)));
-                    } else {
-                        double ha[4], hb[4];
-                        _mm256_storeu_pd(ha, hva); _mm256_storeu_pd(hb, hvb);
-                        for (int b = 0; b < 4; ++b) {
-                            hapla_inv2(ha[b], hb[b], &ra[b], &rb[b]);
-                            wa[b] = hapla_cap_f32(ra[b] * ra[b], 1e28);
-                            wb[b] = hapla_cap_f32(rb[b] * rb[b], 1e28);
-                        }
-                    }
-                    if (want_ll) HAPLA_P_LL4(hprod, hva, hvb);
-                    #define HAPLA_UPD8_ONE(Gx, Fx, cx, rv_, wv_) do { \
-                        double *ga = (Gx) + (ptrdiff_t)(cx) * 8; \
-                        const __m256d sa = _mm256_set1_pd(rv_); \
-                        _mm256_storeu_pd(ga,     _mm256_fmadd_pd(sa, q0, _mm256_loadu_pd(ga))); \
-                        _mm256_storeu_pd(ga + 4, _mm256_fmadd_pd(sa, q1, _mm256_loadu_pd(ga + 4))); \
-                        float *fa_ = (Fx) + (ptrdiff_t)(cx) * 36; \
-                        const __m256 va = _mm256_set1_ps(wv_); \
-                        _mm256_storeu_ps(fa_ + 0,  _mm256_fmadd_ps(va, o0, _mm256_loadu_ps(fa_ + 0))); \
-                        _mm256_storeu_ps(fa_ + 8,  _mm256_fmadd_ps(va, o1, _mm256_loadu_ps(fa_ + 8))); \
-                        _mm256_storeu_ps(fa_ + 16, _mm256_fmadd_ps(va, o2, _mm256_loadu_ps(fa_ + 16))); \
-                        _mm256_storeu_ps(fa_ + 24, _mm256_fmadd_ps(va, o3, _mm256_loadu_ps(fa_ + 24))); \
-                        _mm_storeu_ps(fa_ + 32, _mm_fmadd_ps(_mm256_castps256_ps128(va), o4, _mm_loadu_ps(fa_ + 32))); \
-                    } while (0)
-                    #define HAPLA_UPD8(Gx, Fx, Ox, ax, bx, k_) do { \
-                        if ((ax) == (bx)) { \
-                            (Ox)[ax] += 2; \
-                            HAPLA_UPD8_ONE(Gx, Fx, ax, ra[k_] + rb[k_], hapla_cap_f32((double)wa[k_] + (double)wb[k_], 1e28)); \
-                        } else { \
-                            (Ox)[ax] += 1; (Ox)[bx] += 1; \
-                            HAPLA_UPD8_ONE(Gx, Fx, ax, ra[k_], wa[k_]); \
-                            HAPLA_UPD8_ONE(Gx, Fx, bx, rb[k_], wb[k_]); \
-                        } \
-                    } while (0)
-                    HAPLA_UPD8(G0, F0, O0, a0, b0, 0);
-                    HAPLA_UPD8(G1, F1, O1, a1, b1, 1);
-                    HAPLA_UPD8(G2, F2, O2, a2, b2, 2);
-                    HAPLA_UPD8(G3, F3, O3, a3, b3, 3);
-                    #undef HAPLA_UPD8
-                    #undef HAPLA_UPD8_ONE
-                }
-            } else if (K == 12) {
-                for (ptrdiff_t i = i0; i < i1; ++i) {
-                    const double *qi = Q + i * 12;
-                    const float *qo = q_out + i * 78;
-                    const __m256d q0 = _mm256_loadu_pd(qi);
-                    const __m256d q1 = _mm256_loadu_pd(qi + 4);
-                    const __m256d q2 = _mm256_loadu_pd(qi + 8);
-                    const uint8_t a[4] = {z0[2 * i], z1[2 * i], z2[2 * i], z3[2 * i]};
-                    const uint8_t b[4] = {z0[2 * i + 1], z1[2 * i + 1], z2[2 * i + 1], z3[2 * i + 1]};
-                    #define HAPLA_D12(Px, cx) hapla_hsum256_pd(_mm256_fmadd_pd(q2, _mm256_loadu_pd((Px) + (ptrdiff_t)(cx) * 12 + 8), _mm256_fmadd_pd(q1, _mm256_loadu_pd((Px) + (ptrdiff_t)(cx) * 12 + 4), _mm256_mul_pd(q0, _mm256_loadu_pd((Px) + (ptrdiff_t)(cx) * 12)))))
-                    const __m256d hva = _mm256_set_pd(HAPLA_D12(P3, a[3]), HAPLA_D12(P2, a[2]), HAPLA_D12(P1, a[1]), HAPLA_D12(P0, a[0]));
-                    const __m256d hvb = _mm256_set_pd(HAPLA_D12(P3, b[3]), HAPLA_D12(P2, b[2]), HAPLA_D12(P1, b[1]), HAPLA_D12(P0, b[0]));
-                    #undef HAPLA_D12
-                    const __m256d hprod = _mm256_mul_pd(hva, hvb);
-                    double ra[4], rb[4];
-                    float wa[4], wb[4];
-                    if (__builtin_expect(HAPLA_P4_INV_OK(hprod, hva, hvb), 1)) {
-                        const __m256d inv = _mm256_div_pd(one4, hprod);
-                        const __m256d rva = _mm256_mul_pd(hvb, inv);
-                        const __m256d rvb = _mm256_mul_pd(hva, inv);
-                        _mm256_storeu_pd(ra, rva);
-                        _mm256_storeu_pd(rb, rvb);
-                        _mm_storeu_ps(wa, _mm256_cvtpd_ps(_mm256_min_pd(_mm256_mul_pd(rva, rva), cap4)));
-                        _mm_storeu_ps(wb, _mm256_cvtpd_ps(_mm256_min_pd(_mm256_mul_pd(rvb, rvb), cap4)));
-                    } else {
-                        double ha[4], hb[4];
-                        _mm256_storeu_pd(ha, hva); _mm256_storeu_pd(hb, hvb);
-                        for (int t = 0; t < 4; ++t) {
-                            hapla_inv2(ha[t], hb[t], &ra[t], &rb[t]);
-                            wa[t] = hapla_cap_f32(ra[t] * ra[t], 1e28);
-                            wb[t] = hapla_cap_f32(rb[t] * rb[t], 1e28);
-                        }
-                    }
-                    if (want_ll) HAPLA_P_LL4(hprod, hva, hvb);
-                    for (int t = 0; t < 4; ++t) {
-                        if (a[t] == b[t]) {
-                            obs4[t][a[t]] += 2;
-                            double *ga = g4[t] + (ptrdiff_t)a[t] * 12;
-                            const __m256d sa = _mm256_set1_pd(ra[t] + rb[t]);
-                            _mm256_storeu_pd(ga,     _mm256_fmadd_pd(sa, q0, _mm256_loadu_pd(ga)));
-                            _mm256_storeu_pd(ga + 4, _mm256_fmadd_pd(sa, q1, _mm256_loadu_pd(ga + 4)));
-                            _mm256_storeu_pd(ga + 8, _mm256_fmadd_pd(sa, q2, _mm256_loadu_pd(ga + 8)));
-                            hapla_axpy1_f32_avx2(Hf4[t] + (ptrdiff_t)a[t] * 78, qo, hapla_cap_f32((double)wa[t] + (double)wb[t], 1e28), 78);
-                        } else {
-                            obs4[t][a[t]] += 1;
-                            obs4[t][b[t]] += 1;
-                            double *ga = g4[t] + (ptrdiff_t)a[t] * 12;
-                            double *gb = g4[t] + (ptrdiff_t)b[t] * 12;
-                            const __m256d sa = _mm256_set1_pd(ra[t]), sb = _mm256_set1_pd(rb[t]);
-                            _mm256_storeu_pd(ga,     _mm256_fmadd_pd(sa, q0, _mm256_loadu_pd(ga)));
-                            _mm256_storeu_pd(ga + 4, _mm256_fmadd_pd(sa, q1, _mm256_loadu_pd(ga + 4)));
-                            _mm256_storeu_pd(ga + 8, _mm256_fmadd_pd(sa, q2, _mm256_loadu_pd(ga + 8)));
-                            _mm256_storeu_pd(gb,     _mm256_fmadd_pd(sb, q0, _mm256_loadu_pd(gb)));
-                            _mm256_storeu_pd(gb + 4, _mm256_fmadd_pd(sb, q1, _mm256_loadu_pd(gb + 4)));
-                            _mm256_storeu_pd(gb + 8, _mm256_fmadd_pd(sb, q2, _mm256_loadu_pd(gb + 8)));
-                            hapla_axpy2_f32_avx2(
-                                Hf4[t] + (ptrdiff_t)a[t] * 78, Hf4[t] + (ptrdiff_t)b[t] * 78,
-                                qo, wa[t], wb[t], 78);
-                        }
-                    }
-                }
-            } else {
-                for (ptrdiff_t i = i0; i < i1; ++i) {
-                    const double *qi = Q + i * K;
-                    const float *qo = q_out + i * kp;
-                    const uint8_t a[4] = {z0[2 * i], z1[2 * i], z2[2 * i], z3[2 * i]};
-                    const uint8_t b[4] = {z0[2 * i + 1], z1[2 * i + 1], z2[2 * i + 1], z3[2 * i + 1]};
-                    double ha0, hb0, ha1, hb1, ha2, hb2, ha3, hb3;
-                    hapla_dot2_f64_avx2(P0 + (ptrdiff_t)a[0] * K, P0 + (ptrdiff_t)b[0] * K, qi, K, &ha0, &hb0);
-                    hapla_dot2_f64_avx2(P1 + (ptrdiff_t)a[1] * K, P1 + (ptrdiff_t)b[1] * K, qi, K, &ha1, &hb1);
-                    hapla_dot2_f64_avx2(P2 + (ptrdiff_t)a[2] * K, P2 + (ptrdiff_t)b[2] * K, qi, K, &ha2, &hb2);
-                    hapla_dot2_f64_avx2(P3 + (ptrdiff_t)a[3] * K, P3 + (ptrdiff_t)b[3] * K, qi, K, &ha3, &hb3);
-                    const __m256d hva = _mm256_set_pd(ha3, ha2, ha1, ha0);
-                    const __m256d hvb = _mm256_set_pd(hb3, hb2, hb1, hb0);
-                    const __m256d hprod = _mm256_mul_pd(hva, hvb);
-                    double ra[4], rb[4];
-                    float wa[4], wb[4];
-                    if (__builtin_expect(HAPLA_P4_INV_OK(hprod, hva, hvb), 1)) {
-                        const __m256d inv = _mm256_div_pd(one4, hprod);
-                        const __m256d rva = _mm256_mul_pd(hvb, inv);
-                        const __m256d rvb = _mm256_mul_pd(hva, inv);
-                        _mm256_storeu_pd(ra, rva);
-                        _mm256_storeu_pd(rb, rvb);
-                        _mm_storeu_ps(wa, _mm256_cvtpd_ps(_mm256_min_pd(_mm256_mul_pd(rva, rva), cap4)));
-                        _mm_storeu_ps(wb, _mm256_cvtpd_ps(_mm256_min_pd(_mm256_mul_pd(rvb, rvb), cap4)));
-                    } else {
-                        const double ha[4] = {ha0, ha1, ha2, ha3}, hb[4] = {hb0, hb1, hb2, hb3};
-                        for (int t = 0; t < 4; ++t) {
-                            hapla_inv2(ha[t], hb[t], &ra[t], &rb[t]);
-                            wa[t] = hapla_cap_f32(ra[t] * ra[t], 1e28);
-                            wb[t] = hapla_cap_f32(rb[t] * rb[t], 1e28);
-                        }
-                    }
-                    if (want_ll) HAPLA_P_LL4(hprod, hva, hvb);
-                    for (int t = 0; t < 4; ++t) {
-                        if (a[t] == b[t]) {
-                            obs4[t][a[t]] += 2;
-                            hapla_axpy1_f64_avx2(g4[t] + (ptrdiff_t)a[t] * K, qi, ra[t] + rb[t], K);
-                            hapla_axpy1_f32_avx2(Hf4[t] + (ptrdiff_t)a[t] * kp, qo, hapla_cap_f32((double)wa[t] + (double)wb[t], 1e28), kp);
-                        } else {
-                            obs4[t][a[t]] += 1;
-                            obs4[t][b[t]] += 1;
-                            hapla_axpy2_f64_avx2(
-                                g4[t] + (ptrdiff_t)a[t] * K, g4[t] + (ptrdiff_t)b[t] * K,
-                                qi, ra[t], rb[t], K);
-                            hapla_axpy2_f32_avx2(
-                                Hf4[t] + (ptrdiff_t)a[t] * kp, Hf4[t] + (ptrdiff_t)b[t] * kp,
-                                qo, wa[t], wb[t], kp);
-                        }
-                    }
-                }
+            switch (K) {
+                case 8: { HAPLA_ACC_P_F32_4WIN_X86_BODY(8, 36, hapla_dot4_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_f64_avx2, hapla_axpy1_f32_avx2, hapla_axpy2_f32_avx2) break; }
+                case 10: { HAPLA_ACC_P_F32_4WIN_X86_BODY(10, 55, hapla_dot4_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_f64_avx2, hapla_axpy1_f32_avx2, hapla_axpy2_f32_avx2) break; }
+                case 12: { HAPLA_ACC_P_F32_4WIN_X86_BODY(12, 78, hapla_dot4_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_f64_avx2, hapla_axpy1_f32_avx2, hapla_axpy2_f32_avx2) break; }
+                case 16: { HAPLA_ACC_P_F32_4WIN_X86_BODY(16, 136, hapla_dot4_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_f64_avx2, hapla_axpy1_f32_avx2, hapla_axpy2_f32_avx2) break; }
+                default: { HAPLA_ACC_P_F32_4WIN_X86_BODY(K, kp, hapla_dot4_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_f64_avx2, hapla_axpy1_f32_avx2, hapla_axpy2_f32_avx2) break; }
             }
             for (int b = 0; b < 4; ++b) {
                 const ptrdiff_t ck = (ptrdiff_t)C4[b] * kp;
@@ -2604,122 +2841,18 @@ cdef extern from *:
         if (want_ll) {
             for (int b = 0; b < 4; ++b) hapla_log_init(&acc[b]);
         }
-        if (K == 5) {
-            const __mmask8 m5 = 0x1FU;
-            for (ptrdiff_t i = 0; i < N; ++i) {
-                const double *qi = Q + i * 5, *qo = q_out + i * 15;
-                const __m512d qv = _mm512_maskz_loadu_pd(m5, qi);
-                const __m512d qo0 = _mm512_loadu_pd(qo + 0);
-                const uint8_t a0 = z0[2 * i], b0 = z0[2 * i + 1];
-                const uint8_t a1 = z1[2 * i], b1 = z1[2 * i + 1];
-                const uint8_t a2 = z2[2 * i], b2 = z2[2 * i + 1];
-                const uint8_t a3 = z3[2 * i], b3 = z3[2 * i + 1];
-                #define HAPLA_D5_512(Px, cx) hapla_hsum512_pd(_mm512_mul_pd(qv, _mm512_maskz_loadu_pd(m5, (Px) + (ptrdiff_t)(cx) * 5)))
-                const __m256d hva = _mm256_set_pd(HAPLA_D5_512(P3, a3), HAPLA_D5_512(P2, a2), HAPLA_D5_512(P1, a1), HAPLA_D5_512(P0, a0));
-                const __m256d hvb = _mm256_set_pd(HAPLA_D5_512(P3, b3), HAPLA_D5_512(P2, b2), HAPLA_D5_512(P1, b1), HAPLA_D5_512(P0, b0));
-                #undef HAPLA_D5_512
-                const __m256d hprod = _mm256_mul_pd(hva, hvb);
-                double ra[4], rb[4], wa[4], wb[4];
-                if (__builtin_expect(HAPLA_P4_INV_OK(hprod, hva, hvb), 1)) {
-                    const __m256d inv = _mm256_div_pd(one4, hprod);
-                    const __m256d rva = _mm256_mul_pd(hvb, inv);
-                    const __m256d rvb = _mm256_mul_pd(hva, inv);
-                    _mm256_storeu_pd(ra, rva);
-                    _mm256_storeu_pd(rb, rvb);
-                    _mm256_storeu_pd(wa, _mm256_min_pd(_mm256_mul_pd(rva, rva), cap4));
-                    _mm256_storeu_pd(wb, _mm256_min_pd(_mm256_mul_pd(rvb, rvb), cap4));
-                } else {
-                    double ha[4], hb[4];
-                    _mm256_storeu_pd(ha, hva); _mm256_storeu_pd(hb, hvb);
-                    for (int b = 0; b < 4; ++b) {
-                        hapla_inv2(ha[b], hb[b], &ra[b], &rb[b]);
-                        wa[b] = hapla_cap_f64(ra[b] * ra[b], 1e200);
-                        wb[b] = hapla_cap_f64(rb[b] * rb[b], 1e200);
-                    }
-                }
-                if (want_ll) HAPLA_P_LL4(hprod, hva, hvb);
-                const __m256d qv4 = _mm512_castpd512_pd256(qv);
-                const double q4 = qi[4];
-                const __m256d qo1_lo = _mm256_loadu_pd(qo + 8);
-                const __m128d qo1_mid = _mm_loadu_pd(qo + 12);
-                const double qo14 = qo[14];
-                #define HAPLA_UPD5_512_ONE(Gx, Hx, cx, rv_, wv_) do { \
-                    double *ga = (Gx) + (ptrdiff_t)(cx) * 5; \
-                    _mm256_storeu_pd(ga, _mm256_fmadd_pd(_mm256_set1_pd(rv_), qv4, _mm256_loadu_pd(ga))); \
-                    ga[4] += (rv_) * q4; \
-                    double *ha_ = (Hx) + (ptrdiff_t)(cx) * 15; \
-                    const __m512d fa = _mm512_set1_pd(wv_); \
-                    const __m256d fa4 = _mm512_castpd512_pd256(fa); \
-                    _mm512_storeu_pd(ha_ + 0, _mm512_fmadd_pd(fa, qo0, _mm512_loadu_pd(ha_ + 0))); \
-                    _mm256_storeu_pd(ha_ + 8, _mm256_fmadd_pd(fa4, qo1_lo, _mm256_loadu_pd(ha_ + 8))); \
-                    _mm_storeu_pd(ha_ + 12, _mm_fmadd_pd(_mm256_castpd256_pd128(fa4), qo1_mid, _mm_loadu_pd(ha_ + 12))); \
-                    ha_[14] += (wv_) * qo14; \
-                } while (0)
-                #define HAPLA_UPD5_512(Gx, Hx, Ox, ax, bx, k_) do { \
-                    if ((ax) == (bx)) { \
-                        (Ox)[ax] += 2; \
-                        HAPLA_UPD5_512_ONE(Gx, Hx, ax, ra[k_] + rb[k_], hapla_cap_f64(wa[k_] + wb[k_], 1e200)); \
-                    } else { \
-                        (Ox)[ax] += 1; (Ox)[bx] += 1; \
-                        HAPLA_UPD5_512_ONE(Gx, Hx, ax, ra[k_], wa[k_]); \
-                        HAPLA_UPD5_512_ONE(Gx, Hx, bx, rb[k_], wb[k_]); \
-                    } \
-                } while (0)
-                HAPLA_UPD5_512(G0, H0, O0, a0, b0, 0);
-                HAPLA_UPD5_512(G1, H1, O1, a1, b1, 1);
-                HAPLA_UPD5_512(G2, H2, O2, a2, b2, 2);
-                HAPLA_UPD5_512(G3, H3, O3, a3, b3, 3);
-                #undef HAPLA_UPD5_512
-                #undef HAPLA_UPD5_512_ONE
-            }
-        } else {
-            for (ptrdiff_t i = 0; i < N; ++i) {
-                const double *qi = Q + i * K, *qo = q_out + i * kp;
-                const uint8_t a[4] = {z0[2 * i], z1[2 * i], z2[2 * i], z3[2 * i]};
-                const uint8_t b[4] = {z0[2 * i + 1], z1[2 * i + 1], z2[2 * i + 1], z3[2 * i + 1]};
-                double ha0, hb0, ha1, hb1, ha2, hb2, ha3, hb3;
-                hapla_dot2_f64_avx512(P0 + (ptrdiff_t)a[0] * K, P0 + (ptrdiff_t)b[0] * K, qi, K, &ha0, &hb0);
-                hapla_dot2_f64_avx512(P1 + (ptrdiff_t)a[1] * K, P1 + (ptrdiff_t)b[1] * K, qi, K, &ha1, &hb1);
-                hapla_dot2_f64_avx512(P2 + (ptrdiff_t)a[2] * K, P2 + (ptrdiff_t)b[2] * K, qi, K, &ha2, &hb2);
-                hapla_dot2_f64_avx512(P3 + (ptrdiff_t)a[3] * K, P3 + (ptrdiff_t)b[3] * K, qi, K, &ha3, &hb3);
-                const __m256d hva = _mm256_set_pd(ha3, ha2, ha1, ha0);
-                const __m256d hvb = _mm256_set_pd(hb3, hb2, hb1, hb0);
-                const __m256d hprod = _mm256_mul_pd(hva, hvb);
-                double ra[4], rb[4], wa[4], wb[4];
-                if (__builtin_expect(HAPLA_P4_INV_OK(hprod, hva, hvb), 1)) {
-                    const __m256d inv = _mm256_div_pd(one4, hprod);
-                    const __m256d rva = _mm256_mul_pd(hvb, inv);
-                    const __m256d rvb = _mm256_mul_pd(hva, inv);
-                    _mm256_storeu_pd(ra, rva);
-                    _mm256_storeu_pd(rb, rvb);
-                    _mm256_storeu_pd(wa, _mm256_min_pd(_mm256_mul_pd(rva, rva), cap4));
-                    _mm256_storeu_pd(wb, _mm256_min_pd(_mm256_mul_pd(rvb, rvb), cap4));
-                } else {
-                    const double ha[4] = {ha0, ha1, ha2, ha3}, hb[4] = {hb0, hb1, hb2, hb3};
-                    for (int t = 0; t < 4; ++t) {
-                        hapla_inv2(ha[t], hb[t], &ra[t], &rb[t]);
-                        wa[t] = hapla_cap_f64(ra[t] * ra[t], 1e200);
-                        wb[t] = hapla_cap_f64(rb[t] * rb[t], 1e200);
-                    }
-                }
-                if (want_ll) HAPLA_P_LL4(hprod, hva, hvb);
-                for (int t = 0; t < 4; ++t) {
-                    if (a[t] == b[t]) {
-                        obs4[t][a[t]] += 2;
-                        hapla_axpy1_f64_avx512(g4[t] + (ptrdiff_t)a[t] * K, qi, ra[t] + rb[t], K);
-                        hapla_axpy1_f64_avx512(H4[t] + (ptrdiff_t)a[t] * kp, qo, hapla_cap_f64(wa[t] + wb[t], 1e200), kp);
-                    } else {
-                        obs4[t][a[t]] += 1;
-                        obs4[t][b[t]] += 1;
-                        hapla_axpy2_f64_avx512(
-                            g4[t] + (ptrdiff_t)a[t] * K, g4[t] + (ptrdiff_t)b[t] * K,
-                            qi, ra[t], rb[t], K);
-                        hapla_axpy2_f64_avx512(
-                            H4[t] + (ptrdiff_t)a[t] * kp, H4[t] + (ptrdiff_t)b[t] * kp,
-                            qo, wa[t], wb[t], kp);
-                    }
-                }
-            }
+        switch (K) {
+            case 2: { HAPLA_ACC_P_4WIN_X86_BODY(2, 3, hapla_dot4_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_f64_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_f64_avx512) break; }
+            case 3: { HAPLA_ACC_P_4WIN_X86_BODY(3, 6, hapla_dot4_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_f64_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_f64_avx512) break; }
+            case 4: { HAPLA_ACC_P_4WIN_X86_BODY(4, 10, hapla_dot4_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_f64_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_f64_avx512) break; }
+            case 5: { HAPLA_ACC_P_4WIN_X86_BODY(5, 15, hapla_dot4_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_f64_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_f64_avx512) break; }
+            case 6: { HAPLA_ACC_P_4WIN_X86_BODY(6, 21, hapla_dot4_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_f64_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_f64_avx512) break; }
+            case 7: { HAPLA_ACC_P_4WIN_X86_BODY(7, 28, hapla_dot4_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_f64_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_f64_avx512) break; }
+            case 8: { HAPLA_ACC_P_4WIN_X86_BODY(8, 36, hapla_dot4_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_f64_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_f64_avx512) break; }
+            case 10: { HAPLA_ACC_P_4WIN_X86_BODY(10, 55, hapla_dot4_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_f64_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_f64_avx512) break; }
+            case 12: { HAPLA_ACC_P_4WIN_X86_BODY(12, 78, hapla_dot4_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_f64_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_f64_avx512) break; }
+            case 16: { HAPLA_ACC_P_4WIN_X86_BODY(16, 136, hapla_dot4_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_f64_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_f64_avx512) break; }
+            default: { HAPLA_ACC_P_4WIN_X86_BODY(K, kp, hapla_dot4_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_f64_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_f64_avx512) break; }
         }
         if (want_ll) {
             double ap[4];
@@ -2758,188 +2891,12 @@ cdef extern from *:
             const ptrdiff_t i1 = i0 + 1024 < N ? i0 + 1024 : N;
             for (int b = 0; b < 4; ++b)
                 memset(Hf4[b], 0, (size_t)C4[b] * (size_t)kp * sizeof(float));
-            if (K == 8) {
-                for (ptrdiff_t i = i0; i < i1; ++i) {
-                    const double *qi = Q + i * 8;
-                    const float *qo = q_out + i * 36;
-                    const __m512d q0 = _mm512_loadu_pd(qi);
-                    const __m512 o0 = _mm512_loadu_ps(qo + 0);
-                    const __m512 o1 = _mm512_loadu_ps(qo + 16);
-                    const __m128 o2 = _mm_loadu_ps(qo + 32);
-                    const uint8_t a0 = z0[2 * i], b0 = z0[2 * i + 1];
-                    const uint8_t a1 = z1[2 * i], b1 = z1[2 * i + 1];
-                    const uint8_t a2 = z2[2 * i], b2 = z2[2 * i + 1];
-                    const uint8_t a3 = z3[2 * i], b3 = z3[2 * i + 1];
-                    #define HAPLA_D8_512(Px, cx) hapla_hsum512_pd(_mm512_mul_pd(q0, _mm512_loadu_pd((Px) + (ptrdiff_t)(cx) * 8)))
-                    const __m256d hva = _mm256_set_pd(HAPLA_D8_512(P3, a3), HAPLA_D8_512(P2, a2), HAPLA_D8_512(P1, a1), HAPLA_D8_512(P0, a0));
-                    const __m256d hvb = _mm256_set_pd(HAPLA_D8_512(P3, b3), HAPLA_D8_512(P2, b2), HAPLA_D8_512(P1, b1), HAPLA_D8_512(P0, b0));
-                    #undef HAPLA_D8_512
-                    const __m256d hprod = _mm256_mul_pd(hva, hvb);
-                    double ra[4], rb[4];
-                    float wa[4], wb[4];
-                    if (__builtin_expect(HAPLA_P4_INV_OK(hprod, hva, hvb), 1)) {
-                        const __m256d inv = _mm256_div_pd(one4, hprod);
-                        const __m256d rva = _mm256_mul_pd(hvb, inv);
-                        const __m256d rvb = _mm256_mul_pd(hva, inv);
-                        _mm256_storeu_pd(ra, rva);
-                        _mm256_storeu_pd(rb, rvb);
-                        _mm_storeu_ps(wa, _mm256_cvtpd_ps(_mm256_min_pd(_mm256_mul_pd(rva, rva), cap4)));
-                        _mm_storeu_ps(wb, _mm256_cvtpd_ps(_mm256_min_pd(_mm256_mul_pd(rvb, rvb), cap4)));
-                    } else {
-                        double ha[4], hb[4];
-                        _mm256_storeu_pd(ha, hva); _mm256_storeu_pd(hb, hvb);
-                        for (int b = 0; b < 4; ++b) {
-                            hapla_inv2(ha[b], hb[b], &ra[b], &rb[b]);
-                            wa[b] = hapla_cap_f32(ra[b] * ra[b], 1e28);
-                            wb[b] = hapla_cap_f32(rb[b] * rb[b], 1e28);
-                        }
-                    }
-                    if (want_ll) HAPLA_P_LL4(hprod, hva, hvb);
-                    #define HAPLA_UPD8_512_ONE(Gx, Fx, cx, rv_, wv_) do { \
-                        double *ga = (Gx) + (ptrdiff_t)(cx) * 8; \
-                        _mm512_storeu_pd(ga, _mm512_fmadd_pd(_mm512_set1_pd(rv_), q0, _mm512_loadu_pd(ga))); \
-                        float *fa_ = (Fx) + (ptrdiff_t)(cx) * 36; \
-                        const __m512 va = _mm512_set1_ps(wv_); \
-                        _mm512_storeu_ps(fa_ + 0,  _mm512_fmadd_ps(va, o0, _mm512_loadu_ps(fa_ + 0))); \
-                        _mm512_storeu_ps(fa_ + 16, _mm512_fmadd_ps(va, o1, _mm512_loadu_ps(fa_ + 16))); \
-                        _mm_storeu_ps(fa_ + 32, _mm_fmadd_ps(_mm512_castps512_ps128(va), o2, _mm_loadu_ps(fa_ + 32))); \
-                    } while (0)
-                    #define HAPLA_UPD8_512(Gx, Fx, Ox, ax, bx, k_) do { \
-                        if ((ax) == (bx)) { \
-                            (Ox)[ax] += 2; \
-                            HAPLA_UPD8_512_ONE(Gx, Fx, ax, ra[k_] + rb[k_], hapla_cap_f32((double)wa[k_] + (double)wb[k_], 1e28)); \
-                        } else { \
-                            (Ox)[ax] += 1; (Ox)[bx] += 1; \
-                            HAPLA_UPD8_512_ONE(Gx, Fx, ax, ra[k_], wa[k_]); \
-                            HAPLA_UPD8_512_ONE(Gx, Fx, bx, rb[k_], wb[k_]); \
-                        } \
-                    } while (0)
-                    HAPLA_UPD8_512(G0, F0, O0, a0, b0, 0);
-                    HAPLA_UPD8_512(G1, F1, O1, a1, b1, 1);
-                    HAPLA_UPD8_512(G2, F2, O2, a2, b2, 2);
-                    HAPLA_UPD8_512(G3, F3, O3, a3, b3, 3);
-                    #undef HAPLA_UPD8_512
-                    #undef HAPLA_UPD8_512_ONE
-                }
-            } else if (K == 12) {
-                for (ptrdiff_t i = i0; i < i1; ++i) {
-                    const double *qi = Q + i * 12;
-                    const float *qo = q_out + i * 78;
-                    const __m512d q0 = _mm512_loadu_pd(qi);
-                    const __m256d q1 = _mm256_loadu_pd(qi + 8);
-                    const __m512 o0 = _mm512_loadu_ps(qo + 0);
-                    const __m512 o1 = _mm512_loadu_ps(qo + 16);
-                    const __m512 o2 = _mm512_loadu_ps(qo + 32);
-                    const __m512 o3 = _mm512_loadu_ps(qo + 48);
-                    const __m256 o4 = _mm256_loadu_ps(qo + 64);
-                    const __m128 o5 = _mm_loadu_ps(qo + 72);
-                    const float o76 = qo[76], o77 = qo[77];
-                    const uint8_t a[4] = {z0[2 * i], z1[2 * i], z2[2 * i], z3[2 * i]};
-                    const uint8_t b[4] = {z0[2 * i + 1], z1[2 * i + 1], z2[2 * i + 1], z3[2 * i + 1]};
-                    #define HAPLA_D12_512(Px, cx) (hapla_hsum512_pd(_mm512_mul_pd(q0, _mm512_loadu_pd((Px) + (ptrdiff_t)(cx) * 12))) + hapla_hsum256_pd(_mm256_mul_pd(q1, _mm256_loadu_pd((Px) + (ptrdiff_t)(cx) * 12 + 8))))
-                    const __m256d hva = _mm256_set_pd(HAPLA_D12_512(P3, a[3]), HAPLA_D12_512(P2, a[2]), HAPLA_D12_512(P1, a[1]), HAPLA_D12_512(P0, a[0]));
-                    const __m256d hvb = _mm256_set_pd(HAPLA_D12_512(P3, b[3]), HAPLA_D12_512(P2, b[2]), HAPLA_D12_512(P1, b[1]), HAPLA_D12_512(P0, b[0]));
-                    #undef HAPLA_D12_512
-                    const __m256d hprod = _mm256_mul_pd(hva, hvb);
-                    double ra[4], rb[4];
-                    float wa[4], wb[4];
-                    if (__builtin_expect(HAPLA_P4_INV_OK(hprod, hva, hvb), 1)) {
-                        const __m256d inv = _mm256_div_pd(one4, hprod);
-                        const __m256d rva = _mm256_mul_pd(hvb, inv);
-                        const __m256d rvb = _mm256_mul_pd(hva, inv);
-                        _mm256_storeu_pd(ra, rva);
-                        _mm256_storeu_pd(rb, rvb);
-                        _mm_storeu_ps(wa, _mm256_cvtpd_ps(_mm256_min_pd(_mm256_mul_pd(rva, rva), cap4)));
-                        _mm_storeu_ps(wb, _mm256_cvtpd_ps(_mm256_min_pd(_mm256_mul_pd(rvb, rvb), cap4)));
-                    } else {
-                        double ha[4], hb[4];
-                        _mm256_storeu_pd(ha, hva); _mm256_storeu_pd(hb, hvb);
-                        for (int t = 0; t < 4; ++t) {
-                            hapla_inv2(ha[t], hb[t], &ra[t], &rb[t]);
-                            wa[t] = hapla_cap_f32(ra[t] * ra[t], 1e28);
-                            wb[t] = hapla_cap_f32(rb[t] * rb[t], 1e28);
-                        }
-                    }
-                    if (want_ll) HAPLA_P_LL4(hprod, hva, hvb);
-                    #define HAPLA_UPD12_512_ONE(Gx, Fx, cx, rv_, wv_) do { \
-                        double *ga = (Gx) + (ptrdiff_t)(cx) * 12; \
-                        const __m512d sa = _mm512_set1_pd(rv_); \
-                        _mm512_storeu_pd(ga,     _mm512_fmadd_pd(sa, q0, _mm512_loadu_pd(ga))); \
-                        _mm256_storeu_pd(ga + 8, _mm256_fmadd_pd(_mm512_castpd512_pd256(sa), q1, _mm256_loadu_pd(ga + 8))); \
-                        float *fa_ = (Fx) + (ptrdiff_t)(cx) * 78; \
-                        const __m512 va = _mm512_set1_ps(wv_); \
-                        const __m256 va8 = _mm512_castps512_ps256(va); \
-                        _mm512_storeu_ps(fa_ +  0, _mm512_fmadd_ps(va, o0, _mm512_loadu_ps(fa_ +  0))); \
-                        _mm512_storeu_ps(fa_ + 16, _mm512_fmadd_ps(va, o1, _mm512_loadu_ps(fa_ + 16))); \
-                        _mm512_storeu_ps(fa_ + 32, _mm512_fmadd_ps(va, o2, _mm512_loadu_ps(fa_ + 32))); \
-                        _mm512_storeu_ps(fa_ + 48, _mm512_fmadd_ps(va, o3, _mm512_loadu_ps(fa_ + 48))); \
-                        _mm256_storeu_ps(fa_ + 64, _mm256_fmadd_ps(va8, o4, _mm256_loadu_ps(fa_ + 64))); \
-                        _mm_storeu_ps(fa_ + 72, _mm_fmadd_ps(_mm256_castps256_ps128(va8), o5, _mm_loadu_ps(fa_ + 72))); \
-                        fa_[76] += (wv_) * o76; fa_[77] += (wv_) * o77; \
-                    } while (0)
-                    for (int t = 0; t < 4; ++t) {
-                        if (a[t] == b[t]) {
-                            obs4[t][a[t]] += 2;
-                            HAPLA_UPD12_512_ONE(g4[t], Hf4[t], a[t], ra[t] + rb[t], hapla_cap_f32((double)wa[t] + (double)wb[t], 1e28));
-                        } else {
-                            obs4[t][a[t]] += 1;
-                            obs4[t][b[t]] += 1;
-                            HAPLA_UPD12_512_ONE(g4[t], Hf4[t], a[t], ra[t], wa[t]);
-                            HAPLA_UPD12_512_ONE(g4[t], Hf4[t], b[t], rb[t], wb[t]);
-                        }
-                    }
-                    #undef HAPLA_UPD12_512_ONE
-                }
-            } else {
-                for (ptrdiff_t i = i0; i < i1; ++i) {
-                    const double *qi = Q + i * K;
-                    const float *qo = q_out + i * kp;
-                    const uint8_t a[4] = {z0[2 * i], z1[2 * i], z2[2 * i], z3[2 * i]};
-                    const uint8_t b[4] = {z0[2 * i + 1], z1[2 * i + 1], z2[2 * i + 1], z3[2 * i + 1]};
-                    double ha0, hb0, ha1, hb1, ha2, hb2, ha3, hb3;
-                    hapla_dot2_f64_avx512(P0 + (ptrdiff_t)a[0] * K, P0 + (ptrdiff_t)b[0] * K, qi, K, &ha0, &hb0);
-                    hapla_dot2_f64_avx512(P1 + (ptrdiff_t)a[1] * K, P1 + (ptrdiff_t)b[1] * K, qi, K, &ha1, &hb1);
-                    hapla_dot2_f64_avx512(P2 + (ptrdiff_t)a[2] * K, P2 + (ptrdiff_t)b[2] * K, qi, K, &ha2, &hb2);
-                    hapla_dot2_f64_avx512(P3 + (ptrdiff_t)a[3] * K, P3 + (ptrdiff_t)b[3] * K, qi, K, &ha3, &hb3);
-                    const __m256d hva = _mm256_set_pd(ha3, ha2, ha1, ha0);
-                    const __m256d hvb = _mm256_set_pd(hb3, hb2, hb1, hb0);
-                    const __m256d hprod = _mm256_mul_pd(hva, hvb);
-                    double ra[4], rb[4];
-                    float wa[4], wb[4];
-                    if (__builtin_expect(HAPLA_P4_INV_OK(hprod, hva, hvb), 1)) {
-                        const __m256d inv = _mm256_div_pd(one4, hprod);
-                        const __m256d rva = _mm256_mul_pd(hvb, inv);
-                        const __m256d rvb = _mm256_mul_pd(hva, inv);
-                        _mm256_storeu_pd(ra, rva);
-                        _mm256_storeu_pd(rb, rvb);
-                        _mm_storeu_ps(wa, _mm256_cvtpd_ps(_mm256_min_pd(_mm256_mul_pd(rva, rva), cap4)));
-                        _mm_storeu_ps(wb, _mm256_cvtpd_ps(_mm256_min_pd(_mm256_mul_pd(rvb, rvb), cap4)));
-                    } else {
-                        const double ha[4] = {ha0, ha1, ha2, ha3}, hb[4] = {hb0, hb1, hb2, hb3};
-                        for (int t = 0; t < 4; ++t) {
-                            hapla_inv2(ha[t], hb[t], &ra[t], &rb[t]);
-                            wa[t] = hapla_cap_f32(ra[t] * ra[t], 1e28);
-                            wb[t] = hapla_cap_f32(rb[t] * rb[t], 1e28);
-                        }
-                    }
-                    if (want_ll) HAPLA_P_LL4(hprod, hva, hvb);
-                    for (int t = 0; t < 4; ++t) {
-                        if (a[t] == b[t]) {
-                            obs4[t][a[t]] += 2;
-                            hapla_axpy1_f64_avx512(g4[t] + (ptrdiff_t)a[t] * K, qi, ra[t] + rb[t], K);
-                            hapla_axpy1_f32_avx512(Hf4[t] + (ptrdiff_t)a[t] * kp, qo, hapla_cap_f32((double)wa[t] + (double)wb[t], 1e28), kp);
-                        } else {
-                            obs4[t][a[t]] += 1;
-                            obs4[t][b[t]] += 1;
-                            hapla_axpy2_f64_avx512(
-                                g4[t] + (ptrdiff_t)a[t] * K, g4[t] + (ptrdiff_t)b[t] * K,
-                                qi, ra[t], rb[t], K);
-                            hapla_axpy2_f32_avx512(
-                                Hf4[t] + (ptrdiff_t)a[t] * kp, Hf4[t] + (ptrdiff_t)b[t] * kp,
-                                qo, wa[t], wb[t], kp);
-                        }
-                    }
-                }
+            switch (K) {
+                case 8: { HAPLA_ACC_P_F32_4WIN_X86_BODY(8, 36, hapla_dot4_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_f64_avx512, hapla_axpy1_f32_avx512, hapla_axpy2_f32_avx512) break; }
+                case 10: { HAPLA_ACC_P_F32_4WIN_X86_BODY(10, 55, hapla_dot4_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_f64_avx512, hapla_axpy1_f32_avx512, hapla_axpy2_f32_avx512) break; }
+                case 12: { HAPLA_ACC_P_F32_4WIN_X86_BODY(12, 78, hapla_dot4_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_f64_avx512, hapla_axpy1_f32_avx512, hapla_axpy2_f32_avx512) break; }
+                case 16: { HAPLA_ACC_P_F32_4WIN_X86_BODY(16, 136, hapla_dot4_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_f64_avx512, hapla_axpy1_f32_avx512, hapla_axpy2_f32_avx512) break; }
+                default: { HAPLA_ACC_P_F32_4WIN_X86_BODY(K, kp, hapla_dot4_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_f64_avx512, hapla_axpy1_f32_avx512, hapla_axpy2_f32_avx512) break; }
             }
             for (int b = 0; b < 4; ++b) {
                 const ptrdiff_t ck = (ptrdiff_t)C4[b] * kp;
@@ -2961,9 +2918,253 @@ cdef extern from *:
     #endif
 
     #if HAPLA_AVX2_FMA || HAPLA_AVX512
-    #undef HAPLA_P_LL4
+    #undef HAPLA_ACC_P_4WIN_X86_BODY
+    #undef HAPLA_ACC_P_F32_4WIN_X86_BODY
     #endif
 
+    #if HAPLA_NEON
+    #define HAPLA_P4_INV_OK_NEON(hp01_, hp23_, ha01_, ha23_, hb01_, hb23_) ( \
+        vminvq_u32(vreinterpretq_u32_u64(vandq_u64( \
+            vandq_u64( \
+                vandq_u64(vcgeq_f64((hp01_), tiny2), vcleq_f64((hp01_), hi200)), \
+                vandq_u64(vcgtq_f64((ha01_), zero2), vcgtq_f64((hb01_), zero2))), \
+            vandq_u64( \
+                vandq_u64(vcgeq_f64((hp23_), tiny2), vcleq_f64((hp23_), hi200)), \
+                vandq_u64(vcgtq_f64((ha23_), zero2), vcgtq_f64((hb23_), zero2)))))) != 0)
+
+    #define HAPLA_P_LL4_NEON(hp01_, hp23_, ha01_, ha23_, hb01_, hb23_) do { \
+        const float64x2_t np01_ = vmulq_f64(acc_p01, (hp01_)); \
+        const float64x2_t np23_ = vmulq_f64(acc_p23, (hp23_)); \
+        const uint64x2_t ok01_ = vandq_u64( \
+            vandq_u64( \
+                vandq_u64(vcgeq_f64((hp01_), lo100), vcleq_f64((hp01_), hi100)), \
+                vandq_u64(vcgtq_f64((ha01_), zero2), vcgtq_f64((hb01_), zero2))), \
+            vandq_u64(vcgeq_f64(np01_, lo200), vcleq_f64(np01_, hi200))); \
+        const uint64x2_t ok23_ = vandq_u64( \
+            vandq_u64( \
+                vandq_u64(vcgeq_f64((hp23_), lo100), vcleq_f64((hp23_), hi100)), \
+                vandq_u64(vcgtq_f64((ha23_), zero2), vcgtq_f64((hb23_), zero2))), \
+            vandq_u64(vcgeq_f64(np23_, lo200), vcleq_f64(np23_, hi200))); \
+        if (__builtin_expect(vminvq_u32(vreinterpretq_u32_u64(vandq_u64(ok01_, ok23_))) != 0, 1)) { \
+            acc_p01 = np01_; \
+            acc_p23 = np23_; \
+        } else { \
+            double ap_[4], ha_[4], hb_[4]; \
+            vst1q_f64(ap_, acc_p01); vst1q_f64(ap_ + 2, acc_p23); \
+            vst1q_f64(ha_, (ha01_)); vst1q_f64(ha_ + 2, (ha23_)); \
+            vst1q_f64(hb_, (hb01_)); vst1q_f64(hb_ + 2, (hb23_)); \
+            for (int b_ = 0; b_ < 4; ++b_) { \
+                acc[b_].prod = ap_[b_]; \
+                hapla_log_mul2(&acc[b_], ha_[b_], hb_[b_]); \
+                ap_[b_] = acc[b_].prod; \
+            } \
+            acc_p01 = vld1q_f64(ap_); \
+            acc_p23 = vld1q_f64(ap_ + 2); \
+        } \
+    } while (0)
+
+    #define HAPLA_ACC_P_4WIN_NEON_BODY(KK_EXPR, KP_EXPR) \
+        const int KK = (KK_EXPR), KP = (KP_EXPR); \
+        for (ptrdiff_t i = 0; i < N; ++i) { \
+            const double *qi = Q + i * KK, *qo = q_out + i * KP; \
+            const uint8_t a0 = z0[2 * i], b0 = z0[2 * i + 1]; \
+            const uint8_t a1 = z1[2 * i], b1 = z1[2 * i + 1]; \
+            const uint8_t a2 = z2[2 * i], b2 = z2[2 * i + 1]; \
+            const uint8_t a3 = z3[2 * i], b3 = z3[2 * i + 1]; \
+            float64x2_t hva01, hva23, hvb01, hvb23; \
+            hapla_dot4_neon( \
+                P0 + (ptrdiff_t)a0 * KK, P1 + (ptrdiff_t)a1 * KK, \
+                P2 + (ptrdiff_t)a2 * KK, P3 + (ptrdiff_t)a3 * KK, qi, KK, &hva01, &hva23); \
+            hapla_dot4_neon( \
+                P0 + (ptrdiff_t)b0 * KK, P1 + (ptrdiff_t)b1 * KK, \
+                P2 + (ptrdiff_t)b2 * KK, P3 + (ptrdiff_t)b3 * KK, qi, KK, &hvb01, &hvb23); \
+            const float64x2_t hp01 = vmulq_f64(hva01, hvb01); \
+            const float64x2_t hp23 = vmulq_f64(hva23, hvb23); \
+            double ra[4], rb[4], wa[4], wb[4]; \
+            if (__builtin_expect(HAPLA_P4_INV_OK_NEON(hp01, hp23, hva01, hva23, hvb01, hvb23), 1)) { \
+                const float64x2_t inv01 = vdivq_f64(one2, hp01); \
+                const float64x2_t inv23 = vdivq_f64(one2, hp23); \
+                const float64x2_t rva01 = vmulq_f64(hvb01, inv01); \
+                const float64x2_t rva23 = vmulq_f64(hvb23, inv23); \
+                const float64x2_t rvb01 = vmulq_f64(hva01, inv01); \
+                const float64x2_t rvb23 = vmulq_f64(hva23, inv23); \
+                vst1q_f64(ra, rva01); vst1q_f64(ra + 2, rva23); \
+                vst1q_f64(rb, rvb01); vst1q_f64(rb + 2, rvb23); \
+                vst1q_f64(wa, vminq_f64(vmulq_f64(rva01, rva01), cap2)); \
+                vst1q_f64(wa + 2, vminq_f64(vmulq_f64(rva23, rva23), cap2)); \
+                vst1q_f64(wb, vminq_f64(vmulq_f64(rvb01, rvb01), cap2)); \
+                vst1q_f64(wb + 2, vminq_f64(vmulq_f64(rvb23, rvb23), cap2)); \
+            } else { \
+                double ha[4], hb[4]; \
+                vst1q_f64(ha, hva01); vst1q_f64(ha + 2, hva23); \
+                vst1q_f64(hb, hvb01); vst1q_f64(hb + 2, hvb23); \
+                for (int b_ = 0; b_ < 4; ++b_) { \
+                    hapla_inv2(ha[b_], hb[b_], &ra[b_], &rb[b_]); \
+                    wa[b_] = hapla_cap_f64(ra[b_] * ra[b_], 1e200); \
+                    wb[b_] = hapla_cap_f64(rb[b_] * rb[b_], 1e200); \
+                } \
+            } \
+            if (want_ll) HAPLA_P_LL4_NEON(hp01, hp23, hva01, hva23, hvb01, hvb23); \
+            HAPLA_P4_UPD_F64(G0, H0, O0, a0, b0, 0, KK, KP, hapla_axpy1_f64, hapla_axpy2_f64, hapla_axpy1_f64, hapla_axpy2_f64); \
+            HAPLA_P4_UPD_F64(G1, H1, O1, a1, b1, 1, KK, KP, hapla_axpy1_f64, hapla_axpy2_f64, hapla_axpy1_f64, hapla_axpy2_f64); \
+            HAPLA_P4_UPD_F64(G2, H2, O2, a2, b2, 2, KK, KP, hapla_axpy1_f64, hapla_axpy2_f64, hapla_axpy1_f64, hapla_axpy2_f64); \
+            HAPLA_P4_UPD_F64(G3, H3, O3, a3, b3, 3, KK, KP, hapla_axpy1_f64, hapla_axpy2_f64, hapla_axpy1_f64, hapla_axpy2_f64); \
+        }
+
+    #define HAPLA_ACC_P_F32_4WIN_NEON_BODY(KK_EXPR, KP_EXPR) \
+        const int KK = (KK_EXPR), KP = (KP_EXPR); \
+        for (ptrdiff_t i = i0; i < i1; ++i) { \
+            const double *qi = Q + i * KK; \
+            const float *qo = q_out + i * KP; \
+            const uint8_t a0 = z0[2 * i], b0 = z0[2 * i + 1]; \
+            const uint8_t a1 = z1[2 * i], b1 = z1[2 * i + 1]; \
+            const uint8_t a2 = z2[2 * i], b2 = z2[2 * i + 1]; \
+            const uint8_t a3 = z3[2 * i], b3 = z3[2 * i + 1]; \
+            float64x2_t hva01, hva23, hvb01, hvb23; \
+            hapla_dot4_neon( \
+                P0 + (ptrdiff_t)a0 * KK, P1 + (ptrdiff_t)a1 * KK, \
+                P2 + (ptrdiff_t)a2 * KK, P3 + (ptrdiff_t)a3 * KK, qi, KK, &hva01, &hva23); \
+            hapla_dot4_neon( \
+                P0 + (ptrdiff_t)b0 * KK, P1 + (ptrdiff_t)b1 * KK, \
+                P2 + (ptrdiff_t)b2 * KK, P3 + (ptrdiff_t)b3 * KK, qi, KK, &hvb01, &hvb23); \
+            const float64x2_t hp01 = vmulq_f64(hva01, hvb01); \
+            const float64x2_t hp23 = vmulq_f64(hva23, hvb23); \
+            double ra[4], rb[4]; \
+            float wa[4], wb[4]; \
+            if (__builtin_expect(HAPLA_P4_INV_OK_NEON(hp01, hp23, hva01, hva23, hvb01, hvb23), 1)) { \
+                const float64x2_t inv01 = vdivq_f64(one2, hp01); \
+                const float64x2_t inv23 = vdivq_f64(one2, hp23); \
+                const float64x2_t rva01 = vmulq_f64(hvb01, inv01); \
+                const float64x2_t rva23 = vmulq_f64(hvb23, inv23); \
+                const float64x2_t rvb01 = vmulq_f64(hva01, inv01); \
+                const float64x2_t rvb23 = vmulq_f64(hva23, inv23); \
+                vst1q_f64(ra, rva01); vst1q_f64(ra + 2, rva23); \
+                vst1q_f64(rb, rvb01); vst1q_f64(rb + 2, rvb23); \
+                vst1q_f32(wa, vcombine_f32( \
+                    vcvt_f32_f64(vminq_f64(vmulq_f64(rva01, rva01), cap2)), \
+                    vcvt_f32_f64(vminq_f64(vmulq_f64(rva23, rva23), cap2)))); \
+                vst1q_f32(wb, vcombine_f32( \
+                    vcvt_f32_f64(vminq_f64(vmulq_f64(rvb01, rvb01), cap2)), \
+                    vcvt_f32_f64(vminq_f64(vmulq_f64(rvb23, rvb23), cap2)))); \
+            } else { \
+                double ha[4], hb[4]; \
+                vst1q_f64(ha, hva01); vst1q_f64(ha + 2, hva23); \
+                vst1q_f64(hb, hvb01); vst1q_f64(hb + 2, hvb23); \
+                for (int b_ = 0; b_ < 4; ++b_) { \
+                    hapla_inv2(ha[b_], hb[b_], &ra[b_], &rb[b_]); \
+                    wa[b_] = hapla_cap_f32(ra[b_] * ra[b_], 1e28); \
+                    wb[b_] = hapla_cap_f32(rb[b_] * rb[b_], 1e28); \
+                } \
+            } \
+            if (want_ll) HAPLA_P_LL4_NEON(hp01, hp23, hva01, hva23, hvb01, hvb23); \
+            HAPLA_P4_UPD_F32(G0, F0, O0, a0, b0, 0, KK, KP, hapla_axpy1_f64, hapla_axpy2_f64, hapla_axpy1_f32, hapla_axpy2_f32); \
+            HAPLA_P4_UPD_F32(G1, F1, O1, a1, b1, 1, KK, KP, hapla_axpy1_f64, hapla_axpy2_f64, hapla_axpy1_f32, hapla_axpy2_f32); \
+            HAPLA_P4_UPD_F32(G2, F2, O2, a2, b2, 2, KK, KP, hapla_axpy1_f64, hapla_axpy2_f64, hapla_axpy1_f32, hapla_axpy2_f32); \
+            HAPLA_P4_UPD_F32(G3, F3, O3, a3, b3, 3, KK, KP, hapla_axpy1_f64, hapla_axpy2_f64, hapla_axpy1_f32, hapla_axpy2_f32); \
+        }
+
+    // 4-window batched ARM64 NEON SQP P accumulation (f64)
+    static void hapla_acc_P_4win_neon(
+            const uint8_t *const *z4, const double *const *p4,
+            const double *__restrict Q, const double *__restrict q_out,
+            double *const *g4, double *const *H4, int *const *obs4,
+            double *ll4, ptrdiff_t N, int K, int kp, int want_ll) {
+        const float64x2_t zero2 = vdupq_n_f64(0.0);
+        const float64x2_t one2 = vdupq_n_f64(1.0);
+        const float64x2_t cap2 = vdupq_n_f64(1e200);
+        const float64x2_t tiny2 = vdupq_n_f64(1e-200);
+        const float64x2_t lo100 = vdupq_n_f64(1e-100), hi100 = vdupq_n_f64(1e100);
+        const float64x2_t lo200 = vdupq_n_f64(1e-200), hi200 = vdupq_n_f64(1e200);
+        const uint8_t *z0 = z4[0], *z1 = z4[1], *z2 = z4[2], *z3 = z4[3];
+        const double *P0 = p4[0], *P1 = p4[1], *P2 = p4[2], *P3 = p4[3];
+        double *G0 = g4[0], *G1 = g4[1], *G2 = g4[2], *G3 = g4[3];
+        double *H0 = H4[0], *H1 = H4[1], *H2 = H4[2], *H3 = H4[3];
+        int *O0 = obs4[0], *O1 = obs4[1], *O2 = obs4[2], *O3 = obs4[3];
+        hapla_log_acc acc[4];
+        float64x2_t acc_p01 = one2, acc_p23 = one2;
+        if (want_ll) {
+            for (int b = 0; b < 4; ++b) hapla_log_init(&acc[b]);
+        }
+        switch (K) {
+            case 2: { HAPLA_ACC_P_4WIN_NEON_BODY(2, 3) break; }
+            case 3: { HAPLA_ACC_P_4WIN_NEON_BODY(3, 6) break; }
+            case 4: { HAPLA_ACC_P_4WIN_NEON_BODY(4, 10) break; }
+            case 5: { HAPLA_ACC_P_4WIN_NEON_BODY(5, 15) break; }
+            case 6: { HAPLA_ACC_P_4WIN_NEON_BODY(6, 21) break; }
+            case 7: { HAPLA_ACC_P_4WIN_NEON_BODY(7, 28) break; }
+            case 8: { HAPLA_ACC_P_4WIN_NEON_BODY(8, 36) break; }
+            case 10: { HAPLA_ACC_P_4WIN_NEON_BODY(10, 55) break; }
+            case 12: { HAPLA_ACC_P_4WIN_NEON_BODY(12, 78) break; }
+            case 16: { HAPLA_ACC_P_4WIN_NEON_BODY(16, 136) break; }
+            default: { HAPLA_ACC_P_4WIN_NEON_BODY(K, kp) break; }
+        }
+        if (want_ll) {
+            double ap[4];
+            vst1q_f64(ap, acc_p01); vst1q_f64(ap + 2, acc_p23);
+            for (int b = 0; b < 4; ++b) {
+                acc[b].prod = ap[b];
+                ll4[b] = hapla_log_finish(&acc[b]);
+            }
+        }
+    }
+
+    // 4-window batched ARM64 NEON SQP P accumulation (f32 Hessians for K >= 8)
+    static void hapla_acc_P_f32_4win_neon(
+            const uint8_t *const *z4, const double *const *p4,
+            const double *__restrict Q, const float *__restrict q_out,
+            double *const *g4, double *const *H4, float *const *Hf4,
+            int *const *obs4, const int *C4, double *ll4,
+            ptrdiff_t N, int K, int kp, int want_ll) {
+        const float64x2_t zero2 = vdupq_n_f64(0.0);
+        const float64x2_t one2 = vdupq_n_f64(1.0);
+        const float64x2_t cap2 = vdupq_n_f64(1e28);
+        const float64x2_t tiny2 = vdupq_n_f64(1e-200);
+        const float64x2_t lo100 = vdupq_n_f64(1e-100), hi100 = vdupq_n_f64(1e100);
+        const float64x2_t lo200 = vdupq_n_f64(1e-200), hi200 = vdupq_n_f64(1e200);
+        const uint8_t *z0 = z4[0], *z1 = z4[1], *z2 = z4[2], *z3 = z4[3];
+        const double *P0 = p4[0], *P1 = p4[1], *P2 = p4[2], *P3 = p4[3];
+        double *G0 = g4[0], *G1 = g4[1], *G2 = g4[2], *G3 = g4[3];
+        float *F0 = Hf4[0], *F1 = Hf4[1], *F2 = Hf4[2], *F3 = Hf4[3];
+        int *O0 = obs4[0], *O1 = obs4[1], *O2 = obs4[2], *O3 = obs4[3];
+        hapla_log_acc acc[4];
+        float64x2_t acc_p01 = one2, acc_p23 = one2;
+        if (want_ll) {
+            for (int b = 0; b < 4; ++b) hapla_log_init(&acc[b]);
+        }
+        for (ptrdiff_t i0 = 0; i0 < N; i0 += 1024) {
+            const ptrdiff_t i1 = i0 + 1024 < N ? i0 + 1024 : N;
+            for (int b = 0; b < 4; ++b)
+                memset(Hf4[b], 0, (size_t)C4[b] * (size_t)kp * sizeof(float));
+            switch (K) {
+                case 8: { HAPLA_ACC_P_F32_4WIN_NEON_BODY(8, 36) break; }
+                case 10: { HAPLA_ACC_P_F32_4WIN_NEON_BODY(10, 55) break; }
+                case 12: { HAPLA_ACC_P_F32_4WIN_NEON_BODY(12, 78) break; }
+                case 16: { HAPLA_ACC_P_F32_4WIN_NEON_BODY(16, 136) break; }
+                default: { HAPLA_ACC_P_F32_4WIN_NEON_BODY(K, kp) break; }
+            }
+            for (int b = 0; b < 4; ++b) {
+                const ptrdiff_t ck = (ptrdiff_t)C4[b] * kp;
+                double *Hw = H4[b];
+                const float *Hf = Hf4[b];
+                HAPLA_OMP_SIMD(omp simd)
+                for (ptrdiff_t t = 0; t < ck; ++t) Hw[t] += (double)Hf[t];
+            }
+        }
+        if (want_ll) {
+            double ap[4];
+            vst1q_f64(ap, acc_p01); vst1q_f64(ap + 2, acc_p23);
+            for (int b = 0; b < 4; ++b) {
+                acc[b].prod = ap[b];
+                ll4[b] = hapla_log_finish(&acc[b]);
+            }
+        }
+    }
+    #undef HAPLA_ACC_P_4WIN_NEON_BODY
+    #undef HAPLA_ACC_P_F32_4WIN_NEON_BODY
+    #endif
+
+    #undef HAPLA_P4_UPD_F64
+    #undef HAPLA_P4_UPD_F32
     #undef HAPLA_ACC_P_PAIR_BODY
     #undef HAPLA_ACC_P_F64_BODY
     #undef HAPLA_ACC_P_F32_BODY
@@ -3020,6 +3221,12 @@ cdef extern from *:
             return;
         }
         #endif
+        #if HAPLA_NEON
+        if (simd >= 1) {
+            hapla_acc_P_4win_neon(z4, p4, Q, q_out, g4, H4, obs4, ll4, N, K, kp, want_ll);
+            return;
+        }
+        #endif
         (void)z4; (void)p4; (void)Q; (void)q_out; (void)g4; (void)H4;
         (void)obs4; (void)ll4; (void)N; (void)K; (void)kp; (void)want_ll; (void)simd;
     }
@@ -3040,6 +3247,13 @@ cdef extern from *:
         #if HAPLA_AVX2_FMA
         if (simd >= 1) {
             hapla_acc_P_f32_4win_avx2(
+                z4, p4, Q, q_out, g4, H4, Hf4, obs4, C4, ll4, N, K, kp, want_ll);
+            return;
+        }
+        #endif
+        #if HAPLA_NEON
+        if (simd >= 1) {
+            hapla_acc_P_f32_4win_neon(
                 z4, p4, Q, q_out, g4, H4, Hf4, obs4, C4, ll4, N, K, kp, want_ll);
             return;
         }
@@ -3241,6 +3455,32 @@ cdef extern from *:
         }
     }
 
+    #define HAPLA_Q4_SLOW_LOOP(gi_, hi_, KK_, KP_, CAP_, CAP_FN_, AXPY_G1_, AXPY_G2_, AXPY_H1_, AXPY_H2_, SLOW_FN_) do { \
+        const uint8_t as_[4] = {a0, a1, a2, a3}, bs_[4] = {b0, b1, b2, b3}; \
+        for (int b_ = 0; b_ < 4; ++b_) { \
+            const double wb_ = wt4[b_]; \
+            if (as_[b_] == bs_[b_]) { \
+                if (ha[b_] >= 1e-300) { \
+                    const double r0_ = 1.0 / ha[b_], rs0_ = sas[b_] * r0_; \
+                    AXPY_G1_((gi_), pas[b_], 2.0 * wb_ * r0_, (KK_)); \
+                    AXPY_H1_((hi_), oas[b_], CAP_FN_(2.0 * wb_ * rs0_ * rs0_, (CAP_)), (KP_)); \
+                } else { \
+                    SLOW_FN_((gi_), (hi_), pas[b_], oas[b_], sas[b_], ha[b_], 2.0 * wb_, (KK_), (KP_)); \
+                } \
+            } else if (ha[b_] >= 1e-300 && hb[b_] >= 1e-300) { \
+                double r0_, r1_; \
+                hapla_inv2(ha[b_], hb[b_], &r0_, &r1_); \
+                const double rs0_ = sas[b_] * r0_, rs1_ = sbs[b_] * r1_; \
+                AXPY_G2_((gi_), pas[b_], pbs[b_], wb_ * r0_, wb_ * r1_, (KK_)); \
+                AXPY_H2_((hi_), oas[b_], obs[b_], \
+                    CAP_FN_(wb_ * rs0_ * rs0_, (CAP_)), CAP_FN_(wb_ * rs1_ * rs1_, (CAP_)), (KP_)); \
+            } else { \
+                SLOW_FN_((gi_), (hi_), pas[b_], oas[b_], sas[b_], ha[b_], wb_, (KK_), (KP_)); \
+                SLOW_FN_((gi_), (hi_), pbs[b_], obs[b_], sbs[b_], hb[b_], wb_, (KK_), (KP_)); \
+            } \
+        } \
+    } while (0)
+
     #if HAPLA_AVX2_FMA || HAPLA_AVX512
     // Helper macro: update one sample's log-likelihood accumulator across 4 windows from hprod
     #define HAPLA_Q_LL4(hprod_, hva_, hvb_, ok_range_, ac_) do { \
@@ -3260,55 +3500,102 @@ cdef extern from *:
         } \
     } while (0)
 
-    // Branchless homozygous Hessian cap matching HAPLA_ACC_Q_BODY's min(2*rs^2, CAP)
-    #define HAPLA_Q4_WEIGHTS_F64(rsa_, rsb_, cap4_, a0_, b0_, a1_, b1_, a2_, b2_, a3_, b3_, wa_, wb_) do { \
+    // Branchless homozygous Hessian cap matching HAPLA_ACC_Q_BODY's min(2*wt*rs^2, CAP)
+    #define HAPLA_Q4_WEIGHTS_F64(wv_, rsa_, rsb_, cap4_, a0_, b0_, a1_, b1_, a2_, b2_, a3_, b3_, wa_, wb_) do { \
         const __m256d eq_ = _mm256_castsi256_pd(_mm256_set_epi64x( \
             -(int64_t)((a3_) == (b3_)), -(int64_t)((a2_) == (b2_)), \
             -(int64_t)((a1_) == (b1_)), -(int64_t)((a0_) == (b0_)))); \
-        const __m256d wa0_ = _mm256_min_pd(_mm256_mul_pd((rsa_), (rsa_)), (cap4_)); \
-        const __m256d wb0_ = _mm256_min_pd(_mm256_mul_pd((rsb_), (rsb_)), (cap4_)); \
+        const __m256d wa0_ = _mm256_min_pd(_mm256_mul_pd(_mm256_mul_pd((wv_), (rsa_)), (rsa_)), (cap4_)); \
+        const __m256d wb0_ = _mm256_min_pd(_mm256_mul_pd(_mm256_mul_pd((wv_), (rsb_)), (rsb_)), (cap4_)); \
         const __m256d wav_ = _mm256_blendv_pd(wa0_, _mm256_min_pd(_mm256_add_pd(wa0_, wb0_), (cap4_)), eq_); \
         const __m256d wbv_ = _mm256_andnot_pd(eq_, wb0_); \
         _mm256_storeu_pd((wa_), wav_); \
         _mm256_storeu_pd((wb_), wbv_); \
     } while (0)
 
-    #define HAPLA_Q4_WEIGHTS_F32(rsa_, rsb_, cap4_, a0_, b0_, a1_, b1_, a2_, b2_, a3_, b3_, wa_, wb_) do { \
+    #define HAPLA_Q4_WEIGHTS_F32(wv_, rsa_, rsb_, cap4_, a0_, b0_, a1_, b1_, a2_, b2_, a3_, b3_, wa_, wb_) do { \
         const __m256d eq_ = _mm256_castsi256_pd(_mm256_set_epi64x( \
             -(int64_t)((a3_) == (b3_)), -(int64_t)((a2_) == (b2_)), \
             -(int64_t)((a1_) == (b1_)), -(int64_t)((a0_) == (b0_)))); \
-        const __m256d wa0_ = _mm256_min_pd(_mm256_mul_pd((rsa_), (rsa_)), (cap4_)); \
-        const __m256d wb0_ = _mm256_min_pd(_mm256_mul_pd((rsb_), (rsb_)), (cap4_)); \
+        const __m256d wa0_ = _mm256_min_pd(_mm256_mul_pd(_mm256_mul_pd((wv_), (rsa_)), (rsa_)), (cap4_)); \
+        const __m256d wb0_ = _mm256_min_pd(_mm256_mul_pd(_mm256_mul_pd((wv_), (rsb_)), (rsb_)), (cap4_)); \
         const __m256d wav_ = _mm256_blendv_pd(wa0_, _mm256_min_pd(_mm256_add_pd(wa0_, wb0_), (cap4_)), eq_); \
         const __m256d wbv_ = _mm256_andnot_pd(eq_, wb0_); \
         _mm_storeu_ps((wa_), _mm256_cvtpd_ps(wav_)); \
         _mm_storeu_ps((wb_), _mm256_cvtpd_ps(wbv_)); \
     } while (0)
 
-    #define HAPLA_Q4_SLOW_LOOP(gi_, hi_, KK_, KP_, CAP_, CAP_FN_, AXPY_G1_, AXPY_G2_, AXPY_H1_, AXPY_H2_, SLOW_FN_) do { \
-        const uint8_t as_[4] = {a0, a1, a2, a3}, bs_[4] = {b0, b1, b2, b3}; \
-        for (int b_ = 0; b_ < 4; ++b_) { \
-            if (as_[b_] == bs_[b_]) { \
-                if (ha[b_] >= 1e-300) { \
-                    const double r0_ = 1.0 / ha[b_], rs0_ = sas[b_] * r0_; \
-                    AXPY_G1_((gi_), pas[b_], 2.0 * r0_, (KK_)); \
-                    AXPY_H1_((hi_), oas[b_], CAP_FN_(2.0 * rs0_ * rs0_, (CAP_)), (KP_)); \
+    #define HAPLA_ACC_Q_4WIN_X86_BODY(H_TYPE, H_PTR_EXPR, CAP_LIT, CAP_FN, WEIGHTS_MAC, SLOW_FN, KK_EXPR, KP_EXPR, DOT4, AXPY_G1, AXPY_G2, AXPY_H1, AXPY_H2, AXPY8_G, AXPY8_H) \
+        const int KK = (KK_EXPR), KP = (KP_EXPR); \
+        const __m256d wv = _mm256_loadu_pd(wt4); \
+        for (ptrdiff_t i = i0; i < i1; ++i) { \
+            const int fixed = (y != NULL && y[i] > 0); \
+            if (fixed && !score) continue; \
+            const double *qi = Q + i * KK; \
+            double *gi = gq + i * KK; \
+            H_TYPE *hi = (H_PTR_EXPR); \
+            const uint8_t a0 = z0[2 * i], b0 = z0[2 * i + 1]; \
+            const uint8_t a1 = z1[2 * i], b1 = z1[2 * i + 1]; \
+            const uint8_t a2 = z2[2 * i], b2 = z2[2 * i + 1]; \
+            const uint8_t a3 = z3[2 * i], b3 = z3[2 * i + 1]; \
+            const double *pa0 = P0 + (ptrdiff_t)a0 * KK, *pb0 = P0 + (ptrdiff_t)b0 * KK; \
+            const double *pa1 = P1 + (ptrdiff_t)a1 * KK, *pb1 = P1 + (ptrdiff_t)b1 * KK; \
+            const double *pa2 = P2 + (ptrdiff_t)a2 * KK, *pb2 = P2 + (ptrdiff_t)b2 * KK; \
+            const double *pa3 = P3 + (ptrdiff_t)a3 * KK, *pb3 = P3 + (ptrdiff_t)b3 * KK; \
+            const __m256d hva = DOT4(pa0, pa1, pa2, pa3, qi, KK); \
+            const __m256d hvb = DOT4(pb0, pb1, pb2, pb3, qi, KK); \
+            const __m256d hprod = _mm256_mul_pd(hva, hvb); \
+            const int ok = _mm256_movemask_pd(_mm256_and_pd( \
+                _mm256_and_pd(_mm256_cmp_pd(hprod, tiny200, _CMP_GE_OQ), \
+                              _mm256_cmp_pd(_mm256_min_pd(hva, hvb), tiny300, _CMP_GE_OQ)), \
+                _mm256_cmp_pd(_mm256_max_pd(hva, hvb), hi10, _CMP_LE_OQ))) == 0xF; \
+            if (score) { \
+                if (acc_blk != NULL) { \
+                    HAPLA_Q_LL4(hprod, hva, hvb, ok, acc_blk + (i - i0)); \
                 } else { \
-                    SLOW_FN_((gi_), (hi_), pas[b_], oas[b_], sas[b_], ha[b_], 2.0, (KK_), (KP_)); \
+                    double ha_[4], hb_[4]; \
+                    _mm256_storeu_pd(ha_, hva); _mm256_storeu_pd(hb_, hvb); \
+                    double ls_ = 0.0; \
+                    for (int b_ = 0; b_ < 4; ++b_) { \
+                        const double hp_ = ha_[b_] * hb_[b_]; \
+                        if (__builtin_expect(ok && hp_ >= 1e-200 && hp_ <= 1e200, 1)) \
+                            ls_ += wt4[b_] * log(hp_); \
+                        else \
+                            ls_ += wt4[b_] * (log(ha_[b_]) + log(hb_[b_])); \
+                    } \
+                    s_ll[i] += ls_; \
                 } \
-            } else if (ha[b_] >= 1e-300 && hb[b_] >= 1e-300) { \
-                double r0_, r1_; \
-                hapla_inv2(ha[b_], hb[b_], &r0_, &r1_); \
-                const double rs0_ = sas[b_] * r0_, rs1_ = sbs[b_] * r1_; \
-                AXPY_G2_((gi_), pas[b_], pbs[b_], r0_, r1_, (KK_)); \
-                AXPY_H2_((hi_), oas[b_], obs[b_], \
-                    CAP_FN_(rs0_ * rs0_, (CAP_)), CAP_FN_(rs1_ * rs1_, (CAP_)), (KP_)); \
-            } else { \
-                SLOW_FN_((gi_), (hi_), pas[b_], oas[b_], sas[b_], ha[b_], 1.0, (KK_), (KP_)); \
-                SLOW_FN_((gi_), (hi_), pbs[b_], obs[b_], sbs[b_], hb[b_], 1.0, (KK_), (KP_)); \
             } \
-        } \
-    } while (0)
+            if (fixed) continue; \
+            const H_TYPE *oa0 = O0 + (ptrdiff_t)a0 * KP, *ob0 = O0 + (ptrdiff_t)b0 * KP; \
+            const H_TYPE *oa1 = O1 + (ptrdiff_t)a1 * KP, *ob1 = O1 + (ptrdiff_t)b1 * KP; \
+            const H_TYPE *oa2 = O2 + (ptrdiff_t)a2 * KP, *ob2 = O2 + (ptrdiff_t)b2 * KP; \
+            const H_TYPE *oa3 = O3 + (ptrdiff_t)a3 * KP, *ob3 = O3 + (ptrdiff_t)b3 * KP; \
+            if (__builtin_expect(!ok, 0)) { \
+                double ha[4], hb[4]; \
+                _mm256_storeu_pd(ha, hva); _mm256_storeu_pd(hb, hvb); \
+                const double *pas[4] = {pa0, pa1, pa2, pa3}, *pbs[4] = {pb0, pb1, pb2, pb3}; \
+                const H_TYPE *oas[4] = {oa0, oa1, oa2, oa3}, *obs[4] = {ob0, ob1, ob2, ob3}; \
+                const double sas[4] = {S0[a0], S1[a1], S2[a2], S3[a3]}; \
+                const double sbs[4] = {S0[b0], S1[b1], S2[b2], S3[b3]}; \
+                HAPLA_Q4_SLOW_LOOP( \
+                    gi, hi, KK, KP, CAP_LIT, CAP_FN, \
+                    AXPY_G1, AXPY_G2, AXPY_H1, AXPY_H2, SLOW_FN); \
+                continue; \
+            } \
+            const __m256d inv = _mm256_div_pd(one4, hprod); \
+            const __m256d rva0 = _mm256_mul_pd(hvb, inv); \
+            const __m256d rvb0 = _mm256_mul_pd(hva, inv); \
+            const __m256d rsa = _mm256_mul_pd(_mm256_set_pd(S3[a3], S2[a2], S1[a1], S0[a0]), rva0); \
+            const __m256d rsb = _mm256_mul_pd(_mm256_set_pd(S3[b3], S2[b2], S1[b1], S0[b0]), rvb0); \
+            double ra[4], rb[4]; \
+            H_TYPE wa[4], wb[4]; \
+            _mm256_storeu_pd(ra, _mm256_mul_pd(wv, rva0)); \
+            _mm256_storeu_pd(rb, _mm256_mul_pd(wv, rvb0)); \
+            WEIGHTS_MAC(wv, rsa, rsb, cap4, a0, b0, a1, b1, a2, b2, a3, b3, wa, wb); \
+            AXPY8_G(gi, pa0, pa1, pa2, pa3, pb0, pb1, pb2, pb3, ra, rb, KK); \
+            AXPY8_H(hi, oa0, oa1, oa2, oa3, ob0, ob1, ob2, ob3, wa, wb, KP); \
+        }
     #endif
 
     #if HAPLA_AVX2_FMA
@@ -3355,7 +3642,8 @@ cdef extern from *:
             const double *const *o4, const double *const *s4,
             const double *__restrict Q, double *__restrict gq,
             double *__restrict hq, const uint8_t *__restrict y,
-            hapla_log_acc *__restrict acc_blk,
+            double *__restrict s_ll, hapla_log_acc *__restrict acc_blk,
+            const double *__restrict wt4,
             ptrdiff_t i0, ptrdiff_t i1, int K, int kp, int score) {
         const __m256d one4 = _mm256_set1_pd(1.0);
         const __m256d cap4 = _mm256_set1_pd(1e200);
@@ -3366,228 +3654,18 @@ cdef extern from *:
         const double *P0 = p4[0], *P1 = p4[1], *P2 = p4[2], *P3 = p4[3];
         const double *O0 = o4[0], *O1 = o4[1], *O2 = o4[2], *O3 = o4[3];
         const double *S0 = s4[0], *S1 = s4[1], *S2 = s4[2], *S3 = s4[3];
-        if (K == 5) {
-            for (ptrdiff_t i = i0; i < i1; ++i) {
-                const int fixed = (y != NULL && y[i] > 0);
-                if (fixed && !score) continue;
-                const double *qi = Q + i * 5;
-                double *gi = gq + i * 5;
-                double *hi = hq + i * 15;
-                const __m256d qv = _mm256_loadu_pd(qi);
-                const double q4 = qi[4];
-                const uint8_t a0 = z0[2 * i], b0 = z0[2 * i + 1];
-                const uint8_t a1 = z1[2 * i], b1 = z1[2 * i + 1];
-                const uint8_t a2 = z2[2 * i], b2 = z2[2 * i + 1];
-                const uint8_t a3 = z3[2 * i], b3 = z3[2 * i + 1];
-                const double *pa0 = P0 + (ptrdiff_t)a0 * 5, *pb0 = P0 + (ptrdiff_t)b0 * 5;
-                const double *pa1 = P1 + (ptrdiff_t)a1 * 5, *pb1 = P1 + (ptrdiff_t)b1 * 5;
-                const double *pa2 = P2 + (ptrdiff_t)a2 * 5, *pb2 = P2 + (ptrdiff_t)b2 * 5;
-                const double *pa3 = P3 + (ptrdiff_t)a3 * 5, *pb3 = P3 + (ptrdiff_t)b3 * 5;
-                const __m256d va0 = _mm256_loadu_pd(pa0), vb0 = _mm256_loadu_pd(pb0);
-                const __m256d va1 = _mm256_loadu_pd(pa1), vb1 = _mm256_loadu_pd(pb1);
-                const __m256d va2 = _mm256_loadu_pd(pa2), vb2 = _mm256_loadu_pd(pb2);
-                const __m256d va3 = _mm256_loadu_pd(pa3), vb3 = _mm256_loadu_pd(pb3);
-                const __m256d hva = _mm256_set_pd(
-                    hapla_hsum256_pd(_mm256_mul_pd(qv, va3)) + pa3[4] * q4,
-                    hapla_hsum256_pd(_mm256_mul_pd(qv, va2)) + pa2[4] * q4,
-                    hapla_hsum256_pd(_mm256_mul_pd(qv, va1)) + pa1[4] * q4,
-                    hapla_hsum256_pd(_mm256_mul_pd(qv, va0)) + pa0[4] * q4);
-                const __m256d hvb = _mm256_set_pd(
-                    hapla_hsum256_pd(_mm256_mul_pd(qv, vb3)) + pb3[4] * q4,
-                    hapla_hsum256_pd(_mm256_mul_pd(qv, vb2)) + pb2[4] * q4,
-                    hapla_hsum256_pd(_mm256_mul_pd(qv, vb1)) + pb1[4] * q4,
-                    hapla_hsum256_pd(_mm256_mul_pd(qv, vb0)) + pb0[4] * q4);
-                const __m256d hprod = _mm256_mul_pd(hva, hvb);
-                const int ok = _mm256_movemask_pd(_mm256_and_pd(
-                    _mm256_and_pd(_mm256_cmp_pd(hprod, tiny200, _CMP_GE_OQ),
-                                  _mm256_cmp_pd(_mm256_min_pd(hva, hvb), tiny300, _CMP_GE_OQ)),
-                    _mm256_cmp_pd(_mm256_max_pd(hva, hvb), hi10, _CMP_LE_OQ))) == 0xF;
-                if (score) HAPLA_Q_LL4(hprod, hva, hvb, ok, acc_blk + (i - i0));
-                if (fixed) continue;
-                if (__builtin_expect(!ok, 0)) {
-                    double ha[4], hb[4];
-                    _mm256_storeu_pd(ha, hva); _mm256_storeu_pd(hb, hvb);
-                    const double *pas[4] = {pa0, pa1, pa2, pa3}, *pbs[4] = {pb0, pb1, pb2, pb3};
-                    const double *oas[4] = {O0 + (ptrdiff_t)a0 * 15, O1 + (ptrdiff_t)a1 * 15,
-                                            O2 + (ptrdiff_t)a2 * 15, O3 + (ptrdiff_t)a3 * 15};
-                    const double *obs[4] = {O0 + (ptrdiff_t)b0 * 15, O1 + (ptrdiff_t)b1 * 15,
-                                            O2 + (ptrdiff_t)b2 * 15, O3 + (ptrdiff_t)b3 * 15};
-                    const double sas[4] = {S0[a0], S1[a1], S2[a2], S3[a3]};
-                    const double sbs[4] = {S0[b0], S1[b1], S2[b2], S3[b3]};
-                    HAPLA_Q4_SLOW_LOOP(
-                        gi, hi, 5, 15, 1e200, hapla_cap_f64,
-                        hapla_axpy1_f64_avx2, hapla_axpy2_q_f64_avx2,
-                        hapla_axpy1_f64_avx2, hapla_axpy2_q_f64_avx2, hapla_acc_Q_slow_f64);
-                    continue;
-                }
-                const __m256d inv = _mm256_div_pd(one4, hprod);
-                const __m256d rva = _mm256_mul_pd(hvb, inv);
-                const __m256d rvb = _mm256_mul_pd(hva, inv);
-                const __m256d rsa = _mm256_mul_pd(_mm256_set_pd(S3[a3], S2[a2], S1[a1], S0[a0]), rva);
-                const __m256d rsb = _mm256_mul_pd(_mm256_set_pd(S3[b3], S2[b2], S1[b1], S0[b0]), rvb);
-                double ra[4], rb[4], wa[4], wb[4];
-                _mm256_storeu_pd(ra, rva);
-                _mm256_storeu_pd(rb, rvb);
-                HAPLA_Q4_WEIGHTS_F64(rsa, rsb, cap4, a0, b0, a1, b1, a2, b2, a3, b3, wa, wb);
-
-                __m256d gv = _mm256_loadu_pd(gi);
-                gv = _mm256_fmadd_pd(_mm256_set1_pd(ra[0]), va0, gv);
-                gv = _mm256_fmadd_pd(_mm256_set1_pd(rb[0]), vb0, gv);
-                gv = _mm256_fmadd_pd(_mm256_set1_pd(ra[1]), va1, gv);
-                gv = _mm256_fmadd_pd(_mm256_set1_pd(rb[1]), vb1, gv);
-                gv = _mm256_fmadd_pd(_mm256_set1_pd(ra[2]), va2, gv);
-                gv = _mm256_fmadd_pd(_mm256_set1_pd(rb[2]), vb2, gv);
-                gv = _mm256_fmadd_pd(_mm256_set1_pd(ra[3]), va3, gv);
-                gv = _mm256_fmadd_pd(_mm256_set1_pd(rb[3]), vb3, gv);
-                _mm256_storeu_pd(gi, gv);
-                gi[4] += ra[0] * pa0[4] + rb[0] * pb0[4] + ra[1] * pa1[4] + rb[1] * pb1[4]
-                       + ra[2] * pa2[4] + rb[2] * pb2[4] + ra[3] * pa3[4] + rb[3] * pb3[4];
-
-                __m256d h0 = _mm256_loadu_pd(hi + 0);
-                __m256d h1 = _mm256_loadu_pd(hi + 4);
-                __m256d h2 = _mm256_loadu_pd(hi + 8);
-                __m128d h3 = _mm_loadu_pd(hi + 12);
-                double h14 = hi[14];
-                #define HAPLA_QH5(Ox, ax, bx, k_) do { \
-                    const double *oa = (Ox) + (ptrdiff_t)(ax) * 15; \
-                    const double *ob = (Ox) + (ptrdiff_t)(bx) * 15; \
-                    const __m256d sa = _mm256_set1_pd(wa[k_]), sb = _mm256_set1_pd(wb[k_]); \
-                    h0 = _mm256_fmadd_pd(sa, _mm256_loadu_pd(oa + 0), h0); \
-                    h0 = _mm256_fmadd_pd(sb, _mm256_loadu_pd(ob + 0), h0); \
-                    h1 = _mm256_fmadd_pd(sa, _mm256_loadu_pd(oa + 4), h1); \
-                    h1 = _mm256_fmadd_pd(sb, _mm256_loadu_pd(ob + 4), h1); \
-                    h2 = _mm256_fmadd_pd(sa, _mm256_loadu_pd(oa + 8), h2); \
-                    h2 = _mm256_fmadd_pd(sb, _mm256_loadu_pd(ob + 8), h2); \
-                    h3 = _mm_fmadd_pd(_mm256_castpd256_pd128(sa), _mm_loadu_pd(oa + 12), h3); \
-                    h3 = _mm_fmadd_pd(_mm256_castpd256_pd128(sb), _mm_loadu_pd(ob + 12), h3); \
-                    h14 += wa[k_] * oa[14] + wb[k_] * ob[14]; \
-                } while (0)
-                HAPLA_QH5(O0, a0, b0, 0);
-                HAPLA_QH5(O1, a1, b1, 1);
-                HAPLA_QH5(O2, a2, b2, 2);
-                HAPLA_QH5(O3, a3, b3, 3);
-                #undef HAPLA_QH5
-                _mm256_storeu_pd(hi + 0, h0);
-                _mm256_storeu_pd(hi + 4, h1);
-                _mm256_storeu_pd(hi + 8, h2);
-                _mm_storeu_pd(hi + 12, h3);
-                hi[14] = h14;
-            }
-            return;
-        }
-        for (ptrdiff_t i = i0; i < i1; ++i) {
-            const int fixed = (y != NULL && y[i] > 0);
-            if (fixed && !score) continue;
-            const double *qi = Q + i * K;
-            double *gi = gq + i * K;
-            double *hi = hq + i * kp;
-            const uint8_t a0 = z0[2 * i], b0 = z0[2 * i + 1];
-            const uint8_t a1 = z1[2 * i], b1 = z1[2 * i + 1];
-            const uint8_t a2 = z2[2 * i], b2 = z2[2 * i + 1];
-            const uint8_t a3 = z3[2 * i], b3 = z3[2 * i + 1];
-            const double *pa0 = P0 + (ptrdiff_t)a0 * K, *pb0 = P0 + (ptrdiff_t)b0 * K;
-            const double *pa1 = P1 + (ptrdiff_t)a1 * K, *pb1 = P1 + (ptrdiff_t)b1 * K;
-            const double *pa2 = P2 + (ptrdiff_t)a2 * K, *pb2 = P2 + (ptrdiff_t)b2 * K;
-            const double *pa3 = P3 + (ptrdiff_t)a3 * K, *pb3 = P3 + (ptrdiff_t)b3 * K;
-            double ha0, hb0, ha1, hb1, ha2, hb2, ha3, hb3;
-            hapla_dot2_f64_avx2(pa0, pb0, qi, K, &ha0, &hb0);
-            hapla_dot2_f64_avx2(pa1, pb1, qi, K, &ha1, &hb1);
-            hapla_dot2_f64_avx2(pa2, pb2, qi, K, &ha2, &hb2);
-            hapla_dot2_f64_avx2(pa3, pb3, qi, K, &ha3, &hb3);
-            const __m256d hva = _mm256_set_pd(ha3, ha2, ha1, ha0);
-            const __m256d hvb = _mm256_set_pd(hb3, hb2, hb1, hb0);
-            const __m256d hprod = _mm256_mul_pd(hva, hvb);
-            const int ok = _mm256_movemask_pd(_mm256_and_pd(
-                _mm256_and_pd(_mm256_cmp_pd(hprod, tiny200, _CMP_GE_OQ),
-                              _mm256_cmp_pd(_mm256_min_pd(hva, hvb), tiny300, _CMP_GE_OQ)),
-                _mm256_cmp_pd(_mm256_max_pd(hva, hvb), hi10, _CMP_LE_OQ))) == 0xF;
-            if (score) HAPLA_Q_LL4(hprod, hva, hvb, ok, acc_blk + (i - i0));
-            if (fixed) continue;
-            const double *oa0 = O0 + (ptrdiff_t)a0 * kp, *ob0 = O0 + (ptrdiff_t)b0 * kp;
-            const double *oa1 = O1 + (ptrdiff_t)a1 * kp, *ob1 = O1 + (ptrdiff_t)b1 * kp;
-            const double *oa2 = O2 + (ptrdiff_t)a2 * kp, *ob2 = O2 + (ptrdiff_t)b2 * kp;
-            const double *oa3 = O3 + (ptrdiff_t)a3 * kp, *ob3 = O3 + (ptrdiff_t)b3 * kp;
-            if (__builtin_expect(!ok, 0)) {
-                const double ha[4] = {ha0, ha1, ha2, ha3}, hb[4] = {hb0, hb1, hb2, hb3};
-                const double *pas[4] = {pa0, pa1, pa2, pa3}, *pbs[4] = {pb0, pb1, pb2, pb3};
-                const double *oas[4] = {oa0, oa1, oa2, oa3}, *obs[4] = {ob0, ob1, ob2, ob3};
-                const double sas[4] = {S0[a0], S1[a1], S2[a2], S3[a3]};
-                const double sbs[4] = {S0[b0], S1[b1], S2[b2], S3[b3]};
-                HAPLA_Q4_SLOW_LOOP(
-                    gi, hi, K, kp, 1e200, hapla_cap_f64,
-                    hapla_axpy1_f64_avx2, hapla_axpy2_q_f64_avx2,
-                    hapla_axpy1_f64_avx2, hapla_axpy2_q_f64_avx2, hapla_acc_Q_slow_f64);
-                continue;
-            }
-            const __m256d inv = _mm256_div_pd(one4, hprod);
-            const __m256d rva = _mm256_mul_pd(hvb, inv);
-            const __m256d rvb = _mm256_mul_pd(hva, inv);
-            const __m256d rsa = _mm256_mul_pd(_mm256_set_pd(S3[a3], S2[a2], S1[a1], S0[a0]), rva);
-            const __m256d rsb = _mm256_mul_pd(_mm256_set_pd(S3[b3], S2[b2], S1[b1], S0[b0]), rvb);
-            double ra[4], rb[4], wa[4], wb[4];
-            _mm256_storeu_pd(ra, rva);
-            _mm256_storeu_pd(rb, rvb);
-            HAPLA_Q4_WEIGHTS_F64(rsa, rsb, cap4, a0, b0, a1, b1, a2, b2, a3, b3, wa, wb);
-
-            {
-                const __m256d g0 = _mm256_set1_pd(ra[0]), g1 = _mm256_set1_pd(rb[0]);
-                const __m256d g2 = _mm256_set1_pd(ra[1]), g3 = _mm256_set1_pd(rb[1]);
-                const __m256d g4 = _mm256_set1_pd(ra[2]), g5 = _mm256_set1_pd(rb[2]);
-                const __m256d g6 = _mm256_set1_pd(ra[3]), g7 = _mm256_set1_pd(rb[3]);
-                int k = 0;
-                for (; k + 4 <= K; k += 4) {
-                    __m256d d0 = _mm256_loadu_pd(gi + k);
-                    __m256d d1 = _mm256_mul_pd(g1, _mm256_loadu_pd(pb0 + k));
-                    d0 = _mm256_fmadd_pd(g0, _mm256_loadu_pd(pa0 + k), d0);
-                    d1 = _mm256_fmadd_pd(g3, _mm256_loadu_pd(pb1 + k), d1);
-                    d0 = _mm256_fmadd_pd(g2, _mm256_loadu_pd(pa1 + k), d0);
-                    d1 = _mm256_fmadd_pd(g5, _mm256_loadu_pd(pb2 + k), d1);
-                    d0 = _mm256_fmadd_pd(g4, _mm256_loadu_pd(pa2 + k), d0);
-                    d1 = _mm256_fmadd_pd(g7, _mm256_loadu_pd(pb3 + k), d1);
-                    d0 = _mm256_fmadd_pd(g6, _mm256_loadu_pd(pa3 + k), d0);
-                    _mm256_storeu_pd(gi + k, _mm256_add_pd(d0, d1));
-                }
-                for (; k < K; ++k) {
-                    gi[k] += ra[0] * pa0[k] + rb[0] * pb0[k] + ra[1] * pa1[k] + rb[1] * pb1[k]
-                           + ra[2] * pa2[k] + rb[2] * pb2[k] + ra[3] * pa3[k] + rb[3] * pb3[k];
-                }
-            }
-            {
-                const __m256d w0 = _mm256_set1_pd(wa[0]), w1 = _mm256_set1_pd(wb[0]);
-                const __m256d w2 = _mm256_set1_pd(wa[1]), w3 = _mm256_set1_pd(wb[1]);
-                const __m256d w4 = _mm256_set1_pd(wa[2]), w5 = _mm256_set1_pd(wb[2]);
-                const __m256d w6 = _mm256_set1_pd(wa[3]), w7 = _mm256_set1_pd(wb[3]);
-                int t = 0;
-                for (; t + 4 <= kp; t += 4) {
-                    __m256d d0 = _mm256_loadu_pd(hi + t);
-                    __m256d d1 = _mm256_mul_pd(w1, _mm256_loadu_pd(ob0 + t));
-                    d0 = _mm256_fmadd_pd(w0, _mm256_loadu_pd(oa0 + t), d0);
-                    d1 = _mm256_fmadd_pd(w3, _mm256_loadu_pd(ob1 + t), d1);
-                    d0 = _mm256_fmadd_pd(w2, _mm256_loadu_pd(oa1 + t), d0);
-                    d1 = _mm256_fmadd_pd(w5, _mm256_loadu_pd(ob2 + t), d1);
-                    d0 = _mm256_fmadd_pd(w4, _mm256_loadu_pd(oa2 + t), d0);
-                    d1 = _mm256_fmadd_pd(w7, _mm256_loadu_pd(ob3 + t), d1);
-                    d0 = _mm256_fmadd_pd(w6, _mm256_loadu_pd(oa3 + t), d0);
-                    _mm256_storeu_pd(hi + t, _mm256_add_pd(d0, d1));
-                }
-                if (t + 2 <= kp) {
-                    __m128d d0 = _mm_loadu_pd(hi + t);
-                    __m128d d1 = _mm_mul_pd(_mm256_castpd256_pd128(w1), _mm_loadu_pd(ob0 + t));
-                    d0 = _mm_fmadd_pd(_mm256_castpd256_pd128(w0), _mm_loadu_pd(oa0 + t), d0);
-                    d1 = _mm_fmadd_pd(_mm256_castpd256_pd128(w3), _mm_loadu_pd(ob1 + t), d1);
-                    d0 = _mm_fmadd_pd(_mm256_castpd256_pd128(w2), _mm_loadu_pd(oa1 + t), d0);
-                    d1 = _mm_fmadd_pd(_mm256_castpd256_pd128(w5), _mm_loadu_pd(ob2 + t), d1);
-                    d0 = _mm_fmadd_pd(_mm256_castpd256_pd128(w4), _mm_loadu_pd(oa2 + t), d0);
-                    d1 = _mm_fmadd_pd(_mm256_castpd256_pd128(w7), _mm_loadu_pd(ob3 + t), d1);
-                    d0 = _mm_fmadd_pd(_mm256_castpd256_pd128(w6), _mm_loadu_pd(oa3 + t), d0);
-                    _mm_storeu_pd(hi + t, _mm_add_pd(d0, d1));
-                    t += 2;
-                }
-                for (; t < kp; ++t) {
-                    hi[t] += wa[0] * oa0[t] + wb[0] * ob0[t] + wa[1] * oa1[t] + wb[1] * ob1[t]
-                           + wa[2] * oa2[t] + wb[2] * ob2[t] + wa[3] * oa3[t] + wb[3] * ob3[t];
-                }
-            }
+        switch (K) {
+            case 2: { HAPLA_ACC_Q_4WIN_X86_BODY(double, hq + i * 3, 1e200, hapla_cap_f64, HAPLA_Q4_WEIGHTS_F64, hapla_acc_Q_slow_f64, 2, 3, hapla_dot4_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_q_f64_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_q_f64_avx2, hapla_axpy8_f64_avx2, hapla_axpy8_f64_avx2) return; }
+            case 3: { HAPLA_ACC_Q_4WIN_X86_BODY(double, hq + i * 6, 1e200, hapla_cap_f64, HAPLA_Q4_WEIGHTS_F64, hapla_acc_Q_slow_f64, 3, 6, hapla_dot4_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_q_f64_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_q_f64_avx2, hapla_axpy8_f64_avx2, hapla_axpy8_f64_avx2) return; }
+            case 4: { HAPLA_ACC_Q_4WIN_X86_BODY(double, hq + i * 10, 1e200, hapla_cap_f64, HAPLA_Q4_WEIGHTS_F64, hapla_acc_Q_slow_f64, 4, 10, hapla_dot4_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_q_f64_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_q_f64_avx2, hapla_axpy8_f64_avx2, hapla_axpy8_f64_avx2) return; }
+            case 5: { HAPLA_ACC_Q_4WIN_X86_BODY(double, hq + i * 15, 1e200, hapla_cap_f64, HAPLA_Q4_WEIGHTS_F64, hapla_acc_Q_slow_f64, 5, 15, hapla_dot4_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_q_f64_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_q_f64_avx2, hapla_axpy8_f64_avx2, hapla_axpy8_f64_avx2) return; }
+            case 6: { HAPLA_ACC_Q_4WIN_X86_BODY(double, hq + i * 21, 1e200, hapla_cap_f64, HAPLA_Q4_WEIGHTS_F64, hapla_acc_Q_slow_f64, 6, 21, hapla_dot4_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_q_f64_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_q_f64_avx2, hapla_axpy8_f64_avx2, hapla_axpy8_f64_avx2) return; }
+            case 7: { HAPLA_ACC_Q_4WIN_X86_BODY(double, hq + i * 28, 1e200, hapla_cap_f64, HAPLA_Q4_WEIGHTS_F64, hapla_acc_Q_slow_f64, 7, 28, hapla_dot4_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_q_f64_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_q_f64_avx2, hapla_axpy8_f64_avx2, hapla_axpy8_f64_avx2) return; }
+            case 8: { HAPLA_ACC_Q_4WIN_X86_BODY(double, hq + i * 36, 1e200, hapla_cap_f64, HAPLA_Q4_WEIGHTS_F64, hapla_acc_Q_slow_f64, 8, 36, hapla_dot4_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_q_f64_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_q_f64_avx2, hapla_axpy8_f64_avx2, hapla_axpy8_f64_avx2) return; }
+            case 10: { HAPLA_ACC_Q_4WIN_X86_BODY(double, hq + i * 55, 1e200, hapla_cap_f64, HAPLA_Q4_WEIGHTS_F64, hapla_acc_Q_slow_f64, 10, 55, hapla_dot4_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_q_f64_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_q_f64_avx2, hapla_axpy8_f64_avx2, hapla_axpy8_f64_avx2) return; }
+            case 12: { HAPLA_ACC_Q_4WIN_X86_BODY(double, hq + i * 78, 1e200, hapla_cap_f64, HAPLA_Q4_WEIGHTS_F64, hapla_acc_Q_slow_f64, 12, 78, hapla_dot4_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_q_f64_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_q_f64_avx2, hapla_axpy8_f64_avx2, hapla_axpy8_f64_avx2) return; }
+            case 16: { HAPLA_ACC_Q_4WIN_X86_BODY(double, hq + i * 136, 1e200, hapla_cap_f64, HAPLA_Q4_WEIGHTS_F64, hapla_acc_Q_slow_f64, 16, 136, hapla_dot4_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_q_f64_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_q_f64_avx2, hapla_axpy8_f64_avx2, hapla_axpy8_f64_avx2) return; }
+            default: { HAPLA_ACC_Q_4WIN_X86_BODY(double, hq + i * KP, 1e200, hapla_cap_f64, HAPLA_Q4_WEIGHTS_F64, hapla_acc_Q_slow_f64, K, kp, hapla_dot4_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_q_f64_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_q_f64_avx2, hapla_axpy8_f64_avx2, hapla_axpy8_f64_avx2) return; }
         }
     }
 
@@ -3598,7 +3676,8 @@ cdef extern from *:
             const float *const *o4, const double *const *s4,
             const double *__restrict Q, double *__restrict gq,
             float *__restrict hq_blk, const uint8_t *__restrict y,
-            hapla_log_acc *__restrict acc_blk,
+            double *__restrict s_ll, hapla_log_acc *__restrict acc_blk,
+            const double *__restrict wt4,
             ptrdiff_t i0, ptrdiff_t i1, int K, int kp, int score) {
         const __m256d one4 = _mm256_set1_pd(1.0);
         const __m256d cap4 = _mm256_set1_pd(1e28);
@@ -3609,330 +3688,12 @@ cdef extern from *:
         const double *P0 = p4[0], *P1 = p4[1], *P2 = p4[2], *P3 = p4[3];
         const float *O0 = o4[0], *O1 = o4[1], *O2 = o4[2], *O3 = o4[3];
         const double *S0 = s4[0], *S1 = s4[1], *S2 = s4[2], *S3 = s4[3];
-        if (K == 8) {
-            for (ptrdiff_t i = i0; i < i1; ++i) {
-                const int fixed = (y != NULL && y[i] > 0);
-                if (fixed && !score) continue;
-                const double *qi = Q + i * 8;
-                double *gi = gq + i * 8;
-                float *hi = hq_blk + (i - i0) * 36;
-                const __m256d q0 = _mm256_loadu_pd(qi), q1 = _mm256_loadu_pd(qi + 4);
-                const uint8_t a0 = z0[2 * i], b0 = z0[2 * i + 1];
-                const uint8_t a1 = z1[2 * i], b1 = z1[2 * i + 1];
-                const uint8_t a2 = z2[2 * i], b2 = z2[2 * i + 1];
-                const uint8_t a3 = z3[2 * i], b3 = z3[2 * i + 1];
-                const double *pa0 = P0 + (ptrdiff_t)a0 * 8, *pb0 = P0 + (ptrdiff_t)b0 * 8;
-                const double *pa1 = P1 + (ptrdiff_t)a1 * 8, *pb1 = P1 + (ptrdiff_t)b1 * 8;
-                const double *pa2 = P2 + (ptrdiff_t)a2 * 8, *pb2 = P2 + (ptrdiff_t)b2 * 8;
-                const double *pa3 = P3 + (ptrdiff_t)a3 * 8, *pb3 = P3 + (ptrdiff_t)b3 * 8;
-                #define HAPLA_QD8(px) hapla_hsum256_pd(_mm256_fmadd_pd(q1, _mm256_loadu_pd((px) + 4), _mm256_mul_pd(q0, _mm256_loadu_pd(px))))
-                const __m256d hva = _mm256_set_pd(HAPLA_QD8(pa3), HAPLA_QD8(pa2), HAPLA_QD8(pa1), HAPLA_QD8(pa0));
-                const __m256d hvb = _mm256_set_pd(HAPLA_QD8(pb3), HAPLA_QD8(pb2), HAPLA_QD8(pb1), HAPLA_QD8(pb0));
-                #undef HAPLA_QD8
-                const __m256d hprod = _mm256_mul_pd(hva, hvb);
-                const int ok = _mm256_movemask_pd(_mm256_and_pd(
-                    _mm256_and_pd(_mm256_cmp_pd(hprod, tiny200, _CMP_GE_OQ),
-                                  _mm256_cmp_pd(_mm256_min_pd(hva, hvb), tiny300, _CMP_GE_OQ)),
-                    _mm256_cmp_pd(_mm256_max_pd(hva, hvb), hi10, _CMP_LE_OQ))) == 0xF;
-                if (score) HAPLA_Q_LL4(hprod, hva, hvb, ok, acc_blk + (i - i0));
-                if (fixed) continue;
-                if (__builtin_expect(!ok, 0)) {
-                    double ha[4], hb[4];
-                    _mm256_storeu_pd(ha, hva); _mm256_storeu_pd(hb, hvb);
-                    const double *pas[4] = {pa0, pa1, pa2, pa3}, *pbs[4] = {pb0, pb1, pb2, pb3};
-                    const float *oas[4] = {O0 + (ptrdiff_t)a0 * 36, O1 + (ptrdiff_t)a1 * 36,
-                                           O2 + (ptrdiff_t)a2 * 36, O3 + (ptrdiff_t)a3 * 36};
-                    const float *obs[4] = {O0 + (ptrdiff_t)b0 * 36, O1 + (ptrdiff_t)b1 * 36,
-                                           O2 + (ptrdiff_t)b2 * 36, O3 + (ptrdiff_t)b3 * 36};
-                    const double sas[4] = {S0[a0], S1[a1], S2[a2], S3[a3]};
-                    const double sbs[4] = {S0[b0], S1[b1], S2[b2], S3[b3]};
-                    HAPLA_Q4_SLOW_LOOP(
-                        gi, hi, 8, 36, 1e28, hapla_cap_f32,
-                        hapla_axpy1_f64_avx2, hapla_axpy2_q_f64_avx2,
-                        hapla_axpy1_f32_avx2, hapla_axpy2_q_f32_avx2, hapla_acc_Q_slow_f32);
-                    continue;
-                }
-                const __m256d inv = _mm256_div_pd(one4, hprod);
-                const __m256d rva = _mm256_mul_pd(hvb, inv);
-                const __m256d rvb = _mm256_mul_pd(hva, inv);
-                const __m256d rsa = _mm256_mul_pd(_mm256_set_pd(S3[a3], S2[a2], S1[a1], S0[a0]), rva);
-                const __m256d rsb = _mm256_mul_pd(_mm256_set_pd(S3[b3], S2[b2], S1[b1], S0[b0]), rvb);
-                double ra[4], rb[4];
-                float wa[4], wb[4];
-                _mm256_storeu_pd(ra, rva);
-                _mm256_storeu_pd(rb, rvb);
-                HAPLA_Q4_WEIGHTS_F32(rsa, rsb, cap4, a0, b0, a1, b1, a2, b2, a3, b3, wa, wb);
-
-                __m256d g0 = _mm256_loadu_pd(gi), g1 = _mm256_loadu_pd(gi + 4);
-                #define HAPLA_QG8(pa, pb, k_) do { \
-                    const __m256d sa = _mm256_set1_pd(ra[k_]), sb = _mm256_set1_pd(rb[k_]); \
-                    g0 = _mm256_fmadd_pd(sa, _mm256_loadu_pd(pa), g0); \
-                    g1 = _mm256_fmadd_pd(sa, _mm256_loadu_pd((pa) + 4), g1); \
-                    g0 = _mm256_fmadd_pd(sb, _mm256_loadu_pd(pb), g0); \
-                    g1 = _mm256_fmadd_pd(sb, _mm256_loadu_pd((pb) + 4), g1); \
-                } while (0)
-                HAPLA_QG8(pa0, pb0, 0); HAPLA_QG8(pa1, pb1, 1);
-                HAPLA_QG8(pa2, pb2, 2); HAPLA_QG8(pa3, pb3, 3);
-                #undef HAPLA_QG8
-                _mm256_storeu_pd(gi, g0);
-                _mm256_storeu_pd(gi + 4, g1);
-
-                __m256 h0 = _mm256_loadu_ps(hi + 0);
-                __m256 h1 = _mm256_loadu_ps(hi + 8);
-                __m256 h2 = _mm256_loadu_ps(hi + 16);
-                __m256 h3 = _mm256_loadu_ps(hi + 24);
-                __m128 h4 = _mm_loadu_ps(hi + 32);
-                #define HAPLA_QH8(Ox, ax, bx, k_) do { \
-                    const float *oa = (Ox) + (ptrdiff_t)(ax) * 36; \
-                    const float *ob = (Ox) + (ptrdiff_t)(bx) * 36; \
-                    const __m256 sa = _mm256_set1_ps(wa[k_]), sb = _mm256_set1_ps(wb[k_]); \
-                    h0 = _mm256_fmadd_ps(sa, _mm256_loadu_ps(oa + 0),  h0); \
-                    h0 = _mm256_fmadd_ps(sb, _mm256_loadu_ps(ob + 0),  h0); \
-                    h1 = _mm256_fmadd_ps(sa, _mm256_loadu_ps(oa + 8),  h1); \
-                    h1 = _mm256_fmadd_ps(sb, _mm256_loadu_ps(ob + 8),  h1); \
-                    h2 = _mm256_fmadd_ps(sa, _mm256_loadu_ps(oa + 16), h2); \
-                    h2 = _mm256_fmadd_ps(sb, _mm256_loadu_ps(ob + 16), h2); \
-                    h3 = _mm256_fmadd_ps(sa, _mm256_loadu_ps(oa + 24), h3); \
-                    h3 = _mm256_fmadd_ps(sb, _mm256_loadu_ps(ob + 24), h3); \
-                    h4 = _mm_fmadd_ps(_mm256_castps256_ps128(sa), _mm_loadu_ps(oa + 32), h4); \
-                    h4 = _mm_fmadd_ps(_mm256_castps256_ps128(sb), _mm_loadu_ps(ob + 32), h4); \
-                } while (0)
-                HAPLA_QH8(O0, a0, b0, 0); HAPLA_QH8(O1, a1, b1, 1);
-                HAPLA_QH8(O2, a2, b2, 2); HAPLA_QH8(O3, a3, b3, 3);
-                #undef HAPLA_QH8
-                _mm256_storeu_ps(hi + 0,  h0);
-                _mm256_storeu_ps(hi + 8,  h1);
-                _mm256_storeu_ps(hi + 16, h2);
-                _mm256_storeu_ps(hi + 24, h3);
-                _mm_storeu_ps(hi + 32, h4);
-            }
-            return;
-        }
-        if (K == 12) {
-            for (ptrdiff_t i = i0; i < i1; ++i) {
-                const int fixed = (y != NULL && y[i] > 0);
-                if (fixed && !score) continue;
-                const double *qi = Q + i * 12;
-                double *gi = gq + i * 12;
-                float *hi = hq_blk + (i - i0) * 78;
-                const __m256d q0 = _mm256_loadu_pd(qi);
-                const __m256d q1 = _mm256_loadu_pd(qi + 4);
-                const __m256d q2 = _mm256_loadu_pd(qi + 8);
-                const uint8_t a0 = z0[2 * i], b0 = z0[2 * i + 1];
-                const uint8_t a1 = z1[2 * i], b1 = z1[2 * i + 1];
-                const uint8_t a2 = z2[2 * i], b2 = z2[2 * i + 1];
-                const uint8_t a3 = z3[2 * i], b3 = z3[2 * i + 1];
-                const double *pa0 = P0 + (ptrdiff_t)a0 * 12, *pb0 = P0 + (ptrdiff_t)b0 * 12;
-                const double *pa1 = P1 + (ptrdiff_t)a1 * 12, *pb1 = P1 + (ptrdiff_t)b1 * 12;
-                const double *pa2 = P2 + (ptrdiff_t)a2 * 12, *pb2 = P2 + (ptrdiff_t)b2 * 12;
-                const double *pa3 = P3 + (ptrdiff_t)a3 * 12, *pb3 = P3 + (ptrdiff_t)b3 * 12;
-                #define HAPLA_QD12(px) hapla_hsum256_pd(_mm256_fmadd_pd(q2, _mm256_loadu_pd((px) + 8), _mm256_fmadd_pd(q1, _mm256_loadu_pd((px) + 4), _mm256_mul_pd(q0, _mm256_loadu_pd(px)))))
-                const __m256d hva = _mm256_set_pd(HAPLA_QD12(pa3), HAPLA_QD12(pa2), HAPLA_QD12(pa1), HAPLA_QD12(pa0));
-                const __m256d hvb = _mm256_set_pd(HAPLA_QD12(pb3), HAPLA_QD12(pb2), HAPLA_QD12(pb1), HAPLA_QD12(pb0));
-                #undef HAPLA_QD12
-                const __m256d hprod = _mm256_mul_pd(hva, hvb);
-                const int ok = _mm256_movemask_pd(_mm256_and_pd(
-                    _mm256_and_pd(_mm256_cmp_pd(hprod, tiny200, _CMP_GE_OQ),
-                                  _mm256_cmp_pd(_mm256_min_pd(hva, hvb), tiny300, _CMP_GE_OQ)),
-                    _mm256_cmp_pd(_mm256_max_pd(hva, hvb), hi10, _CMP_LE_OQ))) == 0xF;
-                if (score) HAPLA_Q_LL4(hprod, hva, hvb, ok, acc_blk + (i - i0));
-                if (fixed) continue;
-                const float *oa0 = O0 + (ptrdiff_t)a0 * 78, *ob0 = O0 + (ptrdiff_t)b0 * 78;
-                const float *oa1 = O1 + (ptrdiff_t)a1 * 78, *ob1 = O1 + (ptrdiff_t)b1 * 78;
-                const float *oa2 = O2 + (ptrdiff_t)a2 * 78, *ob2 = O2 + (ptrdiff_t)b2 * 78;
-                const float *oa3 = O3 + (ptrdiff_t)a3 * 78, *ob3 = O3 + (ptrdiff_t)b3 * 78;
-                if (__builtin_expect(!ok, 0)) {
-                    double ha[4], hb[4];
-                    _mm256_storeu_pd(ha, hva); _mm256_storeu_pd(hb, hvb);
-                    const double *pas[4] = {pa0, pa1, pa2, pa3}, *pbs[4] = {pb0, pb1, pb2, pb3};
-                    const float *oas[4] = {oa0, oa1, oa2, oa3}, *obs[4] = {ob0, ob1, ob2, ob3};
-                    const double sas[4] = {S0[a0], S1[a1], S2[a2], S3[a3]};
-                    const double sbs[4] = {S0[b0], S1[b1], S2[b2], S3[b3]};
-                    HAPLA_Q4_SLOW_LOOP(
-                        gi, hi, 12, 78, 1e28, hapla_cap_f32,
-                        hapla_axpy1_f64_avx2, hapla_axpy2_q_f64_avx2,
-                        hapla_axpy1_f32_avx2, hapla_axpy2_q_f32_avx2, hapla_acc_Q_slow_f32);
-                    continue;
-                }
-                const __m256d inv = _mm256_div_pd(one4, hprod);
-                const __m256d rva = _mm256_mul_pd(hvb, inv);
-                const __m256d rvb = _mm256_mul_pd(hva, inv);
-                const __m256d rsa = _mm256_mul_pd(_mm256_set_pd(S3[a3], S2[a2], S1[a1], S0[a0]), rva);
-                const __m256d rsb = _mm256_mul_pd(_mm256_set_pd(S3[b3], S2[b2], S1[b1], S0[b0]), rvb);
-                double ra[4], rb[4];
-                float wa[4], wb[4];
-                _mm256_storeu_pd(ra, rva);
-                _mm256_storeu_pd(rb, rvb);
-                HAPLA_Q4_WEIGHTS_F32(rsa, rsb, cap4, a0, b0, a1, b1, a2, b2, a3, b3, wa, wb);
-
-                __m256d g0 = _mm256_loadu_pd(gi);
-                __m256d g1 = _mm256_loadu_pd(gi + 4);
-                __m256d g2 = _mm256_loadu_pd(gi + 8);
-                #define HAPLA_QG12(pa, pb, k_) do { \
-                    const __m256d sa = _mm256_set1_pd(ra[k_]), sb = _mm256_set1_pd(rb[k_]); \
-                    g0 = _mm256_fmadd_pd(sa, _mm256_loadu_pd(pa), g0); \
-                    g1 = _mm256_fmadd_pd(sa, _mm256_loadu_pd((pa) + 4), g1); \
-                    g2 = _mm256_fmadd_pd(sa, _mm256_loadu_pd((pa) + 8), g2); \
-                    g0 = _mm256_fmadd_pd(sb, _mm256_loadu_pd(pb), g0); \
-                    g1 = _mm256_fmadd_pd(sb, _mm256_loadu_pd((pb) + 4), g1); \
-                    g2 = _mm256_fmadd_pd(sb, _mm256_loadu_pd((pb) + 8), g2); \
-                } while (0)
-                HAPLA_QG12(pa0, pb0, 0); HAPLA_QG12(pa1, pb1, 1);
-                HAPLA_QG12(pa2, pb2, 2); HAPLA_QG12(pa3, pb3, 3);
-                #undef HAPLA_QG12
-                _mm256_storeu_pd(gi, g0);
-                _mm256_storeu_pd(gi + 4, g1);
-                _mm256_storeu_pd(gi + 8, g2);
-
-                const __m256 w0 = _mm256_set1_ps(wa[0]), w1 = _mm256_set1_ps(wb[0]);
-                const __m256 w2 = _mm256_set1_ps(wa[1]), w3 = _mm256_set1_ps(wb[1]);
-                const __m256 w4 = _mm256_set1_ps(wa[2]), w5 = _mm256_set1_ps(wb[2]);
-                const __m256 w6 = _mm256_set1_ps(wa[3]), w7 = _mm256_set1_ps(wb[3]);
-                for (int t = 0; t < 72; t += 8) {
-                    __m256 d0 = _mm256_loadu_ps(hi + t);
-                    __m256 d1 = _mm256_mul_ps(w1, _mm256_loadu_ps(ob0 + t));
-                    d0 = _mm256_fmadd_ps(w0, _mm256_loadu_ps(oa0 + t), d0);
-                    d1 = _mm256_fmadd_ps(w3, _mm256_loadu_ps(ob1 + t), d1);
-                    d0 = _mm256_fmadd_ps(w2, _mm256_loadu_ps(oa1 + t), d0);
-                    d1 = _mm256_fmadd_ps(w5, _mm256_loadu_ps(ob2 + t), d1);
-                    d0 = _mm256_fmadd_ps(w4, _mm256_loadu_ps(oa2 + t), d0);
-                    d1 = _mm256_fmadd_ps(w7, _mm256_loadu_ps(ob3 + t), d1);
-                    d0 = _mm256_fmadd_ps(w6, _mm256_loadu_ps(oa3 + t), d0);
-                    _mm256_storeu_ps(hi + t, _mm256_add_ps(d0, d1));
-                }
-                {
-                    __m128 d0 = _mm_loadu_ps(hi + 72);
-                    __m128 d1 = _mm_mul_ps(_mm256_castps256_ps128(w1), _mm_loadu_ps(ob0 + 72));
-                    d0 = _mm_fmadd_ps(_mm256_castps256_ps128(w0), _mm_loadu_ps(oa0 + 72), d0);
-                    d1 = _mm_fmadd_ps(_mm256_castps256_ps128(w3), _mm_loadu_ps(ob1 + 72), d1);
-                    d0 = _mm_fmadd_ps(_mm256_castps256_ps128(w2), _mm_loadu_ps(oa1 + 72), d0);
-                    d1 = _mm_fmadd_ps(_mm256_castps256_ps128(w5), _mm_loadu_ps(ob2 + 72), d1);
-                    d0 = _mm_fmadd_ps(_mm256_castps256_ps128(w4), _mm_loadu_ps(oa2 + 72), d0);
-                    d1 = _mm_fmadd_ps(_mm256_castps256_ps128(w7), _mm_loadu_ps(ob3 + 72), d1);
-                    d0 = _mm_fmadd_ps(_mm256_castps256_ps128(w6), _mm_loadu_ps(oa3 + 72), d0);
-                    _mm_storeu_ps(hi + 72, _mm_add_ps(d0, d1));
-                }
-                hi[76] += wa[0] * oa0[76] + wb[0] * ob0[76] + wa[1] * oa1[76] + wb[1] * ob1[76]
-                        + wa[2] * oa2[76] + wb[2] * ob2[76] + wa[3] * oa3[76] + wb[3] * ob3[76];
-                hi[77] += wa[0] * oa0[77] + wb[0] * ob0[77] + wa[1] * oa1[77] + wb[1] * ob1[77]
-                        + wa[2] * oa2[77] + wb[2] * ob2[77] + wa[3] * oa3[77] + wb[3] * ob3[77];
-            }
-            return;
-        }
-        for (ptrdiff_t i = i0; i < i1; ++i) {
-            const int fixed = (y != NULL && y[i] > 0);
-            if (fixed && !score) continue;
-            const double *qi = Q + i * K;
-            double *gi = gq + i * K;
-            float *hi = hq_blk + (i - i0) * kp;
-            const uint8_t a0 = z0[2 * i], b0 = z0[2 * i + 1];
-            const uint8_t a1 = z1[2 * i], b1 = z1[2 * i + 1];
-            const uint8_t a2 = z2[2 * i], b2 = z2[2 * i + 1];
-            const uint8_t a3 = z3[2 * i], b3 = z3[2 * i + 1];
-            const double *pa0 = P0 + (ptrdiff_t)a0 * K, *pb0 = P0 + (ptrdiff_t)b0 * K;
-            const double *pa1 = P1 + (ptrdiff_t)a1 * K, *pb1 = P1 + (ptrdiff_t)b1 * K;
-            const double *pa2 = P2 + (ptrdiff_t)a2 * K, *pb2 = P2 + (ptrdiff_t)b2 * K;
-            const double *pa3 = P3 + (ptrdiff_t)a3 * K, *pb3 = P3 + (ptrdiff_t)b3 * K;
-            double ha0, hb0, ha1, hb1, ha2, hb2, ha3, hb3;
-            hapla_dot2_f64_avx2(pa0, pb0, qi, K, &ha0, &hb0);
-            hapla_dot2_f64_avx2(pa1, pb1, qi, K, &ha1, &hb1);
-            hapla_dot2_f64_avx2(pa2, pb2, qi, K, &ha2, &hb2);
-            hapla_dot2_f64_avx2(pa3, pb3, qi, K, &ha3, &hb3);
-            const __m256d hva = _mm256_set_pd(ha3, ha2, ha1, ha0);
-            const __m256d hvb = _mm256_set_pd(hb3, hb2, hb1, hb0);
-            const __m256d hprod = _mm256_mul_pd(hva, hvb);
-            const int ok = _mm256_movemask_pd(_mm256_and_pd(
-                _mm256_and_pd(_mm256_cmp_pd(hprod, tiny200, _CMP_GE_OQ),
-                              _mm256_cmp_pd(_mm256_min_pd(hva, hvb), tiny300, _CMP_GE_OQ)),
-                _mm256_cmp_pd(_mm256_max_pd(hva, hvb), hi10, _CMP_LE_OQ))) == 0xF;
-            if (score) HAPLA_Q_LL4(hprod, hva, hvb, ok, acc_blk + (i - i0));
-            if (fixed) continue;
-            const float *oa0 = O0 + (ptrdiff_t)a0 * kp, *ob0 = O0 + (ptrdiff_t)b0 * kp;
-            const float *oa1 = O1 + (ptrdiff_t)a1 * kp, *ob1 = O1 + (ptrdiff_t)b1 * kp;
-            const float *oa2 = O2 + (ptrdiff_t)a2 * kp, *ob2 = O2 + (ptrdiff_t)b2 * kp;
-            const float *oa3 = O3 + (ptrdiff_t)a3 * kp, *ob3 = O3 + (ptrdiff_t)b3 * kp;
-            if (__builtin_expect(!ok, 0)) {
-                const double ha[4] = {ha0, ha1, ha2, ha3}, hb[4] = {hb0, hb1, hb2, hb3};
-                const double *pas[4] = {pa0, pa1, pa2, pa3}, *pbs[4] = {pb0, pb1, pb2, pb3};
-                const float *oas[4] = {oa0, oa1, oa2, oa3}, *obs[4] = {ob0, ob1, ob2, ob3};
-                const double sas[4] = {S0[a0], S1[a1], S2[a2], S3[a3]};
-                const double sbs[4] = {S0[b0], S1[b1], S2[b2], S3[b3]};
-                HAPLA_Q4_SLOW_LOOP(
-                    gi, hi, K, kp, 1e28, hapla_cap_f32,
-                    hapla_axpy1_f64_avx2, hapla_axpy2_q_f64_avx2,
-                    hapla_axpy1_f32_avx2, hapla_axpy2_q_f32_avx2, hapla_acc_Q_slow_f32);
-                continue;
-            }
-            const __m256d inv = _mm256_div_pd(one4, hprod);
-            const __m256d rva = _mm256_mul_pd(hvb, inv);
-            const __m256d rvb = _mm256_mul_pd(hva, inv);
-            const __m256d rsa = _mm256_mul_pd(_mm256_set_pd(S3[a3], S2[a2], S1[a1], S0[a0]), rva);
-            const __m256d rsb = _mm256_mul_pd(_mm256_set_pd(S3[b3], S2[b2], S1[b1], S0[b0]), rvb);
-            double ra[4], rb[4];
-            float wa[4], wb[4];
-            _mm256_storeu_pd(ra, rva);
-            _mm256_storeu_pd(rb, rvb);
-            HAPLA_Q4_WEIGHTS_F32(rsa, rsb, cap4, a0, b0, a1, b1, a2, b2, a3, b3, wa, wb);
-
-            {
-                const __m256d g0 = _mm256_set1_pd(ra[0]), g1 = _mm256_set1_pd(rb[0]);
-                const __m256d g2 = _mm256_set1_pd(ra[1]), g3 = _mm256_set1_pd(rb[1]);
-                const __m256d g4 = _mm256_set1_pd(ra[2]), g5 = _mm256_set1_pd(rb[2]);
-                const __m256d g6 = _mm256_set1_pd(ra[3]), g7 = _mm256_set1_pd(rb[3]);
-                int k = 0;
-                for (; k + 4 <= K; k += 4) {
-                    __m256d d0 = _mm256_loadu_pd(gi + k);
-                    __m256d d1 = _mm256_mul_pd(g1, _mm256_loadu_pd(pb0 + k));
-                    d0 = _mm256_fmadd_pd(g0, _mm256_loadu_pd(pa0 + k), d0);
-                    d1 = _mm256_fmadd_pd(g3, _mm256_loadu_pd(pb1 + k), d1);
-                    d0 = _mm256_fmadd_pd(g2, _mm256_loadu_pd(pa1 + k), d0);
-                    d1 = _mm256_fmadd_pd(g5, _mm256_loadu_pd(pb2 + k), d1);
-                    d0 = _mm256_fmadd_pd(g4, _mm256_loadu_pd(pa2 + k), d0);
-                    d1 = _mm256_fmadd_pd(g7, _mm256_loadu_pd(pb3 + k), d1);
-                    d0 = _mm256_fmadd_pd(g6, _mm256_loadu_pd(pa3 + k), d0);
-                    _mm256_storeu_pd(gi + k, _mm256_add_pd(d0, d1));
-                }
-                for (; k < K; ++k) {
-                    gi[k] += ra[0] * pa0[k] + rb[0] * pb0[k] + ra[1] * pa1[k] + rb[1] * pb1[k]
-                           + ra[2] * pa2[k] + rb[2] * pb2[k] + ra[3] * pa3[k] + rb[3] * pb3[k];
-                }
-            }
-            {
-                const __m256 w0 = _mm256_set1_ps(wa[0]), w1 = _mm256_set1_ps(wb[0]);
-                const __m256 w2 = _mm256_set1_ps(wa[1]), w3 = _mm256_set1_ps(wb[1]);
-                const __m256 w4 = _mm256_set1_ps(wa[2]), w5 = _mm256_set1_ps(wb[2]);
-                const __m256 w6 = _mm256_set1_ps(wa[3]), w7 = _mm256_set1_ps(wb[3]);
-                int t = 0;
-                for (; t + 8 <= kp; t += 8) {
-                    __m256 d0 = _mm256_loadu_ps(hi + t);
-                    __m256 d1 = _mm256_mul_ps(w1, _mm256_loadu_ps(ob0 + t));
-                    d0 = _mm256_fmadd_ps(w0, _mm256_loadu_ps(oa0 + t), d0);
-                    d1 = _mm256_fmadd_ps(w3, _mm256_loadu_ps(ob1 + t), d1);
-                    d0 = _mm256_fmadd_ps(w2, _mm256_loadu_ps(oa1 + t), d0);
-                    d1 = _mm256_fmadd_ps(w5, _mm256_loadu_ps(ob2 + t), d1);
-                    d0 = _mm256_fmadd_ps(w4, _mm256_loadu_ps(oa2 + t), d0);
-                    d1 = _mm256_fmadd_ps(w7, _mm256_loadu_ps(ob3 + t), d1);
-                    d0 = _mm256_fmadd_ps(w6, _mm256_loadu_ps(oa3 + t), d0);
-                    _mm256_storeu_ps(hi + t, _mm256_add_ps(d0, d1));
-                }
-                if (t + 4 <= kp) {
-                    __m128 d0 = _mm_loadu_ps(hi + t);
-                    __m128 d1 = _mm_mul_ps(_mm256_castps256_ps128(w1), _mm_loadu_ps(ob0 + t));
-                    d0 = _mm_fmadd_ps(_mm256_castps256_ps128(w0), _mm_loadu_ps(oa0 + t), d0);
-                    d1 = _mm_fmadd_ps(_mm256_castps256_ps128(w3), _mm_loadu_ps(ob1 + t), d1);
-                    d0 = _mm_fmadd_ps(_mm256_castps256_ps128(w2), _mm_loadu_ps(oa1 + t), d0);
-                    d1 = _mm_fmadd_ps(_mm256_castps256_ps128(w5), _mm_loadu_ps(ob2 + t), d1);
-                    d0 = _mm_fmadd_ps(_mm256_castps256_ps128(w4), _mm_loadu_ps(oa2 + t), d0);
-                    d1 = _mm_fmadd_ps(_mm256_castps256_ps128(w7), _mm_loadu_ps(ob3 + t), d1);
-                    d0 = _mm_fmadd_ps(_mm256_castps256_ps128(w6), _mm_loadu_ps(oa3 + t), d0);
-                    _mm_storeu_ps(hi + t, _mm_add_ps(d0, d1));
-                    t += 4;
-                }
-                for (; t < kp; ++t) {
-                    hi[t] += wa[0] * oa0[t] + wb[0] * ob0[t] + wa[1] * oa1[t] + wb[1] * ob1[t]
-                           + wa[2] * oa2[t] + wb[2] * ob2[t] + wa[3] * oa3[t] + wb[3] * ob3[t];
-                }
-            }
+        switch (K) {
+            case 8: { HAPLA_ACC_Q_4WIN_X86_BODY(float, hq_blk + (i - i0) * 36, 1e28, hapla_cap_f32, HAPLA_Q4_WEIGHTS_F32, hapla_acc_Q_slow_f32, 8, 36, hapla_dot4_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_q_f64_avx2, hapla_axpy1_f32_avx2, hapla_axpy2_q_f32_avx2, hapla_axpy8_f64_avx2, hapla_axpy8_f32_avx2) return; }
+            case 10: { HAPLA_ACC_Q_4WIN_X86_BODY(float, hq_blk + (i - i0) * 55, 1e28, hapla_cap_f32, HAPLA_Q4_WEIGHTS_F32, hapla_acc_Q_slow_f32, 10, 55, hapla_dot4_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_q_f64_avx2, hapla_axpy1_f32_avx2, hapla_axpy2_q_f32_avx2, hapla_axpy8_f64_avx2, hapla_axpy8_f32_avx2) return; }
+            case 12: { HAPLA_ACC_Q_4WIN_X86_BODY(float, hq_blk + (i - i0) * 78, 1e28, hapla_cap_f32, HAPLA_Q4_WEIGHTS_F32, hapla_acc_Q_slow_f32, 12, 78, hapla_dot4_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_q_f64_avx2, hapla_axpy1_f32_avx2, hapla_axpy2_q_f32_avx2, hapla_axpy8_f64_avx2, hapla_axpy8_f32_avx2) return; }
+            case 16: { HAPLA_ACC_Q_4WIN_X86_BODY(float, hq_blk + (i - i0) * 136, 1e28, hapla_cap_f32, HAPLA_Q4_WEIGHTS_F32, hapla_acc_Q_slow_f32, 16, 136, hapla_dot4_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_q_f64_avx2, hapla_axpy1_f32_avx2, hapla_axpy2_q_f32_avx2, hapla_axpy8_f64_avx2, hapla_axpy8_f32_avx2) return; }
+            default: { HAPLA_ACC_Q_4WIN_X86_BODY(float, hq_blk + (i - i0) * KP, 1e28, hapla_cap_f32, HAPLA_Q4_WEIGHTS_F32, hapla_acc_Q_slow_f32, K, kp, hapla_dot4_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_q_f64_avx2, hapla_axpy1_f32_avx2, hapla_axpy2_q_f32_avx2, hapla_axpy8_f64_avx2, hapla_axpy8_f32_avx2) return; }
         }
     }
     #endif
@@ -3974,14 +3735,15 @@ cdef extern from *:
         }
     }
 
-    // 4-window fused AVX-512F SQP Q accumulation (f64): keeps gq[i] & hq[i] in ZMM registers
+    // 4-window fused AVX-512F SQP Q accumulation (f64)
     HAPLA_TARGET_AVX512
     static void hapla_acc_Q_4win_avx512(
             const uint8_t *const *z4, const double *const *p4,
             const double *const *o4, const double *const *s4,
             const double *__restrict Q, double *__restrict gq,
             double *__restrict hq, const uint8_t *__restrict y,
-            hapla_log_acc *__restrict acc_blk,
+            double *__restrict s_ll, hapla_log_acc *__restrict acc_blk,
+            const double *__restrict wt4,
             ptrdiff_t i0, ptrdiff_t i1, int K, int kp, int score) {
         const __m256d one4 = _mm256_set1_pd(1.0);
         const __m256d cap4 = _mm256_set1_pd(1e200);
@@ -3992,220 +3754,18 @@ cdef extern from *:
         const double *P0 = p4[0], *P1 = p4[1], *P2 = p4[2], *P3 = p4[3];
         const double *O0 = o4[0], *O1 = o4[1], *O2 = o4[2], *O3 = o4[3];
         const double *S0 = s4[0], *S1 = s4[1], *S2 = s4[2], *S3 = s4[3];
-        if (K == 5) {
-            const __mmask8 m5 = 0x1FU, m7 = 0x7FU;
-            for (ptrdiff_t i = i0; i < i1; ++i) {
-                const int fixed = (y != NULL && y[i] > 0);
-                if (fixed && !score) continue;
-                const double *qi = Q + i * 5;
-                double *gi = gq + i * 5;
-                double *hi = hq + i * 15;
-                const __m512d qv = _mm512_maskz_loadu_pd(m5, qi);
-                const uint8_t a0 = z0[2 * i], b0 = z0[2 * i + 1];
-                const uint8_t a1 = z1[2 * i], b1 = z1[2 * i + 1];
-                const uint8_t a2 = z2[2 * i], b2 = z2[2 * i + 1];
-                const uint8_t a3 = z3[2 * i], b3 = z3[2 * i + 1];
-                const double *pa0 = P0 + (ptrdiff_t)a0 * 5, *pb0 = P0 + (ptrdiff_t)b0 * 5;
-                const double *pa1 = P1 + (ptrdiff_t)a1 * 5, *pb1 = P1 + (ptrdiff_t)b1 * 5;
-                const double *pa2 = P2 + (ptrdiff_t)a2 * 5, *pb2 = P2 + (ptrdiff_t)b2 * 5;
-                const double *pa3 = P3 + (ptrdiff_t)a3 * 5, *pb3 = P3 + (ptrdiff_t)b3 * 5;
-                const __m512d va0 = _mm512_maskz_loadu_pd(m5, pa0), vb0 = _mm512_maskz_loadu_pd(m5, pb0);
-                const __m512d va1 = _mm512_maskz_loadu_pd(m5, pa1), vb1 = _mm512_maskz_loadu_pd(m5, pb1);
-                const __m512d va2 = _mm512_maskz_loadu_pd(m5, pa2), vb2 = _mm512_maskz_loadu_pd(m5, pb2);
-                const __m512d va3 = _mm512_maskz_loadu_pd(m5, pa3), vb3 = _mm512_maskz_loadu_pd(m5, pb3);
-                const __m256d hva = _mm256_set_pd(
-                    hapla_hsum512_pd(_mm512_mul_pd(qv, va3)),
-                    hapla_hsum512_pd(_mm512_mul_pd(qv, va2)),
-                    hapla_hsum512_pd(_mm512_mul_pd(qv, va1)),
-                    hapla_hsum512_pd(_mm512_mul_pd(qv, va0)));
-                const __m256d hvb = _mm256_set_pd(
-                    hapla_hsum512_pd(_mm512_mul_pd(qv, vb3)),
-                    hapla_hsum512_pd(_mm512_mul_pd(qv, vb2)),
-                    hapla_hsum512_pd(_mm512_mul_pd(qv, vb1)),
-                    hapla_hsum512_pd(_mm512_mul_pd(qv, vb0)));
-                const __m256d hprod = _mm256_mul_pd(hva, hvb);
-                const int ok = _mm256_movemask_pd(_mm256_and_pd(
-                    _mm256_and_pd(_mm256_cmp_pd(hprod, tiny200, _CMP_GE_OQ),
-                                  _mm256_cmp_pd(_mm256_min_pd(hva, hvb), tiny300, _CMP_GE_OQ)),
-                    _mm256_cmp_pd(_mm256_max_pd(hva, hvb), hi10, _CMP_LE_OQ))) == 0xF;
-                if (score) HAPLA_Q_LL4(hprod, hva, hvb, ok, acc_blk + (i - i0));
-                if (fixed) continue;
-                if (__builtin_expect(!ok, 0)) {
-                    double ha[4], hb[4];
-                    _mm256_storeu_pd(ha, hva); _mm256_storeu_pd(hb, hvb);
-                    const double *pas[4] = {pa0, pa1, pa2, pa3}, *pbs[4] = {pb0, pb1, pb2, pb3};
-                    const double *oas[4] = {O0 + (ptrdiff_t)a0 * 15, O1 + (ptrdiff_t)a1 * 15,
-                                            O2 + (ptrdiff_t)a2 * 15, O3 + (ptrdiff_t)a3 * 15};
-                    const double *obs[4] = {O0 + (ptrdiff_t)b0 * 15, O1 + (ptrdiff_t)b1 * 15,
-                                            O2 + (ptrdiff_t)b2 * 15, O3 + (ptrdiff_t)b3 * 15};
-                    const double sas[4] = {S0[a0], S1[a1], S2[a2], S3[a3]};
-                    const double sbs[4] = {S0[b0], S1[b1], S2[b2], S3[b3]};
-                    HAPLA_Q4_SLOW_LOOP(
-                        gi, hi, 5, 15, 1e200, hapla_cap_f64,
-                        hapla_axpy1_f64_avx512, hapla_axpy2_q_f64_avx512,
-                        hapla_axpy1_f64_avx512, hapla_axpy2_q_f64_avx512, hapla_acc_Q_slow_f64);
-                    continue;
-                }
-                const __m256d inv = _mm256_div_pd(one4, hprod);
-                const __m256d rva = _mm256_mul_pd(hvb, inv);
-                const __m256d rvb = _mm256_mul_pd(hva, inv);
-                const __m256d rsa = _mm256_mul_pd(_mm256_set_pd(S3[a3], S2[a2], S1[a1], S0[a0]), rva);
-                const __m256d rsb = _mm256_mul_pd(_mm256_set_pd(S3[b3], S2[b2], S1[b1], S0[b0]), rvb);
-                double ra[4], rb[4], wa[4], wb[4];
-                _mm256_storeu_pd(ra, rva);
-                _mm256_storeu_pd(rb, rvb);
-                HAPLA_Q4_WEIGHTS_F64(rsa, rsb, cap4, a0, b0, a1, b1, a2, b2, a3, b3, wa, wb);
-
-                __m512d gv = _mm512_maskz_loadu_pd(m5, gi);
-                gv = _mm512_fmadd_pd(_mm512_set1_pd(ra[0]), va0, gv);
-                gv = _mm512_fmadd_pd(_mm512_set1_pd(rb[0]), vb0, gv);
-                gv = _mm512_fmadd_pd(_mm512_set1_pd(ra[1]), va1, gv);
-                gv = _mm512_fmadd_pd(_mm512_set1_pd(rb[1]), vb1, gv);
-                gv = _mm512_fmadd_pd(_mm512_set1_pd(ra[2]), va2, gv);
-                gv = _mm512_fmadd_pd(_mm512_set1_pd(rb[2]), vb2, gv);
-                gv = _mm512_fmadd_pd(_mm512_set1_pd(ra[3]), va3, gv);
-                gv = _mm512_fmadd_pd(_mm512_set1_pd(rb[3]), vb3, gv);
-                _mm512_mask_storeu_pd(gi, m5, gv);
-
-                __m512d h0 = _mm512_loadu_pd(hi + 0);
-                __m512d h1 = _mm512_maskz_loadu_pd(m7, hi + 8);
-                #define HAPLA_QH5_512(Ox, ax, bx, k_) do { \
-                    const double *oa = (Ox) + (ptrdiff_t)(ax) * 15; \
-                    const double *ob = (Ox) + (ptrdiff_t)(bx) * 15; \
-                    const __m512d sa = _mm512_set1_pd(wa[k_]), sb = _mm512_set1_pd(wb[k_]); \
-                    h0 = _mm512_fmadd_pd(sa, _mm512_loadu_pd(oa + 0), h0); \
-                    h0 = _mm512_fmadd_pd(sb, _mm512_loadu_pd(ob + 0), h0); \
-                    h1 = _mm512_fmadd_pd(sa, _mm512_maskz_loadu_pd(m7, oa + 8), h1); \
-                    h1 = _mm512_fmadd_pd(sb, _mm512_maskz_loadu_pd(m7, ob + 8), h1); \
-                } while (0)
-                HAPLA_QH5_512(O0, a0, b0, 0);
-                HAPLA_QH5_512(O1, a1, b1, 1);
-                HAPLA_QH5_512(O2, a2, b2, 2);
-                HAPLA_QH5_512(O3, a3, b3, 3);
-                #undef HAPLA_QH5_512
-                _mm512_storeu_pd(hi + 0, h0);
-                _mm512_mask_storeu_pd(hi + 8, m7, h1);
-            }
-            return;
-        }
-        for (ptrdiff_t i = i0; i < i1; ++i) {
-            const int fixed = (y != NULL && y[i] > 0);
-            if (fixed && !score) continue;
-            const double *qi = Q + i * K;
-            double *gi = gq + i * K;
-            double *hi = hq + i * kp;
-            const uint8_t a0 = z0[2 * i], b0 = z0[2 * i + 1];
-            const uint8_t a1 = z1[2 * i], b1 = z1[2 * i + 1];
-            const uint8_t a2 = z2[2 * i], b2 = z2[2 * i + 1];
-            const uint8_t a3 = z3[2 * i], b3 = z3[2 * i + 1];
-            const double *pa0 = P0 + (ptrdiff_t)a0 * K, *pb0 = P0 + (ptrdiff_t)b0 * K;
-            const double *pa1 = P1 + (ptrdiff_t)a1 * K, *pb1 = P1 + (ptrdiff_t)b1 * K;
-            const double *pa2 = P2 + (ptrdiff_t)a2 * K, *pb2 = P2 + (ptrdiff_t)b2 * K;
-            const double *pa3 = P3 + (ptrdiff_t)a3 * K, *pb3 = P3 + (ptrdiff_t)b3 * K;
-            double ha0, hb0, ha1, hb1, ha2, hb2, ha3, hb3;
-            hapla_dot2_f64_avx512(pa0, pb0, qi, K, &ha0, &hb0);
-            hapla_dot2_f64_avx512(pa1, pb1, qi, K, &ha1, &hb1);
-            hapla_dot2_f64_avx512(pa2, pb2, qi, K, &ha2, &hb2);
-            hapla_dot2_f64_avx512(pa3, pb3, qi, K, &ha3, &hb3);
-            const __m256d hva = _mm256_set_pd(ha3, ha2, ha1, ha0);
-            const __m256d hvb = _mm256_set_pd(hb3, hb2, hb1, hb0);
-            const __m256d hprod = _mm256_mul_pd(hva, hvb);
-            const int ok = _mm256_movemask_pd(_mm256_and_pd(
-                _mm256_and_pd(_mm256_cmp_pd(hprod, tiny200, _CMP_GE_OQ),
-                              _mm256_cmp_pd(_mm256_min_pd(hva, hvb), tiny300, _CMP_GE_OQ)),
-                _mm256_cmp_pd(_mm256_max_pd(hva, hvb), hi10, _CMP_LE_OQ))) == 0xF;
-            if (score) HAPLA_Q_LL4(hprod, hva, hvb, ok, acc_blk + (i - i0));
-            if (fixed) continue;
-            const double *oa0 = O0 + (ptrdiff_t)a0 * kp, *ob0 = O0 + (ptrdiff_t)b0 * kp;
-            const double *oa1 = O1 + (ptrdiff_t)a1 * kp, *ob1 = O1 + (ptrdiff_t)b1 * kp;
-            const double *oa2 = O2 + (ptrdiff_t)a2 * kp, *ob2 = O2 + (ptrdiff_t)b2 * kp;
-            const double *oa3 = O3 + (ptrdiff_t)a3 * kp, *ob3 = O3 + (ptrdiff_t)b3 * kp;
-            if (__builtin_expect(!ok, 0)) {
-                const double ha[4] = {ha0, ha1, ha2, ha3}, hb[4] = {hb0, hb1, hb2, hb3};
-                const double *pas[4] = {pa0, pa1, pa2, pa3}, *pbs[4] = {pb0, pb1, pb2, pb3};
-                const double *oas[4] = {oa0, oa1, oa2, oa3}, *obs[4] = {ob0, ob1, ob2, ob3};
-                const double sas[4] = {S0[a0], S1[a1], S2[a2], S3[a3]};
-                const double sbs[4] = {S0[b0], S1[b1], S2[b2], S3[b3]};
-                HAPLA_Q4_SLOW_LOOP(
-                    gi, hi, K, kp, 1e200, hapla_cap_f64,
-                    hapla_axpy1_f64_avx512, hapla_axpy2_q_f64_avx512,
-                    hapla_axpy1_f64_avx512, hapla_axpy2_q_f64_avx512, hapla_acc_Q_slow_f64);
-                continue;
-            }
-            const __m256d inv = _mm256_div_pd(one4, hprod);
-            const __m256d rva = _mm256_mul_pd(hvb, inv);
-            const __m256d rvb = _mm256_mul_pd(hva, inv);
-            const __m256d rsa = _mm256_mul_pd(_mm256_set_pd(S3[a3], S2[a2], S1[a1], S0[a0]), rva);
-            const __m256d rsb = _mm256_mul_pd(_mm256_set_pd(S3[b3], S2[b2], S1[b1], S0[b0]), rvb);
-            double ra[4], rb[4], wa[4], wb[4];
-            _mm256_storeu_pd(ra, rva);
-            _mm256_storeu_pd(rb, rvb);
-            HAPLA_Q4_WEIGHTS_F64(rsa, rsb, cap4, a0, b0, a1, b1, a2, b2, a3, b3, wa, wb);
-
-            {
-                const __m512d g0 = _mm512_set1_pd(ra[0]), g1 = _mm512_set1_pd(rb[0]);
-                const __m512d g2 = _mm512_set1_pd(ra[1]), g3 = _mm512_set1_pd(rb[1]);
-                const __m512d g4 = _mm512_set1_pd(ra[2]), g5 = _mm512_set1_pd(rb[2]);
-                const __m512d g6 = _mm512_set1_pd(ra[3]), g7 = _mm512_set1_pd(rb[3]);
-                int k = 0;
-                for (; k + 8 <= K; k += 8) {
-                    __m512d d0 = _mm512_loadu_pd(gi + k);
-                    __m512d d1 = _mm512_mul_pd(g1, _mm512_loadu_pd(pb0 + k));
-                    d0 = _mm512_fmadd_pd(g0, _mm512_loadu_pd(pa0 + k), d0);
-                    d1 = _mm512_fmadd_pd(g3, _mm512_loadu_pd(pb1 + k), d1);
-                    d0 = _mm512_fmadd_pd(g2, _mm512_loadu_pd(pa1 + k), d0);
-                    d1 = _mm512_fmadd_pd(g5, _mm512_loadu_pd(pb2 + k), d1);
-                    d0 = _mm512_fmadd_pd(g4, _mm512_loadu_pd(pa2 + k), d0);
-                    d1 = _mm512_fmadd_pd(g7, _mm512_loadu_pd(pb3 + k), d1);
-                    d0 = _mm512_fmadd_pd(g6, _mm512_loadu_pd(pa3 + k), d0);
-                    _mm512_storeu_pd(gi + k, _mm512_add_pd(d0, d1));
-                }
-                if (k < K) {
-                    const __mmask8 m = (__mmask8)((1U << (K - k)) - 1U);
-                    __m512d d0 = _mm512_maskz_loadu_pd(m, gi + k);
-                    __m512d d1 = _mm512_mul_pd(g1, _mm512_maskz_loadu_pd(m, pb0 + k));
-                    d0 = _mm512_fmadd_pd(g0, _mm512_maskz_loadu_pd(m, pa0 + k), d0);
-                    d1 = _mm512_fmadd_pd(g3, _mm512_maskz_loadu_pd(m, pb1 + k), d1);
-                    d0 = _mm512_fmadd_pd(g2, _mm512_maskz_loadu_pd(m, pa1 + k), d0);
-                    d1 = _mm512_fmadd_pd(g5, _mm512_maskz_loadu_pd(m, pb2 + k), d1);
-                    d0 = _mm512_fmadd_pd(g4, _mm512_maskz_loadu_pd(m, pa2 + k), d0);
-                    d1 = _mm512_fmadd_pd(g7, _mm512_maskz_loadu_pd(m, pb3 + k), d1);
-                    d0 = _mm512_fmadd_pd(g6, _mm512_maskz_loadu_pd(m, pa3 + k), d0);
-                    _mm512_mask_storeu_pd(gi + k, m, _mm512_add_pd(d0, d1));
-                }
-            }
-            {
-                const __m512d w0 = _mm512_set1_pd(wa[0]), w1 = _mm512_set1_pd(wb[0]);
-                const __m512d w2 = _mm512_set1_pd(wa[1]), w3 = _mm512_set1_pd(wb[1]);
-                const __m512d w4 = _mm512_set1_pd(wa[2]), w5 = _mm512_set1_pd(wb[2]);
-                const __m512d w6 = _mm512_set1_pd(wa[3]), w7 = _mm512_set1_pd(wb[3]);
-                int t = 0;
-                for (; t + 8 <= kp; t += 8) {
-                    __m512d d0 = _mm512_loadu_pd(hi + t);
-                    __m512d d1 = _mm512_mul_pd(w1, _mm512_loadu_pd(ob0 + t));
-                    d0 = _mm512_fmadd_pd(w0, _mm512_loadu_pd(oa0 + t), d0);
-                    d1 = _mm512_fmadd_pd(w3, _mm512_loadu_pd(ob1 + t), d1);
-                    d0 = _mm512_fmadd_pd(w2, _mm512_loadu_pd(oa1 + t), d0);
-                    d1 = _mm512_fmadd_pd(w5, _mm512_loadu_pd(ob2 + t), d1);
-                    d0 = _mm512_fmadd_pd(w4, _mm512_loadu_pd(oa2 + t), d0);
-                    d1 = _mm512_fmadd_pd(w7, _mm512_loadu_pd(ob3 + t), d1);
-                    d0 = _mm512_fmadd_pd(w6, _mm512_loadu_pd(oa3 + t), d0);
-                    _mm512_storeu_pd(hi + t, _mm512_add_pd(d0, d1));
-                }
-                if (t < kp) {
-                    const __mmask8 m = (__mmask8)((1U << (kp - t)) - 1U);
-                    __m512d d0 = _mm512_maskz_loadu_pd(m, hi + t);
-                    __m512d d1 = _mm512_mul_pd(w1, _mm512_maskz_loadu_pd(m, ob0 + t));
-                    d0 = _mm512_fmadd_pd(w0, _mm512_maskz_loadu_pd(m, oa0 + t), d0);
-                    d1 = _mm512_fmadd_pd(w3, _mm512_maskz_loadu_pd(m, ob1 + t), d1);
-                    d0 = _mm512_fmadd_pd(w2, _mm512_maskz_loadu_pd(m, oa1 + t), d0);
-                    d1 = _mm512_fmadd_pd(w5, _mm512_maskz_loadu_pd(m, ob2 + t), d1);
-                    d0 = _mm512_fmadd_pd(w4, _mm512_maskz_loadu_pd(m, oa2 + t), d0);
-                    d1 = _mm512_fmadd_pd(w7, _mm512_maskz_loadu_pd(m, ob3 + t), d1);
-                    d0 = _mm512_fmadd_pd(w6, _mm512_maskz_loadu_pd(m, oa3 + t), d0);
-                    _mm512_mask_storeu_pd(hi + t, m, _mm512_add_pd(d0, d1));
-                }
-            }
+        switch (K) {
+            case 2: { HAPLA_ACC_Q_4WIN_X86_BODY(double, hq + i * 3, 1e200, hapla_cap_f64, HAPLA_Q4_WEIGHTS_F64, hapla_acc_Q_slow_f64, 2, 3, hapla_dot4_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_q_f64_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_q_f64_avx512, hapla_axpy8_f64_avx512, hapla_axpy8_f64_avx512) return; }
+            case 3: { HAPLA_ACC_Q_4WIN_X86_BODY(double, hq + i * 6, 1e200, hapla_cap_f64, HAPLA_Q4_WEIGHTS_F64, hapla_acc_Q_slow_f64, 3, 6, hapla_dot4_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_q_f64_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_q_f64_avx512, hapla_axpy8_f64_avx512, hapla_axpy8_f64_avx512) return; }
+            case 4: { HAPLA_ACC_Q_4WIN_X86_BODY(double, hq + i * 10, 1e200, hapla_cap_f64, HAPLA_Q4_WEIGHTS_F64, hapla_acc_Q_slow_f64, 4, 10, hapla_dot4_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_q_f64_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_q_f64_avx512, hapla_axpy8_f64_avx512, hapla_axpy8_f64_avx512) return; }
+            case 5: { HAPLA_ACC_Q_4WIN_X86_BODY(double, hq + i * 15, 1e200, hapla_cap_f64, HAPLA_Q4_WEIGHTS_F64, hapla_acc_Q_slow_f64, 5, 15, hapla_dot4_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_q_f64_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_q_f64_avx512, hapla_axpy8_f64_avx512, hapla_axpy8_f64_avx512) return; }
+            case 6: { HAPLA_ACC_Q_4WIN_X86_BODY(double, hq + i * 21, 1e200, hapla_cap_f64, HAPLA_Q4_WEIGHTS_F64, hapla_acc_Q_slow_f64, 6, 21, hapla_dot4_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_q_f64_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_q_f64_avx512, hapla_axpy8_f64_avx512, hapla_axpy8_f64_avx512) return; }
+            case 7: { HAPLA_ACC_Q_4WIN_X86_BODY(double, hq + i * 28, 1e200, hapla_cap_f64, HAPLA_Q4_WEIGHTS_F64, hapla_acc_Q_slow_f64, 7, 28, hapla_dot4_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_q_f64_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_q_f64_avx512, hapla_axpy8_f64_avx512, hapla_axpy8_f64_avx512) return; }
+            case 8: { HAPLA_ACC_Q_4WIN_X86_BODY(double, hq + i * 36, 1e200, hapla_cap_f64, HAPLA_Q4_WEIGHTS_F64, hapla_acc_Q_slow_f64, 8, 36, hapla_dot4_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_q_f64_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_q_f64_avx512, hapla_axpy8_f64_avx512, hapla_axpy8_f64_avx512) return; }
+            case 10: { HAPLA_ACC_Q_4WIN_X86_BODY(double, hq + i * 55, 1e200, hapla_cap_f64, HAPLA_Q4_WEIGHTS_F64, hapla_acc_Q_slow_f64, 10, 55, hapla_dot4_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_q_f64_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_q_f64_avx512, hapla_axpy8_f64_avx512, hapla_axpy8_f64_avx512) return; }
+            case 12: { HAPLA_ACC_Q_4WIN_X86_BODY(double, hq + i * 78, 1e200, hapla_cap_f64, HAPLA_Q4_WEIGHTS_F64, hapla_acc_Q_slow_f64, 12, 78, hapla_dot4_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_q_f64_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_q_f64_avx512, hapla_axpy8_f64_avx512, hapla_axpy8_f64_avx512) return; }
+            case 16: { HAPLA_ACC_Q_4WIN_X86_BODY(double, hq + i * 136, 1e200, hapla_cap_f64, HAPLA_Q4_WEIGHTS_F64, hapla_acc_Q_slow_f64, 16, 136, hapla_dot4_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_q_f64_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_q_f64_avx512, hapla_axpy8_f64_avx512, hapla_axpy8_f64_avx512) return; }
+            default: { HAPLA_ACC_Q_4WIN_X86_BODY(double, hq + i * KP, 1e200, hapla_cap_f64, HAPLA_Q4_WEIGHTS_F64, hapla_acc_Q_slow_f64, K, kp, hapla_dot4_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_q_f64_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_q_f64_avx512, hapla_axpy8_f64_avx512, hapla_axpy8_f64_avx512) return; }
         }
     }
 
@@ -4216,7 +3776,8 @@ cdef extern from *:
             const float *const *o4, const double *const *s4,
             const double *__restrict Q, double *__restrict gq,
             float *__restrict hq_blk, const uint8_t *__restrict y,
-            hapla_log_acc *__restrict acc_blk,
+            double *__restrict s_ll, hapla_log_acc *__restrict acc_blk,
+            const double *__restrict wt4,
             ptrdiff_t i0, ptrdiff_t i1, int K, int kp, int score) {
         const __m256d one4 = _mm256_set1_pd(1.0);
         const __m256d cap4 = _mm256_set1_pd(1e28);
@@ -4227,342 +3788,221 @@ cdef extern from *:
         const double *P0 = p4[0], *P1 = p4[1], *P2 = p4[2], *P3 = p4[3];
         const float *O0 = o4[0], *O1 = o4[1], *O2 = o4[2], *O3 = o4[3];
         const double *S0 = s4[0], *S1 = s4[1], *S2 = s4[2], *S3 = s4[3];
-        if (K == 8) {
-            for (ptrdiff_t i = i0; i < i1; ++i) {
-                const int fixed = (y != NULL && y[i] > 0);
-                if (fixed && !score) continue;
-                const double *qi = Q + i * 8;
-                double *gi = gq + i * 8;
-                float *hi = hq_blk + (i - i0) * 36;
-                const __m512d qv = _mm512_loadu_pd(qi);
-                const uint8_t a0 = z0[2 * i], b0 = z0[2 * i + 1];
-                const uint8_t a1 = z1[2 * i], b1 = z1[2 * i + 1];
-                const uint8_t a2 = z2[2 * i], b2 = z2[2 * i + 1];
-                const uint8_t a3 = z3[2 * i], b3 = z3[2 * i + 1];
-                const double *pa0 = P0 + (ptrdiff_t)a0 * 8, *pb0 = P0 + (ptrdiff_t)b0 * 8;
-                const double *pa1 = P1 + (ptrdiff_t)a1 * 8, *pb1 = P1 + (ptrdiff_t)b1 * 8;
-                const double *pa2 = P2 + (ptrdiff_t)a2 * 8, *pb2 = P2 + (ptrdiff_t)b2 * 8;
-                const double *pa3 = P3 + (ptrdiff_t)a3 * 8, *pb3 = P3 + (ptrdiff_t)b3 * 8;
-                const __m512d va0 = _mm512_loadu_pd(pa0), vb0 = _mm512_loadu_pd(pb0);
-                const __m512d va1 = _mm512_loadu_pd(pa1), vb1 = _mm512_loadu_pd(pb1);
-                const __m512d va2 = _mm512_loadu_pd(pa2), vb2 = _mm512_loadu_pd(pb2);
-                const __m512d va3 = _mm512_loadu_pd(pa3), vb3 = _mm512_loadu_pd(pb3);
-                const __m256d hva = _mm256_set_pd(
-                    hapla_hsum512_pd(_mm512_mul_pd(qv, va3)),
-                    hapla_hsum512_pd(_mm512_mul_pd(qv, va2)),
-                    hapla_hsum512_pd(_mm512_mul_pd(qv, va1)),
-                    hapla_hsum512_pd(_mm512_mul_pd(qv, va0)));
-                const __m256d hvb = _mm256_set_pd(
-                    hapla_hsum512_pd(_mm512_mul_pd(qv, vb3)),
-                    hapla_hsum512_pd(_mm512_mul_pd(qv, vb2)),
-                    hapla_hsum512_pd(_mm512_mul_pd(qv, vb1)),
-                    hapla_hsum512_pd(_mm512_mul_pd(qv, vb0)));
-                const __m256d hprod = _mm256_mul_pd(hva, hvb);
-                const int ok = _mm256_movemask_pd(_mm256_and_pd(
-                    _mm256_and_pd(_mm256_cmp_pd(hprod, tiny200, _CMP_GE_OQ),
-                                  _mm256_cmp_pd(_mm256_min_pd(hva, hvb), tiny300, _CMP_GE_OQ)),
-                    _mm256_cmp_pd(_mm256_max_pd(hva, hvb), hi10, _CMP_LE_OQ))) == 0xF;
-                if (score) HAPLA_Q_LL4(hprod, hva, hvb, ok, acc_blk + (i - i0));
-                if (fixed) continue;
-                if (__builtin_expect(!ok, 0)) {
-                    double ha[4], hb[4];
-                    _mm256_storeu_pd(ha, hva); _mm256_storeu_pd(hb, hvb);
-                    const double *pas[4] = {pa0, pa1, pa2, pa3}, *pbs[4] = {pb0, pb1, pb2, pb3};
-                    const float *oas[4] = {O0 + (ptrdiff_t)a0 * 36, O1 + (ptrdiff_t)a1 * 36,
-                                           O2 + (ptrdiff_t)a2 * 36, O3 + (ptrdiff_t)a3 * 36};
-                    const float *obs[4] = {O0 + (ptrdiff_t)b0 * 36, O1 + (ptrdiff_t)b1 * 36,
-                                           O2 + (ptrdiff_t)b2 * 36, O3 + (ptrdiff_t)b3 * 36};
-                    const double sas[4] = {S0[a0], S1[a1], S2[a2], S3[a3]};
-                    const double sbs[4] = {S0[b0], S1[b1], S2[b2], S3[b3]};
-                    HAPLA_Q4_SLOW_LOOP(
-                        gi, hi, 8, 36, 1e28, hapla_cap_f32,
-                        hapla_axpy1_f64_avx512, hapla_axpy2_q_f64_avx512,
-                        hapla_axpy1_f32_avx512, hapla_axpy2_q_f32_avx512, hapla_acc_Q_slow_f32);
-                    continue;
-                }
-                const __m256d inv = _mm256_div_pd(one4, hprod);
-                const __m256d rva = _mm256_mul_pd(hvb, inv);
-                const __m256d rvb = _mm256_mul_pd(hva, inv);
-                const __m256d rsa = _mm256_mul_pd(_mm256_set_pd(S3[a3], S2[a2], S1[a1], S0[a0]), rva);
-                const __m256d rsb = _mm256_mul_pd(_mm256_set_pd(S3[b3], S2[b2], S1[b1], S0[b0]), rvb);
-                double ra[4], rb[4];
-                float wa[4], wb[4];
-                _mm256_storeu_pd(ra, rva);
-                _mm256_storeu_pd(rb, rvb);
-                HAPLA_Q4_WEIGHTS_F32(rsa, rsb, cap4, a0, b0, a1, b1, a2, b2, a3, b3, wa, wb);
-
-                __m512d gv = _mm512_loadu_pd(gi);
-                gv = _mm512_fmadd_pd(_mm512_set1_pd(ra[0]), va0, gv);
-                gv = _mm512_fmadd_pd(_mm512_set1_pd(rb[0]), vb0, gv);
-                gv = _mm512_fmadd_pd(_mm512_set1_pd(ra[1]), va1, gv);
-                gv = _mm512_fmadd_pd(_mm512_set1_pd(rb[1]), vb1, gv);
-                gv = _mm512_fmadd_pd(_mm512_set1_pd(ra[2]), va2, gv);
-                gv = _mm512_fmadd_pd(_mm512_set1_pd(rb[2]), vb2, gv);
-                gv = _mm512_fmadd_pd(_mm512_set1_pd(ra[3]), va3, gv);
-                gv = _mm512_fmadd_pd(_mm512_set1_pd(rb[3]), vb3, gv);
-                _mm512_storeu_pd(gi, gv);
-
-                __m512 h0 = _mm512_loadu_ps(hi + 0);
-                __m512 h1 = _mm512_loadu_ps(hi + 16);
-                __m128 h2 = _mm_loadu_ps(hi + 32);
-                #define HAPLA_QH8_512(Ox, ax, bx, k_) do { \
-                    const float *oa = (Ox) + (ptrdiff_t)(ax) * 36; \
-                    const float *ob = (Ox) + (ptrdiff_t)(bx) * 36; \
-                    const __m512 sa = _mm512_set1_ps(wa[k_]), sb = _mm512_set1_ps(wb[k_]); \
-                    h0 = _mm512_fmadd_ps(sa, _mm512_loadu_ps(oa + 0), h0); \
-                    h0 = _mm512_fmadd_ps(sb, _mm512_loadu_ps(ob + 0), h0); \
-                    h1 = _mm512_fmadd_ps(sa, _mm512_loadu_ps(oa + 16), h1); \
-                    h1 = _mm512_fmadd_ps(sb, _mm512_loadu_ps(ob + 16), h1); \
-                    h2 = _mm_fmadd_ps(_mm512_castps512_ps128(sa), _mm_loadu_ps(oa + 32), h2); \
-                    h2 = _mm_fmadd_ps(_mm512_castps512_ps128(sb), _mm_loadu_ps(ob + 32), h2); \
-                } while (0)
-                HAPLA_QH8_512(O0, a0, b0, 0);
-                HAPLA_QH8_512(O1, a1, b1, 1);
-                HAPLA_QH8_512(O2, a2, b2, 2);
-                HAPLA_QH8_512(O3, a3, b3, 3);
-                #undef HAPLA_QH8_512
-                _mm512_storeu_ps(hi + 0, h0);
-                _mm512_storeu_ps(hi + 16, h1);
-                _mm_storeu_ps(hi + 32, h2);
-            }
-            return;
-        }
-        if (K == 12) {
-            for (ptrdiff_t i = i0; i < i1; ++i) {
-                const int fixed = (y != NULL && y[i] > 0);
-                if (fixed && !score) continue;
-                const double *qi = Q + i * 12;
-                double *gi = gq + i * 12;
-                float *hi = hq_blk + (i - i0) * 78;
-                const __m512d q0 = _mm512_loadu_pd(qi);
-                const __m256d q1 = _mm256_loadu_pd(qi + 8);
-                const uint8_t a0 = z0[2 * i], b0 = z0[2 * i + 1];
-                const uint8_t a1 = z1[2 * i], b1 = z1[2 * i + 1];
-                const uint8_t a2 = z2[2 * i], b2 = z2[2 * i + 1];
-                const uint8_t a3 = z3[2 * i], b3 = z3[2 * i + 1];
-                const double *pa0 = P0 + (ptrdiff_t)a0 * 12, *pb0 = P0 + (ptrdiff_t)b0 * 12;
-                const double *pa1 = P1 + (ptrdiff_t)a1 * 12, *pb1 = P1 + (ptrdiff_t)b1 * 12;
-                const double *pa2 = P2 + (ptrdiff_t)a2 * 12, *pb2 = P2 + (ptrdiff_t)b2 * 12;
-                const double *pa3 = P3 + (ptrdiff_t)a3 * 12, *pb3 = P3 + (ptrdiff_t)b3 * 12;
-                #define HAPLA_QD12_512(px_) (hapla_hsum512_pd(_mm512_mul_pd(q0, _mm512_loadu_pd(px_))) + hapla_hsum256_pd(_mm256_mul_pd(q1, _mm256_loadu_pd((px_) + 8))))
-                const __m256d hva = _mm256_set_pd(HAPLA_QD12_512(pa3), HAPLA_QD12_512(pa2), HAPLA_QD12_512(pa1), HAPLA_QD12_512(pa0));
-                const __m256d hvb = _mm256_set_pd(HAPLA_QD12_512(pb3), HAPLA_QD12_512(pb2), HAPLA_QD12_512(pb1), HAPLA_QD12_512(pb0));
-                #undef HAPLA_QD12_512
-                const __m256d hprod = _mm256_mul_pd(hva, hvb);
-                const int ok = _mm256_movemask_pd(_mm256_and_pd(
-                    _mm256_and_pd(_mm256_cmp_pd(hprod, tiny200, _CMP_GE_OQ),
-                                  _mm256_cmp_pd(_mm256_min_pd(hva, hvb), tiny300, _CMP_GE_OQ)),
-                    _mm256_cmp_pd(_mm256_max_pd(hva, hvb), hi10, _CMP_LE_OQ))) == 0xF;
-                if (score) HAPLA_Q_LL4(hprod, hva, hvb, ok, acc_blk + (i - i0));
-                if (fixed) continue;
-                if (__builtin_expect(!ok, 0)) {
-                    double ha[4], hb[4];
-                    _mm256_storeu_pd(ha, hva); _mm256_storeu_pd(hb, hvb);
-                    const double *pas[4] = {pa0, pa1, pa2, pa3}, *pbs[4] = {pb0, pb1, pb2, pb3};
-                    const float *oas[4] = {O0 + (ptrdiff_t)a0 * 78, O1 + (ptrdiff_t)a1 * 78,
-                                           O2 + (ptrdiff_t)a2 * 78, O3 + (ptrdiff_t)a3 * 78};
-                    const float *obs[4] = {O0 + (ptrdiff_t)b0 * 78, O1 + (ptrdiff_t)b1 * 78,
-                                           O2 + (ptrdiff_t)b2 * 78, O3 + (ptrdiff_t)b3 * 78};
-                    const double sas[4] = {S0[a0], S1[a1], S2[a2], S3[a3]};
-                    const double sbs[4] = {S0[b0], S1[b1], S2[b2], S3[b3]};
-                    HAPLA_Q4_SLOW_LOOP(
-                        gi, hi, 12, 78, 1e28, hapla_cap_f32,
-                        hapla_axpy1_f64_avx512, hapla_axpy2_q_f64_avx512,
-                        hapla_axpy1_f32_avx512, hapla_axpy2_q_f32_avx512, hapla_acc_Q_slow_f32);
-                    continue;
-                }
-                const __m256d inv = _mm256_div_pd(one4, hprod);
-                const __m256d rva = _mm256_mul_pd(hvb, inv);
-                const __m256d rvb = _mm256_mul_pd(hva, inv);
-                const __m256d rsa = _mm256_mul_pd(_mm256_set_pd(S3[a3], S2[a2], S1[a1], S0[a0]), rva);
-                const __m256d rsb = _mm256_mul_pd(_mm256_set_pd(S3[b3], S2[b2], S1[b1], S0[b0]), rvb);
-                double ra[4], rb[4];
-                float wa[4], wb[4];
-                _mm256_storeu_pd(ra, rva);
-                _mm256_storeu_pd(rb, rvb);
-                HAPLA_Q4_WEIGHTS_F32(rsa, rsb, cap4, a0, b0, a1, b1, a2, b2, a3, b3, wa, wb);
-
-                __m512d g0 = _mm512_loadu_pd(gi);
-                __m256d g1 = _mm256_loadu_pd(gi + 8);
-                #define HAPLA_QG12_512(pax_, pbx_, k_) do { \
-                    const __m512d sa_ = _mm512_set1_pd(ra[k_]), sb_ = _mm512_set1_pd(rb[k_]); \
-                    g0 = _mm512_fmadd_pd(sa_, _mm512_loadu_pd(pax_), g0); \
-                    g0 = _mm512_fmadd_pd(sb_, _mm512_loadu_pd(pbx_), g0); \
-                    g1 = _mm256_fmadd_pd(_mm512_castpd512_pd256(sa_), _mm256_loadu_pd((pax_) + 8), g1); \
-                    g1 = _mm256_fmadd_pd(_mm512_castpd512_pd256(sb_), _mm256_loadu_pd((pbx_) + 8), g1); \
-                } while (0)
-                HAPLA_QG12_512(pa0, pb0, 0);
-                HAPLA_QG12_512(pa1, pb1, 1);
-                HAPLA_QG12_512(pa2, pb2, 2);
-                HAPLA_QG12_512(pa3, pb3, 3);
-                #undef HAPLA_QG12_512
-                _mm512_storeu_pd(gi, g0);
-                _mm256_storeu_pd(gi + 8, g1);
-
-                __m512 h0 = _mm512_loadu_ps(hi +  0), h1 = _mm512_loadu_ps(hi + 16);
-                __m512 h2 = _mm512_loadu_ps(hi + 32), h3 = _mm512_loadu_ps(hi + 48);
-                __m256 h4 = _mm256_loadu_ps(hi + 64);
-                __m128 h5 = _mm_loadu_ps(hi + 72);
-                float h76 = hi[76], h77 = hi[77];
-                #define HAPLA_QH12_512(Ox, ax, bx, k_) do { \
-                    const float *oa = (Ox) + (ptrdiff_t)(ax) * 78; \
-                    const float *ob = (Ox) + (ptrdiff_t)(bx) * 78; \
-                    const __m512 sa = _mm512_set1_ps(wa[k_]), sb = _mm512_set1_ps(wb[k_]); \
-                    const __m256 sa8 = _mm512_castps512_ps256(sa), sb8 = _mm512_castps512_ps256(sb); \
-                    h0 = _mm512_fmadd_ps(sa, _mm512_loadu_ps(oa +  0), h0); \
-                    h0 = _mm512_fmadd_ps(sb, _mm512_loadu_ps(ob +  0), h0); \
-                    h1 = _mm512_fmadd_ps(sa, _mm512_loadu_ps(oa + 16), h1); \
-                    h1 = _mm512_fmadd_ps(sb, _mm512_loadu_ps(ob + 16), h1); \
-                    h2 = _mm512_fmadd_ps(sa, _mm512_loadu_ps(oa + 32), h2); \
-                    h2 = _mm512_fmadd_ps(sb, _mm512_loadu_ps(ob + 32), h2); \
-                    h3 = _mm512_fmadd_ps(sa, _mm512_loadu_ps(oa + 48), h3); \
-                    h3 = _mm512_fmadd_ps(sb, _mm512_loadu_ps(ob + 48), h3); \
-                    h4 = _mm256_fmadd_ps(sa8, _mm256_loadu_ps(oa + 64), h4); \
-                    h4 = _mm256_fmadd_ps(sb8, _mm256_loadu_ps(ob + 64), h4); \
-                    h5 = _mm_fmadd_ps(_mm256_castps256_ps128(sa8), _mm_loadu_ps(oa + 72), h5); \
-                    h5 = _mm_fmadd_ps(_mm256_castps256_ps128(sb8), _mm_loadu_ps(ob + 72), h5); \
-                    h76 += wa[k_] * oa[76] + wb[k_] * ob[76]; \
-                    h77 += wa[k_] * oa[77] + wb[k_] * ob[77]; \
-                } while (0)
-                HAPLA_QH12_512(O0, a0, b0, 0);
-                HAPLA_QH12_512(O1, a1, b1, 1);
-                HAPLA_QH12_512(O2, a2, b2, 2);
-                HAPLA_QH12_512(O3, a3, b3, 3);
-                #undef HAPLA_QH12_512
-                _mm512_storeu_ps(hi +  0, h0); _mm512_storeu_ps(hi + 16, h1);
-                _mm512_storeu_ps(hi + 32, h2); _mm512_storeu_ps(hi + 48, h3);
-                _mm256_storeu_ps(hi + 64, h4); _mm_storeu_ps(hi + 72, h5);
-                hi[76] = h76; hi[77] = h77;
-            }
-            return;
-        }
-        for (ptrdiff_t i = i0; i < i1; ++i) {
-            const int fixed = (y != NULL && y[i] > 0);
-            if (fixed && !score) continue;
-            const double *qi = Q + i * K;
-            double *gi = gq + i * K;
-            float *hi = hq_blk + (i - i0) * kp;
-            const uint8_t a0 = z0[2 * i], b0 = z0[2 * i + 1];
-            const uint8_t a1 = z1[2 * i], b1 = z1[2 * i + 1];
-            const uint8_t a2 = z2[2 * i], b2 = z2[2 * i + 1];
-            const uint8_t a3 = z3[2 * i], b3 = z3[2 * i + 1];
-            const double *pa0 = P0 + (ptrdiff_t)a0 * K, *pb0 = P0 + (ptrdiff_t)b0 * K;
-            const double *pa1 = P1 + (ptrdiff_t)a1 * K, *pb1 = P1 + (ptrdiff_t)b1 * K;
-            const double *pa2 = P2 + (ptrdiff_t)a2 * K, *pb2 = P2 + (ptrdiff_t)b2 * K;
-            const double *pa3 = P3 + (ptrdiff_t)a3 * K, *pb3 = P3 + (ptrdiff_t)b3 * K;
-            double ha0, hb0, ha1, hb1, ha2, hb2, ha3, hb3;
-            hapla_dot2_f64_avx512(pa0, pb0, qi, K, &ha0, &hb0);
-            hapla_dot2_f64_avx512(pa1, pb1, qi, K, &ha1, &hb1);
-            hapla_dot2_f64_avx512(pa2, pb2, qi, K, &ha2, &hb2);
-            hapla_dot2_f64_avx512(pa3, pb3, qi, K, &ha3, &hb3);
-            const __m256d hva = _mm256_set_pd(ha3, ha2, ha1, ha0);
-            const __m256d hvb = _mm256_set_pd(hb3, hb2, hb1, hb0);
-            const __m256d hprod = _mm256_mul_pd(hva, hvb);
-            const int ok = _mm256_movemask_pd(_mm256_and_pd(
-                _mm256_and_pd(_mm256_cmp_pd(hprod, tiny200, _CMP_GE_OQ),
-                              _mm256_cmp_pd(_mm256_min_pd(hva, hvb), tiny300, _CMP_GE_OQ)),
-                _mm256_cmp_pd(_mm256_max_pd(hva, hvb), hi10, _CMP_LE_OQ))) == 0xF;
-            if (score) HAPLA_Q_LL4(hprod, hva, hvb, ok, acc_blk + (i - i0));
-            if (fixed) continue;
-            const float *oa0 = O0 + (ptrdiff_t)a0 * kp, *ob0 = O0 + (ptrdiff_t)b0 * kp;
-            const float *oa1 = O1 + (ptrdiff_t)a1 * kp, *ob1 = O1 + (ptrdiff_t)b1 * kp;
-            const float *oa2 = O2 + (ptrdiff_t)a2 * kp, *ob2 = O2 + (ptrdiff_t)b2 * kp;
-            const float *oa3 = O3 + (ptrdiff_t)a3 * kp, *ob3 = O3 + (ptrdiff_t)b3 * kp;
-            if (__builtin_expect(!ok, 0)) {
-                const double ha[4] = {ha0, ha1, ha2, ha3}, hb[4] = {hb0, hb1, hb2, hb3};
-                const double *pas[4] = {pa0, pa1, pa2, pa3}, *pbs[4] = {pb0, pb1, pb2, pb3};
-                const float *oas[4] = {oa0, oa1, oa2, oa3}, *obs[4] = {ob0, ob1, ob2, ob3};
-                const double sas[4] = {S0[a0], S1[a1], S2[a2], S3[a3]};
-                const double sbs[4] = {S0[b0], S1[b1], S2[b2], S3[b3]};
-                HAPLA_Q4_SLOW_LOOP(
-                    gi, hi, K, kp, 1e28, hapla_cap_f32,
-                    hapla_axpy1_f64_avx512, hapla_axpy2_q_f64_avx512,
-                    hapla_axpy1_f32_avx512, hapla_axpy2_q_f32_avx512, hapla_acc_Q_slow_f32);
-                continue;
-            }
-            const __m256d inv = _mm256_div_pd(one4, hprod);
-            const __m256d rva = _mm256_mul_pd(hvb, inv);
-            const __m256d rvb = _mm256_mul_pd(hva, inv);
-            const __m256d rsa = _mm256_mul_pd(_mm256_set_pd(S3[a3], S2[a2], S1[a1], S0[a0]), rva);
-            const __m256d rsb = _mm256_mul_pd(_mm256_set_pd(S3[b3], S2[b2], S1[b1], S0[b0]), rvb);
-            double ra[4], rb[4];
-            float wa[4], wb[4];
-            _mm256_storeu_pd(ra, rva);
-            _mm256_storeu_pd(rb, rvb);
-            HAPLA_Q4_WEIGHTS_F32(rsa, rsb, cap4, a0, b0, a1, b1, a2, b2, a3, b3, wa, wb);
-
-            {
-                const __m512d g0 = _mm512_set1_pd(ra[0]), g1 = _mm512_set1_pd(rb[0]);
-                const __m512d g2 = _mm512_set1_pd(ra[1]), g3 = _mm512_set1_pd(rb[1]);
-                const __m512d g4 = _mm512_set1_pd(ra[2]), g5 = _mm512_set1_pd(rb[2]);
-                const __m512d g6 = _mm512_set1_pd(ra[3]), g7 = _mm512_set1_pd(rb[3]);
-                int k = 0;
-                for (; k + 8 <= K; k += 8) {
-                    __m512d d0 = _mm512_loadu_pd(gi + k);
-                    __m512d d1 = _mm512_mul_pd(g1, _mm512_loadu_pd(pb0 + k));
-                    d0 = _mm512_fmadd_pd(g0, _mm512_loadu_pd(pa0 + k), d0);
-                    d1 = _mm512_fmadd_pd(g3, _mm512_loadu_pd(pb1 + k), d1);
-                    d0 = _mm512_fmadd_pd(g2, _mm512_loadu_pd(pa1 + k), d0);
-                    d1 = _mm512_fmadd_pd(g5, _mm512_loadu_pd(pb2 + k), d1);
-                    d0 = _mm512_fmadd_pd(g4, _mm512_loadu_pd(pa2 + k), d0);
-                    d1 = _mm512_fmadd_pd(g7, _mm512_loadu_pd(pb3 + k), d1);
-                    d0 = _mm512_fmadd_pd(g6, _mm512_loadu_pd(pa3 + k), d0);
-                    _mm512_storeu_pd(gi + k, _mm512_add_pd(d0, d1));
-                }
-                if (k < K) {
-                    const __mmask8 m = (__mmask8)((1U << (K - k)) - 1U);
-                    __m512d d0 = _mm512_maskz_loadu_pd(m, gi + k);
-                    __m512d d1 = _mm512_mul_pd(g1, _mm512_maskz_loadu_pd(m, pb0 + k));
-                    d0 = _mm512_fmadd_pd(g0, _mm512_maskz_loadu_pd(m, pa0 + k), d0);
-                    d1 = _mm512_fmadd_pd(g3, _mm512_maskz_loadu_pd(m, pb1 + k), d1);
-                    d0 = _mm512_fmadd_pd(g2, _mm512_maskz_loadu_pd(m, pa1 + k), d0);
-                    d1 = _mm512_fmadd_pd(g5, _mm512_maskz_loadu_pd(m, pb2 + k), d1);
-                    d0 = _mm512_fmadd_pd(g4, _mm512_maskz_loadu_pd(m, pa2 + k), d0);
-                    d1 = _mm512_fmadd_pd(g7, _mm512_maskz_loadu_pd(m, pb3 + k), d1);
-                    d0 = _mm512_fmadd_pd(g6, _mm512_maskz_loadu_pd(m, pa3 + k), d0);
-                    _mm512_mask_storeu_pd(gi + k, m, _mm512_add_pd(d0, d1));
-                }
-            }
-            {
-                const __m512 w0 = _mm512_set1_ps(wa[0]), w1 = _mm512_set1_ps(wb[0]);
-                const __m512 w2 = _mm512_set1_ps(wa[1]), w3 = _mm512_set1_ps(wb[1]);
-                const __m512 w4 = _mm512_set1_ps(wa[2]), w5 = _mm512_set1_ps(wb[2]);
-                const __m512 w6 = _mm512_set1_ps(wa[3]), w7 = _mm512_set1_ps(wb[3]);
-                int t = 0;
-                for (; t + 16 <= kp; t += 16) {
-                    __m512 d0 = _mm512_loadu_ps(hi + t);
-                    __m512 d1 = _mm512_mul_ps(w1, _mm512_loadu_ps(ob0 + t));
-                    d0 = _mm512_fmadd_ps(w0, _mm512_loadu_ps(oa0 + t), d0);
-                    d1 = _mm512_fmadd_ps(w3, _mm512_loadu_ps(ob1 + t), d1);
-                    d0 = _mm512_fmadd_ps(w2, _mm512_loadu_ps(oa1 + t), d0);
-                    d1 = _mm512_fmadd_ps(w5, _mm512_loadu_ps(ob2 + t), d1);
-                    d0 = _mm512_fmadd_ps(w4, _mm512_loadu_ps(oa2 + t), d0);
-                    d1 = _mm512_fmadd_ps(w7, _mm512_loadu_ps(ob3 + t), d1);
-                    d0 = _mm512_fmadd_ps(w6, _mm512_loadu_ps(oa3 + t), d0);
-                    _mm512_storeu_ps(hi + t, _mm512_add_ps(d0, d1));
-                }
-                if (t < kp) {
-                    const __mmask16 m = (__mmask16)((1U << (kp - t)) - 1U);
-                    __m512 d0 = _mm512_maskz_loadu_ps(m, hi + t);
-                    __m512 d1 = _mm512_mul_ps(w1, _mm512_maskz_loadu_ps(m, ob0 + t));
-                    d0 = _mm512_fmadd_ps(w0, _mm512_maskz_loadu_ps(m, oa0 + t), d0);
-                    d1 = _mm512_fmadd_ps(w3, _mm512_maskz_loadu_ps(m, ob1 + t), d1);
-                    d0 = _mm512_fmadd_ps(w2, _mm512_maskz_loadu_ps(m, oa1 + t), d0);
-                    d1 = _mm512_fmadd_ps(w5, _mm512_maskz_loadu_ps(m, ob2 + t), d1);
-                    d0 = _mm512_fmadd_ps(w4, _mm512_maskz_loadu_ps(m, oa2 + t), d0);
-                    d1 = _mm512_fmadd_ps(w7, _mm512_maskz_loadu_ps(m, ob3 + t), d1);
-                    d0 = _mm512_fmadd_ps(w6, _mm512_maskz_loadu_ps(m, oa3 + t), d0);
-                    _mm512_mask_storeu_ps(hi + t, m, _mm512_add_ps(d0, d1));
-                }
-            }
+        switch (K) {
+            case 8: { HAPLA_ACC_Q_4WIN_X86_BODY(float, hq_blk + (i - i0) * 36, 1e28, hapla_cap_f32, HAPLA_Q4_WEIGHTS_F32, hapla_acc_Q_slow_f32, 8, 36, hapla_dot4_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_q_f64_avx512, hapla_axpy1_f32_avx512, hapla_axpy2_q_f32_avx512, hapla_axpy8_f64_avx512, hapla_axpy8_f32_avx512) return; }
+            case 10: { HAPLA_ACC_Q_4WIN_X86_BODY(float, hq_blk + (i - i0) * 55, 1e28, hapla_cap_f32, HAPLA_Q4_WEIGHTS_F32, hapla_acc_Q_slow_f32, 10, 55, hapla_dot4_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_q_f64_avx512, hapla_axpy1_f32_avx512, hapla_axpy2_q_f32_avx512, hapla_axpy8_f64_avx512, hapla_axpy8_f32_avx512) return; }
+            case 12: { HAPLA_ACC_Q_4WIN_X86_BODY(float, hq_blk + (i - i0) * 78, 1e28, hapla_cap_f32, HAPLA_Q4_WEIGHTS_F32, hapla_acc_Q_slow_f32, 12, 78, hapla_dot4_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_q_f64_avx512, hapla_axpy1_f32_avx512, hapla_axpy2_q_f32_avx512, hapla_axpy8_f64_avx512, hapla_axpy8_f32_avx512) return; }
+            case 16: { HAPLA_ACC_Q_4WIN_X86_BODY(float, hq_blk + (i - i0) * 136, 1e28, hapla_cap_f32, HAPLA_Q4_WEIGHTS_F32, hapla_acc_Q_slow_f32, 16, 136, hapla_dot4_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_q_f64_avx512, hapla_axpy1_f32_avx512, hapla_axpy2_q_f32_avx512, hapla_axpy8_f64_avx512, hapla_axpy8_f32_avx512) return; }
+            default: { HAPLA_ACC_Q_4WIN_X86_BODY(float, hq_blk + (i - i0) * KP, 1e28, hapla_cap_f32, HAPLA_Q4_WEIGHTS_F32, hapla_acc_Q_slow_f32, K, kp, hapla_dot4_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_q_f64_avx512, hapla_axpy1_f32_avx512, hapla_axpy2_q_f32_avx512, hapla_axpy8_f64_avx512, hapla_axpy8_f32_avx512) return; }
         }
     }
     #endif
 
     #if HAPLA_AVX2_FMA || HAPLA_AVX512
     #undef HAPLA_Q_LL4
+    #undef HAPLA_Q4_WEIGHTS_F64
+    #undef HAPLA_Q4_WEIGHTS_F32
+    #undef HAPLA_ACC_Q_4WIN_X86_BODY
     #endif
 
+    #if HAPLA_NEON
+    #define HAPLA_Q_LL4_NEON(hp01_, hp23_, ha01_, ha23_, hb01_, hb23_, ok_range_, ac_) do { \
+        const float64x2_t p2_ = vmulq_f64((hp01_), (hp23_)); \
+        const double hp4_ = vgetq_lane_f64(p2_, 0) * vgetq_lane_f64(p2_, 1); \
+        if (__builtin_expect((ok_range_) && hp4_ >= 1e-100 && hp4_ <= 1e100, 1)) { \
+            const double np_ = (ac_)->prod * hp4_; \
+            (ac_)->prod = np_; \
+            if (__builtin_expect(!(np_ >= 1e-200 && np_ <= 1e200), 0)) hapla_log_renorm(ac_); \
+        } else { \
+            double ha_[4], hb_[4]; \
+            vst1q_f64(ha_, (ha01_)); vst1q_f64(ha_ + 2, (ha23_)); \
+            vst1q_f64(hb_, (hb01_)); vst1q_f64(hb_ + 2, (hb23_)); \
+            for (int b_ = 0; b_ < 4; ++b_) hapla_log_mul2((ac_), ha_[b_], hb_[b_]); \
+        } \
+    } while (0)
+
+    #define HAPLA_Q4_WEIGHTS_F64_NEON(wv01_, wv23_, rsa01_, rsa23_, rsb01_, rsb23_, cap2_, a0_, b0_, a1_, b1_, a2_, b2_, a3_, b3_, wa_, wb_) do { \
+        const uint64x2_t eq01_ = { (a0_) == (b0_) ? ~UINT64_C(0) : UINT64_C(0), (a1_) == (b1_) ? ~UINT64_C(0) : UINT64_C(0) }; \
+        const uint64x2_t eq23_ = { (a2_) == (b2_) ? ~UINT64_C(0) : UINT64_C(0), (a3_) == (b3_) ? ~UINT64_C(0) : UINT64_C(0) }; \
+        const float64x2_t wa0_01_ = vminq_f64(vmulq_f64(vmulq_f64((wv01_), (rsa01_)), (rsa01_)), (cap2_)); \
+        const float64x2_t wb0_01_ = vminq_f64(vmulq_f64(vmulq_f64((wv01_), (rsb01_)), (rsb01_)), (cap2_)); \
+        const float64x2_t wa0_23_ = vminq_f64(vmulq_f64(vmulq_f64((wv23_), (rsa23_)), (rsa23_)), (cap2_)); \
+        const float64x2_t wb0_23_ = vminq_f64(vmulq_f64(vmulq_f64((wv23_), (rsb23_)), (rsb23_)), (cap2_)); \
+        vst1q_f64((wa_),     vbslq_f64(eq01_, vminq_f64(vaddq_f64(wa0_01_, wb0_01_), (cap2_)), wa0_01_)); \
+        vst1q_f64((wa_) + 2, vbslq_f64(eq23_, vminq_f64(vaddq_f64(wa0_23_, wb0_23_), (cap2_)), wa0_23_)); \
+        vst1q_f64((wb_),     vbslq_f64(eq01_, zero2, wb0_01_)); \
+        vst1q_f64((wb_) + 2, vbslq_f64(eq23_, zero2, wb0_23_)); \
+    } while (0)
+
+    #define HAPLA_Q4_WEIGHTS_F32_NEON(wv01_, wv23_, rsa01_, rsa23_, rsb01_, rsb23_, cap2_, a0_, b0_, a1_, b1_, a2_, b2_, a3_, b3_, wa_, wb_) do { \
+        const uint64x2_t eq01_ = { (a0_) == (b0_) ? ~UINT64_C(0) : UINT64_C(0), (a1_) == (b1_) ? ~UINT64_C(0) : UINT64_C(0) }; \
+        const uint64x2_t eq23_ = { (a2_) == (b2_) ? ~UINT64_C(0) : UINT64_C(0), (a3_) == (b3_) ? ~UINT64_C(0) : UINT64_C(0) }; \
+        const float64x2_t wa0_01_ = vminq_f64(vmulq_f64(vmulq_f64((wv01_), (rsa01_)), (rsa01_)), (cap2_)); \
+        const float64x2_t wb0_01_ = vminq_f64(vmulq_f64(vmulq_f64((wv01_), (rsb01_)), (rsb01_)), (cap2_)); \
+        const float64x2_t wa0_23_ = vminq_f64(vmulq_f64(vmulq_f64((wv23_), (rsa23_)), (rsa23_)), (cap2_)); \
+        const float64x2_t wb0_23_ = vminq_f64(vmulq_f64(vmulq_f64((wv23_), (rsb23_)), (rsb23_)), (cap2_)); \
+        const float64x2_t wav01_ = vbslq_f64(eq01_, vminq_f64(vaddq_f64(wa0_01_, wb0_01_), (cap2_)), wa0_01_); \
+        const float64x2_t wav23_ = vbslq_f64(eq23_, vminq_f64(vaddq_f64(wa0_23_, wb0_23_), (cap2_)), wa0_23_); \
+        const float64x2_t wbv01_ = vbslq_f64(eq01_, zero2, wb0_01_); \
+        const float64x2_t wbv23_ = vbslq_f64(eq23_, zero2, wb0_23_); \
+        vst1q_f32((wa_), vcombine_f32(vcvt_f32_f64(wav01_), vcvt_f32_f64(wav23_))); \
+        vst1q_f32((wb_), vcombine_f32(vcvt_f32_f64(wbv01_), vcvt_f32_f64(wbv23_))); \
+    } while (0)
+
+    #define HAPLA_ACC_Q_4WIN_NEON_BODY(H_TYPE, H_PTR_EXPR, CAP_LIT, CAP_FN, WEIGHTS_MAC, SLOW_FN, KK_EXPR, KP_EXPR, AXPY_H1, AXPY_H2, AXPY8_H) \
+        const int KK = (KK_EXPR), KP = (KP_EXPR); \
+        const float64x2_t wv01 = vld1q_f64(wt4), wv23 = vld1q_f64(wt4 + 2); \
+        for (ptrdiff_t i = i0; i < i1; ++i) { \
+            const int fixed = (y != NULL && y[i] > 0); \
+            if (fixed && !score) continue; \
+            const double *qi = Q + i * KK; \
+            double *gi = gq + i * KK; \
+            H_TYPE *hi = (H_PTR_EXPR); \
+            const uint8_t a0 = z0[2 * i], b0 = z0[2 * i + 1]; \
+            const uint8_t a1 = z1[2 * i], b1 = z1[2 * i + 1]; \
+            const uint8_t a2 = z2[2 * i], b2 = z2[2 * i + 1]; \
+            const uint8_t a3 = z3[2 * i], b3 = z3[2 * i + 1]; \
+            const double *pa0 = P0 + (ptrdiff_t)a0 * KK, *pb0 = P0 + (ptrdiff_t)b0 * KK; \
+            const double *pa1 = P1 + (ptrdiff_t)a1 * KK, *pb1 = P1 + (ptrdiff_t)b1 * KK; \
+            const double *pa2 = P2 + (ptrdiff_t)a2 * KK, *pb2 = P2 + (ptrdiff_t)b2 * KK; \
+            const double *pa3 = P3 + (ptrdiff_t)a3 * KK, *pb3 = P3 + (ptrdiff_t)b3 * KK; \
+            float64x2_t hva01, hva23, hvb01, hvb23; \
+            hapla_dot4_neon(pa0, pa1, pa2, pa3, qi, KK, &hva01, &hva23); \
+            hapla_dot4_neon(pb0, pb1, pb2, pb3, qi, KK, &hvb01, &hvb23); \
+            const float64x2_t hp01 = vmulq_f64(hva01, hvb01); \
+            const float64x2_t hp23 = vmulq_f64(hva23, hvb23); \
+            const uint64x2_t ok01 = vandq_u64( \
+                vandq_u64(vcgeq_f64(hp01, tiny200), \
+                          vandq_u64(vcgeq_f64(hva01, tiny300), vcgeq_f64(hvb01, tiny300))), \
+                vandq_u64(vcleq_f64(hva01, hi10), vcleq_f64(hvb01, hi10))); \
+            const uint64x2_t ok23 = vandq_u64( \
+                vandq_u64(vcgeq_f64(hp23, tiny200), \
+                          vandq_u64(vcgeq_f64(hva23, tiny300), vcgeq_f64(hvb23, tiny300))), \
+                vandq_u64(vcleq_f64(hva23, hi10), vcleq_f64(hvb23, hi10))); \
+            const int ok = vminvq_u32(vreinterpretq_u32_u64(vandq_u64(ok01, ok23))) != 0; \
+            if (score) { \
+                if (acc_blk != NULL) { \
+                    HAPLA_Q_LL4_NEON(hp01, hp23, hva01, hva23, hvb01, hvb23, ok, acc_blk + (i - i0)); \
+                } else { \
+                    double ha_[4], hb_[4]; \
+                    vst1q_f64(ha_, hva01); vst1q_f64(ha_ + 2, hva23); \
+                    vst1q_f64(hb_, hvb01); vst1q_f64(hb_ + 2, hvb23); \
+                    double ls_ = 0.0; \
+                    for (int b_ = 0; b_ < 4; ++b_) { \
+                        const double hp_ = ha_[b_] * hb_[b_]; \
+                        if (__builtin_expect(ok && hp_ >= 1e-200 && hp_ <= 1e200, 1)) \
+                            ls_ += wt4[b_] * log(hp_); \
+                        else \
+                            ls_ += wt4[b_] * (log(ha_[b_]) + log(hb_[b_])); \
+                    } \
+                    s_ll[i] += ls_; \
+                } \
+            } \
+            if (fixed) continue; \
+            const H_TYPE *oa0 = O0 + (ptrdiff_t)a0 * KP, *ob0 = O0 + (ptrdiff_t)b0 * KP; \
+            const H_TYPE *oa1 = O1 + (ptrdiff_t)a1 * KP, *ob1 = O1 + (ptrdiff_t)b1 * KP; \
+            const H_TYPE *oa2 = O2 + (ptrdiff_t)a2 * KP, *ob2 = O2 + (ptrdiff_t)b2 * KP; \
+            const H_TYPE *oa3 = O3 + (ptrdiff_t)a3 * KP, *ob3 = O3 + (ptrdiff_t)b3 * KP; \
+            if (__builtin_expect(!ok, 0)) { \
+                double ha[4], hb[4]; \
+                vst1q_f64(ha, hva01); vst1q_f64(ha + 2, hva23); \
+                vst1q_f64(hb, hvb01); vst1q_f64(hb + 2, hvb23); \
+                const double *pas[4] = {pa0, pa1, pa2, pa3}, *pbs[4] = {pb0, pb1, pb2, pb3}; \
+                const H_TYPE *oas[4] = {oa0, oa1, oa2, oa3}, *obs[4] = {ob0, ob1, ob2, ob3}; \
+                const double sas[4] = {S0[a0], S1[a1], S2[a2], S3[a3]}; \
+                const double sbs[4] = {S0[b0], S1[b1], S2[b2], S3[b3]}; \
+                HAPLA_Q4_SLOW_LOOP( \
+                    gi, hi, KK, KP, CAP_LIT, CAP_FN, \
+                    hapla_axpy1_f64, hapla_axpy2_q_f64, AXPY_H1, AXPY_H2, SLOW_FN); \
+                continue; \
+            } \
+            const float64x2_t inv01 = vdivq_f64(one2, hp01); \
+            const float64x2_t inv23 = vdivq_f64(one2, hp23); \
+            const float64x2_t rva01 = vmulq_f64(hvb01, inv01); \
+            const float64x2_t rva23 = vmulq_f64(hvb23, inv23); \
+            const float64x2_t rvb01 = vmulq_f64(hva01, inv01); \
+            const float64x2_t rvb23 = vmulq_f64(hva23, inv23); \
+            const float64x2_t sa01 = { S0[a0], S1[a1] }, sa23 = { S2[a2], S3[a3] }; \
+            const float64x2_t sb01 = { S0[b0], S1[b1] }, sb23 = { S2[b2], S3[b3] }; \
+            const float64x2_t rsa01 = vmulq_f64(sa01, rva01), rsa23 = vmulq_f64(sa23, rva23); \
+            const float64x2_t rsb01 = vmulq_f64(sb01, rvb01), rsb23 = vmulq_f64(sb23, rvb23); \
+            double ra[4], rb[4]; \
+            H_TYPE wa[4], wb[4]; \
+            vst1q_f64(ra, vmulq_f64(wv01, rva01)); vst1q_f64(ra + 2, vmulq_f64(wv23, rva23)); \
+            vst1q_f64(rb, vmulq_f64(wv01, rvb01)); vst1q_f64(rb + 2, vmulq_f64(wv23, rvb23)); \
+            WEIGHTS_MAC(wv01, wv23, rsa01, rsa23, rsb01, rsb23, cap2, a0, b0, a1, b1, a2, b2, a3, b3, wa, wb); \
+            hapla_axpy8_f64_neon(gi, pa0, pa1, pa2, pa3, pb0, pb1, pb2, pb3, ra, rb, KK); \
+            AXPY8_H(hi, oa0, oa1, oa2, oa3, ob0, ob1, ob2, ob3, wa, wb, KP); \
+        }
+
+    // 4-window fused ARM64 NEON SQP Q accumulation (f64)
+    static void hapla_acc_Q_4win_neon(
+            const uint8_t *const *z4, const double *const *p4,
+            const double *const *o4, const double *const *s4,
+            const double *__restrict Q, double *__restrict gq,
+            double *__restrict hq, const uint8_t *__restrict y,
+            double *__restrict s_ll, hapla_log_acc *__restrict acc_blk,
+            const double *__restrict wt4,
+            ptrdiff_t i0, ptrdiff_t i1, int K, int kp, int score) {
+        const float64x2_t zero2 = vdupq_n_f64(0.0);
+        const float64x2_t one2 = vdupq_n_f64(1.0);
+        const float64x2_t cap2 = vdupq_n_f64(1e200);
+        const float64x2_t tiny200 = vdupq_n_f64(1e-200);
+        const float64x2_t tiny300 = vdupq_n_f64(1e-300);
+        const float64x2_t hi10 = vdupq_n_f64(1e10);
+        const uint8_t *z0 = z4[0], *z1 = z4[1], *z2 = z4[2], *z3 = z4[3];
+        const double *P0 = p4[0], *P1 = p4[1], *P2 = p4[2], *P3 = p4[3];
+        const double *O0 = o4[0], *O1 = o4[1], *O2 = o4[2], *O3 = o4[3];
+        const double *S0 = s4[0], *S1 = s4[1], *S2 = s4[2], *S3 = s4[3];
+        switch (K) {
+            case 2: { HAPLA_ACC_Q_4WIN_NEON_BODY(double, hq + i * 3, 1e200, hapla_cap_f64, HAPLA_Q4_WEIGHTS_F64_NEON, hapla_acc_Q_slow_f64, 2, 3, hapla_axpy1_f64, hapla_axpy2_q_f64, hapla_axpy8_f64_neon) return; }
+            case 3: { HAPLA_ACC_Q_4WIN_NEON_BODY(double, hq + i * 6, 1e200, hapla_cap_f64, HAPLA_Q4_WEIGHTS_F64_NEON, hapla_acc_Q_slow_f64, 3, 6, hapla_axpy1_f64, hapla_axpy2_q_f64, hapla_axpy8_f64_neon) return; }
+            case 4: { HAPLA_ACC_Q_4WIN_NEON_BODY(double, hq + i * 10, 1e200, hapla_cap_f64, HAPLA_Q4_WEIGHTS_F64_NEON, hapla_acc_Q_slow_f64, 4, 10, hapla_axpy1_f64, hapla_axpy2_q_f64, hapla_axpy8_f64_neon) return; }
+            case 5: { HAPLA_ACC_Q_4WIN_NEON_BODY(double, hq + i * 15, 1e200, hapla_cap_f64, HAPLA_Q4_WEIGHTS_F64_NEON, hapla_acc_Q_slow_f64, 5, 15, hapla_axpy1_f64, hapla_axpy2_q_f64, hapla_axpy8_f64_neon) return; }
+            case 6: { HAPLA_ACC_Q_4WIN_NEON_BODY(double, hq + i * 21, 1e200, hapla_cap_f64, HAPLA_Q4_WEIGHTS_F64_NEON, hapla_acc_Q_slow_f64, 6, 21, hapla_axpy1_f64, hapla_axpy2_q_f64, hapla_axpy8_f64_neon) return; }
+            case 7: { HAPLA_ACC_Q_4WIN_NEON_BODY(double, hq + i * 28, 1e200, hapla_cap_f64, HAPLA_Q4_WEIGHTS_F64_NEON, hapla_acc_Q_slow_f64, 7, 28, hapla_axpy1_f64, hapla_axpy2_q_f64, hapla_axpy8_f64_neon) return; }
+            case 8: { HAPLA_ACC_Q_4WIN_NEON_BODY(double, hq + i * 36, 1e200, hapla_cap_f64, HAPLA_Q4_WEIGHTS_F64_NEON, hapla_acc_Q_slow_f64, 8, 36, hapla_axpy1_f64, hapla_axpy2_q_f64, hapla_axpy8_f64_neon) return; }
+            case 10: { HAPLA_ACC_Q_4WIN_NEON_BODY(double, hq + i * 55, 1e200, hapla_cap_f64, HAPLA_Q4_WEIGHTS_F64_NEON, hapla_acc_Q_slow_f64, 10, 55, hapla_axpy1_f64, hapla_axpy2_q_f64, hapla_axpy8_f64_neon) return; }
+            case 12: { HAPLA_ACC_Q_4WIN_NEON_BODY(double, hq + i * 78, 1e200, hapla_cap_f64, HAPLA_Q4_WEIGHTS_F64_NEON, hapla_acc_Q_slow_f64, 12, 78, hapla_axpy1_f64, hapla_axpy2_q_f64, hapla_axpy8_f64_neon) return; }
+            case 16: { HAPLA_ACC_Q_4WIN_NEON_BODY(double, hq + i * 136, 1e200, hapla_cap_f64, HAPLA_Q4_WEIGHTS_F64_NEON, hapla_acc_Q_slow_f64, 16, 136, hapla_axpy1_f64, hapla_axpy2_q_f64, hapla_axpy8_f64_neon) return; }
+            default: { HAPLA_ACC_Q_4WIN_NEON_BODY(double, hq + i * KP, 1e200, hapla_cap_f64, HAPLA_Q4_WEIGHTS_F64_NEON, hapla_acc_Q_slow_f64, K, kp, hapla_axpy1_f64, hapla_axpy2_q_f64, hapla_axpy8_f64_neon) return; }
+        }
+    }
+
+    // 4-window fused ARM64 NEON SQP Q accumulation (f32 Hessians for K >= 8)
+    static void hapla_acc_Q_f32_4win_neon(
+            const uint8_t *const *z4, const double *const *p4,
+            const float *const *o4, const double *const *s4,
+            const double *__restrict Q, double *__restrict gq,
+            float *__restrict hq_blk, const uint8_t *__restrict y,
+            double *__restrict s_ll, hapla_log_acc *__restrict acc_blk,
+            const double *__restrict wt4,
+            ptrdiff_t i0, ptrdiff_t i1, int K, int kp, int score) {
+        const float64x2_t zero2 = vdupq_n_f64(0.0);
+        const float64x2_t one2 = vdupq_n_f64(1.0);
+        const float64x2_t cap2 = vdupq_n_f64(1e28);
+        const float64x2_t tiny200 = vdupq_n_f64(1e-200);
+        const float64x2_t tiny300 = vdupq_n_f64(1e-300);
+        const float64x2_t hi10 = vdupq_n_f64(1e10);
+        const uint8_t *z0 = z4[0], *z1 = z4[1], *z2 = z4[2], *z3 = z4[3];
+        const double *P0 = p4[0], *P1 = p4[1], *P2 = p4[2], *P3 = p4[3];
+        const float *O0 = o4[0], *O1 = o4[1], *O2 = o4[2], *O3 = o4[3];
+        const double *S0 = s4[0], *S1 = s4[1], *S2 = s4[2], *S3 = s4[3];
+        switch (K) {
+            case 8: { HAPLA_ACC_Q_4WIN_NEON_BODY(float, hq_blk + (i - i0) * 36, 1e28, hapla_cap_f32, HAPLA_Q4_WEIGHTS_F32_NEON, hapla_acc_Q_slow_f32, 8, 36, hapla_axpy1_f32, hapla_axpy2_q_f32, hapla_axpy8_f32_neon) return; }
+            case 10: { HAPLA_ACC_Q_4WIN_NEON_BODY(float, hq_blk + (i - i0) * 55, 1e28, hapla_cap_f32, HAPLA_Q4_WEIGHTS_F32_NEON, hapla_acc_Q_slow_f32, 10, 55, hapla_axpy1_f32, hapla_axpy2_q_f32, hapla_axpy8_f32_neon) return; }
+            case 12: { HAPLA_ACC_Q_4WIN_NEON_BODY(float, hq_blk + (i - i0) * 78, 1e28, hapla_cap_f32, HAPLA_Q4_WEIGHTS_F32_NEON, hapla_acc_Q_slow_f32, 12, 78, hapla_axpy1_f32, hapla_axpy2_q_f32, hapla_axpy8_f32_neon) return; }
+            case 16: { HAPLA_ACC_Q_4WIN_NEON_BODY(float, hq_blk + (i - i0) * 136, 1e28, hapla_cap_f32, HAPLA_Q4_WEIGHTS_F32_NEON, hapla_acc_Q_slow_f32, 16, 136, hapla_axpy1_f32, hapla_axpy2_q_f32, hapla_axpy8_f32_neon) return; }
+            default: { HAPLA_ACC_Q_4WIN_NEON_BODY(float, hq_blk + (i - i0) * KP, 1e28, hapla_cap_f32, HAPLA_Q4_WEIGHTS_F32_NEON, hapla_acc_Q_slow_f32, K, kp, hapla_axpy1_f32, hapla_axpy2_q_f32, hapla_axpy8_f32_neon) return; }
+        }
+    }
+    #undef HAPLA_Q_LL4_NEON
+    #undef HAPLA_Q4_WEIGHTS_F64_NEON
+    #undef HAPLA_Q4_WEIGHTS_F32_NEON
+    #undef HAPLA_ACC_Q_4WIN_NEON_BODY
+    #endif
+
+    #undef HAPLA_Q4_SLOW_LOOP
     #undef HAPLA_ACC_Q_BODY
 
     static inline void hapla_acc_Q(
@@ -4623,58 +4063,77 @@ cdef extern from *:
             const uint8_t *const *z4, const double *const *p4,
             const double *const *o4, const double *const *s4,
             const double *Q, double *gq, double *hq, const uint8_t *y,
-            hapla_log_acc *acc_blk, ptrdiff_t i0, ptrdiff_t i1, int K, int kp,
-            int score, int simd) {
+            double *s_ll, hapla_log_acc *acc_blk, const double *wt4,
+            ptrdiff_t i0, ptrdiff_t i1, int K, int kp, int score, int simd) {
         #if HAPLA_AVX512
         if (simd >= 2) {
-            hapla_acc_Q_4win_avx512(z4, p4, o4, s4, Q, gq, hq, y, acc_blk, i0, i1, K, kp, score);
+            hapla_acc_Q_4win_avx512(
+                z4, p4, o4, s4, Q, gq, hq, y, s_ll, acc_blk, wt4, i0, i1, K, kp, score);
             return;
         }
         #endif
         #if HAPLA_AVX2_FMA
         if (simd >= 1) {
-            hapla_acc_Q_4win_avx2(z4, p4, o4, s4, Q, gq, hq, y, acc_blk, i0, i1, K, kp, score);
+            hapla_acc_Q_4win_avx2(
+                z4, p4, o4, s4, Q, gq, hq, y, s_ll, acc_blk, wt4, i0, i1, K, kp, score);
+            return;
+        }
+        #endif
+        #if HAPLA_NEON
+        if (simd >= 1) {
+            hapla_acc_Q_4win_neon(
+                z4, p4, o4, s4, Q, gq, hq, y, s_ll, acc_blk, wt4, i0, i1, K, kp, score);
             return;
         }
         #endif
         (void)z4; (void)p4; (void)o4; (void)s4; (void)Q; (void)gq; (void)hq;
-        (void)y; (void)acc_blk; (void)i0; (void)i1; (void)K; (void)kp; (void)score; (void)simd;
+        (void)y; (void)s_ll; (void)acc_blk; (void)wt4; (void)i0; (void)i1;
+        (void)K; (void)kp; (void)score; (void)simd;
     }
 
     static inline void hapla_acc_Q_f32_4win(
             const uint8_t *const *z4, const double *const *p4,
             const float *const *o4, const double *const *s4,
             const double *Q, double *gq, float *hq_blk, const uint8_t *y,
-            hapla_log_acc *acc_blk, ptrdiff_t i0, ptrdiff_t i1, int K, int kp,
-            int score, int simd) {
+            double *s_ll, hapla_log_acc *acc_blk, const double *wt4,
+            ptrdiff_t i0, ptrdiff_t i1, int K, int kp, int score, int simd) {
         #if HAPLA_AVX512
         if (simd >= 2) {
             hapla_acc_Q_f32_4win_avx512(
-                z4, p4, o4, s4, Q, gq, hq_blk, y, acc_blk, i0, i1, K, kp, score);
+                z4, p4, o4, s4, Q, gq, hq_blk, y, s_ll, acc_blk, wt4, i0, i1, K, kp, score);
             return;
         }
         #endif
         #if HAPLA_AVX2_FMA
         if (simd >= 1) {
             hapla_acc_Q_f32_4win_avx2(
-                z4, p4, o4, s4, Q, gq, hq_blk, y, acc_blk, i0, i1, K, kp, score);
+                z4, p4, o4, s4, Q, gq, hq_blk, y, s_ll, acc_blk, wt4, i0, i1, K, kp, score);
+            return;
+        }
+        #endif
+        #if HAPLA_NEON
+        if (simd >= 1) {
+            hapla_acc_Q_f32_4win_neon(
+                z4, p4, o4, s4, Q, gq, hq_blk, y, s_ll, acc_blk, wt4, i0, i1, K, kp, score);
             return;
         }
         #endif
         (void)z4; (void)p4; (void)o4; (void)s4; (void)Q; (void)gq; (void)hq_blk;
-        (void)y; (void)acc_blk; (void)i0; (void)i1; (void)K; (void)kp; (void)score; (void)simd;
+        (void)y; (void)s_ll; (void)acc_blk; (void)wt4; (void)i0; (void)i1;
+        (void)K; (void)kp; (void)score; (void)simd;
     }
 
     // Fused single-pass ALS P update + projection + (P'WP, Y'WP, p'WP) Gram accumulation
     #define HAPLA_ALS_PART_BODY                                                             \
         const float flo = 1e-5f, fhi = 1.0f - 1e-5f;                                        \
-        float col_s[32], ptp_s[32 * 32], ytp_s[32 * 32], pp_s[32];                          \
+        const int want_gram = ptp_out != NULL;                                              \
+        float col_s[32], ptp_s[32 * 32], ytp_s[32 * 32], pp_s[32], pwin_s[4096];            \
         float *col_sum = K <= 32 ? col_s : (float *)malloc((size_t)K * sizeof(float));      \
-        float *ptp_w = K <= 32 ? ptp_s : (float *)malloc((size_t)K * (size_t)K * sizeof(float)); \
-        float *ytp_w = (K <= 32 && D <= 32) ? ytp_s                                         \
-            : (float *)malloc((size_t)D * (size_t)K * sizeof(float));                       \
-        float *pp_w = K <= 32 ? pp_s : (float *)malloc((size_t)K * sizeof(float));          \
-        if (!col_sum || !ptp_w || !ytp_w || !pp_w) {                                        \
+        float *ptp_w = !want_gram ? NULL : (K <= 32 ? ptp_s : (float *)malloc((size_t)K * (size_t)K * sizeof(float))); \
+        float *ytp_w = !want_gram ? NULL : ((K <= 32 && D <= 32) ? ytp_s                    \
+            : (float *)malloc((size_t)D * (size_t)K * sizeof(float)));                      \
+        float *pp_w = !want_gram ? NULL : (K <= 32 ? pp_s : (float *)malloc((size_t)K * sizeof(float))); \
+        if (!col_sum || (want_gram && (!ptp_w || !ytp_w || !pp_w))) {                       \
             if (col_sum != col_s) free(col_sum);                                            \
             if (ptp_w != ptp_s) free(ptp_w);                                                \
             if (ytp_w != ytp_s) free(ytp_w);                                                \
@@ -4682,19 +4141,30 @@ cdef extern from *:
             return -1;                                                                      \
         }                                                                                   \
         const ptrdiff_t kk = (ptrdiff_t)K * K, dk = (ptrdiff_t)D * K;                       \
-        memset(ptp_w, 0, (size_t)kk * sizeof(float));                                       \
-        memset(ytp_w, 0, (size_t)dk * sizeof(float));                                       \
-        memset(pp_w, 0, (size_t)K * sizeof(float));                                         \
+        if (want_gram) {                                                                    \
+            memset(ptp_w, 0, (size_t)kk * sizeof(float));                                   \
+            memset(ytp_w, 0, (size_t)dk * sizeof(float));                                   \
+            memset(pp_w, 0, (size_t)K * sizeof(float));                                     \
+        }                                                                                   \
         for (ptrdiff_t w = w0; w < w1; ++w) {                                               \
             const ptrdiff_t C = (ptrdiff_t)k_vec[w];                                        \
             if (C == 0) continue;                                                           \
             const ptrdiff_t off = (ptrdiff_t)c_vec[w];                                      \
             if (M1 != NULL) {                                                               \
+                const ptrdiff_t ck = C * K;                                                 \
+                float *p_win = ck <= 4096 ? pwin_s : (float *)malloc((size_t)ck * sizeof(float)); \
+                if (!p_win) {                                                               \
+                    if (col_sum != col_s) free(col_sum);                                    \
+                    if (ptp_w != ptp_s) free(ptp_w);                                        \
+                    if (ytp_w != ytp_s) free(ytp_w);                                        \
+                    if (pp_w != pp_s) free(pp_w);                                           \
+                    return -1;                                                              \
+                }                                                                           \
                 for (int k = 0; k < K; ++k) col_sum[k] = 0.0f;                              \
                 for (ptrdiff_t c = 0; c < C; ++c) {                                         \
                     const ptrdiff_t row = off + c;                                          \
                     const float *__restrict yr = Y + row * D;                               \
-                    float *__restrict pr = P + row * K;                                     \
+                    float *__restrict pr = p_win + c * K;                                   \
                     const float pc = p_vec[row];                                            \
                     HAPLA_OMP_SIMD(omp simd)                                                \
                     for (int k = 0; k < K; ++k) pr[k] = pc * shift[k];                      \
@@ -4716,16 +4186,20 @@ cdef extern from *:
                 for (int k = 0; k < K; ++k) col_sum[k] = 1.0f / col_sum[k];                 \
                 for (ptrdiff_t c = 0; c < C; ++c) {                                         \
                     const ptrdiff_t row = off + c;                                          \
-                    float *__restrict pr = P + row * K;                                     \
+                    float *__restrict pr = p_win + c * K;                                   \
+                    HAPLA_OMP_SIMD(omp simd)                                                \
+                    for (int k = 0; k < K; ++k) pr[k] *= col_sum[k];                        \
+                    if (write_p && P != NULL) {                                             \
+                        float *__restrict pdst = P + row * K;                               \
+                        HAPLA_OMP_SIMD(omp simd)                                            \
+                        for (int k = 0; k < K; ++k) pdst[k] = pr[k];                        \
+                    }                                                                       \
+                    if (!want_gram) continue;                                               \
                     const float *__restrict yr = Y + row * D;                               \
                     const float wc = weights != NULL ? weights[row] : 1.0f;                 \
                     const float pw = p_vec[row] * wc;                                       \
                     HAPLA_OMP_SIMD(omp simd)                                                \
-                    for (int k = 0; k < K; ++k) {                                           \
-                        const float v = pr[k] * col_sum[k];                                 \
-                        pr[k] = v;                                                          \
-                        pp_w[k] += pw * v;                                                  \
-                    }                                                                       \
+                    for (int k = 0; k < K; ++k) pp_w[k] += pw * pr[k];                      \
                     for (int d = 0; d < D; ++d) {                                           \
                         const float yw = yr[d] * wc;                                        \
                         float *__restrict yrow = ytp_w + (ptrdiff_t)d * K;                  \
@@ -4739,7 +4213,8 @@ cdef extern from *:
                         for (int l = k; l < K; ++l) prow[l] += pk * pr[l];                  \
                     }                                                                       \
                 }                                                                           \
-            } else {                                                                        \
+                if (p_win != pwin_s) free(p_win);                                           \
+            } else if (want_gram) {                                                         \
                 for (ptrdiff_t c = 0; c < C; ++c) {                                         \
                     const ptrdiff_t row = off + c;                                          \
                     const float *__restrict pr = P + row * K;                               \
@@ -4763,12 +4238,14 @@ cdef extern from *:
                 }                                                                           \
             }                                                                               \
         }                                                                                   \
-        for (int k = 0; k < K; ++k) pp_out[k] = (double)pp_w[k];                            \
-        for (ptrdiff_t t = 0; t < dk; ++t) ytp_out[t] = (double)ytp_w[t];                   \
-        for (int k = 0; k < K; ++k) {                                                       \
-            const float *prow = ptp_w + (ptrdiff_t)k * K;                                   \
-            double *dout = ptp_out + (ptrdiff_t)k * K;                                      \
-            for (int l = k; l < K; ++l) dout[l] = (double)prow[l];                          \
+        if (want_gram) {                                                                    \
+            for (int k = 0; k < K; ++k) pp_out[k] = (double)pp_w[k];                        \
+            for (ptrdiff_t t = 0; t < dk; ++t) ytp_out[t] = (double)ytp_w[t];               \
+            for (int k = 0; k < K; ++k) {                                                   \
+                const float *prow = ptp_w + (ptrdiff_t)k * K;                               \
+                double *dout = ptp_out + (ptrdiff_t)k * K;                                  \
+                for (int l = k; l < K; ++l) dout[l] = (double)prow[l];                      \
+            }                                                                               \
         }                                                                                   \
         if (col_sum != col_s) free(col_sum);                                                \
         if (ptp_w != ptp_s) free(ptp_w);                                                    \
@@ -4777,21 +4254,23 @@ cdef extern from *:
         return 0;
 
     #if HAPLA_NEON
-    // Fast ARM64 NEON padded-4 specialized kernel for K <= 16, D <= 16
-    static void hapla_als_part_neon_le16(
+    // Fast ARM64 NEON L1-staged padded-4 specialized kernel for K <= 16, D <= 16
+    static int hapla_als_part_neon_le16(
             const float *__restrict Y, float *__restrict P,
             const float *__restrict M1, const float *__restrict p_vec,
             const float *__restrict shift, const float *__restrict weights,
             const uint32_t *__restrict k_vec, const uint32_t *__restrict c_vec,
-            ptrdiff_t w0, ptrdiff_t w1, int D, int K,
+            ptrdiff_t w0, ptrdiff_t w1, int D, int K, int write_p,
             double *__restrict ptp_out, double *__restrict ytp_out, double *__restrict pp_out) {
         const float32x4_t vlo = vdupq_n_f32(1e-5f), vhi = vdupq_n_f32(1.0f - 1e-5f);
         const float32x4_t vone = vdupq_n_f32(1.0f);
+        const int want_gram = ptp_out != NULL;
         HAPLA_ALIGN(16) float sh_pad[16] = {0};
         HAPLA_ALIGN(16) float m1_pad[16 * 16];
         HAPLA_ALIGN(16) float ptp_p[16 * 16];
         HAPLA_ALIGN(16) float ytp_p[16 * 16];
         HAPLA_ALIGN(16) float pp_p[16];
+        HAPLA_ALIGN(16) float p_win_s[255 * 16];
         const int nvec = (K + 3) >> 2;
         if (M1 != NULL) {
             for (int k = 0; k < K; ++k) sh_pad[k] = shift[k];
@@ -4799,9 +4278,11 @@ cdef extern from *:
             for (int d = 0; d < D; ++d)
                 for (int k = 0; k < K; ++k) m1_pad[d * 16 + k] = M1[d * K + k];
         }
-        memset(ptp_p, 0, sizeof(ptp_p));
-        memset(ytp_p, 0, sizeof(ytp_p));
-        memset(pp_p, 0, sizeof(pp_p));
+        if (want_gram) {
+            memset(ptp_p, 0, sizeof(ptp_p));
+            memset(ytp_p, 0, sizeof(ytp_p));
+            memset(pp_p, 0, sizeof(pp_p));
+        }
         float32x4_t sh[4], vpp[4];
         for (int v = 0; v < nvec; ++v) {
             sh[v] = vld1q_f32(sh_pad + v * 4);
@@ -4812,12 +4293,13 @@ cdef extern from *:
             if (C == 0) continue;
             const ptrdiff_t off = (ptrdiff_t)c_vec[w];
             if (M1 != NULL) {
+                float *p_win = C <= 255 ? p_win_s : (float *)malloc((size_t)C * 16 * sizeof(float));
+                if (!p_win) return -1;
                 float32x4_t cs[4];
                 for (int v = 0; v < nvec; ++v) cs[v] = vdupq_n_f32(0.0f);
                 for (ptrdiff_t c = 0; c < C; ++c) {
                     const ptrdiff_t row = off + c;
                     const float *__restrict yr = Y + row * D;
-                    float *__restrict pr = P + row * K;
                     const float32x4_t vpc = vdupq_n_f32(p_vec[row]);
                     float32x4_t a[4];
                     for (int v = 0; v < nvec; ++v) a[v] = vmulq_f32(vpc, sh[v]);
@@ -4827,29 +4309,31 @@ cdef extern from *:
                         for (int v = 0; v < nvec; ++v)
                             a[v] = vfmaq_f32(a[v], vyd, vld1q_f32(md + v * 4));
                     }
-                    float tmp[16];
+                    float *pw = p_win + c * 16;
                     for (int v = 0; v < nvec; ++v) {
                         a[v] = vminq_f32(vmaxq_f32(a[v], vlo), vhi);
                         cs[v] = vaddq_f32(cs[v], a[v]);
-                        vst1q_f32(tmp + v * 4, a[v]);
+                        vst1q_f32(pw + v * 4, a[v]);
                     }
-                    for (int k = 0; k < K; ++k) pr[k] = tmp[k];
                 }
                 float32x4_t iv[4];
                 for (int v = 0; v < nvec; ++v) iv[v] = vdivq_f32(vone, cs[v]);
                 for (ptrdiff_t c = 0; c < C; ++c) {
                     const ptrdiff_t row = off + c;
-                    float *__restrict pr = P + row * K;
-                    const float *__restrict yr = Y + row * D;
-                    float tmp[16] = {0};
-                    for (int k = 0; k < K; ++k) tmp[k] = pr[k];
+                    const float *pw = p_win + c * 16;
                     float32x4_t p[4];
-                    for (int v = 0; v < nvec; ++v) {
-                        p[v] = vmulq_f32(vld1q_f32(tmp + v * 4), iv[v]);
-                        vst1q_f32(tmp + v * 4, p[v]);
+                    for (int v = 0; v < nvec; ++v)
+                        p[v] = vmulq_f32(vld1q_f32(pw + v * 4), iv[v]);
+                    if (write_p && P != NULL) {
+                        float *__restrict pr = P + row * K;
+                        HAPLA_ALIGN(16) float tmp[16];
+                        for (int v = 0; v < nvec; ++v) vst1q_f32(tmp + v * 4, p[v]);
+                        for (int k = 0; k < K; ++k) pr[k] = tmp[k];
                     }
-                    for (int k = 0; k < K; ++k) pr[k] = tmp[k];
+                    if (!want_gram) continue;
+                    const float *__restrict yr = Y + row * D;
                     const float wc = weights != NULL ? weights[row] : 1.0f;
+                    const float32x4_t vwc = vdupq_n_f32(wc);
                     const float32x4_t vpw = vdupq_n_f32(p_vec[row] * wc);
                     for (int v = 0; v < nvec; ++v) vpp[v] = vfmaq_f32(vpp[v], vpw, p[v]);
                     for (int d = 0; d < D; ++d) {
@@ -4858,23 +4342,43 @@ cdef extern from *:
                         for (int v = 0; v < nvec; ++v)
                             vst1q_f32(yrow + v * 4, vfmaq_f32(vld1q_f32(yrow + v * 4), vyw, p[v]));
                     }
-                    for (int k = 0; k < K; ++k) {
-                        const float32x4_t vpk = vdupq_n_f32(tmp[k] * wc);
-                        float *prow = ptp_p + k * 16;
-                        for (int v = k >> 2; v < nvec; ++v)
-                            vst1q_f32(prow + v * 4, vfmaq_f32(vld1q_f32(prow + v * 4), vpk, p[v]));
+                    for (int kv = 0; kv < nvec; ++kv) {
+                        const float32x4_t pwc = vmulq_f32(p[kv], vwc);
+                        const int kb = kv * 4;
+                        if (kb < K) {
+                            float *prow = ptp_p + kb * 16;
+                            for (int v = kv; v < nvec; ++v)
+                                vst1q_f32(prow + v * 4, vfmaq_laneq_f32(vld1q_f32(prow + v * 4), p[v], pwc, 0));
+                        }
+                        if (kb + 1 < K) {
+                            float *prow = ptp_p + (kb + 1) * 16;
+                            for (int v = kv; v < nvec; ++v)
+                                vst1q_f32(prow + v * 4, vfmaq_laneq_f32(vld1q_f32(prow + v * 4), p[v], pwc, 1));
+                        }
+                        if (kb + 2 < K) {
+                            float *prow = ptp_p + (kb + 2) * 16;
+                            for (int v = kv; v < nvec; ++v)
+                                vst1q_f32(prow + v * 4, vfmaq_laneq_f32(vld1q_f32(prow + v * 4), p[v], pwc, 2));
+                        }
+                        if (kb + 3 < K) {
+                            float *prow = ptp_p + (kb + 3) * 16;
+                            for (int v = kv; v < nvec; ++v)
+                                vst1q_f32(prow + v * 4, vfmaq_laneq_f32(vld1q_f32(prow + v * 4), p[v], pwc, 3));
+                        }
                     }
                 }
-            } else {
+                if (p_win != p_win_s) free(p_win);
+            } else if (want_gram) {
                 for (ptrdiff_t c = 0; c < C; ++c) {
                     const ptrdiff_t row = off + c;
                     const float *__restrict pr = P + row * K;
                     const float *__restrict yr = Y + row * D;
-                    float tmp[16] = {0};
+                    HAPLA_ALIGN(16) float tmp[16] = {0};
                     for (int k = 0; k < K; ++k) tmp[k] = pr[k];
                     float32x4_t p[4];
                     for (int v = 0; v < nvec; ++v) p[v] = vld1q_f32(tmp + v * 4);
                     const float wc = weights != NULL ? weights[row] : 1.0f;
+                    const float32x4_t vwc = vdupq_n_f32(wc);
                     const float32x4_t vpw = vdupq_n_f32(p_vec[row] * wc);
                     for (int v = 0; v < nvec; ++v) vpp[v] = vfmaq_f32(vpp[v], vpw, p[v]);
                     for (int d = 0; d < D; ++d) {
@@ -4883,21 +4387,42 @@ cdef extern from *:
                         for (int v = 0; v < nvec; ++v)
                             vst1q_f32(yrow + v * 4, vfmaq_f32(vld1q_f32(yrow + v * 4), vyw, p[v]));
                     }
-                    for (int k = 0; k < K; ++k) {
-                        const float32x4_t vpk = vdupq_n_f32(tmp[k] * wc);
-                        float *prow = ptp_p + k * 16;
-                        for (int v = k >> 2; v < nvec; ++v)
-                            vst1q_f32(prow + v * 4, vfmaq_f32(vld1q_f32(prow + v * 4), vpk, p[v]));
+                    for (int kv = 0; kv < nvec; ++kv) {
+                        const float32x4_t pwc = vmulq_f32(p[kv], vwc);
+                        const int kb = kv * 4;
+                        if (kb < K) {
+                            float *prow = ptp_p + kb * 16;
+                            for (int v = kv; v < nvec; ++v)
+                                vst1q_f32(prow + v * 4, vfmaq_laneq_f32(vld1q_f32(prow + v * 4), p[v], pwc, 0));
+                        }
+                        if (kb + 1 < K) {
+                            float *prow = ptp_p + (kb + 1) * 16;
+                            for (int v = kv; v < nvec; ++v)
+                                vst1q_f32(prow + v * 4, vfmaq_laneq_f32(vld1q_f32(prow + v * 4), p[v], pwc, 1));
+                        }
+                        if (kb + 2 < K) {
+                            float *prow = ptp_p + (kb + 2) * 16;
+                            for (int v = kv; v < nvec; ++v)
+                                vst1q_f32(prow + v * 4, vfmaq_laneq_f32(vld1q_f32(prow + v * 4), p[v], pwc, 2));
+                        }
+                        if (kb + 3 < K) {
+                            float *prow = ptp_p + (kb + 3) * 16;
+                            for (int v = kv; v < nvec; ++v)
+                                vst1q_f32(prow + v * 4, vfmaq_laneq_f32(vld1q_f32(prow + v * 4), p[v], pwc, 3));
+                        }
                     }
                 }
             }
         }
-        for (int v = 0; v < nvec; ++v) vst1q_f32(pp_p + v * 4, vpp[v]);
-        for (int k = 0; k < K; ++k) pp_out[k] = (double)pp_p[k];
-        for (int d = 0; d < D; ++d)
-            for (int k = 0; k < K; ++k) ytp_out[d * K + k] = (double)ytp_p[d * 16 + k];
-        for (int k = 0; k < K; ++k)
-            for (int l = k; l < K; ++l) ptp_out[k * K + l] = (double)ptp_p[k * 16 + l];
+        if (want_gram) {
+            for (int v = 0; v < nvec; ++v) vst1q_f32(pp_p + v * 4, vpp[v]);
+            for (int k = 0; k < K; ++k) pp_out[k] = (double)pp_p[k];
+            for (int d = 0; d < D; ++d)
+                for (int k = 0; k < K; ++k) ytp_out[d * K + k] = (double)ytp_p[d * 16 + k];
+            for (int k = 0; k < K; ++k)
+                for (int l = k; l < K; ++l) ptp_out[k * K + l] = (double)ptp_p[k * 16 + l];
+        }
+        return 0;
     }
     #endif
 
@@ -4906,35 +4431,38 @@ cdef extern from *:
             const float *__restrict M1, const float *__restrict p_vec,
             const float *__restrict shift, const float *__restrict weights,
             const uint32_t *__restrict k_vec, const uint32_t *__restrict c_vec,
-            ptrdiff_t w0, ptrdiff_t w1, int D, int K,
+            ptrdiff_t w0, ptrdiff_t w1, int D, int K, int write_p,
             double *__restrict ptp_out, double *__restrict ytp_out, double *__restrict pp_out) {
         #if HAPLA_NEON
         if (K >= 1 && K <= 16 && D <= 16) {
-            hapla_als_part_neon_le16(
-                Y, P, M1, p_vec, shift, weights, k_vec, c_vec, w0, w1, D, K,
+            return hapla_als_part_neon_le16(
+                Y, P, M1, p_vec, shift, weights, k_vec, c_vec, w0, w1, D, K, write_p,
                 ptp_out, ytp_out, pp_out);
-            return 0;
         }
         #endif
         HAPLA_ALS_PART_BODY
     }
 
     #if HAPLA_AVX2_FMA
-    // Fast AVX2+FMA padded-8 specialized kernel for K <= 16 (zero tail branches!)
+    // Fast AVX2+FMA L1-staged padded-8 specialized kernel for K <= 16
     HAPLA_TARGET_AVX2_FMA
-    static void hapla_als_part_avx2_le16(
+    static int hapla_als_part_avx2_le16(
             const float *__restrict Y, float *__restrict P,
             const float *__restrict M1, const float *__restrict p_vec,
             const float *__restrict shift, const float *__restrict weights,
             const uint32_t *__restrict k_vec, const uint32_t *__restrict c_vec,
-            ptrdiff_t w0, ptrdiff_t w1, int D, int K,
+            ptrdiff_t w0, ptrdiff_t w1, int D, int K, int write_p,
             double *__restrict ptp_out, double *__restrict ytp_out, double *__restrict pp_out) {
         const __m256 vlo = _mm256_set1_ps(1e-5f), vhi = _mm256_set1_ps(1.0f - 1e-5f);
+        const __m256 vone = _mm256_set1_ps(1.0f);
+        const int want_gram = ptp_out != NULL;
         HAPLA_ALIGN(32) float sh_pad[16] = {0};
         HAPLA_ALIGN(32) float m1_pad[16 * 16];
         HAPLA_ALIGN(32) float ptp_p[16 * 16];
         HAPLA_ALIGN(32) float ytp_p[16 * 16];
         HAPLA_ALIGN(32) float pp_p[16];
+        HAPLA_ALIGN(32) float pwc_s[16];
+        HAPLA_ALIGN(32) float p_win_s[255 * 16];
         const int nvec = K > 8 ? 2 : 1;
         if (M1 != NULL) {
             for (int k = 0; k < K; ++k) sh_pad[k] = shift[k];
@@ -4942,122 +4470,133 @@ cdef extern from *:
             for (int d = 0; d < D; ++d)
                 for (int k = 0; k < K; ++k) m1_pad[d * 16 + k] = M1[d * K + k];
         }
-        memset(ptp_p, 0, sizeof(ptp_p));
-        memset(ytp_p, 0, sizeof(ytp_p));
-        memset(pp_p, 0, sizeof(pp_p));
-        const __m256 sh0 = _mm256_loadu_ps(sh_pad);
-        const __m256 sh1 = nvec == 2 ? _mm256_loadu_ps(sh_pad + 8) : _mm256_setzero_ps();
+        if (want_gram) {
+            memset(ptp_p, 0, sizeof(ptp_p));
+            memset(ytp_p, 0, sizeof(ytp_p));
+            memset(pp_p, 0, sizeof(pp_p));
+        }
+        const __m256 sh0 = _mm256_load_ps(sh_pad);
+        const __m256 sh1 = nvec == 2 ? _mm256_load_ps(sh_pad + 8) : _mm256_setzero_ps();
         __m256 vpp0 = _mm256_setzero_ps(), vpp1 = _mm256_setzero_ps();
         for (ptrdiff_t w = w0; w < w1; ++w) {
             const ptrdiff_t C = (ptrdiff_t)k_vec[w];
             if (C == 0) continue;
             const ptrdiff_t off = (ptrdiff_t)c_vec[w];
             if (M1 != NULL) {
+                float *p_win = C <= 255 ? p_win_s : (float *)malloc((size_t)C * 16 * sizeof(float));
+                if (!p_win) return -1;
                 __m256 cs0 = _mm256_setzero_ps(), cs1 = _mm256_setzero_ps();
                 for (ptrdiff_t c = 0; c < C; ++c) {
                     const ptrdiff_t row = off + c;
                     const float *__restrict yr = Y + row * D;
-                    float *__restrict pr = P + row * K;
                     const __m256 vpc = _mm256_set1_ps(p_vec[row]);
                     __m256 a0 = _mm256_mul_ps(vpc, sh0);
                     __m256 a1 = nvec == 2 ? _mm256_mul_ps(vpc, sh1) : _mm256_setzero_ps();
                     for (int d = 0; d < D; ++d) {
                         const __m256 vyd = _mm256_set1_ps(yr[d]);
-                        a0 = _mm256_fmadd_ps(vyd, _mm256_loadu_ps(m1_pad + d * 16), a0);
+                        a0 = _mm256_fmadd_ps(vyd, _mm256_load_ps(m1_pad + d * 16), a0);
                         if (nvec == 2)
-                            a1 = _mm256_fmadd_ps(vyd, _mm256_loadu_ps(m1_pad + d * 16 + 8), a1);
+                            a1 = _mm256_fmadd_ps(vyd, _mm256_load_ps(m1_pad + d * 16 + 8), a1);
                     }
+                    float *pw = p_win + c * 16;
                     a0 = _mm256_min_ps(_mm256_max_ps(a0, vlo), vhi);
                     cs0 = _mm256_add_ps(cs0, a0);
+                    _mm256_storeu_ps(pw, a0);
                     if (nvec == 2) {
                         a1 = _mm256_min_ps(_mm256_max_ps(a1, vlo), vhi);
                         cs1 = _mm256_add_ps(cs1, a1);
+                        _mm256_storeu_ps(pw + 8, a1);
                     }
-                    float tmp[16];
-                    _mm256_storeu_ps(tmp, a0);
-                    if (nvec == 2) _mm256_storeu_ps(tmp + 8, a1);
-                    for (int k = 0; k < K; ++k) pr[k] = tmp[k];
                 }
-                float inv_p[16] = {0};
-                _mm256_storeu_ps(inv_p, _mm256_div_ps(_mm256_set1_ps(1.0f), cs0));
-                if (nvec == 2)
-                    _mm256_storeu_ps(inv_p + 8, _mm256_div_ps(_mm256_set1_ps(1.0f), cs1));
-                const __m256 iv0 = _mm256_loadu_ps(inv_p);
-                const __m256 iv1 = nvec == 2 ? _mm256_loadu_ps(inv_p + 8) : _mm256_setzero_ps();
+                const __m256 iv0 = _mm256_div_ps(vone, cs0);
+                const __m256 iv1 = nvec == 2 ? _mm256_div_ps(vone, cs1) : _mm256_setzero_ps();
                 for (ptrdiff_t c = 0; c < C; ++c) {
                     const ptrdiff_t row = off + c;
-                    float *__restrict pr = P + row * K;
+                    const float *pw = p_win + c * 16;
+                    const __m256 p0 = _mm256_mul_ps(_mm256_loadu_ps(pw), iv0);
+                    const __m256 p1 = nvec == 2 ? _mm256_mul_ps(_mm256_loadu_ps(pw + 8), iv1)
+                                                : _mm256_setzero_ps();
+                    if (write_p && P != NULL) {
+                        float *__restrict pr = P + row * K;
+                        HAPLA_ALIGN(32) float tmp[16];
+                        _mm256_store_ps(tmp, p0);
+                        if (nvec == 2) _mm256_store_ps(tmp + 8, p1);
+                        for (int k = 0; k < K; ++k) pr[k] = tmp[k];
+                    }
+                    if (!want_gram) continue;
                     const float *__restrict yr = Y + row * D;
-                    float tmp[16] = {0};
-                    for (int k = 0; k < K; ++k) tmp[k] = pr[k];
-                    __m256 p0 = _mm256_mul_ps(_mm256_loadu_ps(tmp), iv0);
-                    __m256 p1 = nvec == 2 ? _mm256_mul_ps(_mm256_loadu_ps(tmp + 8), iv1)
-                                          : _mm256_setzero_ps();
-                    _mm256_storeu_ps(tmp, p0);
-                    if (nvec == 2) _mm256_storeu_ps(tmp + 8, p1);
-                    for (int k = 0; k < K; ++k) pr[k] = tmp[k];
                     const float wc = weights != NULL ? weights[row] : 1.0f;
+                    const __m256 vwc = _mm256_set1_ps(wc);
+                    _mm256_store_ps(pwc_s, _mm256_mul_ps(p0, vwc));
+                    if (nvec == 2) _mm256_store_ps(pwc_s + 8, _mm256_mul_ps(p1, vwc));
                     const __m256 vpw = _mm256_set1_ps(p_vec[row] * wc);
                     vpp0 = _mm256_fmadd_ps(vpw, p0, vpp0);
                     if (nvec == 2) vpp1 = _mm256_fmadd_ps(vpw, p1, vpp1);
                     for (int d = 0; d < D; ++d) {
                         const __m256 vyw = _mm256_set1_ps(yr[d] * wc);
                         float *yrow = ytp_p + d * 16;
-                        _mm256_storeu_ps(yrow, _mm256_fmadd_ps(vyw, p0, _mm256_loadu_ps(yrow)));
+                        _mm256_store_ps(yrow, _mm256_fmadd_ps(vyw, p0, _mm256_load_ps(yrow)));
                         if (nvec == 2)
-                            _mm256_storeu_ps(
-                                yrow + 8, _mm256_fmadd_ps(vyw, p1, _mm256_loadu_ps(yrow + 8)));
+                            _mm256_store_ps(
+                                yrow + 8, _mm256_fmadd_ps(vyw, p1, _mm256_load_ps(yrow + 8)));
                     }
                     for (int k = 0; k < K; ++k) {
-                        const __m256 vpk = _mm256_set1_ps(tmp[k] * wc);
+                        const __m256 vpk = _mm256_set1_ps(pwc_s[k]);
                         float *prow = ptp_p + k * 16;
                         if (k < 8)
-                            _mm256_storeu_ps(prow, _mm256_fmadd_ps(vpk, p0, _mm256_loadu_ps(prow)));
+                            _mm256_store_ps(prow, _mm256_fmadd_ps(vpk, p0, _mm256_load_ps(prow)));
                         if (nvec == 2)
-                            _mm256_storeu_ps(
-                                prow + 8, _mm256_fmadd_ps(vpk, p1, _mm256_loadu_ps(prow + 8)));
+                            _mm256_store_ps(
+                                prow + 8, _mm256_fmadd_ps(vpk, p1, _mm256_load_ps(prow + 8)));
                     }
                 }
-            } else {
+                if (p_win != p_win_s) free(p_win);
+            } else if (want_gram) {
                 for (ptrdiff_t c = 0; c < C; ++c) {
                     const ptrdiff_t row = off + c;
                     const float *__restrict pr = P + row * K;
                     const float *__restrict yr = Y + row * D;
-                    float tmp[16] = {0};
+                    HAPLA_ALIGN(32) float tmp[16] = {0};
                     for (int k = 0; k < K; ++k) tmp[k] = pr[k];
-                    const __m256 p0 = _mm256_loadu_ps(tmp);
-                    const __m256 p1 = nvec == 2 ? _mm256_loadu_ps(tmp + 8) : _mm256_setzero_ps();
+                    const __m256 p0 = _mm256_load_ps(tmp);
+                    const __m256 p1 = nvec == 2 ? _mm256_load_ps(tmp + 8) : _mm256_setzero_ps();
                     const float wc = weights != NULL ? weights[row] : 1.0f;
+                    const __m256 vwc = _mm256_set1_ps(wc);
+                    _mm256_store_ps(pwc_s, _mm256_mul_ps(p0, vwc));
+                    if (nvec == 2) _mm256_store_ps(pwc_s + 8, _mm256_mul_ps(p1, vwc));
                     const __m256 vpw = _mm256_set1_ps(p_vec[row] * wc);
                     vpp0 = _mm256_fmadd_ps(vpw, p0, vpp0);
                     if (nvec == 2) vpp1 = _mm256_fmadd_ps(vpw, p1, vpp1);
                     for (int d = 0; d < D; ++d) {
                         const __m256 vyw = _mm256_set1_ps(yr[d] * wc);
                         float *yrow = ytp_p + d * 16;
-                        _mm256_storeu_ps(yrow, _mm256_fmadd_ps(vyw, p0, _mm256_loadu_ps(yrow)));
+                        _mm256_store_ps(yrow, _mm256_fmadd_ps(vyw, p0, _mm256_load_ps(yrow)));
                         if (nvec == 2)
-                            _mm256_storeu_ps(
-                                yrow + 8, _mm256_fmadd_ps(vyw, p1, _mm256_loadu_ps(yrow + 8)));
+                            _mm256_store_ps(
+                                yrow + 8, _mm256_fmadd_ps(vyw, p1, _mm256_load_ps(yrow + 8)));
                     }
                     for (int k = 0; k < K; ++k) {
-                        const __m256 vpk = _mm256_set1_ps(tmp[k] * wc);
+                        const __m256 vpk = _mm256_set1_ps(pwc_s[k]);
                         float *prow = ptp_p + k * 16;
                         if (k < 8)
-                            _mm256_storeu_ps(prow, _mm256_fmadd_ps(vpk, p0, _mm256_loadu_ps(prow)));
+                            _mm256_store_ps(prow, _mm256_fmadd_ps(vpk, p0, _mm256_load_ps(prow)));
                         if (nvec == 2)
-                            _mm256_storeu_ps(
-                                prow + 8, _mm256_fmadd_ps(vpk, p1, _mm256_loadu_ps(prow + 8)));
+                            _mm256_store_ps(
+                                prow + 8, _mm256_fmadd_ps(vpk, p1, _mm256_load_ps(prow + 8)));
                     }
                 }
             }
         }
-        _mm256_storeu_ps(pp_p, vpp0);
-        if (nvec == 2) _mm256_storeu_ps(pp_p + 8, vpp1);
-        for (int k = 0; k < K; ++k) pp_out[k] = (double)pp_p[k];
-        for (int d = 0; d < D; ++d)
-            for (int k = 0; k < K; ++k) ytp_out[d * K + k] = (double)ytp_p[d * 16 + k];
-        for (int k = 0; k < K; ++k)
-            for (int l = k; l < K; ++l) ptp_out[k * K + l] = (double)ptp_p[k * 16 + l];
+        if (want_gram) {
+            _mm256_store_ps(pp_p, vpp0);
+            if (nvec == 2) _mm256_store_ps(pp_p + 8, vpp1);
+            for (int k = 0; k < K; ++k) pp_out[k] = (double)pp_p[k];
+            for (int d = 0; d < D; ++d)
+                for (int k = 0; k < K; ++k) ytp_out[d * K + k] = (double)ytp_p[d * 16 + k];
+            for (int k = 0; k < K; ++k)
+                for (int l = k; l < K; ++l) ptp_out[k * K + l] = (double)ptp_p[k * 16 + l];
+        }
+        return 0;
     }
 
     HAPLA_TARGET_AVX2_FMA
@@ -5066,69 +4605,74 @@ cdef extern from *:
             const float *__restrict M1, const float *__restrict p_vec,
             const float *__restrict shift, const float *__restrict weights,
             const uint32_t *__restrict k_vec, const uint32_t *__restrict c_vec,
-            ptrdiff_t w0, ptrdiff_t w1, int D, int K,
+            ptrdiff_t w0, ptrdiff_t w1, int D, int K, int write_p,
             double *__restrict ptp_out, double *__restrict ytp_out, double *__restrict pp_out) {
         if (K >= 1 && K <= 16 && D <= 16) {
-            hapla_als_part_avx2_le16(
-                Y, P, M1, p_vec, shift, weights, k_vec, c_vec, w0, w1, D, K,
+            return hapla_als_part_avx2_le16(
+                Y, P, M1, p_vec, shift, weights, k_vec, c_vec, w0, w1, D, K, write_p,
                 ptp_out, ytp_out, pp_out);
-            return 0;
         }
         HAPLA_ALS_PART_BODY
     }
     #endif
 
     #if HAPLA_AVX512
-    // Fast AVX-512F single-ZMM kernel for K <= 16, D <= 16 (masked loads/stores, zero bounce!)
+    // Fast AVX-512F L1-staged single-ZMM kernel for K <= 16, D <= 16
     HAPLA_TARGET_AVX512
-    static void hapla_als_part_avx512_le16(
+    static int hapla_als_part_avx512_le16(
             const float *__restrict Y, float *__restrict P,
             const float *__restrict M1, const float *__restrict p_vec,
             const float *__restrict shift, const float *__restrict weights,
             const uint32_t *__restrict k_vec, const uint32_t *__restrict c_vec,
-            ptrdiff_t w0, ptrdiff_t w1, int D, int K,
+            ptrdiff_t w0, ptrdiff_t w1, int D, int K, int write_p,
             double *__restrict ptp_out, double *__restrict ytp_out, double *__restrict pp_out) {
         const __mmask16 km = (__mmask16)((1U << K) - 1U);
         const __m512 vlo = _mm512_set1_ps(1e-5f), vhi = _mm512_set1_ps(1.0f - 1e-5f);
         const __m512 vone = _mm512_set1_ps(1.0f);
+        const int want_gram = ptp_out != NULL;
         HAPLA_ALIGN(64) float m1_pad[16 * 16];
         HAPLA_ALIGN(64) float ptp_p[16 * 16];
         HAPLA_ALIGN(64) float ytp_p[16 * 16];
         HAPLA_ALIGN(64) float pp_p[16];
         HAPLA_ALIGN(64) float pwc_s[16];
+        HAPLA_ALIGN(64) float p_win_s[255 * 16];
         const __m512 sh0 = M1 != NULL ? _mm512_maskz_loadu_ps(km, shift) : _mm512_setzero_ps();
         if (M1 != NULL) {
             memset(m1_pad, 0, (size_t)D * 16 * sizeof(float));
             for (int d = 0; d < D; ++d)
                 for (int k = 0; k < K; ++k) m1_pad[d * 16 + k] = M1[d * K + k];
         }
-        memset(ptp_p, 0, sizeof(ptp_p));
-        memset(ytp_p, 0, sizeof(ytp_p));
+        if (want_gram) {
+            memset(ptp_p, 0, sizeof(ptp_p));
+            memset(ytp_p, 0, sizeof(ytp_p));
+        }
         __m512 vpp0 = _mm512_setzero_ps();
         for (ptrdiff_t w = w0; w < w1; ++w) {
             const ptrdiff_t C = (ptrdiff_t)k_vec[w];
             if (C == 0) continue;
             const ptrdiff_t off = (ptrdiff_t)c_vec[w];
             if (M1 != NULL) {
+                float *p_win = C <= 255 ? p_win_s : (float *)malloc((size_t)C * 16 * sizeof(float));
+                if (!p_win) return -1;
                 __m512 cs0 = _mm512_setzero_ps();
                 for (ptrdiff_t c = 0; c < C; ++c) {
                     const ptrdiff_t row = off + c;
                     const float *__restrict yr = Y + row * D;
-                    float *__restrict pr = P + row * K;
                     __m512 a0 = _mm512_mul_ps(_mm512_set1_ps(p_vec[row]), sh0);
                     for (int d = 0; d < D; ++d)
                         a0 = _mm512_fmadd_ps(_mm512_set1_ps(yr[d]), _mm512_load_ps(m1_pad + d * 16), a0);
                     a0 = _mm512_min_ps(_mm512_max_ps(a0, vlo), vhi);
                     cs0 = _mm512_add_ps(cs0, a0);
-                    _mm512_mask_storeu_ps(pr, km, a0);
+                    _mm512_storeu_ps(p_win + c * 16, a0);
                 }
                 const __m512 iv0 = _mm512_div_ps(vone, cs0);
                 for (ptrdiff_t c = 0; c < C; ++c) {
                     const ptrdiff_t row = off + c;
-                    float *__restrict pr = P + row * K;
+                    const __m512 p0 = _mm512_mul_ps(_mm512_loadu_ps(p_win + c * 16), iv0);
+                    if (write_p && P != NULL)
+                        _mm512_mask_storeu_ps(P + row * K, km, p0);
+                    if (!want_gram) continue;
                     const float *__restrict yr = Y + row * D;
-                    const __m512 p0 = _mm512_mul_ps(_mm512_maskz_loadu_ps(km, pr), iv0);
-                    _mm512_mask_storeu_ps(pr, km, p0);
                     const float wc = weights != NULL ? weights[row] : 1.0f;
                     _mm512_store_ps(pwc_s, _mm512_mul_ps(p0, _mm512_set1_ps(wc)));
                     vpp0 = _mm512_fmadd_ps(_mm512_set1_ps(p_vec[row] * wc), p0, vpp0);
@@ -5143,7 +4687,8 @@ cdef extern from *:
                             prow, _mm512_fmadd_ps(_mm512_set1_ps(pwc_s[k]), p0, _mm512_load_ps(prow)));
                     }
                 }
-            } else {
+                if (p_win != p_win_s) free(p_win);
+            } else if (want_gram) {
                 for (ptrdiff_t c = 0; c < C; ++c) {
                     const ptrdiff_t row = off + c;
                     const float *__restrict pr = P + row * K;
@@ -5165,12 +4710,15 @@ cdef extern from *:
                 }
             }
         }
-        _mm512_store_ps(pp_p, vpp0);
-        for (int k = 0; k < K; ++k) pp_out[k] = (double)pp_p[k];
-        for (int d = 0; d < D; ++d)
-            for (int k = 0; k < K; ++k) ytp_out[d * K + k] = (double)ytp_p[d * 16 + k];
-        for (int k = 0; k < K; ++k)
-            for (int l = k; l < K; ++l) ptp_out[k * K + l] = (double)ptp_p[k * 16 + l];
+        if (want_gram) {
+            _mm512_store_ps(pp_p, vpp0);
+            for (int k = 0; k < K; ++k) pp_out[k] = (double)pp_p[k];
+            for (int d = 0; d < D; ++d)
+                for (int k = 0; k < K; ++k) ytp_out[d * K + k] = (double)ytp_p[d * 16 + k];
+            for (int k = 0; k < K; ++k)
+                for (int l = k; l < K; ++l) ptp_out[k * K + l] = (double)ptp_p[k * 16 + l];
+        }
+        return 0;
     }
 
     HAPLA_TARGET_AVX512
@@ -5179,13 +4727,12 @@ cdef extern from *:
             const float *__restrict M1, const float *__restrict p_vec,
             const float *__restrict shift, const float *__restrict weights,
             const uint32_t *__restrict k_vec, const uint32_t *__restrict c_vec,
-            ptrdiff_t w0, ptrdiff_t w1, int D, int K,
+            ptrdiff_t w0, ptrdiff_t w1, int D, int K, int write_p,
             double *__restrict ptp_out, double *__restrict ytp_out, double *__restrict pp_out) {
         if (K >= 1 && K <= 16 && D <= 16) {
-            hapla_als_part_avx512_le16(
-                Y, P, M1, p_vec, shift, weights, k_vec, c_vec, w0, w1, D, K,
+            return hapla_als_part_avx512_le16(
+                Y, P, M1, p_vec, shift, weights, k_vec, c_vec, w0, w1, D, K, write_p,
                 ptp_out, ytp_out, pp_out);
-            return 0;
         }
         HAPLA_ALS_PART_BODY
     }
@@ -5560,6 +5107,158 @@ cdef extern from *:
     #endif
     #undef HAPLA_EM_WIN_BODY
 
+    #if HAPLA_AVX2_FMA || HAPLA_AVX512
+    #define HAPLA_LIK_4WIN_X86_BODY(KK_EXPR, DOT4) \
+        const int KK = (KK_EXPR); \
+        for (ptrdiff_t i = 0; i < N; ++i) { \
+            const double *qi = q + i * KK; \
+            const uint8_t a0 = z0[2 * i], b0 = z0[2 * i + 1]; \
+            const uint8_t a1 = z1[2 * i], b1 = z1[2 * i + 1]; \
+            const uint8_t a2 = z2[2 * i], b2 = z2[2 * i + 1]; \
+            const uint8_t a3 = z3[2 * i], b3 = z3[2 * i + 1]; \
+            const __m256d hva = DOT4( \
+                P0 + (ptrdiff_t)a0 * KK, P1 + (ptrdiff_t)a1 * KK, \
+                P2 + (ptrdiff_t)a2 * KK, P3 + (ptrdiff_t)a3 * KK, qi, KK); \
+            const __m256d hvb = DOT4( \
+                P0 + (ptrdiff_t)b0 * KK, P1 + (ptrdiff_t)b1 * KK, \
+                P2 + (ptrdiff_t)b2 * KK, P3 + (ptrdiff_t)b3 * KK, qi, KK); \
+            HAPLA_P_LL4(_mm256_mul_pd(hva, hvb), hva, hvb); \
+        }
+    #endif
+
+    #if HAPLA_AVX2_FMA
+    HAPLA_TARGET_AVX2_FMA
+    static void hapla_likelihood_4win_avx2(
+            const uint8_t *const *z4, const double *const *p4,
+            const double *__restrict q, double *__restrict ll4,
+            ptrdiff_t N, int K) {
+        const __m256d lo100 = _mm256_set1_pd(1e-100), hi100 = _mm256_set1_pd(1e100);
+        const __m256d lo200 = _mm256_set1_pd(1e-200), hi200 = _mm256_set1_pd(1e200);
+        const uint8_t *z0 = z4[0], *z1 = z4[1], *z2 = z4[2], *z3 = z4[3];
+        const double *P0 = p4[0], *P1 = p4[1], *P2 = p4[2], *P3 = p4[3];
+        hapla_log_acc acc[4];
+        __m256d acc_p = _mm256_set1_pd(1.0);
+        for (int b = 0; b < 4; ++b) hapla_log_init(&acc[b]);
+        switch (K) {
+            case 2: { HAPLA_LIK_4WIN_X86_BODY(2, hapla_dot4_avx2) break; }
+            case 3: { HAPLA_LIK_4WIN_X86_BODY(3, hapla_dot4_avx2) break; }
+            case 4: { HAPLA_LIK_4WIN_X86_BODY(4, hapla_dot4_avx2) break; }
+            case 5: { HAPLA_LIK_4WIN_X86_BODY(5, hapla_dot4_avx2) break; }
+            case 6: { HAPLA_LIK_4WIN_X86_BODY(6, hapla_dot4_avx2) break; }
+            case 7: { HAPLA_LIK_4WIN_X86_BODY(7, hapla_dot4_avx2) break; }
+            case 8: { HAPLA_LIK_4WIN_X86_BODY(8, hapla_dot4_avx2) break; }
+            case 10: { HAPLA_LIK_4WIN_X86_BODY(10, hapla_dot4_avx2) break; }
+            case 12: { HAPLA_LIK_4WIN_X86_BODY(12, hapla_dot4_avx2) break; }
+            case 16: { HAPLA_LIK_4WIN_X86_BODY(16, hapla_dot4_avx2) break; }
+            default: { HAPLA_LIK_4WIN_X86_BODY(K, hapla_dot4_avx2) break; }
+        }
+        double ap[4];
+        _mm256_storeu_pd(ap, acc_p);
+        for (int b = 0; b < 4; ++b) {
+            acc[b].prod = ap[b];
+            ll4[b] = hapla_log_finish(&acc[b]);
+        }
+    }
+    #endif
+
+    #if HAPLA_AVX512
+    HAPLA_TARGET_AVX512
+    static void hapla_likelihood_4win_avx512(
+            const uint8_t *const *z4, const double *const *p4,
+            const double *__restrict q, double *__restrict ll4,
+            ptrdiff_t N, int K) {
+        const __m256d lo100 = _mm256_set1_pd(1e-100), hi100 = _mm256_set1_pd(1e100);
+        const __m256d lo200 = _mm256_set1_pd(1e-200), hi200 = _mm256_set1_pd(1e200);
+        const uint8_t *z0 = z4[0], *z1 = z4[1], *z2 = z4[2], *z3 = z4[3];
+        const double *P0 = p4[0], *P1 = p4[1], *P2 = p4[2], *P3 = p4[3];
+        hapla_log_acc acc[4];
+        __m256d acc_p = _mm256_set1_pd(1.0);
+        for (int b = 0; b < 4; ++b) hapla_log_init(&acc[b]);
+        switch (K) {
+            case 2: { HAPLA_LIK_4WIN_X86_BODY(2, hapla_dot4_avx512) break; }
+            case 3: { HAPLA_LIK_4WIN_X86_BODY(3, hapla_dot4_avx512) break; }
+            case 4: { HAPLA_LIK_4WIN_X86_BODY(4, hapla_dot4_avx512) break; }
+            case 5: { HAPLA_LIK_4WIN_X86_BODY(5, hapla_dot4_avx512) break; }
+            case 6: { HAPLA_LIK_4WIN_X86_BODY(6, hapla_dot4_avx512) break; }
+            case 7: { HAPLA_LIK_4WIN_X86_BODY(7, hapla_dot4_avx512) break; }
+            case 8: { HAPLA_LIK_4WIN_X86_BODY(8, hapla_dot4_avx512) break; }
+            case 10: { HAPLA_LIK_4WIN_X86_BODY(10, hapla_dot4_avx512) break; }
+            case 12: { HAPLA_LIK_4WIN_X86_BODY(12, hapla_dot4_avx512) break; }
+            case 16: { HAPLA_LIK_4WIN_X86_BODY(16, hapla_dot4_avx512) break; }
+            default: { HAPLA_LIK_4WIN_X86_BODY(K, hapla_dot4_avx512) break; }
+        }
+        double ap[4];
+        _mm256_storeu_pd(ap, acc_p);
+        for (int b = 0; b < 4; ++b) {
+            acc[b].prod = ap[b];
+            ll4[b] = hapla_log_finish(&acc[b]);
+        }
+    }
+    #endif
+
+    #if HAPLA_NEON
+    #define HAPLA_LIK_4WIN_NEON_BODY(KK_EXPR) \
+        const int KK = (KK_EXPR); \
+        for (ptrdiff_t i = 0; i < N; ++i) { \
+            const double *qi = q + i * KK; \
+            const uint8_t a0 = z0[2 * i], b0 = z0[2 * i + 1]; \
+            const uint8_t a1 = z1[2 * i], b1 = z1[2 * i + 1]; \
+            const uint8_t a2 = z2[2 * i], b2 = z2[2 * i + 1]; \
+            const uint8_t a3 = z3[2 * i], b3 = z3[2 * i + 1]; \
+            float64x2_t hva01, hva23, hvb01, hvb23; \
+            hapla_dot4_neon( \
+                P0 + (ptrdiff_t)a0 * KK, P1 + (ptrdiff_t)a1 * KK, \
+                P2 + (ptrdiff_t)a2 * KK, P3 + (ptrdiff_t)a3 * KK, qi, KK, &hva01, &hva23); \
+            hapla_dot4_neon( \
+                P0 + (ptrdiff_t)b0 * KK, P1 + (ptrdiff_t)b1 * KK, \
+                P2 + (ptrdiff_t)b2 * KK, P3 + (ptrdiff_t)b3 * KK, qi, KK, &hvb01, &hvb23); \
+            HAPLA_P_LL4_NEON(vmulq_f64(hva01, hvb01), vmulq_f64(hva23, hvb23), hva01, hva23, hvb01, hvb23); \
+        }
+
+    static void hapla_likelihood_4win_neon(
+            const uint8_t *const *z4, const double *const *p4,
+            const double *__restrict q, double *__restrict ll4,
+            ptrdiff_t N, int K) {
+        const float64x2_t zero2 = vdupq_n_f64(0.0);
+        const float64x2_t one2 = vdupq_n_f64(1.0);
+        const float64x2_t lo100 = vdupq_n_f64(1e-100), hi100 = vdupq_n_f64(1e100);
+        const float64x2_t lo200 = vdupq_n_f64(1e-200), hi200 = vdupq_n_f64(1e200);
+        const uint8_t *z0 = z4[0], *z1 = z4[1], *z2 = z4[2], *z3 = z4[3];
+        const double *P0 = p4[0], *P1 = p4[1], *P2 = p4[2], *P3 = p4[3];
+        hapla_log_acc acc[4];
+        float64x2_t acc_p01 = one2, acc_p23 = one2;
+        for (int b = 0; b < 4; ++b) hapla_log_init(&acc[b]);
+        switch (K) {
+            case 2: { HAPLA_LIK_4WIN_NEON_BODY(2) break; }
+            case 3: { HAPLA_LIK_4WIN_NEON_BODY(3) break; }
+            case 4: { HAPLA_LIK_4WIN_NEON_BODY(4) break; }
+            case 5: { HAPLA_LIK_4WIN_NEON_BODY(5) break; }
+            case 6: { HAPLA_LIK_4WIN_NEON_BODY(6) break; }
+            case 7: { HAPLA_LIK_4WIN_NEON_BODY(7) break; }
+            case 8: { HAPLA_LIK_4WIN_NEON_BODY(8) break; }
+            case 10: { HAPLA_LIK_4WIN_NEON_BODY(10) break; }
+            case 12: { HAPLA_LIK_4WIN_NEON_BODY(12) break; }
+            case 16: { HAPLA_LIK_4WIN_NEON_BODY(16) break; }
+            default: { HAPLA_LIK_4WIN_NEON_BODY(K) break; }
+        }
+        double ap[4];
+        vst1q_f64(ap, acc_p01); vst1q_f64(ap + 2, acc_p23);
+        for (int b = 0; b < 4; ++b) {
+            acc[b].prod = ap[b];
+            ll4[b] = hapla_log_finish(&acc[b]);
+        }
+    }
+    #undef HAPLA_LIK_4WIN_NEON_BODY
+    #undef HAPLA_P4_INV_OK_NEON
+    #undef HAPLA_P_LL4_NEON
+    #endif
+
+    #if HAPLA_AVX2_FMA || HAPLA_AVX512
+    #undef HAPLA_LIK_4WIN_X86_BODY
+    #undef HAPLA_P4_INV_OK
+    #undef HAPLA_P_LL4
+    #endif
+
     static inline double hapla_likelihood_win(
             const uint8_t *z, const double *p, const double *q,
             ptrdiff_t N, int K, int missing, int simd) {
@@ -5571,6 +5270,30 @@ cdef extern from *:
         #endif
         (void)simd;
         return hapla_likelihood_win_base(z, p, q, N, K, missing);
+    }
+
+    static inline void hapla_likelihood_4win(
+            const uint8_t *const *z4, const double *const *p4,
+            const double *q, double *ll4, ptrdiff_t N, int K, int simd) {
+        #if HAPLA_AVX512
+        if (simd >= 2) {
+            hapla_likelihood_4win_avx512(z4, p4, q, ll4, N, K);
+            return;
+        }
+        #endif
+        #if HAPLA_AVX2_FMA
+        if (simd >= 1) {
+            hapla_likelihood_4win_avx2(z4, p4, q, ll4, N, K);
+            return;
+        }
+        #endif
+        #if HAPLA_NEON
+        if (simd >= 1) {
+            hapla_likelihood_4win_neon(z4, p4, q, ll4, N, K);
+            return;
+        }
+        #endif
+        (void)z4; (void)p4; (void)q; (void)ll4; (void)N; (void)K; (void)simd;
     }
 
     static inline void hapla_em_win(
@@ -5597,31 +5320,31 @@ cdef extern from *:
             const float *Y, float *P, const float *M1, const float *p_vec,
             const float *shift, const float *weights,
             const uint32_t *k_vec, const uint32_t *c_vec,
-            ptrdiff_t w0, ptrdiff_t w1, int D, int K,
+            ptrdiff_t w0, ptrdiff_t w1, int D, int K, int write_p,
             double *ptp_out, double *ytp_out, double *pp_out, int simd) {
         #if HAPLA_AVX512
         if (simd >= 2) {
             return hapla_als_part_avx512(
-                Y, P, M1, p_vec, shift, weights, k_vec, c_vec, w0, w1, D, K,
+                Y, P, M1, p_vec, shift, weights, k_vec, c_vec, w0, w1, D, K, write_p,
                 ptp_out, ytp_out, pp_out);
         }
         #endif
         #if HAPLA_AVX2_FMA
         if (simd >= 1) {
             return hapla_als_part_avx2(
-                Y, P, M1, p_vec, shift, weights, k_vec, c_vec, w0, w1, D, K,
+                Y, P, M1, p_vec, shift, weights, k_vec, c_vec, w0, w1, D, K, write_p,
                 ptp_out, ytp_out, pp_out);
         }
         #endif
         (void)simd;
         return hapla_als_part_base(
-            Y, P, M1, p_vec, shift, weights, k_vec, c_vec, w0, w1, D, K,
+            Y, P, M1, p_vec, shift, weights, k_vec, c_vec, w0, w1, D, K, write_p,
             ptp_out, ytp_out, pp_out);
     }
     """
     int hapla_als_part(
         const f32*, f32*, const f32*, const f32*, const f32*, const f32*,
-        const u32*, const u32*, Py_ssize_t, Py_ssize_t, int, int, f64*, f64*, f64*, int
+        const u32*, const u32*, Py_ssize_t, Py_ssize_t, int, int, int, f64*, f64*, f64*, int
     ) noexcept nogil
     ctypedef struct hapla_log_acc:
         f64 prod
@@ -5633,6 +5356,9 @@ cdef extern from *:
     f64 hapla_log_finish(hapla_log_acc*) noexcept nogil
     f64 hapla_likelihood_win(
         const u8*, const f64*, const f64*, Py_ssize_t, int, int, int
+    ) noexcept nogil
+    void hapla_likelihood_4win(
+        const u8* const*, const f64* const*, const f64*, f64*, Py_ssize_t, int, int
     ) noexcept nogil
     void hapla_em_win(
         const u8*, const f64*, const f64*, f64*, f64*, Py_ssize_t, int, int, f64, int
@@ -5677,12 +5403,12 @@ cdef extern from *:
     ) noexcept nogil
     void hapla_acc_Q_4win(
         const u8* const*, const f64* const*, const f64* const*, const f64* const*,
-        const f64*, f64*, f64*, const u8*, hapla_log_acc*,
+        const f64*, f64*, f64*, const u8*, f64*, hapla_log_acc*, const f64*,
         Py_ssize_t, Py_ssize_t, int, int, int, int
     ) noexcept nogil
     void hapla_acc_Q_f32_4win(
         const u8* const*, const f64* const*, const f32* const*, const f64* const*,
-        const f64*, f64*, f32*, const u8*, hapla_log_acc*,
+        const f64*, f64*, f32*, const u8*, f64*, hapla_log_acc*, const f64*,
         Py_ssize_t, Py_ssize_t, int, int, int, int
     ) noexcept nogil
     void hapla_solve_Q_row(
@@ -6011,6 +5737,53 @@ cpdef void createQ(f64[:, ::1] Q) noexcept nogil:
         _simplex(&Q[i, 0], Q.shape[1], 1)
 
 
+### Evaluate one 4-window likelihood group on thread-private stack arrays
+cdef inline void _likelihoodGroup(
+    const u8* z_ptr,
+    const f64* p_ptr,
+    const f64* q_ptr,
+    const u32* c_ptr,
+    const u32* obs_ptr,
+    const f64* wt_ptr,
+    f64* work_ptr,
+    Py_ssize_t w0,
+    Py_ssize_t W,
+    Py_ssize_t N,
+    int K,
+    int simd,
+) noexcept nogil:
+    cdef:
+        Py_ssize_t b, w
+        bint can4 = simd >= 1 and w0 + 4 <= W
+        const u8* z4[4]
+        const f64* p4[4]
+    if can4:
+        for b in range(4):
+            w = w0 + b
+            if (
+                c_ptr[w + 1] == c_ptr[w]
+                or (obs_ptr != NULL and obs_ptr[w] != <u32>(2 * N))
+                or (wt_ptr != NULL and wt_ptr[w] == 0.0)
+            ):
+                can4 = False
+                break
+            z4[b] = z_ptr + w * (2 * N)
+            p4[b] = p_ptr + c_ptr[w]
+        if can4:
+            hapla_likelihood_4win(z4, p4, q_ptr, work_ptr + w0, N, K, simd)
+            return
+    for w in range(w0, min(W, w0 + 4)):
+        if c_ptr[w + 1] == c_ptr[w] or (obs_ptr != NULL and obs_ptr[w] == 0):
+            work_ptr[w] = 0.0
+        elif wt_ptr != NULL and wt_ptr[w] == 0.0:
+            work_ptr[w] = 0.0
+        else:
+            work_ptr[w] = hapla_likelihood_win(
+                z_ptr + w * (2 * N), p_ptr + c_ptr[w], q_ptr, N, K,
+                obs_ptr != NULL and obs_ptr[w] != <u32>(2 * N), simd,
+            )
+
+
 ### Reuse one scalar per window for deterministic likelihood reduction
 cpdef f64 likelihood(
     const u8[:, ::1] Z,
@@ -6023,21 +5796,36 @@ cpdef f64 likelihood(
     f64 norm = 0.0,
 ) noexcept nogil:
     cdef:
-        Py_ssize_t w, W = Z.shape[0], N = Q.shape[0], K = Q.shape[1]
-        int simd = 2 if (K > 4 and hapla_has_avx512()) else (1 if hapla_has_avx2_fma() else 0)
+        Py_ssize_t grp, ngrp, w, W = Z.shape[0], N = Q.shape[0], K = Q.shape[1]
+        int simd = (
+            2 if (K > 4 and hapla_has_avx512())
+            else (1 if (hapla_has_avx2_fma() or hapla_has_neon()) else 0)
+        )
+        const u8* z_ptr
+        const f64* p_ptr
+        const f64* q_ptr
+        const u32* c_ptr
+        const u32* obs_ptr = NULL
+        const f64* wt_ptr = NULL
+        f64* work_ptr
         f64 wt, total = 0.0
     if W == 0 or N == 0:
         return 0.0
-    for w in prange(W, schedule="static"):
-        if c_vec[w + 1] == c_vec[w] or (obs is not None and obs[w] == 0):
-            work[w] = 0.0
-        elif weights is not None and weights[w] == 0.0:
-            work[w] = 0.0
-        else:
-            work[w] = hapla_likelihood_win(
-                &Z[w, 0], &P[c_vec[w]], &Q[0, 0], N, <int>K,
-                obs is not None and obs[w] != 2 * N, simd,
-            )
+    z_ptr = &Z[0, 0]
+    p_ptr = &P[0] if P.shape[0] > 0 else NULL
+    q_ptr = &Q[0, 0]
+    c_ptr = &c_vec[0]
+    if obs is not None:
+        obs_ptr = &obs[0]
+    if weights is not None:
+        wt_ptr = &weights[0]
+    work_ptr = &work[0]
+    ngrp = (W + 3) // 4
+    for grp in prange(ngrp, schedule="static"):
+        _likelihoodGroup(
+            z_ptr, p_ptr, q_ptr, c_ptr, obs_ptr, wt_ptr, work_ptr,
+            grp * 4, W, N, <int>K, simd,
+        )
     if weights is None:
         for w in range(W):
             total += work[w]
@@ -6063,11 +5851,12 @@ def alsStepP(
     const f32[:, ::1] M1 = None,
     const f32[::1] shift = None,
     const f32[::1] weights = None,
+    bint write_p = True,
 ):
     cdef:
-        Py_ssize_t W = k_vec.shape[0], M = Y.shape[0], D = Y.shape[1], K = P.shape[1]
+        Py_ssize_t W = k_vec.shape[0], M = Y.shape[0], D = Y.shape[1], K
         Py_ssize_t B = min(64, max(1, W // 64)), b, w, k, l, d
-        int simd = 2 if (K > 8 and hapla_has_avx512()) else (1 if hapla_has_avx2_fma() else 0), mem_err = 0
+        int simd, mem_err = 0, wp
         const f32* y_ptr = NULL
         f32* p_ptr = NULL
         const f32* m1_ptr = NULL
@@ -6082,38 +5871,50 @@ def alsStepP(
         f64[:, ::1] ptp_sum
         f64[:, ::1] ytp_sum
         f64[::1] pp_sum
-        f32[:, ::1] ptp_out = np.zeros((K, K), dtype=np.float32)
-        f32[:, ::1] ytp_out = np.zeros((D, K), dtype=np.float32)
-        f32[::1] pp_out = np.zeros(K, dtype=np.float32)
+        f32[:, ::1] ptp_out
+        f32[:, ::1] ytp_out
+        f32[::1] pp_out
+    if (M1 is None) != (shift is None):
+        raise ValueError("Invalid ALS update arguments")
+    if P is None:
+        if M1 is None or write_p:
+            raise ValueError("Invalid ALS update arguments")
+        K = M1.shape[1]
+    else:
+        K = P.shape[1]
     if (
-        (M1 is None) != (shift is None)
-        or P.shape[0] != M
+        (P is not None and P.shape[0] != M)
         or p_vec.shape[0] != M
         or c_vec.shape[0] != W + 1
         or (M1 is not None and (M1.shape[0] != D or M1.shape[1] != K or shift.shape[0] != K))
         or (weights is not None and weights.shape[0] != M)
     ):
         raise ValueError("Invalid ALS update arguments")
+    ptp_out = np.zeros((K, K), dtype=np.float32)
+    ytp_out = np.zeros((D, K), dtype=np.float32)
+    pp_out = np.zeros(K, dtype=np.float32)
     if M == 0 or W == 0 or K == 0 or D == 0:
         return np.asarray(ptp_out), np.asarray(ytp_out), np.asarray(pp_out)
     for w in range(W):
         if <Py_ssize_t>c_vec[w] + <Py_ssize_t>k_vec[w] > M:
             raise ValueError("Invalid ALS update arguments")
+    simd = 2 if (K > 8 and hapla_has_avx512()) else (1 if hapla_has_avx2_fma() else 0)
     y_ptr = &Y[0, 0]
-    p_ptr = &P[0, 0]
+    p_ptr = &P[0, 0] if P is not None else NULL
     m1_ptr = &M1[0, 0] if M1 is not None else NULL
     pv_ptr = &p_vec[0]
     sh_ptr = &shift[0] if shift is not None else NULL
     wt_ptr = &weights[0] if weights is not None else NULL
     kv_ptr = &k_vec[0]
     cv_ptr = &c_vec[0]
+    wp = 1 if (write_p and p_ptr != NULL) else 0
     ptp_b = np.empty((B, K, K), dtype=np.float64)
     ytp_b = np.empty((B, D, K), dtype=np.float64)
     pp_b = np.empty((B, K), dtype=np.float64)
     for b in prange(B, nogil=True, schedule="dynamic", chunksize=1):
         if hapla_als_part(
             y_ptr, p_ptr, m1_ptr, pv_ptr, sh_ptr, wt_ptr, kv_ptr, cv_ptr,
-            b * W // B, (b + 1) * W // B, <int>D, <int>K,
+            b * W // B, (b + 1) * W // B, <int>D, <int>K, wp,
             &ptp_b[b, 0, 0], &ytp_b[b, 0, 0], &pp_b[b, 0], simd,
         ) != 0:
             mem_err |= 1
@@ -6141,6 +5942,358 @@ def alsStepP(
             for k in range(K):
                 ytp_out[d, k] = <f32>ytp_sum[d, k]
     return np.asarray(ptp_out), np.asarray(ytp_out), np.asarray(pp_out)
+
+
+### Write final projected ALS P matrix without recomputing Gram statistics
+def alsWriteP(
+    const f32[:, ::1] Y,
+    f32[:, ::1] P,
+    const u32[::1] k_vec,
+    const u32[::1] c_vec,
+    const f32[::1] p_vec,
+    const f32[:, ::1] M1,
+    const f32[::1] shift,
+):
+    cdef:
+        Py_ssize_t W = k_vec.shape[0], M = Y.shape[0], D = Y.shape[1], K = P.shape[1]
+        Py_ssize_t B = min(64, max(1, W // 64)), b, w
+        int simd = 2 if (K > 8 and hapla_has_avx512()) else (1 if hapla_has_avx2_fma() else 0)
+        int mem_err = 0
+        const f32* y_ptr
+        f32* p_ptr
+        const f32* m1_ptr
+        const f32* pv_ptr
+        const f32* sh_ptr
+        const u32* kv_ptr
+        const u32* cv_ptr
+    if (
+        P.shape[0] != M
+        or p_vec.shape[0] != M
+        or c_vec.shape[0] != W + 1
+        or M1.shape[0] != D
+        or M1.shape[1] != K
+        or shift.shape[0] != K
+    ):
+        raise ValueError("Invalid ALS write arguments")
+    if M == 0 or W == 0 or K == 0 or D == 0:
+        return
+    for w in range(W):
+        if <Py_ssize_t>c_vec[w] + <Py_ssize_t>k_vec[w] > M:
+            raise ValueError("Invalid ALS write arguments")
+    y_ptr = &Y[0, 0]
+    p_ptr = &P[0, 0]
+    m1_ptr = &M1[0, 0]
+    pv_ptr = &p_vec[0]
+    sh_ptr = &shift[0]
+    kv_ptr = &k_vec[0]
+    cv_ptr = &c_vec[0]
+    for b in prange(B, nogil=True, schedule="dynamic", chunksize=1):
+        if hapla_als_part(
+            y_ptr, p_ptr, m1_ptr, pv_ptr, sh_ptr, NULL, kv_ptr, cv_ptr,
+            b * W // B, (b + 1) * W // B, <int>D, <int>K, 1,
+            NULL, NULL, NULL, simd,
+        ) != 0:
+            mem_err |= 1
+    if mem_err:
+        raise MemoryError("Cannot allocate ALS workspace")
+
+
+### Fused OpenMP deterministic (Q'Q, V'Q, sum(Q)) statistics for ALS Q->P step
+def alsStatsQ(const f32[:, ::1] V, const f32[:, ::1] Q):
+    cdef:
+        Py_ssize_t N = Q.shape[0], K = Q.shape[1], D = V.shape[1]
+        Py_ssize_t B = min(64, max(1, N // 256)), b, i, i0, i1, k, l, d
+        const f32* v_ptr
+        const f32* q_ptr
+        const f32* vi
+        const f32* qi
+        f64* qtq_p
+        f64* vtq_p
+        f64* qs_p
+        f64 qk, vd
+        f64[:, :, ::1] qtq_b
+        f64[:, :, ::1] vtq_b
+        f64[:, ::1] qs_b
+        f64[:, ::1] qtq_sum
+        f64[:, ::1] vtq_sum
+        f64[::1] qs_sum
+        f32[:, ::1] qtq_out = np.zeros((K, K), dtype=np.float32)
+        f32[:, ::1] vtq_out = np.zeros((D, K), dtype=np.float32)
+        f32[::1] qs_out = np.zeros(K, dtype=np.float32)
+    if V.shape[0] != N:
+        raise ValueError("Invalid ALS Q stats dimensions")
+    if N == 0 or K == 0 or D == 0:
+        return np.asarray(qtq_out), np.asarray(vtq_out), np.asarray(qs_out)
+    v_ptr = &V[0, 0]
+    q_ptr = &Q[0, 0]
+    qtq_b = np.zeros((B, K, K), dtype=np.float64)
+    vtq_b = np.zeros((B, D, K), dtype=np.float64)
+    qs_b = np.zeros((B, K), dtype=np.float64)
+    for b in prange(B, nogil=True, schedule="static", use_threads_if=N * (K + D) >= 32768):
+        i0 = b * N // B
+        i1 = (b + 1) * N // B
+        qtq_p = &qtq_b[b, 0, 0]
+        vtq_p = &vtq_b[b, 0, 0]
+        qs_p = &qs_b[b, 0]
+        for i in range(i0, i1):
+            vi = v_ptr + i * D
+            qi = q_ptr + i * K
+            for k in range(K):
+                qk = <f64>qi[k]
+                qs_p[k] += qk
+                for l in range(k, K):
+                    qtq_p[k * K + l] += qk * <f64>qi[l]
+            for d in range(D):
+                vd = <f64>vi[d]
+                for k in range(K):
+                    vtq_p[d * K + k] += vd * <f64>qi[k]
+    qtq_sum = np.zeros((K, K), dtype=np.float64)
+    vtq_sum = np.zeros((D, K), dtype=np.float64)
+    qs_sum = np.zeros(K, dtype=np.float64)
+    with nogil:
+        for b in range(B):
+            for k in range(K):
+                qs_sum[k] += qs_b[b, k]
+                for l in range(k, K):
+                    qtq_sum[k, l] += qtq_b[b, k, l]
+            for d in range(D):
+                for k in range(K):
+                    vtq_sum[d, k] += vtq_b[b, d, k]
+        for k in range(K):
+            qs_out[k] = <f32>qs_sum[k]
+            qtq_out[k, k] = <f32>qtq_sum[k, k]
+            for l in range(k + 1, K):
+                qtq_out[k, l] = <f32>qtq_sum[k, l]
+                qtq_out[l, k] = <f32>qtq_sum[k, l]
+        for d in range(D):
+            for k in range(K):
+                vtq_out[d, k] = <f32>vtq_sum[d, k]
+    return np.asarray(qtq_out), np.asarray(vtq_out), np.asarray(qs_out)
+
+
+### Fused OpenMP Q update: Q_out = project(V @ W_mat + bias) with optional deterministic RMSE
+def alsUpdateQ(
+    const f32[:, ::1] V,
+    const f32[:, ::1] W_mat,
+    const f32[::1] bias,
+    f32[:, ::1] Q_out,
+    const f32[:, ::1] Q_prev = None,
+):
+    cdef:
+        Py_ssize_t N = V.shape[0], D = V.shape[1], K = W_mat.shape[1]
+        Py_ssize_t B = min(64, max(1, N // 256)), b, i, i0, i1, d, k
+        const f32* v_ptr
+        const f32* w_ptr
+        const f32* b_ptr
+        const f32* qp_ptr = NULL
+        const f32* vi
+        const f32* wd
+        const f32* qpi
+        f32* qo_ptr
+        f32* qi
+        f32 vd
+        f64 sse, diff, total = 0.0
+        f64[::1] sse_b
+    if (
+        W_mat.shape[0] != D
+        or bias.shape[0] != K
+        or Q_out.shape[0] != N
+        or Q_out.shape[1] != K
+        or (Q_prev is not None and (Q_prev.shape[0] != N or Q_prev.shape[1] != K))
+    ):
+        raise ValueError("Invalid ALS Q update dimensions")
+    if N == 0 or K == 0:
+        return <f32>0.0
+    if Q_prev is not None and &Q_out[0, 0] == &Q_prev[0, 0]:
+        raise ValueError("Q_out and Q_prev must not alias")
+    v_ptr = &V[0, 0]
+    w_ptr = &W_mat[0, 0]
+    b_ptr = &bias[0]
+    qo_ptr = &Q_out[0, 0]
+    if Q_prev is not None:
+        qp_ptr = &Q_prev[0, 0]
+    sse_b = np.zeros(B, dtype=np.float64)
+    for b in prange(B, nogil=True, schedule="static", use_threads_if=N * K >= 16384):
+        i0 = b * N // B
+        i1 = (b + 1) * N // B
+        sse = 0.0
+        for i in range(i0, i1):
+            vi = v_ptr + i * D
+            qi = qo_ptr + i * K
+            for k in range(K):
+                qi[k] = b_ptr[k]
+            for d in range(D):
+                vd = vi[d]
+                wd = w_ptr + d * K
+                for k in range(K):
+                    qi[k] += vd * wd[k]
+            _project(qi, K, 1)
+            if qp_ptr != NULL:
+                qpi = qp_ptr + i * K
+                for k in range(K):
+                    diff = <f64>qi[k] - <f64>qpi[k]
+                    sse = sse + diff * diff
+        sse_b[b] = sse
+    if qp_ptr == NULL:
+        return <f32>0.0
+    for b in range(B):
+        total += sse_b[b]
+    return <f32>sqrt(total / (<f64>N * <f64>K))
+
+
+### Thread-count deterministic OpenMP column Gram matrix A'A for thin float64 matrices
+def gramCol(const f64[:, ::1] A):
+    cdef:
+        Py_ssize_t M = A.shape[0], L = A.shape[1]
+        Py_ssize_t B = min(64, max(1, M // 256)), b, i, i0, i1, k, l
+        const f64* a_ptr
+        const f64* ai
+        f64* gp
+        f64 ak
+        f64[:, :, ::1] part
+        f64[:, ::1] out = np.zeros((L, L), dtype=np.float64)
+    if M == 0 or L == 0:
+        return np.asarray(out)
+    a_ptr = &A[0, 0]
+    part = np.zeros((B, L, L), dtype=np.float64)
+    for b in prange(B, nogil=True, schedule="static", use_threads_if=M * L * L >= 65536):
+        i0 = b * M // B
+        i1 = (b + 1) * M // B
+        gp = &part[b, 0, 0]
+        for i in range(i0, i1):
+            ai = a_ptr + i * L
+            for k in range(L):
+                ak = ai[k]
+                for l in range(k, L):
+                    gp[k * L + l] += ak * ai[l]
+    with nogil:
+        for b in range(B):
+            for k in range(L):
+                for l in range(k, L):
+                    out[k, l] += part[b, k, l]
+        for k in range(L):
+            for l in range(k + 1, L):
+                out[l, k] = out[k, l]
+    return np.asarray(out)
+
+
+### Multiply one float64 row by a thin matrix into float32 on a thread-private stack
+cdef inline void _matMulF32Row(
+    const f64* ar,
+    const f64* bp,
+    f32* cr,
+    f64 scale,
+    bint has_scale,
+    Py_ssize_t L,
+    Py_ssize_t D,
+) noexcept nogil:
+    cdef:
+        Py_ssize_t j0 = 0, j1, l, j, n
+        f64 al
+        f64[64] acc
+    while j0 < D:
+        j1 = min(D, j0 + 64)
+        n = j1 - j0
+        for j in range(n):
+            acc[j] = 0.0
+        for l in range(L):
+            al = ar[l]
+            for j in range(n):
+                acc[j] += al * bp[l * D + j0 + j]
+        if has_scale:
+            for j in range(n):
+                cr[j0 + j] = <f32>(acc[j] / scale)
+        else:
+            for j in range(n):
+                cr[j0 + j] = <f32>acc[j]
+        j0 = j1
+
+
+### OpenMP float64 thin matrix multiply with optional row divisor, writing directly to float32
+def matMulF32(
+    const f64[:, ::1] A,
+    const f64[:, ::1] B,
+    const f64[::1] inv_scale = None,
+):
+    cdef:
+        Py_ssize_t M = A.shape[0], L = A.shape[1], D = B.shape[1], i
+        bint has_scale = inv_scale is not None
+        const f64* a_ptr
+        const f64* b_ptr
+        const f64* s_ptr = NULL
+        f32* c_ptr
+        f32[:, ::1] out = np.empty((M, D), dtype=np.float32)
+    if B.shape[0] != L or (has_scale and inv_scale.shape[0] != M):
+        raise ValueError("Invalid matrix multiply dimensions")
+    if M == 0 or D == 0:
+        return np.asarray(out)
+    if L == 0:
+        out[:] = 0.0
+        return np.asarray(out)
+    a_ptr = &A[0, 0]
+    b_ptr = &B[0, 0]
+    c_ptr = &out[0, 0]
+    if has_scale:
+        s_ptr = &inv_scale[0]
+    for i in prange(M, nogil=True, schedule="static", use_threads_if=M * L * D >= 65536):
+        _matMulF32Row(
+            a_ptr + i * L, b_ptr, c_ptr + i * D,
+            s_ptr[i] if has_scale else 1.0, has_scale, L, D,
+        )
+    return np.asarray(out)
+
+
+### Thread-count deterministic OpenMP column sums for float64 matrices
+def colSums(const f64[:, ::1] A):
+    cdef:
+        Py_ssize_t N = A.shape[0], L = A.shape[1]
+        Py_ssize_t B = min(64, max(1, N // 256)), b, i, i0, i1, l
+        const f64* a_ptr
+        const f64* ai
+        f64* sp
+        f64[:, ::1] part
+        f64[::1] out = np.zeros(L, dtype=np.float64)
+    if N == 0 or L == 0:
+        return np.asarray(out)
+    a_ptr = &A[0, 0]
+    part = np.zeros((B, L), dtype=np.float64)
+    for b in prange(B, nogil=True, schedule="static", use_threads_if=N * L >= 32768):
+        i0 = b * N // B
+        i1 = (b + 1) * N // B
+        sp = &part[b, 0]
+        for i in range(i0, i1):
+            ai = a_ptr + i * L
+            for l in range(L):
+                sp[l] += ai[l]
+    for b in range(B):
+        for l in range(L):
+            out[l] += part[b, l]
+    return np.asarray(out)
+
+
+### Parallel memory-bandwidth copy for large contiguous float64 buffers
+cpdef void copyF64(f64[::1] dst, const f64[::1] src) except *:
+    cdef:
+        Py_ssize_t n = dst.shape[0], nblk, blk, off, cnt
+        f64* d_ptr
+        const f64* s_ptr
+    if src.shape[0] != n:
+        raise ValueError("Copy buffer dimensions do not match")
+    if n == 0:
+        return
+    d_ptr = &dst[0]
+    s_ptr = &src[0]
+    if d_ptr == s_ptr:
+        return
+    if n < 65536:
+        with nogil:
+            memcpy(d_ptr, s_ptr, <size_t>n * sizeof(f64))
+        return
+    nblk = (n + 4095) // 4096
+    for blk in prange(nblk, nogil=True, schedule="static"):
+        off = blk * 4096
+        cnt = min(<Py_ssize_t>4096, n - off)
+        memcpy(d_ptr + off, s_ptr + off, <size_t>cnt * sizeof(f64))
 
 
 ### Center and normalize ALS cluster frequencies without an outer-product buffer
@@ -6265,31 +6418,39 @@ def sqpWorkspace(
     cdef:
         int nt = max(1, omp.omp_get_max_threads())
         int c_max = 1
-        Py_ssize_t w, kp = K * (K + 1) // 2
-        Py_ssize_t q_cap, p_cap, pd_len, pi_len, pu_len, qd_len, qi_len
+        Py_ssize_t w, W_k = k_vec.shape[0], kp = K * (K + 1) // 2
+        Py_ssize_t q_cap, p_cap, pd_len, pi_len, pu_len, qd_len, qi_len, batch_cap
+        Py_ssize_t hf_len, hqb_len, qu_len
         bint f32h = f32_hess and K >= 8
         Py_ssize_t elem = 4 if f32h else 8
     if not 1 <= K <= 46340:
         raise ValueError("SQP requires 1 <= K <= 46340")
-    for w in range(k_vec.shape[0]):
+    for w in range(W_k):
         if <int>k_vec[w] > c_max:
             c_max = <int>k_vec[w]
-    pd_len = hapla_p_ws_doubles(c_max, <int>K)
-    pi_len = hapla_p_ws_ints(c_max, <int>K)
-    pu_len = hapla_p_ws_u8(c_max, <int>K)
-    qd_len = hapla_q_ws_doubles(<int>K)
-    qi_len = hapla_q_ws_ints(<int>K)
+    pd_len = ((hapla_p_ws_doubles(c_max, <int>K) + 15) // 16) * 16
+    pi_len = ((hapla_p_ws_ints(c_max, <int>K) + 31) // 32) * 32
+    pu_len = ((hapla_p_ws_u8(c_max, <int>K) + 127) // 128) * 128
+    qd_len = ((hapla_q_ws_doubles(<int>K) + 15) // 16) * 16
+    qi_len = ((hapla_q_ws_ints(<int>K) + 31) // 32) * 32
+    qu_len = ((K + 127) // 128) * 128
+    hf_len = ((c_max * kp + 31) // 32) * 32
+    hqb_len = ((64 * kp + 31) // 32) * 32
 
-    # Cap shared outer-product buffers to 64 MiB for Q and 4 MiB per window slab for P
-    q_cap = N if (N * kp * elem <= (64 << 20) or N <= 64) else nt * 64
-    p_cap = max(<Py_ssize_t>c_max, (4 << 20) // max(1, elem * kp))
+    # Cap shared outer-product buffers: <=64 MiB full precomp, else thread-independent shared tile
+    if N * kp * elem <= (64 << 20) or N <= 64:
+        q_cap = N
+    else:
+        q_cap = min(N, max(<Py_ssize_t>256, min(<Py_ssize_t>4096, (<Py_ssize_t>16 << 20) // max(1, elem * kp))))
+    p_cap = max(<Py_ssize_t>c_max, (<Py_ssize_t>4 << 20) // max(1, elem * kp))
+    batch_cap = (<Py_ssize_t>96 << 10) // max(1, K * 8 + kp * elem)
     return (
         None if (fixed or f32h) else np.empty((q_cap, kp), dtype=np.float64),
         None if f32h else np.empty((p_cap, kp), dtype=np.float64),
         np.empty((q_cap, kp), dtype=np.float32) if (not fixed and f32h) else None,
         np.empty((p_cap, kp), dtype=np.float32) if f32h else None,
-        np.empty((nt, c_max * kp), dtype=np.float32) if (not fixed and f32h) else None,
-        np.empty((nt, 64 * kp), dtype=np.float32) if f32h else None,
+        np.empty((nt, hf_len), dtype=np.float32) if (not fixed and f32h) else None,
+        np.empty((nt, hqb_len), dtype=np.float32) if f32h else None,
         np.empty((N, K), dtype=np.float64),
         np.empty((N, kp), dtype=np.float64),
         None if fixed else np.empty((nt, pd_len), dtype=np.float64),
@@ -6297,8 +6458,13 @@ def sqpWorkspace(
         None if fixed else np.empty((nt, pu_len), dtype=np.uint8),
         np.empty((nt, qd_len), dtype=np.float64),
         np.empty((nt, qi_len), dtype=np.int32),
-        np.empty((nt, K), dtype=np.uint8),
+        np.empty((nt, qu_len), dtype=np.uint8),
         np.empty(N, dtype=np.float64),
+        None if (fixed or batch_cap < 8) else np.empty((nt, ((batch_cap * (K + kp) + 15) // 16) * 16), dtype=np.float64),
+        None if (fixed or not f32h or batch_cap < 8) else np.empty((nt, ((batch_cap * kp + 31) // 32) * 32), dtype=np.float32),
+        None if (fixed or batch_cap < 8) else np.empty((nt, ((batch_cap + 31) // 32) * 32), dtype=np.int32),
+        np.empty(3 * W_k + 1, dtype=np.intp),
+        np.empty(max(1, p_cap), dtype=np.float64),
     )
 
 
@@ -6440,6 +6606,117 @@ cdef inline void _sqpPGroup(
         )
 
 
+### Accumulate one sample tile [i0, i0+ni) for a 4-window group into chunk-resident (g, H, obs)
+cdef inline void _sqpPTileGroup(
+    const u8* z_ptr,
+    const f64* p_ptr,
+    const f64* q_tile,
+    const f64* qo_tile,
+    const f32* qof_tile,
+    const u32* k_ptr,
+    const u32* c_ptr,
+    const u32* rows_ptr,
+    const u32* obs_ptr,
+    const f64* wt_ptr,
+    f64* like_ptr,
+    f64* chk_d,
+    int* chk_i,
+    const Py_ssize_t* chk_off,
+    f32* hf_ptr,
+    f32* hf_b,
+    Py_ssize_t batch_cap,
+    Py_ssize_t j0,
+    Py_ssize_t j_end,
+    Py_ssize_t i0,
+    Py_ssize_t ni,
+    Py_ssize_t N,
+    int K,
+    int kp,
+    bint use_f32,
+    int simd,
+) noexcept nogil:
+    cdef:
+        Py_ssize_t b, j, w, C, c_off, c_sum = 0, off_f = 0
+        bint can_batch = simd >= 1 and j0 + 4 <= j_end and (not use_f32 or hf_b != NULL)
+        bint has_like = like_ptr != NULL, miss
+        f64 wt, ll_w
+        f64* g_w
+        f64* H_w
+        int* obs_c
+        const u8* z4[4]
+        const f64* p4[4]
+        f64* g4[4]
+        f64* H4[4]
+        f32* Hf4[4]
+        int* obs4[4]
+        int C4[4]
+        f64 ll4[4]
+    if can_batch:
+        for b in range(4):
+            j = j0 + b
+            w = rows_ptr[j] if rows_ptr != NULL else j
+            C = k_ptr[w]
+            wt = wt_ptr[w] if wt_ptr != NULL else 1.0
+            if C == 0 or wt <= 0.0 or (obs_ptr != NULL and obs_ptr[w] != <u32>(2 * N)):
+                can_batch = False
+                break
+            C4[b] = <int>C
+            c_sum += C
+            if use_f32 and c_sum > batch_cap:
+                can_batch = False
+                break
+            c_off = chk_off[j]
+            z4[b] = z_ptr + w * (2 * N) + 2 * i0
+            p4[b] = p_ptr + c_ptr[w]
+            g4[b] = chk_d + c_off * (K + kp)
+            H4[b] = g4[b] + C * K
+            obs4[b] = chk_i + c_off
+            if use_f32:
+                Hf4[b] = hf_b + off_f * kp
+                off_f += C
+            ll4[b] = 0.0
+    if can_batch:
+        if use_f32:
+            hapla_acc_P_f32_4win(
+                z4, p4, q_tile, qof_tile, g4, H4, Hf4, obs4, C4, ll4,
+                ni, K, kp, <int>has_like, simd,
+            )
+        else:
+            hapla_acc_P_4win(
+                z4, p4, q_tile, qo_tile, g4, H4, obs4, ll4,
+                ni, K, kp, <int>has_like, simd,
+            )
+        if has_like:
+            for b in range(4):
+                like_ptr[j0 + b] += ll4[b]
+        return
+    for j in range(j0, min(j_end, j0 + 4)):
+        w = rows_ptr[j] if rows_ptr != NULL else j
+        C = k_ptr[w]
+        wt = wt_ptr[w] if wt_ptr != NULL else 1.0
+        if C == 0 or wt <= 0.0 or (obs_ptr != NULL and obs_ptr[w] == 0):
+            continue
+        c_off = chk_off[j]
+        g_w = chk_d + c_off * (K + kp)
+        H_w = g_w + C * K
+        obs_c = chk_i + c_off
+        miss = obs_ptr != NULL and obs_ptr[w] != <u32>(2 * N)
+        if use_f32:
+            ll_w = hapla_acc_P_f32(
+                z_ptr + w * (2 * N) + 2 * i0, p_ptr + c_ptr[w], q_tile, qof_tile,
+                g_w, H_w, hf_ptr, obs_c, ni, <int>C, K, kp,
+                <int>miss, <int>has_like, simd,
+            )
+        else:
+            ll_w = hapla_acc_P(
+                z_ptr + w * (2 * N) + 2 * i0, p_ptr + c_ptr[w], q_tile, qo_tile,
+                g_w, H_w, obs_c, ni, K, kp,
+                <int>miss, <int>has_like, simd,
+            )
+        if has_like:
+            like_ptr[j] += ll_w
+
+
 ### Exact coupled categorical SQP update for P, returning exact input log-likelihood
 def sqpP(
     const u8[:, ::1] Z,
@@ -6459,6 +6736,9 @@ def sqpP(
     f64 norm = 0.0,
     f32[:, ::1] q_out_f = None,
     f32[:, ::1] h_f = None,
+    f64[:, ::1] batch_d_buf = None,
+    f32[:, ::1] batch_f_buf = None,
+    int[:, ::1] batch_i_buf = None,
 ):
     cdef:
         Py_ssize_t W_all = Z.shape[0]
@@ -6466,14 +6746,21 @@ def sqpP(
         Py_ssize_t N = Q.shape[0], K = Q.shape[1], kp = K * (K + 1) // 2
         bint use_f32 = q_out_f is not None and h_f is not None
         Py_ssize_t q_cap, batch_cap = 0, ngrp, grp, c_max = 1
+        Py_ssize_t bd_stride = 0, bf_stride = 0, bi_stride = 0
+        Py_ssize_t tile_N = 0, c_budget = 0, n_chk = 0, max_c_chk = 0
+        Py_ssize_t ch = 0, ch_j0 = 0, ch_j1 = 0, nw = 0, c_chk = 0, c_off = 0
         int nt
-        int simd = 2 if (K > 4 and hapla_has_avx512()) else (1 if hapla_has_avx2_fma() else 0)
-        Py_ssize_t i, j, w, off, C, i0, ni, tid
+        int simd = (
+            2 if (K > 4 and hapla_has_avx512())
+            else (1 if (hapla_has_avx2_fma() or hapla_has_neon()) else 0)
+        )
+        Py_ssize_t i, j, jj, w, off, C, i0, ni, tid
         bint has_rows = rows is not None
         bint has_obs = obs is not None
         bint has_weights = weights is not None
         bint has_like = like is not None
-        bint miss, precomp
+        bint miss, precomp, use_chunk = False
+        bint own_bd = False, own_bf = False, own_bi = False
         f64 wt, ll_w, total = 0.0
         const u8* z_ptr = NULL
         const f64* p_ptr = NULL
@@ -6497,6 +6784,13 @@ def sqpP(
         f64* batch_d = NULL
         f32* batch_f = NULL
         int* batch_i = NULL
+        f64* chk_d = NULL
+        int* chk_i = NULL
+        Py_ssize_t* chk_meta = NULL
+        Py_ssize_t* chk_off = NULL
+        Py_ssize_t* chk_beg = NULL
+        Py_ssize_t* chk_end = NULL
+        Py_ssize_t* chk_cnt = NULL
         u8* seen = NULL
     if not 1 <= K <= 46340:
         raise ValueError("SQP requires 1 <= K <= 46340")
@@ -6576,28 +6870,111 @@ def sqpP(
     if not precomp:
         if q_cap < 64:
             raise ValueError("SQP Q outer-product buffer too small for tiled path")
-        nt = <int>min(<Py_ssize_t>nt, q_cap // 64)
-    if simd >= 1 and precomp and W >= 4:
-        batch_cap = (96 << 10) // max(1, K * 8 + kp * (4 if use_f32 else 8))
+        tile_N = min(N, q_cap)
+    if simd >= 1 and W >= 4:
+        batch_cap = (<Py_ssize_t>96 << 10) // max(1, K * 8 + kp * (4 if use_f32 else 8))
         if batch_cap >= 8:
-            batch_d = <f64*>malloc(<size_t>nt * <size_t>batch_cap * <size_t>(K + kp) * sizeof(f64))
-            batch_i = <int*>malloc(<size_t>nt * <size_t>batch_cap * sizeof(int))
+            if precomp:
+                if (
+                    batch_d_buf is not None
+                    and batch_d_buf.shape[0] >= nt
+                    and batch_d_buf.shape[1] >= batch_cap * (K + kp)
+                ):
+                    batch_d = &batch_d_buf[0, 0]
+                    bd_stride = batch_d_buf.shape[1]
+                else:
+                    bd_stride = batch_cap * (K + kp)
+                    batch_d = <f64*>malloc(<size_t>nt * <size_t>bd_stride * sizeof(f64))
+                    own_bd = batch_d != NULL
+                if (
+                    batch_i_buf is not None
+                    and batch_i_buf.shape[0] >= nt
+                    and batch_i_buf.shape[1] >= batch_cap
+                ):
+                    batch_i = &batch_i_buf[0, 0]
+                    bi_stride = batch_i_buf.shape[1]
+                else:
+                    bi_stride = batch_cap
+                    batch_i = <int*>malloc(<size_t>nt * <size_t>bi_stride * sizeof(int))
+                    own_bi = batch_i != NULL
             if use_f32:
-                batch_f = <f32*>malloc(<size_t>nt * <size_t>batch_cap * <size_t>kp * sizeof(f32))
-            if batch_d == NULL or batch_i == NULL or (use_f32 and batch_f == NULL):
-                free(batch_d)
-                free(batch_f)
-                free(batch_i)
+                if (
+                    batch_f_buf is not None
+                    and batch_f_buf.shape[0] >= nt
+                    and batch_f_buf.shape[1] >= batch_cap * kp
+                ):
+                    batch_f = &batch_f_buf[0, 0]
+                    bf_stride = batch_f_buf.shape[1]
+                else:
+                    bf_stride = batch_cap * kp
+                    batch_f = <f32*>malloc(<size_t>nt * <size_t>bf_stride * sizeof(f32))
+                    own_bf = batch_f != NULL
+            if (precomp and (batch_d == NULL or batch_i == NULL)) or (use_f32 and batch_f == NULL):
+                if own_bd:
+                    free(batch_d)
+                if own_bf:
+                    free(batch_f)
+                if own_bi:
+                    free(batch_i)
                 batch_d = NULL
                 batch_f = NULL
                 batch_i = NULL
+                own_bd = False
+                own_bf = False
+                own_bi = False
                 batch_cap = 0
         else:
             batch_cap = 0
+    if not precomp:
+        c_budget = (<Py_ssize_t>16 << 20) // max(1, (K + kp) * 8)
+        if c_budget >= c_max:
+            chk_meta = <Py_ssize_t*>malloc(<size_t>(4 * W + 1) * sizeof(Py_ssize_t))
+            if chk_meta != NULL:
+                chk_off = chk_meta
+                chk_beg = chk_meta + W
+                chk_end = chk_beg + W
+                chk_cnt = chk_end + W
+                j = 0
+                n_chk = 0
+                max_c_chk = 0
+                while j < W:
+                    ch_j0 = j
+                    c_chk = 0
+                    while j < W and j - ch_j0 < 4096:
+                        w = rows[j] if has_rows else j
+                        C = k_vec[w]
+                        wt = weights[w] if has_weights else 1.0
+                        if C == 0 or wt <= 0.0 or (has_obs and obs[w] == 0):
+                            chk_off[j] = 0
+                            j += 1
+                            continue
+                        if c_chk > 0 and c_chk + C > c_budget:
+                            break
+                        chk_off[j] = c_chk
+                        c_chk += C
+                        j += 1
+                    chk_beg[n_chk] = ch_j0
+                    chk_end[n_chk] = j
+                    chk_cnt[n_chk] = c_chk
+                    if c_chk > max_c_chk:
+                        max_c_chk = c_chk
+                    n_chk += 1
+                if max_c_chk > 0:
+                    chk_d = <f64*>malloc(<size_t>max_c_chk * <size_t>(K + kp) * sizeof(f64))
+                    chk_i = <int*>malloc(<size_t>max_c_chk * sizeof(int))
+                    if chk_d != NULL and chk_i != NULL:
+                        use_chunk = True
+                    else:
+                        free(chk_d)
+                        free(chk_i)
+                        chk_d = NULL
+                        chk_i = NULL
+                else:
+                    use_chunk = True
     try:
         ngrp = (W + 3) // 4
-        with nogil, parallel(num_threads=nt):
-            if precomp:
+        if precomp:
+            with nogil, parallel(num_threads=nt):
                 if use_f32:
                     for i in prange(N, schedule="static"):
                         hapla_pack_outer_f32(q_ptr + i * K, qof_ptr + i * kp, <int>K)
@@ -6605,45 +6982,44 @@ def sqpP(
                     for i in prange(N, schedule="static"):
                         hapla_pack_outer(q_ptr + i * K, qo_ptr + i * kp, <int>K)
                 hapla_omp_barrier()
-            if batch_cap > 0:
-                for grp in prange(ngrp, schedule="guided"):
-                    tid = omp.omp_get_thread_num()
-                    _sqpPGroup(
-                        z_ptr, p_ptr, pout_ptr, q_ptr, qo_ptr, qof_ptr,
-                        k_ptr, c_ptr, rows_ptr, obs_ptr, wt_ptr, like_ptr,
-                        &ws_d[tid, 0], &ws_i[tid, 0], &ws_u8[tid, 0],
-                        &h_f[tid, 0] if use_f32 else NULL,
-                        batch_d + tid * batch_cap * (K + kp),
-                        batch_f + tid * batch_cap * kp if use_f32 else NULL,
-                        batch_i + tid * batch_cap,
-                        batch_cap, grp * 4, W, N, <int>K, <int>kp, use_f32, simd,
-                    )
-            else:
-                for j in prange(W, schedule="guided"):
-                    w = rows_ptr[j] if has_rows else j
-                    C = k_ptr[w]
-                    off = c_ptr[w]
-                    wt = wt_ptr[w] if has_weights else 1.0
-                    if C == 0 or wt <= 0.0 or (has_obs and obs_ptr[w] == 0):
-                        if pout_ptr != p_ptr:
-                            for i in range(C * K):
-                                pout_ptr[off + i] = p_ptr[off + i]
-                        if has_like:
-                            like_ptr[j] = 0.0
-                        continue
-                    tid = omp.omp_get_thread_num()
-                    thr_d = &ws_d[tid, 0]
-                    thr_i = &ws_i[tid, 0]
-                    thr_u8 = &ws_u8[tid, 0]
-                    g_w = thr_d
-                    H_w = thr_d + C * K
-                    obs_c = thr_i
-                    for i in range(C * (K + kp)):
-                        thr_d[i] = 0.0
-                    for i in range(C):
-                        obs_c[i] = 0
-                    miss = has_obs and obs_ptr[w] != <u32>(2 * N)
-                    if precomp:
+                if batch_cap > 0:
+                    for grp in prange(ngrp, schedule="guided"):
+                        tid = omp.omp_get_thread_num()
+                        _sqpPGroup(
+                            z_ptr, p_ptr, pout_ptr, q_ptr, qo_ptr, qof_ptr,
+                            k_ptr, c_ptr, rows_ptr, obs_ptr, wt_ptr, like_ptr,
+                            &ws_d[tid, 0], &ws_i[tid, 0], &ws_u8[tid, 0],
+                            &h_f[tid, 0] if use_f32 else NULL,
+                            batch_d + tid * bd_stride,
+                            batch_f + tid * bf_stride if use_f32 else NULL,
+                            batch_i + tid * bi_stride,
+                            batch_cap, grp * 4, W, N, <int>K, <int>kp, use_f32, simd,
+                        )
+                else:
+                    for j in prange(W, schedule="guided"):
+                        w = rows_ptr[j] if has_rows else j
+                        C = k_ptr[w]
+                        off = c_ptr[w]
+                        wt = wt_ptr[w] if has_weights else 1.0
+                        if C == 0 or wt <= 0.0 or (has_obs and obs_ptr[w] == 0):
+                            if pout_ptr != p_ptr:
+                                for i in range(C * K):
+                                    pout_ptr[off + i] = p_ptr[off + i]
+                            if has_like:
+                                like_ptr[j] = 0.0
+                            continue
+                        tid = omp.omp_get_thread_num()
+                        thr_d = &ws_d[tid, 0]
+                        thr_i = &ws_i[tid, 0]
+                        thr_u8 = &ws_u8[tid, 0]
+                        g_w = thr_d
+                        H_w = thr_d + C * K
+                        obs_c = thr_i
+                        for i in range(C * (K + kp)):
+                            thr_d[i] = 0.0
+                        for i in range(C):
+                            obs_c[i] = 0
+                        miss = has_obs and obs_ptr[w] != <u32>(2 * N)
                         if use_f32:
                             hf_ptr = &h_f[tid, 0]
                             ll_w = hapla_acc_P_f32(
@@ -6657,49 +7033,180 @@ def sqpP(
                                 g_w, H_w, obs_c, N, <int>K, <int>kp,
                                 <int>miss, <int>has_like, simd,
                             )
-                    else:
-                        ll_w = 0.0
+                        if has_like:
+                            like_ptr[j] = ll_w
+                        hapla_solve_P_window(
+                            <int>C, <int>K, p_ptr + off, pout_ptr + off,
+                            H_w, g_w, obs_c, <int>use_f32, thr_d, thr_i, thr_u8, simd,
+                        )
+        elif use_chunk:
+            with nogil, parallel(num_threads=nt):
+                for ch in range(n_chk):
+                    ch_j0 = chk_beg[ch]
+                    ch_j1 = chk_end[ch]
+                    nw = ch_j1 - ch_j0
+                    c_chk = chk_cnt[ch]
+                    if c_chk > 0:
+                        for i in prange(c_chk * (K + kp), schedule="static"):
+                            chk_d[i] = 0.0
+                            if i < c_chk:
+                                chk_i[i] = 0
+                    if has_like:
+                        for jj in prange(nw, schedule="static"):
+                            like_ptr[ch_j0 + jj] = 0.0
+                    hapla_omp_barrier()
+                    if c_chk > 0:
                         i0 = 0
                         while i0 < N:
-                            ni = min(64, N - i0)
+                            ni = min(tile_N, N - i0)
                             if use_f32:
-                                hf_ptr = &h_f[tid, 0]
-                                for i in range(ni):
+                                for i in prange(ni, schedule="static"):
                                     hapla_pack_outer_f32(
-                                        q_ptr + (i0 + i) * K,
-                                        qof_ptr + (tid * 64 + i) * kp,
-                                        <int>K,
+                                        q_ptr + (i0 + i) * K, qof_ptr + i * kp, <int>K
                                     )
-                                ll_w = ll_w + hapla_acc_P_f32(
-                                    z_ptr + w * (2 * N) + 2 * i0, p_ptr + off, q_ptr + i0 * K,
-                                    qof_ptr + (tid * 64) * kp,
-                                    g_w, H_w, hf_ptr, obs_c, ni, <int>C, <int>K, <int>kp,
-                                    <int>miss, <int>has_like, simd,
-                                )
                             else:
-                                for i in range(ni):
+                                for i in prange(ni, schedule="static"):
                                     hapla_pack_outer(
-                                        q_ptr + (i0 + i) * K,
-                                        qo_ptr + (tid * 64 + i) * kp,
-                                        <int>K,
+                                        q_ptr + (i0 + i) * K, qo_ptr + i * kp, <int>K
                                     )
-                                ll_w = ll_w + hapla_acc_P(
-                                    z_ptr + w * (2 * N) + 2 * i0, p_ptr + off, q_ptr + i0 * K,
-                                    qo_ptr + (tid * 64) * kp,
-                                    g_w, H_w, obs_c, ni, <int>K, <int>kp,
-                                    <int>miss, <int>has_like, simd,
+                            hapla_omp_barrier()
+                            for grp in prange((nw + 3) // 4, schedule="guided"):
+                                tid = omp.omp_get_thread_num()
+                                _sqpPTileGroup(
+                                    z_ptr, p_ptr, q_ptr + i0 * K, qo_ptr, qof_ptr,
+                                    k_ptr, c_ptr, rows_ptr, obs_ptr, wt_ptr, like_ptr,
+                                    chk_d, chk_i, chk_off,
+                                    &h_f[tid, 0] if use_f32 else NULL,
+                                    batch_f + tid * bf_stride if (use_f32 and batch_f != NULL) else NULL,
+                                    batch_cap, ch_j0 + grp * 4, ch_j1, i0, ni, N,
+                                    <int>K, <int>kp, use_f32, simd,
                                 )
+                            hapla_omp_barrier()
                             i0 = i0 + ni
-                    if has_like:
-                        like_ptr[j] = ll_w
-                    hapla_solve_P_window(
-                        <int>C, <int>K, p_ptr + off, pout_ptr + off,
-                        H_w, g_w, obs_c, <int>use_f32, thr_d, thr_i, thr_u8, simd,
-                    )
+                    for jj in prange(nw, schedule="guided"):
+                        j = ch_j0 + jj
+                        w = rows_ptr[j] if has_rows else j
+                        C = k_ptr[w]
+                        off = c_ptr[w]
+                        wt = wt_ptr[w] if has_weights else 1.0
+                        if C == 0 or wt <= 0.0 or (has_obs and obs_ptr[w] == 0):
+                            if pout_ptr != p_ptr:
+                                for i in range(C * K):
+                                    pout_ptr[off + i] = p_ptr[off + i]
+                            continue
+                        tid = omp.omp_get_thread_num()
+                        c_off = chk_off[j]
+                        g_w = chk_d + c_off * (K + kp)
+                        H_w = g_w + C * K
+                        obs_c = chk_i + c_off
+                        hapla_solve_P_window(
+                            <int>C, <int>K, p_ptr + off, pout_ptr + off,
+                            H_w, g_w, obs_c, <int>use_f32,
+                            &ws_d[tid, 0], &ws_i[tid, 0], &ws_u8[tid, 0], simd,
+                        )
+                    hapla_omp_barrier()
+        else:
+            # Extreme K*C fallback (>16 MiB per window): nt windows share tiled q_out
+            with nogil, parallel(num_threads=nt):
+                ch_j0 = 0
+                while ch_j0 < W:
+                    ch_j1 = min(W, ch_j0 + nt)
+                    nw = ch_j1 - ch_j0
+                    for jj in prange(nw, schedule="static"):
+                        j = ch_j0 + jj
+                        w = rows_ptr[j] if has_rows else j
+                        C = k_ptr[w]
+                        off = c_ptr[w]
+                        wt = wt_ptr[w] if has_weights else 1.0
+                        if C == 0 or wt <= 0.0 or (has_obs and obs_ptr[w] == 0):
+                            if pout_ptr != p_ptr:
+                                for i in range(C * K):
+                                    pout_ptr[off + i] = p_ptr[off + i]
+                            if has_like:
+                                like_ptr[j] = 0.0
+                        else:
+                            thr_d = &ws_d[jj, 0]
+                            thr_i = &ws_i[jj, 0]
+                            for i in range(C * (K + kp)):
+                                thr_d[i] = 0.0
+                            for i in range(C):
+                                thr_i[i] = 0
+                            if has_like:
+                                like_ptr[j] = 0.0
+                    hapla_omp_barrier()
+                    i0 = 0
+                    while i0 < N:
+                        ni = min(tile_N, N - i0)
+                        if use_f32:
+                            for i in prange(ni, schedule="static"):
+                                hapla_pack_outer_f32(
+                                    q_ptr + (i0 + i) * K, qof_ptr + i * kp, <int>K
+                                )
+                        else:
+                            for i in prange(ni, schedule="static"):
+                                hapla_pack_outer(
+                                    q_ptr + (i0 + i) * K, qo_ptr + i * kp, <int>K
+                                )
+                        hapla_omp_barrier()
+                        for jj in prange(nw, schedule="static"):
+                            j = ch_j0 + jj
+                            w = rows_ptr[j] if has_rows else j
+                            C = k_ptr[w]
+                            off = c_ptr[w]
+                            wt = wt_ptr[w] if has_weights else 1.0
+                            if C > 0 and wt > 0.0 and not (has_obs and obs_ptr[w] == 0):
+                                thr_d = &ws_d[jj, 0]
+                                thr_i = &ws_i[jj, 0]
+                                g_w = thr_d
+                                H_w = thr_d + C * K
+                                obs_c = thr_i
+                                miss = has_obs and obs_ptr[w] != <u32>(2 * N)
+                                if use_f32:
+                                    hf_ptr = &h_f[jj, 0]
+                                    ll_w = hapla_acc_P_f32(
+                                        z_ptr + w * (2 * N) + 2 * i0, p_ptr + off,
+                                        q_ptr + i0 * K, qof_ptr, g_w, H_w, hf_ptr, obs_c,
+                                        ni, <int>C, <int>K, <int>kp,
+                                        <int>miss, <int>has_like, simd,
+                                    )
+                                else:
+                                    ll_w = hapla_acc_P(
+                                        z_ptr + w * (2 * N) + 2 * i0, p_ptr + off,
+                                        q_ptr + i0 * K, qo_ptr, g_w, H_w, obs_c,
+                                        ni, <int>K, <int>kp,
+                                        <int>miss, <int>has_like, simd,
+                                    )
+                                if has_like:
+                                    like_ptr[j] += ll_w
+                        hapla_omp_barrier()
+                        i0 = i0 + ni
+                    for jj in prange(nw, schedule="static"):
+                        j = ch_j0 + jj
+                        w = rows_ptr[j] if has_rows else j
+                        C = k_ptr[w]
+                        off = c_ptr[w]
+                        wt = wt_ptr[w] if has_weights else 1.0
+                        if C > 0 and wt > 0.0 and not (has_obs and obs_ptr[w] == 0):
+                            thr_d = &ws_d[jj, 0]
+                            thr_i = &ws_i[jj, 0]
+                            thr_u8 = &ws_u8[jj, 0]
+                            hapla_solve_P_window(
+                                <int>C, <int>K, p_ptr + off, pout_ptr + off,
+                                thr_d + C * K, thr_d, thr_i, <int>use_f32,
+                                thr_d, thr_i, thr_u8, simd,
+                            )
+                    hapla_omp_barrier()
+                    ch_j0 = ch_j0 + nt
     finally:
-        free(batch_d)
-        free(batch_f)
-        free(batch_i)
+        if own_bd:
+            free(batch_d)
+        if own_bf:
+            free(batch_f)
+        if own_bi:
+            free(batch_i)
+        free(chk_d)
+        free(chk_i)
+        free(chk_meta)
     if has_like:
         if has_weights:
             for j in range(W):
@@ -6748,18 +7255,19 @@ cdef inline void _sqpQSlabBlock(
 ) noexcept nogil:
     cdef:
         Py_ssize_t j = 0, b, w, c, i, t, ni = i1 - i0
-        bint miss, can4
-        bint fast_ll = score and wt_ptr == NULL
-        f64 wt
+        bint miss, can4, same_wt
+        bint acc_active = False
+        f64 wt, cur_wt = 0.0
         const u8* blk_y = y_ptr
         bint any_free = False, any_fixed = False
         hapla_log_acc[64] acc_blk
-        hapla_log_acc* acc_ptr = &acc_blk[0] if fast_ll else NULL
+        hapla_log_acc* acc_ptr = NULL
         const u8* z4[4]
         const f64* p4[4]
         const f64* o4[4]
         const f32* of4[4]
         const f64* s4[4]
+        f64 wt4[4]
     if y_ptr != NULL:
         for i in range(i0, i1):
             if y_ptr[i] > 0:
@@ -6770,17 +7278,19 @@ cdef inline void _sqpQSlabBlock(
             return
         if not any_fixed:
             blk_y = NULL
-    if fast_ll:
-        for i in range(ni):
-            hapla_log_init(&acc_blk[i])
     if use_f32:
         memset(hqb_ptr, 0, <size_t>(ni * kp) * sizeof(f32))
     while j < n_sl:
-        if simd >= 1 and wt_ptr == NULL and j + 4 <= n_sl:
+        if simd >= 1 and j + 4 <= n_sl:
             can4 = True
             for b in range(4):
                 w = rows_ptr[s0 + j + b] if rows_ptr != NULL else (s0 + j + b)
-                if k_ptr[w] == 0 or (obs_ptr != NULL and obs_ptr[w] != <u32>(2 * N)):
+                wt = wt_ptr[w] if wt_ptr != NULL else 1.0
+                if (
+                    k_ptr[w] == 0
+                    or wt <= 0.0
+                    or (obs_ptr != NULL and obs_ptr[w] != <u32>(2 * N))
+                ):
                     can4 = False
                     break
                 z4[b] = z_ptr + w * (2 * N)
@@ -6790,16 +7300,39 @@ cdef inline void _sqpQSlabBlock(
                 else:
                     o4[b] = po_ptr + slab_off[j + b] * kp
                 s4[b] = psc_ptr + slab_off[j + b]
+                wt4[b] = wt
             if can4:
+                if score:
+                    same_wt = wt4[0] == wt4[1] and wt4[0] == wt4[2] and wt4[0] == wt4[3]
+                    if same_wt:
+                        if acc_active and wt4[0] != cur_wt:
+                            for i in range(ni):
+                                ll_ptr[i0 + i] += cur_wt * hapla_log_finish(&acc_blk[i])
+                                hapla_log_init(&acc_blk[i])
+                            cur_wt = wt4[0]
+                        elif not acc_active:
+                            for i in range(ni):
+                                hapla_log_init(&acc_blk[i])
+                            cur_wt = wt4[0]
+                            acc_active = True
+                        acc_ptr = &acc_blk[0]
+                    else:
+                        if acc_active:
+                            for i in range(ni):
+                                ll_ptr[i0 + i] += cur_wt * hapla_log_finish(&acc_blk[i])
+                            acc_active = False
+                        acc_ptr = NULL
+                else:
+                    acc_ptr = NULL
                 if use_f32:
                     hapla_acc_Q_f32_4win(
-                        z4, p4, of4, s4, q_ptr, gq_ptr, hqb_ptr, blk_y, acc_ptr,
-                        i0, i1, K, kp, <int>score, simd,
+                        z4, p4, of4, s4, q_ptr, gq_ptr, hqb_ptr, blk_y,
+                        ll_ptr, acc_ptr, wt4, i0, i1, K, kp, <int>score, simd,
                     )
                 else:
                     hapla_acc_Q_4win(
-                        z4, p4, o4, s4, q_ptr, gq_ptr, hq_ptr, blk_y, acc_ptr,
-                        i0, i1, K, kp, <int>score, simd,
+                        z4, p4, o4, s4, q_ptr, gq_ptr, hq_ptr, blk_y,
+                        ll_ptr, acc_ptr, wt4, i0, i1, K, kp, <int>score, simd,
                     )
                 j += 4
                 continue
@@ -6812,6 +7345,20 @@ cdef inline void _sqpQSlabBlock(
         if wt <= 0.0:
             j += 1
             continue
+        if score:
+            if acc_active and wt != cur_wt:
+                for i in range(ni):
+                    ll_ptr[i0 + i] += cur_wt * hapla_log_finish(&acc_blk[i])
+                    hapla_log_init(&acc_blk[i])
+                cur_wt = wt
+            elif not acc_active:
+                for i in range(ni):
+                    hapla_log_init(&acc_blk[i])
+                cur_wt = wt
+                acc_active = True
+            acc_ptr = &acc_blk[0]
+        else:
+            acc_ptr = NULL
         miss = obs_ptr != NULL and obs_ptr[w] != <u32>(2 * N)
         if use_f32:
             hapla_acc_Q_f32(
@@ -6832,9 +7379,9 @@ cdef inline void _sqpQSlabBlock(
         for i in range(ni):
             for t in range(kp):
                 hq_ptr[(i0 + i) * kp + t] += <f64>hqb_ptr[i * kp + t]
-    if fast_ll:
+    if acc_active:
         for i in range(ni):
-            ll_ptr[i0 + i] += hapla_log_finish(&acc_blk[i])
+            ll_ptr[i0 + i] += cur_wt * hapla_log_finish(&acc_blk[i])
 
 
 ### Exact simplex SQP update for Q with slab-cached P outer products (thread-count deterministic)
@@ -6860,6 +7407,8 @@ def sqpQ(
     f64 norm = 0.0,
     f32[:, ::1] p_out_f = None,
     f32[:, ::1] hq_blk = None,
+    Py_ssize_t[::1] slab_mem_buf = None,
+    f64[::1] p_scale_buf = None,
 ):
     cdef:
         Py_ssize_t W_all = Z.shape[0]
@@ -6868,14 +7417,17 @@ def sqpQ(
         bint use_f32 = p_out_f is not None and hq_blk is not None
         Py_ssize_t p_cap
         int nt
-        int simd = 2 if (K > 4 and hapla_has_avx512()) else (1 if hapla_has_avx2_fma() else 0)
-        Py_ssize_t bi = 64 if N >= 512 else (16 if N >= 128 else 1)
-        Py_ssize_t n_blk = (N + bi - 1) // bi
+        int simd = (
+            2 if (K > 4 and hapla_has_avx512())
+            else (1 if (hapla_has_avx2_fma() or hapla_has_neon()) else 0)
+        )
+        Py_ssize_t bi, n_blk
         Py_ssize_t s0 = 0, s1, sl = 0, n_slabs, n_sl = 0, j, w, c, off, used, blk, i0, i1, i, k, tid
         bint has_rows = rows is not None
         bint has_obs = obs is not None
         bint has_y = y is not None
         bint has_weights = weights is not None
+        bint own_slab = False, own_scale = False
         f64 total = 0.0
         const u8* z_ptr = NULL
         const f64* p_ptr = NULL
@@ -6943,14 +7495,16 @@ def sqpQ(
         min(ws_d.shape[0], min(ws_i.shape[0], ws_u8.shape[0])),
         <Py_ssize_t>max(1, omp.omp_get_max_threads()),
     )
+    bi = min(<Py_ssize_t>64, max(<Py_ssize_t>1, N // (4 * nt)))
     if use_f32:
         if (
             p_out_f.shape[0] < 1
             or p_out_f.shape[1] < kp
             or hq_blk.shape[0] < 1
-            or hq_blk.shape[1] < bi * kp
+            or hq_blk.shape[1] < kp
         ):
             raise ValueError("Invalid SQP float32 Q workspace dimensions")
+        bi = min(bi, hq_blk.shape[1] // kp)
         p_cap = p_out_f.shape[0]
         pof_ptr = &p_out_f[0, 0]
         nt = <int>min(<Py_ssize_t>nt, hq_blk.shape[0])
@@ -6959,6 +7513,7 @@ def sqpQ(
             raise ValueError("Invalid SQP P outer-product buffer dimensions")
         p_cap = p_out.shape[0]
         po_ptr = &p_out[0, 0]
+    n_blk = (N + bi - 1) // bi
     for j in range(W):
         w = rows[j] if has_rows else j
         if w < 0 or w >= W_all:
@@ -6981,11 +7536,21 @@ def sqpQ(
     rows_ptr = &rows[0] if has_rows else NULL
     obs_ptr = &obs[0] if has_obs else NULL
     wt_ptr = &weights[0] if has_weights else NULL
-    slab_mem = <Py_ssize_t*>malloc(<size_t>(3 * W + 1) * sizeof(Py_ssize_t))
-    p_scale = <f64*>malloc(<size_t>max(1, p_cap) * sizeof(f64))
+    if slab_mem_buf is not None and slab_mem_buf.shape[0] >= 3 * W + 1:
+        slab_mem = &slab_mem_buf[0]
+    else:
+        slab_mem = <Py_ssize_t*>malloc(<size_t>(3 * W + 1) * sizeof(Py_ssize_t))
+        own_slab = slab_mem != NULL
+    if p_scale_buf is not None and p_scale_buf.shape[0] >= max(1, p_cap):
+        p_scale = &p_scale_buf[0]
+    else:
+        p_scale = <f64*>malloc(<size_t>max(1, p_cap) * sizeof(f64))
+        own_scale = p_scale != NULL
     if slab_mem == NULL or p_scale == NULL:
-        free(slab_mem)
-        free(p_scale)
+        if own_slab:
+            free(slab_mem)
+        if own_scale:
+            free(p_scale)
         raise MemoryError("Unable to allocate SQP slab buffers")
     slab_off = slab_mem
     slab_beg = slab_mem + (W + 1)
@@ -7075,8 +7640,10 @@ def sqpQ(
                     &ws_d[tid, 0], &ws_i[tid, 0], &ws_u8[tid, 0],
                 )
     finally:
-        free(slab_mem)
-        free(p_scale)
+        if own_slab:
+            free(slab_mem)
+        if own_scale:
+            free(p_scale)
     if score:
         for i in range(N):
             total += s_ll[i]

@@ -5,6 +5,7 @@ __author__ = "Jonas Meisner"
 import os
 import platform
 import shlex
+import shutil
 import subprocess
 import sys
 import sysconfig
@@ -33,29 +34,43 @@ def _probeLinkFlags(compiler):
     if sys.platform != "darwin":
         return extra
     exe = list(getattr(compiler, "linker_exe", ()) or ())
-    seen = set(_archTokens(exe))
-    toks = list(getattr(compiler, "compiler_so", ()) or ())
-    if "-arch" not in toks:
-        toks = shlex.split(_envFlags("ARCHFLAGS", "CFLAGS", "CPPFLAGS"))
-    if "-arch" not in toks:
-        toks = shlex.split(sysconfig.get_config_var("CFLAGS") or "")
+    seen = set(_archTokens(exe)) | set(_archTokens(extra))
+    srcs = (
+        list(getattr(compiler, "compiler_so", ()) or ()),
+        shlex.split(_envFlags("ARCHFLAGS", "CFLAGS", "CPPFLAGS")),
+        shlex.split(sysconfig.get_config_var("CFLAGS") or ""),
+    )
     out = []
-    i = 0
-    while i < len(toks):
-        tok = toks[i]
-        if tok == "-arch" and i + 1 < len(toks):
-            if toks[i + 1] not in seen:
-                seen.add(toks[i + 1])
-                out.extend(("-arch", toks[i + 1]))
-            i += 2
-            continue
-        if tok == "-isysroot" and i + 1 < len(toks) and "-isysroot" not in exe:
-            out.extend(("-isysroot", toks[i + 1]))
-            i += 2
-            continue
-        if tok.startswith("-mmacosx-version-min") and tok not in exe:
-            out.append(tok)
-        i += 1
+    have_arch = False
+    have_sysroot = "-isysroot" in exe or "-isysroot" in extra
+    have_min = any(t.startswith("-mmacosx-version-min") for t in (*exe, *extra))
+    for toks in srcs:
+        arch_here = []
+        i = 0
+        while i < len(toks):
+            tok = toks[i]
+            if tok == "-arch" and i + 1 < len(toks):
+                if not have_arch and toks[i + 1] not in seen:
+                    seen.add(toks[i + 1])
+                    arch_here.extend(("-arch", toks[i + 1]))
+                i += 2
+                continue
+            if tok == "-isysroot" and i + 1 < len(toks):
+                if not have_sysroot:
+                    have_sysroot = True
+                    out.extend(("-isysroot", toks[i + 1]))
+                i += 2
+                continue
+            if tok.startswith("-mmacosx-version-min"):
+                if not have_min:
+                    have_min = True
+                    out.append(tok)
+            i += 1
+        if arch_here:
+            have_arch = True
+            out.extend(arch_here)
+        elif "-arch" in toks:
+            have_arch = True
     return [*out, *extra]
 
 
@@ -145,7 +160,9 @@ def htsFlags():
         if found is not None:
             return found
     else:
-        for prefix in (os.environ.get("CONDA_PREFIX"), sys.prefix, sys.base_prefix):
+        for prefix in dict.fromkeys(
+            (os.environ.get("PREFIX"), sys.prefix, sys.base_prefix, os.environ.get("CONDA_PREFIX"))
+        ):
             if not prefix or os.path.abspath(prefix) == "/usr":
                 continue
             found = fromPrefix(prefix)
@@ -250,13 +267,38 @@ class BuildExt(build_ext):
         if sys.platform == "darwin" and _definesMacro(self.compiler, "__clang__"):
             omp_code = "#include <omp.h>\nint main(void) { return omp_get_max_threads(); }\n"
             apple = _definesMacro(self.compiler, "__apple_build_version__")
-            if not apple and _compilerProbe(
-                self.compiler, [*cc, "-fopenmp"], [*ld, "-fopenmp"], code=omp_code
+            ld_env = _envFlags("LDFLAGS", "LDSHARED")
+            explicit = os.environ.get("LIBOMP_PREFIX")
+            if (
+                not explicit
+                and not apple
+                and _compilerProbe(
+                    self.compiler, [*cc, "-fopenmp"], [*ld, "-fopenmp"], code=omp_code
+                )
             ):
                 omp_cc, omp_ld = ["-fopenmp"], ["-fopenmp"]
+                lib = None
+                exe = list(getattr(self.compiler, "compiler_so", ()) or ())[:1]
+                if exe:
+                    try:
+                        found = subprocess.check_output(
+                            [*exe, "-fopenmp", "--print-file-name=libomp.dylib"],
+                            text=True,
+                            stderr=subprocess.DEVNULL,
+                        ).strip()
+                    except (FileNotFoundError, subprocess.CalledProcessError, OSError):
+                        found = ""
+                    if found and Path(found).is_file():
+                        lib = Path(os.path.normpath(found)).parent
+                    else:
+                        bin_path = shutil.which(exe[0]) or exe[0]
+                        cand = Path(bin_path).resolve().parent.parent / "lib"
+                        if (cand / "libomp.dylib").is_file():
+                            lib = cand
+                if lib is not None and str(lib) != "/usr/lib" and not _hasRpath(ld_env, lib):
+                    omp_ld.append(f"-Wl,-rpath,{lib}")
             else:
                 omp_cc, omp_ld = ["-Xpreprocessor", "-fopenmp"], ["-lomp"]
-                ld_env = _envFlags("LDFLAGS", "LDSHARED")
 
                 def tryLibomp(inc, lib):
                     if not _hasLibomp(inc, lib) or not _compilerProbe(
@@ -272,7 +314,6 @@ class BuildExt(build_ext):
                         omp_ld.append(f"-Wl,-rpath,{lib}")
                     return True
 
-                explicit = os.environ.get("LIBOMP_PREFIX")
                 if explicit:
                     root = Path(os.path.abspath(explicit))
                     if not tryLibomp(root / "include", root / "lib"):

@@ -47,7 +47,7 @@ class _Brent:
             if (q - r) * (x - w) * (x - v) * (w - v) > 0.0 and q2 != 0.0:
                 cand = -p / q2
                 u = x + cand
-                if abs(cand) < 0.5 * abs(self.e) and a + tol <= u <= b - tol:
+                if tol <= abs(cand) < 0.5 * abs(self.e) and a + tol <= u <= b - tol:
                     self.e = self.d
                     step = cand
         if step is None:
@@ -234,15 +234,17 @@ def fit(data, P, Q, chroms, ids, dist, args, tmp):
     )
     q = np.ascontiguousarray(Q[pick], dtype=np.float64)
     K = q.shape[1]
-    h = (2 * pick[:, None] + [0, 1]).ravel()
+    h = np.ascontiguousarray((2 * pick[:, None] + [0, 1]).ravel(), dtype=np.int64)
     n_h = len(h)
     total_w = sum(end - beg for _, _, _, regions, _ in data for beg, end in regions)
     n_bytes = n_h * total_w
-    raw = (
-        np.memmap(Path(tmp) / "labels", mode="w+", dtype=np.uint8, shape=(n_bytes,))
-        if n_bytes
-        else np.empty(0, np.uint8)
-    )
+    budget = getattr(args, "buffer_mb", 0) * 1024**2
+    if not n_bytes:
+        raw = np.empty(0, np.uint8)
+    elif n_bytes <= budget:
+        raw = np.empty(n_bytes, np.uint8)
+    else:
+        raw = np.memmap(Path(tmp) / "labels", mode="w+", dtype=np.uint8, shape=(n_bytes,))
     parts, index = [], {}
     try:
         off = 0
@@ -252,8 +254,7 @@ def fit(data, P, Q, chroms, ids, dist, args, tmp):
                 z = raw[off : off + n_h * w].reshape(n_h, w)
                 off += n_h * w
                 if args.date_samples:
-                    for i in range(0, n_h, size):
-                        z[i : i + size] = Z[beg:end, h[i : i + size]].T
+                    cy.transposeSubset(Z, h, z, beg, end)
                 elif n_h and w:
                     cy.transposeBatch(Z[beg:end], 0, n_h, z)
                 j = index.setdefault(chromosome(name), len(index))

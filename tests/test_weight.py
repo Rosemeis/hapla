@@ -28,19 +28,6 @@ def refAcov(x, L):
     return np.fft.irfft(f * np.conj(f), m)[: L + 1]
 
 
-### Pure-Python reference expected per-window LLR under called ancestry a against competitor b
-def refExpectedLLR(p, table, c, K, beg, end, a, b):
-    lo, hi = int(c[beg]), int(c[end])
-    if hi == lo:
-        return np.zeros(end - beg)
-    P = p.reshape(-1, K)[lo:hi]
-    L = table.reshape(-1, K)[lo:hi]
-    cs = np.empty(hi - lo + 1)
-    cs[0] = 0.0
-    np.cumsum(P[:, a] * (L[:, a] - L[:, b]), out=cs[1:])
-    return np.diff(cs[c[beg : end + 1] - lo])
-
-
 class Weight(TemporaryTests):
     def test_tau_recovers_ar1_integrated_autocorrelation(self):
         rng = np.random.default_rng(11)
@@ -184,7 +171,7 @@ class Weight(TemporaryTests):
         values = Path(f"{out}.date").read_text().splitlines()
         date = dict(zip(values[0].split(), values[1].split()))
         self.assertAlmostEqual(float(log["Generations"]), float(date["generations"]), places=6)
-        self.assertEqual(len(log["Weights"].split(",")), 2)
+        self.assertEqual(log["Converged"], "yes")
         # Stretches have tau = 9 and the fixture is dated 5 generations, unweighted above 100
         self.assertTrue(0.08 < float(log["Emission weight"]) < 0.2)
         self.assertTrue(3 < float(date["generations"]) < 12)
@@ -212,7 +199,7 @@ class Weight(TemporaryTests):
         log = readLog(self.root / "proxy")
         self.assertEqual(log["Distance unit"], "Morgans (1 cM/Mb)")
         self.assertTrue(Path(f"{self.root / 'proxy'}.date").exists())
-        # A fixed weight still dates a refined model; constant alpha keeps weight 1 without dating
+        # A fixed weight still dates a refined model. Constant alpha skips dating
         command("local", *opts, "--map", g, "--emission-weight", 1, "--out", self.root / "one")
         log = readLog(self.root / "one")
         self.assertEqual(float(log["Pilot generations"]), weight.PILOT)
@@ -237,42 +224,28 @@ class Weight(TemporaryTests):
             res = command("local", *opts, *flags, "--out", self.root / "bad", success=False)
             self.assertIn(message, res.stderr + res.stdout)
 
-    def test_expected_llr_centering_eliminates_heterogeneity_bias_and_keeps_ld(self):
+    def test_run_mean_centering_preserves_ld_and_matches_fft_reference(self):
         rng = np.random.default_rng(7)
         H, W, L = 40, 3000, 60
-        phase = np.sin(2 * np.pi * np.arange(W) / 400.0)
-        Cw = np.round(17 + 12 * phase).astype(int)
-        c = np.r_[0, np.cumsum(Cw)]
-        P_list = []
+        C = 4
+        c = np.arange(0, C * W + 1, C, dtype=np.int64)
+        P1 = np.array([[0.45, 0.05], [0.45, 0.05], [0.05, 0.45], [0.05, 0.45]])
+        p = np.tile(P1, (W, 1)).ravel()
+        table = np.maximum(np.log(p), weight.FLOOR)
         z_ind = np.empty((H, W), dtype=np.uint8)
         z_ld = np.empty((H, W), dtype=np.uint8)
-        for w in range(W):
-            C = Cw[w]
-            p_anc = rng.dirichlet(np.ones(C))
-            p0 = np.clip(rng.dirichlet(np.maximum(1e-3, 6.0 * p_anc)), 1e-5, 1.0)
-            p1 = np.clip(rng.dirichlet(np.maximum(1e-3, 6.0 * p_anc)), 1e-5, 1.0)
-            p0 /= p0.sum()
-            p1 /= p1.sum()
-            P_list.append(np.column_stack([p0, p1]))
-            z_ind[:, w] = rng.choice(C, size=H, p=p0)
         for h in range(H):
+            z_ind[h] = rng.choice(C, size=W, p=P1[:, 0])
             odd = stretches(rng, W, 0.8, 0.15)
-            for w in range(W):
-                z_ld[h, w] = rng.choice(Cw[w], p=P_list[w][:, int(odd[w])])
-        p = np.vstack(P_list).ravel()
-        table = np.maximum(np.log(p), weight.FLOOR)
+            z_ld[h] = np.where(odd, rng.integers(2, 4, W), rng.integers(0, 2, W))
         D = np.zeros((H, W), dtype=np.uint8)
         data = [(None, c, np.ones(W, np.uint8), [(0, W)], H)]
 
-        # Without expected-LLR centering, smooth C_w shifts inflate tau on independent data
-        t_raw, _, _ = weight.tau([(z_ind, table, D)], data, 2, L)
-        t_cen, _, rho1 = weight.tau([(z_ind, table, D, p)], data, 2, L)
-        self.assertGreater(t_raw, 5.0)
-        self.assertAlmostEqual(t_cen, 1.0, delta=0.25)
-        self.assertAlmostEqual(rho1, 0.0, delta=0.05)
+        t_ind, _, rho1_ind = weight.tau([(z_ind, table, D)], data, 2, L)
+        self.assertAlmostEqual(t_ind, 1.0, delta=0.25)
+        self.assertAlmostEqual(rho1_ind, 0.0, delta=0.05)
 
-        # True LD stretches are preserved after expected-LLR centering
-        t_ld, _, rho1_ld = weight.tau([(z_ld, table, D, p)], data, 2, L)
+        t_ld, _, rho1_ld = weight.tau([(z_ld, table, D)], data, 2, L)
         self.assertGreater(t_ld, 2.5)
         self.assertGreater(rho1_ld, 0.15)
 
@@ -334,12 +307,18 @@ class Weight(TemporaryTests):
         d = np.full(W, 25000 * 1e-8)
         d[0] = 0.0
         a_ns = SimpleNamespace(iter=5, viterbi=False, threads=1)
+        # A long file split into short chains cannot supply a run, even at the minimum lag
+        short = [(Z, c, data[0][2], [(0, 40), (40, 80), (80, W)], H)]
         with redirect_stdout(StringIO()):
-            ew, info, _ = weight.estimate(data, [p], Q, 20.0, [d], a_ns, 60, lambda w, it: ([p], Q))
+            ew, info, last = weight.estimate(short, Q, 20.0, [d], a_ns, 60, None)
+        self.assertEqual((ew, info["runs"], last), (1.0, [0], None))
+
+        with redirect_stdout(StringIO()):
+            ew, info, _ = weight.estimate(data, Q, 20.0, [d], a_ns, 60, lambda w, it: ([p], Q))
         self.assertEqual(info["max_lag"], 30)
         self.assertTrue(0.05 < ew < 0.5, ew)
 
-        # Two-step calibration runs pilot + full fit, reuses step-2 for dating, then runs final fit
+        # Fixed-point calibration starts at 1.0, reuses converged full fit for dating, then final
         ref, g = self.fixture(seed=13)
 
         def baseArgs(out, **kw):
@@ -386,7 +365,7 @@ class Weight(TemporaryTests):
         with self.assertRaisesRegex(ValueError, "emission-weight"):
             local.checkArgs(baseArgs(self.root / "bool_w", emission_weight=True))
 
-        # Step 1 runs pilot (FIRST=5), step 2 runs full (None) and is reused for dating, then final
+        # Round 1 starts at 1.0 (FIRST=5), round 2 converges at 0.25 and is reused for dating
         refine_calls = []
         real_refine = local.refine
 
@@ -399,10 +378,11 @@ class Weight(TemporaryTests):
             patch.object(weight, "tau", return_value=(4.0, 10, 0.5)),
             redirect_stdout(StringIO()),
         ):
-            local.main(baseArgs(self.root / "two_step", iter=8))
-        self.assertEqual(refine_calls, [(weight.INIT, weight.FIRST), (0.25, None), (0.25, None)])
+            local.main(baseArgs(self.root / "fixed_pt", iter=8))
+        self.assertEqual(refine_calls, [(1.0, weight.FIRST), (0.25, None), (0.25, None)])
+        self.assertEqual(readLog(self.root / "fixed_pt")["Converged"], "yes")
 
-        # If step 1 finds no usable runs, weight falls back to 1.0 (not INIT) and runs full pre-date
+        # If round 1 finds no usable runs, weight stays 1.0 and runs full pre-date fit
         refine_calls.clear()
         with (
             patch.object(local, "refine", side_effect=spyRefine),
@@ -410,8 +390,9 @@ class Weight(TemporaryTests):
             redirect_stdout(StringIO()),
         ):
             local.main(baseArgs(self.root / "no_runs", iter=8))
-        self.assertEqual(refine_calls, [(weight.INIT, weight.FIRST), (1.0, None), (1.0, None)])
+        self.assertEqual(refine_calls, [(1.0, weight.FIRST), (1.0, None), (1.0, None)])
         self.assertEqual(float(readLog(self.root / "no_runs")["Emission weight"]), 1.0)
+        self.assertEqual(readLog(self.root / "no_runs")["Converged"], "no")
 
         # Subsetting messaging and --date-samples still subsetting weight estimation
         sub_file = self.root / "dsub.txt"
@@ -441,12 +422,12 @@ class Weight(TemporaryTests):
         data = [(None, c, use, [(0, W)], 2)]
         # Verify both direct SIMD path (L=40) and radix-2 FFT path (L=160 > 128)
         for L in (40, 160):
-            t1, r1, rho1 = weight.tau([(Z, table, D, P.ravel())], data, K, L, threads=1)
-            t4, r4, rho4 = weight.tau([(Z, table, D, P.ravel())], data, K, L, threads=4)
+            t1, r1, rho1 = weight.tau([(Z, table, D)], data, K, L, threads=1)
+            t4, r4, rho4 = weight.tau([(Z, table, D)], data, K, L, threads=4)
             self.assertEqual(r1, r4)
             np.testing.assert_allclose([t1, rho1], [t4, rho4], rtol=1e-12, atol=1e-12)
             self.assertEqual(r1, H)
-            # Compare against pure-Python acov + expectedLLR reference
+            # Compare against pure-Python run-mean acov reference
             num_ref, den_ref = np.zeros(L + 1), np.zeros(L + 1)
             tbl = table.reshape(-1, K)
             for h in range(H):
@@ -456,8 +437,7 @@ class Weight(TemporaryTests):
                 tot = e_run.sum(0)
                 tot[a] = -np.inf
                 b = int(tot.argmax())
-                mu = refExpectedLLR(P.ravel(), table, c, K, 0, W, a, b)
-                x = e_run[:, a] - e_run[:, b] - mu[mask]
+                x = e_run[:, a] - e_run[:, b]
                 num_ref += refAcov(x, L)
                 den_ref += len(x) - np.arange(L + 1)
             rho_ref = num_ref / den_ref
@@ -470,6 +450,18 @@ class Weight(TemporaryTests):
                 t_ref += 2 * pair
             np.testing.assert_allclose(t1, t_ref, rtol=1e-8, atol=1e-8)
             np.testing.assert_allclose(rho1, float(rho_ref[1]), rtol=1e-8, atol=1e-8)
+
+        # Constant-LLR runs have zero variance and must fall back cleanly to tau=1.0
+        W_c, H_c, K_c, L_c = 120, 4, 2, 20
+        c_c = np.arange(0, 2 * W_c + 1, 2, dtype=np.int64)
+        P_c = np.tile(np.array([[0.3, 0.7], [0.7, 0.3]]), (W_c, 1)).ravel()
+        tbl_c = np.log(P_c)
+        Z_c = np.zeros((H_c, W_c), dtype=np.uint8)
+        D_c = np.zeros((H_c, W_c), dtype=np.uint8)
+        data_c = [(None, c_c, np.ones(W_c, np.uint8), [(0, W_c)], H_c)]
+        t_c, runs_c, rho_c = weight.tau([(Z_c, tbl_c, D_c)], data_c, K_c, L_c, threads=1)
+        self.assertEqual((t_c, runs_c), (1.0, H_c))
+        self.assertTrue(np.isnan(rho_c))
 
 
 if __name__ == "__main__":

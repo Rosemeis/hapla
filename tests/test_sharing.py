@@ -455,6 +455,12 @@ class SharingTests(TemporaryTests):
         Z[1, :2] = Z[1, :2][::-1]
         self.assertTrue(cy.variable(Z))
 
+    def test_incomplete_matches_fail_before_painting(self):
+        x = np.arange(2, dtype=float)
+        (self.root / "matches").write_bytes(bytes(15))
+        with self.assertRaisesRegex(OSError, "Incomplete sharing matches"):
+            sharing.paint(self.root, [1, 0, 0, 0], x, x - 0.5, x + 0.5)
+
     def test_blocked_painting_with_empty_samples_and_zero_length_cells(self):
         rng = np.random.default_rng(21)
         Z = rng.integers(0, 3, (8, 278), dtype=np.uint8)
@@ -608,3 +614,29 @@ class SharingTests(TemporaryTests):
                 d1[tri], (((A @ A.T) * 0.5).astype(np.float32))[tri], rtol=1e-6, atol=1e-6
             )
             np.testing.assert_array_equal(d1[np.triu_indices(M, 1)], -7.0)
+
+    def test_compact_drops_nan_consistently_and_obeys_threads(self):
+        M, N_s = 12, 8
+        per = 400
+        seg = np.empty((M * per, 3), dtype=np.uint32)
+        val = np.ones(M * per, dtype=np.float64)
+        ptr = np.zeros(2 * M + 1, dtype=np.int64)
+        for i in range(M):
+            b = i * per
+            ptr[2 * i] = b
+            ptr[2 * i + 1] = b + per
+            ptr[2 * i + 2] = b + per
+            seg[b : b + per, 0] = np.arange(per, dtype=np.uint32) % (2 * N_s)
+            val[b] = np.nan
+            val[b + 1] = -1.0
+        for nt in (1, 2):
+            rows = np.empty(M + 1, dtype=np.int64)
+            col = np.empty(M * per, dtype=np.uint32)
+            out = np.empty(M * per, dtype=np.float64)
+            sums = np.zeros(N_s, dtype=np.float64)
+            seen = np.full(N_s, -1, dtype=np.int64)
+            hit = np.empty(N_s, dtype=np.int64)
+            used = cy.compact(seg, ptr, val, rows, col, out, sums, seen, hit, 0, None, nt)
+            self.assertGreater(used, 0)
+            self.assertTrue(np.all(np.isfinite(out[:used])))
+            self.assertTrue(np.all(out[:used] > 0.0))

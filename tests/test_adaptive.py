@@ -5,13 +5,11 @@ __author__ = "Jonas Meisner"
 import math
 import unittest
 from pathlib import Path
-from unittest.mock import patch
 
 import numpy as np
 from helpers import TemporaryTests, command, toBcf, writeVcf
 
 from hapla import packed_cy
-from hapla.cluster import adaptiveFit
 
 
 ### Count dictionary, assignment, and residual bits independently
@@ -49,9 +47,8 @@ def adaptive(G, minimum=8, **options):
     pos = np.arange(1, len(G) + 1, dtype=np.int64) * 10
     opt = dict(alpha=0, min_freq=0, min_mac=1, K_max=255, n_iter=1000)
     opt.update(options)
-    return adaptiveFit(
-        (0, "1", int(pos[0]), int(pos[-1]), len(G)), G, bool(np.any(G == 255)), opt, minimum, pos
-    )
+    meta = (0, "1", int(pos[0]), int(pos[-1]), len(G))
+    return packed_cy.adaptiveCluster(meta, G, bool(np.any(G == 255)), pos, minimum, **opt)
 
 
 ### Convert phased allele arrays to VCF rows
@@ -156,21 +153,18 @@ class AdaptiveCostTests(unittest.TestCase):
 
 ### Compare fitted boundaries with independent costs for all candidate partitions
 class AdaptiveFitTests(unittest.TestCase):
-    def test_equal_cost_prefers_the_parent(self):
-        G = np.tile(np.array([0, 0, 0, 1, 1, 1], np.uint8), (16, 1))
-        with patch("hapla.packed_cy.windowCost", side_effect=lambda x, *args: (len(x), 0)):
-            bits, lost, result, _ = adaptive(G)
-        self.assertEqual((bits, lost), (16, 0))
-        self.assertEqual([r["window"][4] for r in result], [16])
-        G[0, 0] = 255
+    def test_equal_cost_prefers_fewer_lost_alleles_then_parent(self):
+        # Both partitions cost four bits with no observed alleles
+        G = np.full((2, 4), 255, np.uint8)
+        bits, lost, result, _ = adaptive(G, minimum=1)
+        self.assertEqual((bits, lost), (4, 0))
+        self.assertEqual([r["window"][4] for r in result], [2])
 
-        def cost(x, z, *args):
-            return len(x), int(np.count_nonzero((x != 255) & (z[None] == 255)))
-
-        with patch("hapla.packed_cy.windowCost", side_effect=cost):
-            bits, lost, result, _ = adaptive(G)
-        self.assertEqual((bits, lost), (16, 7))
-        self.assertEqual([r["window"][4] for r in result], [8, 8])
+        # Both cost eight bits but splitting retains four observed alleles
+        G[1] = 0
+        bits, lost, result, _ = adaptive(G, minimum=1)
+        self.assertEqual((bits, lost), (8, 0))
+        self.assertEqual([r["window"][4] for r in result], [1, 1])
 
     def test_global_hierarchy_optimum_matches_dense_enumeration(self):
         rng = np.random.default_rng(391)
@@ -239,7 +233,7 @@ class AdaptiveFitTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             adaptive(G, min_mac=3)
 
-    def test_adaptive_bounds_large_min_mac_and_monkeypatch_fallback(self):
+    def test_adaptive_bounds_and_large_min_mac(self):
         G = np.zeros((16, 10), np.uint8)
         pos = np.arange(1, 17, dtype=np.int64) * 10
         meta = (0, "1", 10, 160, 16)
@@ -259,20 +253,13 @@ class AdaptiveFitTests(unittest.TestCase):
             packed_cy.adaptiveCluster(meta, G, False, pos[:4], 8, **opt)
         with self.assertRaises(ValueError):
             packed_cy.adaptiveCluster(meta, G, False, pos, 0, **opt)
+        G[0, 0] = 1
+        _, _, _, fits = adaptive(G, minimum=2**63 - 1)
+        self.assertEqual(fits, 1)
 
-        # Generic Python sequence positions and patched fitWindow fallback must work
-        _, _, res_list, _ = adaptiveFit(meta, G, False, opt, 8, list(pos))
+        # Accept positions supplied as a Python sequence
+        _, _, res_list, _ = packed_cy.adaptiveCluster(meta, G, False, list(pos), 8, **opt)
         self.assertEqual(res_list[0]["window"], (0, "1", 10, 160, 16))
-        calls = []
-        real_fit = packed_cy.fitWindow
-
-        def spy(*args, **kwargs):
-            calls.append(1)
-            return real_fit(*args, **kwargs)
-
-        with patch("hapla.packed_cy.fitWindow", side_effect=spy):
-            adaptiveFit(meta, G, False, opt, 8, pos)
-        self.assertTrue(calls)
 
 
 ### Check bounded streaming, deterministic fitting, and reusable references

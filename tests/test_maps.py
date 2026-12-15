@@ -276,7 +276,7 @@ class GeneticHMM(unittest.TestCase):
     def test_map_score_batch_and_paired_region_equivalence(self):
         rng = np.random.default_rng(202612)
         for K in (2, 5, 8, 9):
-            W, N = 80, 6
+            W, N = 80, 10
             c = np.arange(0, 4 * W + 1, 4, dtype=np.int64)
             P = np.vstack([rng.dirichlet(np.ones(4), K).T for _ in range(W)]).ravel()
             Q = rng.dirichlet(np.ones(K), N // 2)
@@ -291,9 +291,19 @@ class GeneticHMM(unittest.TestCase):
                 got = cy.mapScoreBatch(Z, P, c, use, Q, d, ts)
                 ref = np.array([cy.mapScore(Z, P, c, use, q, d, float(t)).sum() for t in ts])
                 np.testing.assert_allclose(got, ref, rtol=1e-12, atol=1e-10)
+            # Isolated flat map steps agree with the log-space recursion
+            flat = d.copy()
+            flat[1::3] = 0
+            ts = np.geomspace(1.0, 500.0, 17)
+            ref = cy.mapScoreBatch(Z, P, c, use, Q, flat, ts, safe_p_flag=0)
+            got = cy.mapScoreBatch(Z, P, c, use, Q, flat, ts)
+            np.testing.assert_allclose(got, ref, rtol=1e-12, atol=1e-10)
+            direct = cy.mapScore(Z, P, c, use, q, flat, ts[0])
+            self.assertAlmostEqual(direct.sum(), ref[0], places=9)
             # Paired fast path (scaled!=None, beg>0) matches non-paired fallback (scaled=None)
             table = cy.emissionTable(P, c, K)
             scaled = cy.scaleTable(table, c, Q)
+            self.assertIsNotNone(scaled)
             beg, end = 12, W - 5
             for dist_in, rate in ((d[beg:end], np.array([18.0])), (None, np.array([1e-4]))):
                 cp1, cq1, ll1 = np.zeros_like(P), np.zeros_like(Q), np.zeros(N)
@@ -855,3 +865,10 @@ class GeneticPipeline(TemporaryTests):
         tmp.mkdir()
         fit([(Z, c, use, regions, 4)], P, Q, chroms, ids, [d], args, tmp)
         self.assertEqual([p.name for p in tmp.iterdir()], ["labels"])
+
+        # CR-only genetic map falling back to Python line parsing must split on \r
+        cr_map = self.root / "cr_only.map"
+        cr_map.write_bytes("chrα 100 0.0\rchrα 200 1.5\r".encode("utf-8"))
+        got = readMap(cr_map)
+        self.assertIn("α", got)
+        np.testing.assert_allclose(got["α"], [[100.0, 0.0], [200.0, 1.5]])

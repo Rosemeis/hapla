@@ -27,9 +27,11 @@ def basis(Q):
     Q = np.ascontiguousarray(Q, dtype=np.float64)
     Q_qr = None
     if Q.shape[0] > Q.shape[1] > 0:
-        qr = cy.mgsQR(Q)
+        qr = cy.mgsQR(Q, True)
         if qr is not None:
-            Q_qr, R_qr = qr
+            Q_qr, R_qr, full_rank = qr
+            if full_rank:
+                return Q_qr
     U, S, _ = np.linalg.svd(Q if Q_qr is None else R_qr, full_matrices=False)
     if not len(S) or S[0] == 0.0:
         return np.empty((Q.shape[0], 0), dtype=np.float64)
@@ -49,75 +51,110 @@ def covariance(data, Q, chunk=1024, *, return_scale=False):
     chunk = max(255, min(chunk, 64 * 1024**2 // (24 * max(1, N))))
     C, E = np.zeros((N, N), dtype=np.float64), np.zeros((N, N), dtype=np.float64)
     Q_arr = np.ascontiguousarray(Q, dtype=np.float64)
+    K_Q = Q_arr.shape[1]
     U = basis(Q_arr)
     r_full = U.shape[1]
     V, full = np.zeros(N, dtype=np.float64), np.zeros(N, dtype=np.float64)
-    left_C, right_C, rows_C = [], [], 0
-    left_E, right_E, rows_E = [], [], 0
-
-    def flushTarget(target, left, right):
-        L_cat = left[0] if len(left) == 1 else np.concatenate(left)
-        R_cat = right[0] if len(right) == 1 else np.concatenate(right)
-        cy.addSymRank2k(target, np.ascontiguousarray(L_cat.T), np.ascontiguousarray(R_cat.T))
-        left.clear()
-        right.clear()
-
-    # E = diag(v) - H diag(v) - diag(v) H + H diag(v) H, H = U U'
-    def queueE(Ub, v):
-        nonlocal rows_E
-        if not np.any(v):
-            return
-        V[:] += v
-        A = v[:, None] * Ub
-        left_E.append((0.5 * Ub @ (Ub.T @ A) - A).T)
-        right_E.append(Ub.T)
-        rows_E += Ub.shape[1]
-        if rows_E >= chunk:
-            flushTarget(E, left_E, right_E)
-            rows_E = 0
-
-    # C_pattern = S_pattern + L U' + U L', L = 0.5 U (A'A/K) - X'A/K
-    def queueC(Ub, L):
-        nonlocal rows_C
-        left_C.append(L.T)
-        right_C.append(Ub.T)
-        rows_C += Ub.shape[1]
-        if rows_C >= chunk:
-            flushTarget(C, left_C, right_C)
-            rows_C = 0
 
     has_missing = any(obs is not None for _, _, obs in data)
 
     if not has_missing:
         if r_full == N or r_full == 0:
             if r_full == 0:
+                touched = False
                 for Z, c, _ in data:
-                    cy.gramAccum(Z, c, C)
+                    if len(Z) and c[len(Z)]:
+                        cy.gramAccum(Z, c, C, mirror=False)
+                        touched = True
+                if touched:
+                    cy.mirrorUpper(C)
             if return_scale:
                 s_scale = float(np.max(np.diag(C))) if N else 0.0
                 return C, E, (s_scale, 0.0)
             return C, E
+        touched = False
         for Z, c, _ in data:
             W = len(Z)
             if W == 0 or c[W] == 0:
                 continue
-            cy.gramAccum(Z, c, C)
+            cy.gramAccum(Z, c, C, mirror=False)
+            touched = True
             win_idx = np.flatnonzero(np.diff(c) > 0).astype(np.int64, copy=False)
             if len(win_idx):
                 cy.evalWindows(Z, c, win_idx, U, full)
+        if touched:
+            cy.mirrorUpper(C)
 
         # Complete-data exact projection: C = (I - U U') S (I - U U')
         s_scale = float(np.max(np.diag(C))) if N else 0.0
-        B_full = C @ U
-        L_full = 0.5 * U @ (U.T @ B_full) - B_full
-        queueC(U, L_full)
-        queueE(U, full)
+        B_full = cy.symMatMul(C, U)
+        L_full = np.ascontiguousarray(0.5 * U @ (U.T @ B_full) - B_full)
+        cy.addSymRank2k(C, L_full, U)
+        if np.any(full):
+            V[:] += full
+            A_e = full[:, None] * U
+            L_e = np.ascontiguousarray(0.5 * U @ (U.T @ A_e) - A_e)
+            cy.addSymRank2k(E, L_e, U)
     else:
-        # Group missing windows across all inputs by exact missingness signature
+        cap = max(chunk, K_Q, r_full)
+        buf_LC = np.empty((N, cap), dtype=np.float64)
+        buf_RC = np.empty((N, cap), dtype=np.float64)
+        buf_LE = np.empty((N, cap), dtype=np.float64)
+        buf_RE = np.empty((N, cap), dtype=np.float64)
+        col_C, col_E = 0, 0
+
+        def flushC():
+            nonlocal col_C
+            if col_C:
+                cy.addSymRank2k(C, buf_LC, buf_RC, col_C)
+                col_C = 0
+
+        def flushE():
+            nonlocal col_E
+            if col_E:
+                cy.addSymRank2k(E, buf_LE, buf_RE, col_E)
+                col_E = 0
+
+        # E = diag(v) - H diag(v) - diag(v) H + H diag(v) H, H = U U'
+        def queueE(Ub, v):
+            nonlocal col_E
+            if not np.any(v):
+                return
+            V[:] += v
+            r = Ub.shape[1]
+            A = v[:, None] * Ub
+            L = 0.5 * Ub @ (Ub.T @ A) - A
+            if col_E + r > cap:
+                flushE()
+            if r > cap:
+                cy.addSymRank2k(E, np.ascontiguousarray(L), np.ascontiguousarray(Ub))
+            else:
+                buf_LE[:, col_E : col_E + r] = L
+                buf_RE[:, col_E : col_E + r] = Ub
+                col_E += r
+                if col_E >= chunk:
+                    flushE()
+
+        # C_pattern = S_pattern + L U' + U L', L = 0.5 U (A'A/K) - X'A/K
+        def queueC(Ub, L):
+            nonlocal col_C
+            r = Ub.shape[1]
+            if col_C + r > cap:
+                flushC()
+            if r > cap:
+                cy.addSymRank2k(C, np.ascontiguousarray(L), np.ascontiguousarray(Ub))
+            else:
+                buf_LC[:, col_C : col_C + r] = L
+                buf_RC[:, col_C : col_C + r] = Ub
+                col_C += r
+                if col_C >= chunk:
+                    flushC()
+
+        # Extract and group missingness patterns across all inputs in parallel
         active_flags = []
         complete_per_file = []
-        miss_groups = {}
-        miss_meta = {}
+        hash_buckets = {}
+        patterns = []
         for f_idx, (Z, c, obs) in enumerate(data):
             W = len(Z)
             act = np.zeros(W, dtype=np.uint8)
@@ -134,22 +171,45 @@ def covariance(data, Q, chunk=1024, *, return_scale=False):
             else:
                 complete_per_file.append(None)
             if obs is not None:
-                w_miss = np.flatnonzero((ks > 0) & (obs > 0) & (obs < 2 * N))
-                for w in w_miss:
-                    w_i = int(w)
-                    m_idx, m_h = cy.missingPattern(Z[w_i])
-                    key = (m_idx.tobytes(), m_h.tobytes())
-                    if key not in miss_groups:
-                        miss_groups[key] = []
-                        miss_meta[key] = (m_idx, m_h)
-                    miss_groups[key].append((f_idx, w_i))
+                w_miss = np.flatnonzero((ks > 0) & (obs > 0) & (obs < 2 * N)).astype(
+                    np.int64, copy=False
+                )
+                if len(w_miss):
+                    hashes, offs, idx_all, h_all = cy.missingPatterns(Z, w_miss)
+                    for m in range(len(w_miss)):
+                        w_i = int(w_miss[m])
+                        o0, o1 = int(offs[m]), int(offs[m + 1])
+                        mi = idx_all[o0:o1]
+                        mh = h_all[o0:o1]
+                        hv = int(hashes[m])
+                        cand = hash_buckets.get(hv)
+                        matched = -1
+                        if cand is not None:
+                            for pid in cand:
+                                pi, ph, _ = patterns[pid]
+                                if (
+                                    len(pi) == len(mi)
+                                    and np.array_equal(pi, mi)
+                                    and np.array_equal(ph, mh)
+                                ):
+                                    matched = pid
+                                    break
+                        if matched >= 0:
+                            patterns[matched][2].append((f_idx, w_i))
+                        else:
+                            pid = len(patterns)
+                            patterns.append((mi, mh, [(f_idx, w_i)]))
+                            if cand is None:
+                                hash_buckets[hv] = [pid]
+                            else:
+                                cand.append(pid)
 
-        # Evaluate each unique missingness pattern once
+        # Evaluate patterns: batch small/sporadic patterns in parallel C, large shared via evalWindows
         h_buf = np.empty(N, dtype=np.float64)
         D_buf = np.empty_like(Q_arr)
         part_v = np.zeros(N, dtype=np.float64)
-        for key, items in miss_groups.items():
-            m_idx, m_h = miss_meta[key]
+
+        def evalSingle(m_idx, m_h, items):
             h_buf.fill(2.0)
             h_buf[m_idx] = m_h
             n_obs = N - int(np.count_nonzero(m_h == 0))
@@ -157,18 +217,15 @@ def covariance(data, Q, chunk=1024, *, return_scale=False):
             u = basis(D_buf)
             r_u = u.shape[1]
             if r_u == n_obs:
-                continue  # Zero residual degrees of freedom for this pattern
+                return
             for f_idx, w_i in items:
                 active_flags[f_idx][w_i] = 1
             if r_u == 0:
-                continue
+                return
             part_v.fill(0.0)
             B_part = np.zeros((N, r_u), dtype=np.float64)
             ATA_part = np.zeros((r_u, r_u), dtype=np.float64)
-
-            # Group items by file index (already ordered by file index)
-            pos = 0
-            n_items = len(items)
+            pos, n_items = 0, len(items)
             while pos < n_items:
                 f_cur = items[pos][0]
                 end = pos + 1
@@ -183,6 +240,79 @@ def covariance(data, Q, chunk=1024, *, return_scale=False):
             queueE(u, part_v)
             queueC(u, 0.5 * u @ ATA_part - B_part)
 
+        small_ids = []
+        large_ids = []
+        for pid, (_, _, items) in enumerate(patterns):
+            if K_Q > 0 and N > K_Q and len(items) < 8:
+                small_ids.append(pid)
+            else:
+                large_ids.append(pid)
+
+        if len(small_ids) >= 2:
+            Q_T = np.ascontiguousarray(Q_arr.T)
+            max_pat = max(1, min(cap // K_Q, (32 * 1024**2) // max(1, 8 * N)))
+            fallback_ids = []
+            for b0 in range(0, len(small_ids), max_pat):
+                batch_ids = small_ids[b0 : b0 + max_pat]
+                n_b = len(batch_ids)
+                m_off = np.empty(n_b + 1, dtype=np.int64)
+                w_off = np.empty(n_b + 1, dtype=np.int64)
+                m_off[0] = 0
+                w_off[0] = 0
+                for j, pid in enumerate(batch_ids):
+                    mi, _, items = patterns[pid]
+                    m_off[j + 1] = m_off[j] + len(mi)
+                    w_off[j + 1] = w_off[j] + len(items)
+                tot_m, tot_w = int(m_off[n_b]), int(w_off[n_b])
+                m_idx_b = np.empty(tot_m, dtype=np.uint32)
+                m_h_b = np.empty(tot_m, dtype=np.uint8)
+                pat_f = np.empty(tot_w, dtype=np.int32)
+                pat_w = np.empty(tot_w, dtype=np.int64)
+                for j, pid in enumerate(batch_ids):
+                    mi, mh, items = patterns[pid]
+                    o0, o1 = int(m_off[j]), int(m_off[j + 1])
+                    m_idx_b[o0:o1] = mi
+                    m_h_b[o0:o1] = mh
+                    wo = int(w_off[j])
+                    for t, (fi, wi) in enumerate(items):
+                        pat_f[wo + t] = fi
+                        pat_w[wo + t] = wi
+                flushC()
+                flushE()
+                st, c_cols, e_cols = cy.evalPatterns(
+                    data,
+                    Q_T,
+                    m_off,
+                    m_idx_b,
+                    m_h_b,
+                    w_off,
+                    pat_f,
+                    pat_w,
+                    buf_LC,
+                    buf_RC,
+                    buf_LE,
+                    buf_RE,
+                    V,
+                )
+                if c_cols:
+                    cy.addSymRank2k(C, buf_LC, buf_RC, c_cols)
+                if e_cols:
+                    cy.addSymRank2k(E, buf_LE, buf_RE, e_cols)
+                for j, pid in enumerate(batch_ids):
+                    s_j = int(st[j])
+                    if s_j == 1:
+                        for f_idx, w_i in patterns[pid][2]:
+                            active_flags[f_idx][w_i] = 1
+                    elif s_j == 0:
+                        fallback_ids.append(pid)
+            for pid in fallback_ids:
+                evalSingle(*patterns[pid])
+        else:
+            large_ids = small_ids + large_ids
+
+        for pid in large_ids:
+            evalSingle(*patterns[pid])
+
         # Evaluate complete windows (if any) using sparse backprojection
         any_comp = any(w is not None and len(w) > 0 for w in complete_per_file)
         if any_comp and r_full > 0:
@@ -194,17 +324,20 @@ def covariance(data, Q, chunk=1024, *, return_scale=False):
             queueE(U, full)
             queueC(U, 0.5 * U @ ATA_full - B_full)
 
+        flushC()
+        flushE()
+
         # Accumulate exact sparse Gram sum across all active windows (complete + missing)
         diag_before = np.diag(C).copy() if N else None
+        touched = False
         for (Z, c, obs), act in zip(data, active_flags):
             if np.any(act):
-                cy.gramAccum(Z, c, C, act, obs)
+                cy.gramAccum(Z, c, C, act, obs, mirror=False)
+                touched = True
+        if touched:
+            cy.mirrorUpper(C)
         s_scale = float(np.max(np.diag(C) - diag_before)) if N else 0.0
 
-    if rows_C:
-        flushTarget(C, left_C, right_C)
-    if rows_E:
-        flushTarget(E, left_E, right_E)
     v_scale = max(s_scale, float(np.max(V))) if N else 0.0
     E.flat[:: N + 1] += V
     if return_scale:

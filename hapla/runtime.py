@@ -217,6 +217,7 @@ def checkOutputs(pfx, sfxs, inputs=(), *, stale=_OPTIONAL):
 
 ### Stage all requested files beside their final destinations
 def stageOutputs(stack, pfx, sfxs, inputs=(), *, stale=_OPTIONAL):
+    sfxs = tuple(sfxs)
     pfx = checkOutputs(pfx, sfxs, inputs, stale=stale)
     pfx.parent.mkdir(parents=True, exist_ok=True)
     tmp = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix=".hapla-", dir=pfx.parent)))
@@ -471,29 +472,16 @@ def openReader(stack, path, threads):
     return src, notes
 
 
-### Collect a bounded number of windows per task
-def batches(items, count):
-    batch = []
-    for item in items:
-        batch.append(item)
-        if len(batch) == count:
-            yield batch
-            batch = []
-    if batch:
-        yield batch
-
-
 ### Leave room for two tasks per worker within the input budget
 def batchSize(b_win, n_req, b_in, b_buf, workers):
     return max(1, min(n_req, b_in // b_win, b_buf // (2 * workers * b_win)))
 
 
 ### Bound submitted inputs and write results in their original order
-def runBatches(batches, fit, write, *, workers, par, b_buf, size_of):
+def runBatches(batches, fit, write, *, workers, par, b_buf):
     if not par:
         for batch in batches:
-            for result in fit(batch):
-                write(result)
+            write(fit(batch))
         return
     pending = deque()
     queued = 0
@@ -501,23 +489,21 @@ def runBatches(batches, fit, write, *, workers, par, b_buf, size_of):
     with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="hapla") as pool:
         try:
             for batch in batches:
-                size = size_of(batch)
+                size = batch[0]
                 if size > b_buf:
                     raise ValueError("A task exceeds the input budget. Increase --buffer-mb")
                 while pending and (
                     pending[0][0].done() or len(pending) >= limit or queued + size > b_buf
                 ):
                     future, used = pending.popleft()
-                    for result in future.result():
-                        write(result)
+                    write(future.result())
                     queued -= used
                 pending.append((pool.submit(fit, batch), size))
                 queued += size
                 del batch
             while pending:
                 future, _ = pending.popleft()
-                for result in future.result():
-                    write(result)
+                write(future.result())
         except BaseException:
             for future, _ in pending:
                 future.cancel()

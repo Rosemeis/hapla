@@ -45,11 +45,14 @@ def readSnps(Z, paths, sizes, ids, vcf, threads, meta=None):
         intervals[chrom] = beg, end, idx
     # BGZF adds a coordinator plus the requested decompression pool on top of the caller
     with Reader(vcf, max(0, threads - 2)) as src:
-        index = {sample: i for i, sample in enumerate(src.samples)}
-        if any(sample not in index for sample in ids):
-            raise ValueError("Cluster samples are missing from the SNP VCF/BCF")
-        sel = np.asarray([index[sample] for sample in ids], dtype=np.int64)
-        hsel = np.column_stack((2 * sel, 2 * sel + 1)).ravel()
+        hsel = None
+        if not np.array_equal(src.samples, ids):
+            index = {sample: i for i, sample in enumerate(src.samples)}
+            try:
+                sel = np.array([index[sample] for sample in ids], dtype=np.int64)
+            except KeyError:
+                raise ValueError("Cluster samples are missing from the SNP VCF/BCF") from None
+            hsel = np.column_stack((2 * sel, 2 * sel + 1)).ravel()
         size = min(65536, max(1, 16 * 1024**2 // (2 * len(src.samples))))
         raw = np.empty((size, 2 * len(src.samples)), np.uint8)
         pos, chrom, missing = (
@@ -57,8 +60,8 @@ def readSnps(Z, paths, sizes, ids, vcf, threads, meta=None):
             np.empty(size, np.int32),
             np.empty(size, np.uint8),
         )
-        same_order = np.array_equal(hsel, np.arange(raw.shape[1], dtype=hsel.dtype))
-        chunks, parents = [], []
+        blocks, parents = [], []
+        n_snps = 0
         while not src.finished:
             n = src.readInto(raw, pos, chrom, missing)
             if not n:
@@ -75,14 +78,23 @@ def readSnps(Z, paths, sizes, ids, vcf, threads, meta=None):
                 parent[rows[keep]] = idx[j[keep]]
             rows = np.flatnonzero(parent >= 0)
             if len(rows):
-                chunks.append(raw[rows] if same_order else raw[np.ix_(rows, hsel)])
+                view = raw[:n] if len(rows) == n else raw[rows]
+                block = view.copy() if hsel is None else np.take(view, hsel, axis=1)
+                blocks.append(block)
                 parents.append(parent[rows])
+                n_snps += len(rows)
     if not parents:
         raise ValueError("No SNPs overlap the cluster windows")
     parent = np.concatenate(parents)
     counts = np.bincount(parent, minlength=len(Z))
     weights = np.concatenate((np.ones(len(Z)), 1.0 / counts[parent]))
-    return np.concatenate([Z, *chunks]), weights, len(parent)
+    out = np.empty((len(Z) + n_snps, Z.shape[1]), dtype=np.uint8)
+    out[: len(Z)] = Z
+    off = len(Z)
+    for block in blocks:
+        out[off : off + len(block)] = block
+        off += len(block)
+    return out, weights, len(parent)
 
 
 ### Estimate ancestry proportions and cluster frequencies
@@ -198,6 +210,9 @@ def main(args):
     snp_count = 0
     if snp_vcf is not None:
         Z, weights, snp_count = readSnps(Z, Z_list, w_vec, q_ids, snp_vcf, args.threads, meta)
+        M += 2 * snp_count
+        if M * args.K > np.iinfo(np.uint32).max:
+            raise ValueError("Too many cluster parameters for the native index range")
         k_vec = np.concatenate((k_vec, np.full(snp_count, 2, dtype=np.uint32)))
         W = Z.shape[0]
         print(
@@ -206,10 +221,6 @@ def main(args):
         )
 
     del meta
-
-    M = int(np.sum(k_vec, dtype=np.uint64))
-    if M * args.K > np.iinfo(np.uint32).max:
-        raise ValueError("Too many cluster parameters for the native index range")
 
     # Histogram validation also supplies observed-only means and window counts
     c_tmp = np.insert(np.cumsum(k_vec, dtype=np.uint32), 0, 0)
@@ -225,18 +236,33 @@ def main(args):
         raise ValueError("No observed cluster assignments for ancestry estimation")
     n_miss = W * 2 * N - n_obs
     if n_miss:
-        q_obs = admix_cy.observedCounts(Z) if weights is None else None
         w_obs = obs.astype(np.uint32)
+        miss_rows = np.flatnonzero(obs != 2 * N).astype(np.uint32)
     else:
-        q_obs = w_obs = None
-    del obs
+        w_obs = miss_rows = None
 
     # Count haplotype cluster alleles
     if weights is None:
+        if n_miss:
+            if len(miss_rows) < W:
+                q_obs = admix_cy.observedCounts(Z, miss_rows)
+                q_obs += np.uint32(2 * (W - len(miss_rows)))
+            else:
+                q_obs = admix_cy.observedCounts(Z)
+        else:
+            q_obs = None
         L_nrm = 2.0 * float(M) * float(N)
     else:
-        q_obs = admix_cy.weightedCounts(Z, weights)
+        if n_miss:
+            if len(miss_rows) < W:
+                q_obs = admix_cy.weightedCounts(Z, weights, miss_rows)
+                q_obs += 2.0 * float(weights[obs == 2 * N].sum())
+            else:
+                q_obs = admix_cy.weightedCounts(Z, weights)
+        else:
+            q_obs = np.full(N, 2.0 * float(weights.sum()), dtype=np.float64)
         L_nrm = 2.0 * float(N) * float(np.dot(weights, k_vec))
+    del obs, miss_rows
     c_vec = c_tmp * args.K
 
     print(f"Data size: {N:,} samples, {W:,} windows, {M_clusters:,} clusters", flush=True)
@@ -259,8 +285,8 @@ def main(args):
             y = y[keep]
         elif args.keep is not None and y.shape[0] == N and not np.array_equal(keep_ord, keep):
             raise ValueError(
-                "Subsetted --supervised requires --keep IDs in input order; "
-                "provide assignments for all input samples instead"
+                "Subsetted --supervised requires --keep IDs in input order. "
+                "Provide assignments for all input samples instead"
             )
         if y.shape[0] != N:
             raise ValueError("Number of samples differ between files!")
@@ -368,6 +394,7 @@ def main(args):
             args.als_tole,
             rng,
             None if init_weights is None else init_weights[: len(U)],
+            return_p=W_s == W,
         )
         if U_r is not None:
             Y = np.empty((M, len(S)), dtype=np.float32)
@@ -431,8 +458,7 @@ def main(args):
     stale = (".P", ".plist", ".snp.P") + tuple(p_sfxs if F > 1 else ())
     checkOutputs(f_out, sfxs, inputs, stale=stale)
 
-    # Reuse fixed-partition scratch across full and mini-batch updates; keep float64 Hessians
-    # during mini-batch warm-up and skip mini-batching for projection, hybrid SNPs, or small W
+    # Reuse scratch across batches and keep float64 Hessians during warm-up
     batches = (
         1
         if args.projection is not None or snp_vcf is not None
@@ -522,23 +548,25 @@ def main(args):
             if conv:
                 # Confirm the stopping decision with one constrained SQP step
                 if P1 is not None and sqp_ws["p_ready"]:
-                    P1[:] = sqp_ws["p_next"]
+                    p_chk = sqp_ws["p_next"]
                     sqp_ws["p_ready"] = False
-                    functions.sqpStepQ(P1, Q, Q1, ctx, sqp_ws)
+                    functions.sqpStepQ(p_chk, Q, Q1, ctx, sqp_ws)
                 else:
-                    functions.sqpStep(P, Q, P1, Q1, ctx, sqp_ws)
-                check = score(P if P1 is None else P1, Q1)
+                    p_chk = P1
+                    functions.sqpStep(P, Q, p_chk, Q1, ctx, sqp_ws)
+                check = score(P if p_chk is None else p_chk, Q1)
                 if not np.isfinite(check) or check < L_cur:
                     # Confirm with a guaranteed-monotone EM step before declaring convergence
-                    functions.emStep(P, Q, P1, Q1, ctx, qo=q_obs)
-                    check = score(P if P1 is None else P1, Q1)
+                    p_chk = P1
+                    functions.emStep(P, Q, p_chk, Q1, ctx, qo=q_obs)
+                    check = score(P if p_chk is None else p_chk, Q1)
                 if not np.isfinite(check) or check < L_cur:
                     stalled = not np.isfinite(check) or L_cur - check > args.tole
                     conv = not stalled
                 else:
-                    if P1 is not None:
-                        P[:] = P1
-                    Q[:] = Q1
+                    if p_chk is not None:
+                        admix_cy.copyF64(P, p_chk)
+                    admix_cy.copyF64(Q.ravel(), Q1.ravel())
                     conv = check - L_cur <= args.tole
                     L_cur = check
                     if not conv:

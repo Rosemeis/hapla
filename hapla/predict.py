@@ -6,7 +6,6 @@ import threading
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
-from ctypes import memmove
 from functools import partial
 from pathlib import Path
 from queue import Empty, Full, Queue
@@ -22,7 +21,6 @@ from hapla.runtime import (
     printDone,
     printHeader,
     printMissing,
-    runBatches,
     stageOutputs,
     threadPlan,
     writeLog,
@@ -37,8 +35,7 @@ def workerScratch():
     if sc is None:
         from hapla import packed_cy
 
-        sc = packed_cy.PredictScratch()
-        _WORKER.scratch = sc
+        sc = _WORKER.scratch = packed_cy.PredictScratch()
     return sc
 
 
@@ -64,7 +61,7 @@ def readReference(pfx):
 
 
 ### Pack contiguous reference windows into one shared slice per batch
-def predictionBatches(buf, ref, count, *, copy_block=True, fill=None):
+def predictionBatches(buf, ref, count, *, fill=None):
     from hapla.windows import advanceBuffer, chromosomeEnd, fillBuffer
 
     fill_fn = fillBuffer if fill is None else fill
@@ -122,14 +119,12 @@ def predictionBatches(buf, ref, count, *, copy_block=True, fill=None):
             specs.append((n_meta, shift, shift + n_B, n_K, n_off))
             p += 1
 
-        G_cur = buf["G"]
-        block = G_cur[b0:b1].copy() if copy_block else G_cur[b0:b1]
         miss_block = miss_arr[b0:b1]
         if bool(miss_block.any()):
             miss_flags = [bool(miss_block[s0:s1].any()) for _, s0, s1, _, _ in specs]
         else:
             miss_flags = None
-        yield block.nbytes, w_start, block, specs, miss_flags
+        yield w_start, buf["G"][b0:b1], specs, miss_flags
         if p < total:
             next_shift = min(buf["end"] - buf["beg"], ref[p][0][0] - buf["idx"])
             if next_shift > 0:
@@ -141,25 +136,17 @@ def predictionBatches(buf, ref, count, *, copy_block=True, fill=None):
 
 
 ### Predict a contiguous batch into pooled output buffers and formatted text chunks
-def predictBatch(item, *, R_arr, plink=False, max_w=0, z_pool=None, bed_pool=None):
+def predictBatch(item, *, R_arr, max_w, z_pool, bed_pool):
     import numpy as np
 
     from hapla import packed_cy
+    from hapla.windows import acquireBuffer
 
-    _, w_start, block, specs, miss_flags = item
+    w_start, block, specs, miss_flags = item
     W_b = len(specs)
     H = block.shape[1]
     sc = workerScratch()
-    z_raw = None
-    if z_pool is not None:
-        try:
-            cand = z_pool.pop()
-            if cand.shape[0] >= W_b and cand.shape[1] == H:
-                z_raw = cand
-        except IndexError:
-            pass
-    if z_raw is None:
-        z_raw = np.empty((max(W_b, max_w), H), dtype=np.uint8)
+    z_raw = acquireBuffer(z_pool, max_w, H, np.uint8)
     z_buf = z_raw[:W_b]
 
     s0s = np.fromiter((sp[1] for sp in specs), dtype=np.int64, count=W_b)
@@ -168,72 +155,50 @@ def predictBatch(item, *, R_arr, plink=False, max_w=0, z_pool=None, bed_pool=Non
     offs = np.fromiter((sp[4] for sp in specs), dtype=np.int64, count=W_b)
     mf = None if miss_flags is None else np.fromiter(miss_flags, dtype=np.uint8, count=W_b)
 
-    bed_raw = bed_buf = None
-    if plink:
-        N = H >> 1
-        row_bytes = (N + 3) >> 2
-        total_K = int(Ks.sum())
-        if bed_pool is not None and total_K:
-            try:
-                cand = bed_pool.pop()
-                if cand.shape[0] >= total_K and cand.shape[1] == row_bytes:
-                    bed_raw = cand
-            except IndexError:
-                pass
-        if bed_raw is None:
-            bed_raw = np.empty((total_K, row_bytes), dtype=np.uint8)
-        bed_buf = bed_raw[:total_K]
+    bed_raw = bed_buf = bim = None
+    if bed_pool is not None:
+        total = int(Ks.sum())
+        if total:
+            bed_raw = acquireBuffer(bed_pool, total, ((H >> 1) + 3) >> 2, np.uint8)
+            bed_buf = bed_raw[:total]
+            bim = packed_cy.formatBimBatch(specs, w_start)
 
     n_miss = packed_cy.predictBatchInto(block, R_arr, s0s, s1s, Ks, offs, mf, z_buf, bed_buf, sc)
     win_bytes = "".join(
         f"{m[1]}\t{m[2]}\t{m[3]}\t{m[3] - m[2]}\t{m[4]}\t{K}\n" for m, _, _, K, _ in specs
     ).encode("utf-8")
-    bim_str = packed_cy.formatBimBatch(specs, w_start) if plink else None
-    res = (W_b, n_miss, z_buf, win_bytes, bed_buf, bim_str)
-    if z_pool is not None or bed_pool is not None:
-        return res, z_raw, bed_raw
-    return (res,)
+    return n_miss, z_buf, z_raw, win_bytes, bed_buf, bed_raw, bim
 
 
 ### Execute parallel zero-copy slab prediction with an ordered writer within the thread budget
-def _runParallel(buf, ref, count, R_arr, plink, workers, max_slabs, write):
+def _runParallel(buf, ref, count, fit, write, workers, max_slabs):
     import numpy as np
 
-    from hapla.windows import fillBuffer
+    from hapla.windows import fillBuffer, shiftBuffer
 
     H = buf["G"].shape[1]
     slab_rows = len(buf["pos"])
-    slab_refs = {0: [0, False, buf["G"]]}
-    cur_sid = [0]
-    next_sid = [1]
-    n_alloc = [1]
+    # Each queued job holds its slab until its labels are ready
+    cur = [0, buf["G"]]
+    n_alloc = 1
     free_slabs = deque()
-    z_pool = deque()
-    bed_pool = deque()
     async_writer = workers >= 4
     pool_workers = workers - 1 if async_writer else workers
-    pool_cap = 2 * pool_workers + 4
     pending = deque()
     limit = 4 * pool_workers
     write_q = Queue(maxsize=max(4, 2 * pool_workers)) if async_writer else None
-    write_err = [None]
-
-    def writeItem(res, z_raw, bed_raw):
-        write(res)
-        if z_raw is not None and len(z_pool) < pool_cap:
-            z_pool.append(z_raw)
-        if bed_raw is not None and bed_raw.size and len(bed_pool) < pool_cap:
-            bed_pool.append(bed_raw)
+    write_err = None
 
     def writerLoop():
+        nonlocal write_err
         try:
             while True:
                 item = write_q.get()
                 if item is None:
                     return
-                writeItem(*item)
+                write(item)
         except BaseException as exc:
-            write_err[0] = exc
+            write_err = exc
             while True:
                 try:
                     if write_q.get_nowait() is None:
@@ -243,8 +208,8 @@ def _runParallel(buf, ref, count, R_arr, plink, workers, max_slabs, write):
 
     def enqueueWrite(item):
         while True:
-            if write_err[0] is not None:
-                raise write_err[0]
+            if write_err is not None:
+                raise write_err
             try:
                 write_q.put(item, timeout=0.05)
                 return
@@ -252,59 +217,36 @@ def _runParallel(buf, ref, count, R_arr, plink, workers, max_slabs, write):
                 pass
 
     def drainOne():
-        fut, sid = pending.popleft()
-        res, z_raw, bed_raw = fut.result()
-        entry = slab_refs[sid]
-        entry[0] -= 1
-        if entry[0] == 0 and entry[1]:
-            del slab_refs[sid]
-            free_slabs.append(entry[2])
+        fut, slab = pending.popleft()
+        res = fut.result()
+        slab[0] -= 1
+        if not slab[0] and slab is not cur:
+            free_slabs.append(slab[1])
         if async_writer:
-            enqueueWrite((res, z_raw, bed_raw))
+            enqueueWrite(res)
         else:
-            writeItem(res, z_raw, bed_raw)
+            write(res)
 
     def ensureRows(b, need):
+        nonlocal cur, n_alloc
         left = b["end"] - b["beg"]
         if left >= need or (b["eof"] and b["peek"] is None):
             return left
-        sid = cur_sid[0]
-        if slab_refs[sid][0] > 0:
-            while not free_slabs and n_alloc[0] >= max_slabs:
-                drainOne()
+        while cur[0] and not free_slabs and n_alloc >= max_slabs:
+            drainOne()
+        if cur[0]:
             if free_slabs:
                 new_G = free_slabs.pop()
             else:
                 new_G = np.empty((slab_rows, H), np.uint8)
-                n_alloc[0] += 1
-            beg, end = b["beg"], b["end"]
-            if left > 0:
-                new_G[:left] = b["G"][beg:end]
-                if beg:
-                    for key in ("pos", "rid", "miss"):
-                        arr = b[key]
-                        if left > beg:
-                            step = arr.strides[0]
-                            memmove(arr.ctypes.data, arr.ctypes.data + beg * step, left * step)
-                        else:
-                            arr[:left] = arr[beg:end]
-            slab_refs[sid][1] = True
+                n_alloc += 1
+            if left:
+                new_G[:left] = b["G"][b["beg"] : b["end"]]
+            shiftBuffer(b, ("pos", "rid", "miss"))
             b["G"] = new_G
-            b["beg"], b["end"] = 0, left
-            nsid = next_sid[0]
-            next_sid[0] = nsid + 1
-            slab_refs[nsid] = [0, False, new_G]
-            cur_sid[0] = nsid
+            cur = [0, new_G]
         return fillBuffer(b, need)
 
-    fit = partial(
-        predictBatch,
-        R_arr=R_arr,
-        plink=plink,
-        max_w=count,
-        z_pool=z_pool,
-        bed_pool=bed_pool if plink else None,
-    )
     writer = None
     if async_writer:
         writer = threading.Thread(target=writerLoop, name="hapla-writer", daemon=True)
@@ -313,13 +255,11 @@ def _runParallel(buf, ref, count, R_arr, plink, workers, max_slabs, write):
     try:
         with ThreadPoolExecutor(max_workers=pool_workers, thread_name_prefix="hapla") as pool:
             try:
-                for batch in predictionBatches(buf, ref, count, copy_block=False, fill=ensureRows):
+                for batch in predictionBatches(buf, ref, count, fill=ensureRows):
                     while pending and (pending[0][0].done() or len(pending) >= limit):
                         drainOne()
-                    sid = cur_sid[0]
-                    fut = pool.submit(fit, batch)
-                    slab_refs[sid][0] += 1
-                    pending.append((fut, sid))
+                    pending.append((pool.submit(fit, batch), cur))
+                    cur[0] += 1
                 while pending:
                     drainOne()
             except BaseException:
@@ -331,7 +271,7 @@ def _runParallel(buf, ref, count, R_arr, plink, workers, max_slabs, write):
         raise
     finally:
         if writer is not None and writer.is_alive():
-            while writer.is_alive() and write_err[0] is None:
+            while writer.is_alive() and write_err is None:
                 try:
                     write_q.put(None, timeout=0.05)
                     break
@@ -342,8 +282,8 @@ def _runParallel(buf, ref, count, R_arr, plink, workers, max_slabs, write):
                         except Empty:
                             pass
             writer.join()
-        if primary_err is None and write_err[0] is not None:
-            raise write_err[0]
+        if primary_err is None and write_err is not None:
+            raise write_err
 
 
 ### Predict bounded batches and publish the complete output set
@@ -371,7 +311,7 @@ def main(args):
     inputs += [f"{args.ref}{s}" for s in (".bcm", ".win", ".wix", ".sites", ".ref")]
     sfxs = outputSuffixes(False, args.plink)
     checkOutputs(args.out, sfxs, inputs)
-    ident = readIdentity(args.ref, (".bcm", ".win", ".wix", ".sites"))
+    ident = readIdentity(args.ref, (".bcm", ".win", ".wix", ".sites"), threads=args.threads)
     ref, R = readReference(args.ref)
     if ident["windows"] != len(ref) or ident["clusters"] != sum(k for _, k, _ in ref):
         raise ValueError("Reference identity dimensions do not match the medians")
@@ -409,54 +349,36 @@ def main(args):
         buf_limit = min(mem // 4, max(16 * 1024**2, max_B * row_b)) if par else mem // 4
         buf = createBuffer(src.readInto, ids, src.contigs, buf_limit, sites=checkSites)
         n = batchSize(max_B * len(ids) * 2, args.batch_windows, buf_limit, mem // 2, nt)
-        slab_g_bytes = buf["G"].nbytes
-        max_slabs = min(8, (3 * mem // 4) // max(1, slab_g_bytes)) if par else 1
         digests = {}
         with ExitStack() as io_stack:
             files = openOutputs(io_stack, out, ids, args.duplicate_fid, hashes=digests)
 
-            # Publish each batch in reference order
+            # Reuse buffers only after writing each batch in reference order
+            cap = 2 * nt + 4 if par else 1
+            z_pool = deque(maxlen=cap)
+            bed_pool = deque(maxlen=cap) if args.plink else None
+            fit = partial(predictBatch, R_arr=R_arr, max_w=n, z_pool=z_pool, bed_pool=bed_pool)
+
             def write(res):
-                n_win, n_miss, z_buf, win_bytes, bed_buf, bim_str = res
-                stats["windows"] += n_win
+                n_miss, z_buf, z_raw, win, bed, bed_raw, bim = res
+                stats["windows"] += len(z_buf)
                 stats["missing_assignments"] += n_miss
                 files[".bca"].write(memoryview(z_buf).cast("B"))
-                files[".win"].write(win_bytes)
-                if bed_buf is not None:
-                    if bed_buf.size:
-                        files[".bed"].write(memoryview(bed_buf).cast("B"))
-                    if bim_str:
-                        files[".bim"].write(bim_str)
+                files[".win"].write(win)
+                z_pool.append(z_raw)
+                if bed is not None:
+                    files[".bed"].write(memoryview(bed).cast("B"))
+                    files[".bim"].write(bim)
+                    bed_pool.append(bed_raw)
 
             try:
-                if par and max_slabs >= 2:
-                    _runParallel(buf, ref, n, R_arr, args.plink, nt, max_slabs, write)
-                elif not par:
-                    z_pool, bed_pool = deque(), deque() if args.plink else None
-                    fit = partial(
-                        predictBatch,
-                        R_arr=R_arr,
-                        plink=args.plink,
-                        max_w=n,
-                        z_pool=z_pool,
-                        bed_pool=bed_pool,
-                    )
-                    for batch in predictionBatches(buf, ref, n, copy_block=False):
-                        res, z_raw, bed_raw = fit(batch)
-                        write(res)
-                        z_pool.append(z_raw)
-                        if bed_pool is not None and bed_raw.size:
-                            bed_pool.append(bed_raw)
+                if par:
+                    # At least three slabs fit in the reserved input budget
+                    max_slabs = min(8, (3 * mem // 4) // buf["G"].nbytes)
+                    _runParallel(buf, ref, n, fit, write, nt, max_slabs)
                 else:
-                    runBatches(
-                        predictionBatches(buf, ref, n, copy_block=True),
-                        partial(predictBatch, R_arr=R_arr, plink=args.plink, max_w=n),
-                        write,
-                        workers=nt,
-                        par=True,
-                        b_buf=mem // 2,
-                        size_of=lambda item: item[0],
-                    )
+                    for batch in predictionBatches(buf, ref, n):
+                        write(fit(batch))
             finally:
                 if not par:
                     _WORKER.scratch = None

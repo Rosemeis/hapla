@@ -2,8 +2,27 @@
 
 __author__ = "Jonas Meisner"
 
+from concurrent.futures import ThreadPoolExecutor
 from hashlib import file_digest, sha256
 from pathlib import Path
+
+
+### Hash multiple files within the thread budget (main thread shares the work)
+def _hashMany(paths, threads=1):
+    n = len(paths)
+    workers = min(n, max(1, int(threads)))
+    if workers <= 1:
+        return [fileHash(p) for p in paths]
+    main_start = n - n // workers
+    with ThreadPoolExecutor(max_workers=workers - 1) as pool:
+        futs = [pool.submit(fileHash, p) for p in paths[:main_start]]
+        try:
+            tail = [fileHash(p) for p in paths[main_start:]]
+            return [f.result() for f in futs] + tail
+        except BaseException:
+            for fut in futs:
+                fut.cancel()
+            raise
 
 
 ### Hash files in bounded blocks without expanding genotype or loading arrays
@@ -37,15 +56,24 @@ def writeRecord(pth, kind, obj):
 
 ### Check each file against its recorded hash
 def checkFiles(
-    pfx, obj, sfxs, hint="Generate the reference with --medians or regenerate the bundle"
+    pfx,
+    obj,
+    sfxs,
+    hint="Generate the reference with --medians or regenerate the bundle",
+    *,
+    threads=1,
 ):
+    sfxs = tuple(sfxs)
+    paths = []
     for s in sfxs:
         pth = Path(f"{pfx}{s}")
         if s not in obj:
             raise ValueError(f"Identity metadata is missing {s} for {pfx}. {hint}")
         if not pth.is_file():
             raise ValueError(f"Missing required file for identity metadata: {pth}")
-        if obj[s] != fileHash(pth):
+        paths.append(pth)
+    for s, pth, digest in zip(sfxs, paths, _hashMany(paths, threads), strict=True):
+        if obj[s] != digest:
             raise ValueError(f"File does not match its identity metadata: {pth}")
 
 
@@ -60,7 +88,7 @@ def writeIdentity(out, ref, windows, K, hashes=None):
 
 
 ### Validate reference dimensions and assignment files
-def readIdentity(pfx, sfxs):
+def readIdentity(pfx, sfxs, *, threads=1):
     obj = readRecord(f"{pfx}.ref", "REF")
     try:
         ref = obj["reference"]
@@ -74,17 +102,47 @@ def readIdentity(pfx, sfxs):
             raise ValueError
     except (KeyError, ValueError) as exc:
         raise ValueError("Invalid cluster reference identity") from exc
-    checkFiles(pfx, obj, sfxs)
+    checkFiles(pfx, obj, sfxs, threads=threads)
     return obj
 
 
 ### Compare references in file order, independently of the query sample set
-def featureKeys(paths, counts, sizes):
+def featureKeys(paths, counts, sizes, *, threads=1):
     import numpy as np
 
+    sfxs = (".bca", ".ids", ".win")
+    objs, files, check_meta = [], [], []
+    for pfx in paths:
+        obj = readRecord(f"{pfx}.ref", "REF")
+        try:
+            ref = obj["reference"]
+            obj["windows"], obj["clusters"] = int(obj["windows"]), int(obj["clusters"])
+            if (
+                len(ref) != 64
+                or any(c not in "0123456789abcdef" for c in ref)
+                or obj["windows"] < 1
+                or obj["clusters"] < 0
+            ):
+                raise ValueError
+        except (KeyError, ValueError) as exc:
+            raise ValueError("Invalid cluster reference identity") from exc
+        for s in sfxs:
+            pth = Path(f"{pfx}{s}")
+            if s not in obj:
+                raise ValueError(
+                    f"Identity metadata is missing {s} for {pfx}. "
+                    "Generate the reference with --medians or regenerate the bundle"
+                )
+            if not pth.is_file():
+                raise ValueError(f"Missing required file for identity metadata: {pth}")
+            files.append(pth)
+            check_meta.append((obj[s], pth))
+        objs.append(obj)
+    for (want, pth), got in zip(check_meta, _hashMany(files, threads)):
+        if want != got:
+            raise ValueError(f"File does not match its identity metadata: {pth}")
     keys, start = [], 0
-    for pfx, size in zip(paths, sizes, strict=True):
-        obj = readIdentity(pfx, (".bca", ".ids", ".win"))
+    for obj, size in zip(objs, sizes, strict=True):
         end = start + int(size)
         if obj["windows"] != int(size) or obj["clusters"] != int(
             counts[start:end].sum(dtype=np.uint64)
@@ -96,17 +154,23 @@ def featureKeys(paths, counts, sizes):
 
 
 ### All projection parameters belong to one published model generation
-def writeModel(out, keys):
+def writeModel(out, keys, hashes=None):
     obj = dict(features=sha256("\n".join(keys).encode()).hexdigest())
-    obj.update({s: fileHash(out[s]) for s in (".freq", ".load", ".val")})
+    for s in (".freq", ".load", ".val"):
+        v = hashes[s] if hashes is not None and s in hashes else fileHash(out[s])
+        obj[s] = v if isinstance(v, str) else v.hexdigest()
     writeRecord(out[".pca"], "PCA", obj)
 
 
 ### Match the ordered references and saved projection parameters
-def checkModel(pfx, keys):
+def checkModel(pfx, keys, *, threads=1):
     obj = readRecord(f"{pfx}.pca", "PCA")
     if obj.get("features") != sha256("\n".join(keys).encode()).hexdigest():
         raise ValueError("Ordered cluster references do not match the PCA model")
     checkFiles(
-        pfx, obj, (".freq", ".load", ".val"), hint="Regenerate the PCA model with --loadings"
+        pfx,
+        obj,
+        (".freq", ".load", ".val"),
+        hint="Regenerate the PCA model with --loadings",
+        threads=threads,
     )

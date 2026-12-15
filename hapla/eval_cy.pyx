@@ -9,12 +9,15 @@ import numpy as np
 
 cimport openmp as omp
 from cython.parallel cimport prange
-from libc.stdint cimport int64_t, uint8_t, uint32_t
+from libc.stdint cimport int32_t, int64_t, uint8_t, uint32_t, uint64_t
+from libc.stdlib cimport free, malloc
 
 from hapla._simd cimport hapla_has_avx2, hapla_has_avx2_fma, hapla_has_avx512
 
 ctypedef uint8_t u8
 ctypedef uint32_t u32
+ctypedef uint64_t u64
+ctypedef int32_t i32
 ctypedef int64_t i64
 ctypedef double f64
 
@@ -105,7 +108,7 @@ cdef extern from *:
                     __m512i a6 = _mm512_setzero_si512(), a7 = _mm512_setzero_si512();
                     const uint8_t* pi = AB_i + (size_t)ws * 128u + r;
                     const uint8_t* pj = AB_j + (size_t)ws * 128u;
-                    if (!is_m) {
+                    if (is_m == 0) {
                         for (int w = ws; w < we; w++, pi += 128, pj += 128) {
                             __m512i aj = _mm512_load_si512((const void*)(pj +  0));
                             __m512i bj = _mm512_load_si512((const void*)(pj + 64));
@@ -122,6 +125,27 @@ cdef extern from *:
                             HAPLA_G512_C(a4, 4); HAPLA_G512_C(a5, 5);
                             HAPLA_G512_C(a6, 6); HAPLA_G512_C(a7, 7);
                             #undef HAPLA_G512_C
+                        }
+                    } else if (is_m == 1) {
+                        for (int w = ws; w < we; w++, pi += 128, pj += 128) {
+                            __m512i aj = _mm512_load_si512((const void*)(pj +  0));
+                            __m512i bj = _mm512_load_si512((const void*)(pj + 64));
+                            __m512i ai, bi;
+                            uint8_t ra, rb;
+                            #define HAPLA_G512_R(AK, IDX) \
+                                ra = pi[IDX]; ra -= (uint8_t)(ra == 255u); \
+                                rb = pi[64 + (IDX)]; rb -= (uint8_t)(rb == 255u); \
+                                ai = _mm512_set1_epi8((char)ra); \
+                                bi = _mm512_set1_epi8((char)rb); \
+                                AK = _mm512_mask_add_epi8(AK, _mm512_cmpeq_epu8_mask(ai, aj), AK, vone); \
+                                AK = _mm512_mask_add_epi8(AK, _mm512_cmpeq_epu8_mask(ai, bj), AK, vone); \
+                                AK = _mm512_mask_add_epi8(AK, _mm512_cmpeq_epu8_mask(bi, aj), AK, vone); \
+                                AK = _mm512_mask_add_epi8(AK, _mm512_cmpeq_epu8_mask(bi, bj), AK, vone)
+                            HAPLA_G512_R(a0, 0); HAPLA_G512_R(a1, 1);
+                            HAPLA_G512_R(a2, 2); HAPLA_G512_R(a3, 3);
+                            HAPLA_G512_R(a4, 4); HAPLA_G512_R(a5, 5);
+                            HAPLA_G512_R(a6, 6); HAPLA_G512_R(a7, 7);
+                            #undef HAPLA_G512_R
                         }
                     } else {
                         for (int w = ws; w < we; w++, pi += 128, pj += 128) {
@@ -306,7 +330,7 @@ cdef extern from *:
             }
             for (int ws = w0; ws < w1; ws += 63) {
                 int we = (ws + 63 < w1) ? (ws + 63) : w1;
-                if (!is_m) {
+                if (is_m <= 1) {
                     for (int r = 0; r < ni; r += 4) {
                         __m256i a00 = _mm256_setzero_si256(), a01 = _mm256_setzero_si256();
                         __m256i a10 = _mm256_setzero_si256(), a11 = _mm256_setzero_si256();
@@ -314,32 +338,54 @@ cdef extern from *:
                         __m256i a30 = _mm256_setzero_si256(), a31 = _mm256_setzero_si256();
                         const uint8_t* pi = AB_i + (size_t)ws * 128u + r;
                         const uint8_t* pj = AB_j + (size_t)ws * 128u;
-                        for (int w = ws; w < we; w++, pi += 128, pj += 128) {
-                            __m256i aj0 = _mm256_load_si256((const __m256i*)(pj +  0));
-                            __m256i aj1 = _mm256_load_si256((const __m256i*)(pj + 32));
-                            __m256i bj0 = _mm256_load_si256((const __m256i*)(pj + 64));
-                            __m256i bj1 = _mm256_load_si256((const __m256i*)(pj + 96));
-                            __m256i ai, bi;
-                            ai = _mm256_set1_epi8((char)pi[0]); bi = _mm256_set1_epi8((char)pi[64]);
-                            a00 = _mm256_sub_epi8(_mm256_sub_epi8(a00, _mm256_cmpeq_epi8(ai, aj0)), _mm256_cmpeq_epi8(ai, bj0));
-                            a00 = _mm256_sub_epi8(_mm256_sub_epi8(a00, _mm256_cmpeq_epi8(bi, aj0)), _mm256_cmpeq_epi8(bi, bj0));
-                            a01 = _mm256_sub_epi8(_mm256_sub_epi8(a01, _mm256_cmpeq_epi8(ai, aj1)), _mm256_cmpeq_epi8(ai, bj1));
-                            a01 = _mm256_sub_epi8(_mm256_sub_epi8(a01, _mm256_cmpeq_epi8(bi, aj1)), _mm256_cmpeq_epi8(bi, bj1));
-                            ai = _mm256_set1_epi8((char)pi[1]); bi = _mm256_set1_epi8((char)pi[65]);
-                            a10 = _mm256_sub_epi8(_mm256_sub_epi8(a10, _mm256_cmpeq_epi8(ai, aj0)), _mm256_cmpeq_epi8(ai, bj0));
-                            a10 = _mm256_sub_epi8(_mm256_sub_epi8(a10, _mm256_cmpeq_epi8(bi, aj0)), _mm256_cmpeq_epi8(bi, bj0));
-                            a11 = _mm256_sub_epi8(_mm256_sub_epi8(a11, _mm256_cmpeq_epi8(ai, aj1)), _mm256_cmpeq_epi8(ai, bj1));
-                            a11 = _mm256_sub_epi8(_mm256_sub_epi8(a11, _mm256_cmpeq_epi8(bi, aj1)), _mm256_cmpeq_epi8(bi, bj1));
-                            ai = _mm256_set1_epi8((char)pi[2]); bi = _mm256_set1_epi8((char)pi[66]);
-                            a20 = _mm256_sub_epi8(_mm256_sub_epi8(a20, _mm256_cmpeq_epi8(ai, aj0)), _mm256_cmpeq_epi8(ai, bj0));
-                            a20 = _mm256_sub_epi8(_mm256_sub_epi8(a20, _mm256_cmpeq_epi8(bi, aj0)), _mm256_cmpeq_epi8(bi, bj0));
-                            a21 = _mm256_sub_epi8(_mm256_sub_epi8(a21, _mm256_cmpeq_epi8(ai, aj1)), _mm256_cmpeq_epi8(ai, bj1));
-                            a21 = _mm256_sub_epi8(_mm256_sub_epi8(a21, _mm256_cmpeq_epi8(bi, aj1)), _mm256_cmpeq_epi8(bi, bj1));
-                            ai = _mm256_set1_epi8((char)pi[3]); bi = _mm256_set1_epi8((char)pi[67]);
-                            a30 = _mm256_sub_epi8(_mm256_sub_epi8(a30, _mm256_cmpeq_epi8(ai, aj0)), _mm256_cmpeq_epi8(ai, bj0));
-                            a30 = _mm256_sub_epi8(_mm256_sub_epi8(a30, _mm256_cmpeq_epi8(bi, aj0)), _mm256_cmpeq_epi8(bi, bj0));
-                            a31 = _mm256_sub_epi8(_mm256_sub_epi8(a31, _mm256_cmpeq_epi8(ai, aj1)), _mm256_cmpeq_epi8(ai, bj1));
-                            a31 = _mm256_sub_epi8(_mm256_sub_epi8(a31, _mm256_cmpeq_epi8(bi, aj1)), _mm256_cmpeq_epi8(bi, bj1));
+                        if (is_m == 0) {
+                            for (int w = ws; w < we; w++, pi += 128, pj += 128) {
+                                __m256i aj0 = _mm256_load_si256((const __m256i*)(pj +  0));
+                                __m256i aj1 = _mm256_load_si256((const __m256i*)(pj + 32));
+                                __m256i bj0 = _mm256_load_si256((const __m256i*)(pj + 64));
+                                __m256i bj1 = _mm256_load_si256((const __m256i*)(pj + 96));
+                                __m256i ai, bi;
+                                ai = _mm256_set1_epi8((char)pi[0]); bi = _mm256_set1_epi8((char)pi[64]);
+                                a00 = _mm256_sub_epi8(_mm256_sub_epi8(a00, _mm256_cmpeq_epi8(ai, aj0)), _mm256_cmpeq_epi8(ai, bj0));
+                                a00 = _mm256_sub_epi8(_mm256_sub_epi8(a00, _mm256_cmpeq_epi8(bi, aj0)), _mm256_cmpeq_epi8(bi, bj0));
+                                a01 = _mm256_sub_epi8(_mm256_sub_epi8(a01, _mm256_cmpeq_epi8(ai, aj1)), _mm256_cmpeq_epi8(ai, bj1));
+                                a01 = _mm256_sub_epi8(_mm256_sub_epi8(a01, _mm256_cmpeq_epi8(bi, aj1)), _mm256_cmpeq_epi8(bi, bj1));
+                                ai = _mm256_set1_epi8((char)pi[1]); bi = _mm256_set1_epi8((char)pi[65]);
+                                a10 = _mm256_sub_epi8(_mm256_sub_epi8(a10, _mm256_cmpeq_epi8(ai, aj0)), _mm256_cmpeq_epi8(ai, bj0));
+                                a10 = _mm256_sub_epi8(_mm256_sub_epi8(a10, _mm256_cmpeq_epi8(bi, aj0)), _mm256_cmpeq_epi8(bi, bj0));
+                                a11 = _mm256_sub_epi8(_mm256_sub_epi8(a11, _mm256_cmpeq_epi8(ai, aj1)), _mm256_cmpeq_epi8(ai, bj1));
+                                a11 = _mm256_sub_epi8(_mm256_sub_epi8(a11, _mm256_cmpeq_epi8(bi, aj1)), _mm256_cmpeq_epi8(bi, bj1));
+                                ai = _mm256_set1_epi8((char)pi[2]); bi = _mm256_set1_epi8((char)pi[66]);
+                                a20 = _mm256_sub_epi8(_mm256_sub_epi8(a20, _mm256_cmpeq_epi8(ai, aj0)), _mm256_cmpeq_epi8(ai, bj0));
+                                a20 = _mm256_sub_epi8(_mm256_sub_epi8(a20, _mm256_cmpeq_epi8(bi, aj0)), _mm256_cmpeq_epi8(bi, bj0));
+                                a21 = _mm256_sub_epi8(_mm256_sub_epi8(a21, _mm256_cmpeq_epi8(ai, aj1)), _mm256_cmpeq_epi8(ai, bj1));
+                                a21 = _mm256_sub_epi8(_mm256_sub_epi8(a21, _mm256_cmpeq_epi8(bi, aj1)), _mm256_cmpeq_epi8(bi, bj1));
+                                ai = _mm256_set1_epi8((char)pi[3]); bi = _mm256_set1_epi8((char)pi[67]);
+                                a30 = _mm256_sub_epi8(_mm256_sub_epi8(a30, _mm256_cmpeq_epi8(ai, aj0)), _mm256_cmpeq_epi8(ai, bj0));
+                                a30 = _mm256_sub_epi8(_mm256_sub_epi8(a30, _mm256_cmpeq_epi8(bi, aj0)), _mm256_cmpeq_epi8(bi, bj0));
+                                a31 = _mm256_sub_epi8(_mm256_sub_epi8(a31, _mm256_cmpeq_epi8(ai, aj1)), _mm256_cmpeq_epi8(ai, bj1));
+                                a31 = _mm256_sub_epi8(_mm256_sub_epi8(a31, _mm256_cmpeq_epi8(bi, aj1)), _mm256_cmpeq_epi8(bi, bj1));
+                            }
+                        } else {
+                            for (int w = ws; w < we; w++, pi += 128, pj += 128) {
+                                __m256i aj0 = _mm256_load_si256((const __m256i*)(pj +  0));
+                                __m256i aj1 = _mm256_load_si256((const __m256i*)(pj + 32));
+                                __m256i bj0 = _mm256_load_si256((const __m256i*)(pj + 64));
+                                __m256i bj1 = _mm256_load_si256((const __m256i*)(pj + 96));
+                                __m256i ai, bi;
+                                uint8_t ra, rb;
+                                #define HAPLA_G256_R(A0, A1, IDX) \
+                                    ra = pi[IDX]; ra -= (uint8_t)(ra == 255u); \
+                                    rb = pi[64 + (IDX)]; rb -= (uint8_t)(rb == 255u); \
+                                    ai = _mm256_set1_epi8((char)ra); bi = _mm256_set1_epi8((char)rb); \
+                                    A0 = _mm256_sub_epi8(_mm256_sub_epi8(A0, _mm256_cmpeq_epi8(ai, aj0)), _mm256_cmpeq_epi8(ai, bj0)); \
+                                    A0 = _mm256_sub_epi8(_mm256_sub_epi8(A0, _mm256_cmpeq_epi8(bi, aj0)), _mm256_cmpeq_epi8(bi, bj0)); \
+                                    A1 = _mm256_sub_epi8(_mm256_sub_epi8(A1, _mm256_cmpeq_epi8(ai, aj1)), _mm256_cmpeq_epi8(ai, bj1)); \
+                                    A1 = _mm256_sub_epi8(_mm256_sub_epi8(A1, _mm256_cmpeq_epi8(bi, aj1)), _mm256_cmpeq_epi8(bi, bj1))
+                                HAPLA_G256_R(a00, a01, 0); HAPLA_G256_R(a10, a11, 1);
+                                HAPLA_G256_R(a20, a21, 2); HAPLA_G256_R(a30, a31, 3);
+                                #undef HAPLA_G256_R
+                            }
                         }
                         if (direct) {
                             hapla_add_u8x32_f64_avx2(tile[r + 0] +  0, a00, vinv);
@@ -485,7 +531,7 @@ cdef extern from *:
             }
             for (int ws = w0; ws < w1; ws += 63) {
                 int we = (ws + 63 < w1) ? (ws + 63) : w1;
-                if (!is_m) {
+                if (is_m <= 1) {
                     for (int r = 0; r < ni; r += 4) {
                         uint8x16_t a00 = vdupq_n_u8(0), a01 = vdupq_n_u8(0), a02 = vdupq_n_u8(0), a03 = vdupq_n_u8(0);
                         uint8x16_t a10 = vdupq_n_u8(0), a11 = vdupq_n_u8(0), a12 = vdupq_n_u8(0), a13 = vdupq_n_u8(0);
@@ -494,10 +540,18 @@ cdef extern from *:
                         const uint8_t* pi = AB_i + (size_t)ws * 128u + r;
                         const uint8_t* pj = AB_j + (size_t)ws * 128u;
                         for (int w = ws; w < we; w++, pi += 128, pj += 128) {
-                            uint8x16_t vai0 = vdupq_n_u8(pi[0]), vbi0 = vdupq_n_u8(pi[64]);
-                            uint8x16_t vai1 = vdupq_n_u8(pi[1]), vbi1 = vdupq_n_u8(pi[65]);
-                            uint8x16_t vai2 = vdupq_n_u8(pi[2]), vbi2 = vdupq_n_u8(pi[66]);
-                            uint8x16_t vai3 = vdupq_n_u8(pi[3]), vbi3 = vdupq_n_u8(pi[67]);
+                            uint8_t r0 = pi[0], b0 = pi[64], r1 = pi[1], b1 = pi[65];
+                            uint8_t r2 = pi[2], b2 = pi[66], r3 = pi[3], b3 = pi[67];
+                            if (is_m) {
+                                r0 -= (uint8_t)(r0 == 255u); b0 -= (uint8_t)(b0 == 255u);
+                                r1 -= (uint8_t)(r1 == 255u); b1 -= (uint8_t)(b1 == 255u);
+                                r2 -= (uint8_t)(r2 == 255u); b2 -= (uint8_t)(b2 == 255u);
+                                r3 -= (uint8_t)(r3 == 255u); b3 -= (uint8_t)(b3 == 255u);
+                            }
+                            uint8x16_t vai0 = vdupq_n_u8(r0), vbi0 = vdupq_n_u8(b0);
+                            uint8x16_t vai1 = vdupq_n_u8(r1), vbi1 = vdupq_n_u8(b1);
+                            uint8x16_t vai2 = vdupq_n_u8(r2), vbi2 = vdupq_n_u8(b2);
+                            uint8x16_t vai3 = vdupq_n_u8(r3), vbi3 = vdupq_n_u8(b3);
                             uint8x16_t vaj, vbj;
                             vaj = vld1q_u8(pj +  0); vbj = vld1q_u8(pj + 64);
                             a00 = vsubq_u8(vsubq_u8(a00, vceqq_u8(vai0, vaj)), vceqq_u8(vai0, vbj));
@@ -675,23 +729,21 @@ cdef extern from *:
                         __m128i a2 = _mm_setzero_si128(), a3 = _mm_setzero_si128();
                         const uint8_t* pi = AB_i + (size_t)ws * 128u + r;
                         const uint8_t* pj = AB_j + (size_t)ws * 128u + c;
-                        if (!is_m) {
+                        if (is_m <= 1) {
                             for (int w = ws; w < we; w++, pi += 128, pj += 128) {
                                 __m128i aj = _mm_load_si128((const __m128i*)pj);
                                 __m128i bj = _mm_load_si128((const __m128i*)(pj + 64));
                                 __m128i ai, bi;
-                                ai = _mm_set1_epi8((char)pi[0]); bi = _mm_set1_epi8((char)pi[64]);
-                                a0 = _mm_sub_epi8(_mm_sub_epi8(a0, _mm_cmpeq_epi8(ai, aj)), _mm_cmpeq_epi8(ai, bj));
-                                a0 = _mm_sub_epi8(_mm_sub_epi8(a0, _mm_cmpeq_epi8(bi, aj)), _mm_cmpeq_epi8(bi, bj));
-                                ai = _mm_set1_epi8((char)pi[1]); bi = _mm_set1_epi8((char)pi[65]);
-                                a1 = _mm_sub_epi8(_mm_sub_epi8(a1, _mm_cmpeq_epi8(ai, aj)), _mm_cmpeq_epi8(ai, bj));
-                                a1 = _mm_sub_epi8(_mm_sub_epi8(a1, _mm_cmpeq_epi8(bi, aj)), _mm_cmpeq_epi8(bi, bj));
-                                ai = _mm_set1_epi8((char)pi[2]); bi = _mm_set1_epi8((char)pi[66]);
-                                a2 = _mm_sub_epi8(_mm_sub_epi8(a2, _mm_cmpeq_epi8(ai, aj)), _mm_cmpeq_epi8(ai, bj));
-                                a2 = _mm_sub_epi8(_mm_sub_epi8(a2, _mm_cmpeq_epi8(bi, aj)), _mm_cmpeq_epi8(bi, bj));
-                                ai = _mm_set1_epi8((char)pi[3]); bi = _mm_set1_epi8((char)pi[67]);
-                                a3 = _mm_sub_epi8(_mm_sub_epi8(a3, _mm_cmpeq_epi8(ai, aj)), _mm_cmpeq_epi8(ai, bj));
-                                a3 = _mm_sub_epi8(_mm_sub_epi8(a3, _mm_cmpeq_epi8(bi, aj)), _mm_cmpeq_epi8(bi, bj));
+                                uint8_t ra, rb;
+                                #define HAPLA_G128_R(AK, IDX) \
+                                    ra = pi[IDX]; rb = pi[64 + (IDX)]; \
+                                    if (is_m) { ra -= (uint8_t)(ra == 255u); rb -= (uint8_t)(rb == 255u); } \
+                                    ai = _mm_set1_epi8((char)ra); bi = _mm_set1_epi8((char)rb); \
+                                    AK = _mm_sub_epi8(_mm_sub_epi8(AK, _mm_cmpeq_epi8(ai, aj)), _mm_cmpeq_epi8(ai, bj)); \
+                                    AK = _mm_sub_epi8(_mm_sub_epi8(AK, _mm_cmpeq_epi8(bi, aj)), _mm_cmpeq_epi8(bi, bj))
+                                HAPLA_G128_R(a0, 0); HAPLA_G128_R(a1, 1);
+                                HAPLA_G128_R(a2, 2); HAPLA_G128_R(a3, 3);
+                                #undef HAPLA_G128_R
                             }
                         } else {
                             for (int w = ws; w < we; w++, pi += 128, pj += 128) {
@@ -851,6 +903,43 @@ cdef extern from *:
         }
     }
 
+    static void hapla_mirror_upper(double* HAPLA_RESTRICT S, Py_ssize_t N) {
+        if (N <= 1) return;
+        Py_ssize_t Np = (N + 63) & ~(Py_ssize_t)63;
+        int n_panels = (int)(Np / 64);
+        int n_tiles = n_panels * (n_panels + 1) / 2;
+        int par_mir = (n_tiles >= 4 && N >= 256);
+        (void)par_mir;
+        #pragma omp parallel for schedule(dynamic, 1) if (par_mir)
+        for (int t = 0; t < n_tiles; t++) {
+            int u = n_tiles - 1 - t;
+            int rv = (int)((sqrt(8.0 * (double)u + 1.0) - 1.0) * 0.5);
+            while ((rv + 1) * (rv + 2) / 2 <= u) rv++;
+            while (rv * (rv + 1) / 2 > u) rv--;
+            int pi = n_panels - 1 - rv;
+            int pj = pi + (u - rv * (rv + 1) / 2);
+            int i0 = pi * 64;
+            int j0 = pj * 64;
+            int ni = (N - i0 < 64) ? (int)(N - i0) : 64;
+            int nj = (N - j0 < 64) ? (int)(N - j0) : 64;
+            if (i0 == j0) {
+                for (int r = 0; r < ni; r++) {
+                    for (int c = r + 1; c < nj; c++) {
+                        S[(Py_ssize_t)(i0 + c) * N + (i0 + r)] =
+                            S[(Py_ssize_t)(i0 + r) * N + (i0 + c)];
+                    }
+                }
+            } else {
+                for (int c = 0; c < nj; c++) {
+                    double* HAPLA_RESTRICT dst = S + (Py_ssize_t)(j0 + c) * N + i0;
+                    for (int r = 0; r < ni; r++) {
+                        dst[r] = S[(Py_ssize_t)(i0 + r) * N + (j0 + c)];
+                    }
+                }
+            }
+        }
+    }
+
     static int hapla_gram_accum(
         const uint8_t* __restrict__ Z,
         const int64_t* __restrict__ c_off,
@@ -860,7 +949,8 @@ cdef extern from *:
         Py_ssize_t N,
         double* __restrict__ S,
         int use_avx512,
-        int use_avx2
+        int use_avx2,
+        int do_mirror
     ) {
         if (W <= 0 || N <= 0) return 0;
         Py_ssize_t Np = (N + 63) & ~(Py_ssize_t)63;
@@ -871,14 +961,58 @@ cdef extern from *:
         if (max_wb < 1) max_wb = 1;
         if (max_wb > W) max_wb = W;
 
-        size_t ab_bytes = (size_t)n_panels * (size_t)max_wb * 128u;
+        // Superblock K-bucketing across all windows before AB packing minimizes tile flushes
+        int b_cnt[257];
+        uint8_t b_has_miss[257];
+        memset(b_cnt, 0, sizeof(b_cnt));
+        memset(b_has_miss, 0, sizeof(b_has_miss));
+        Py_ssize_t total_act = 0;
+        for (Py_ssize_t w = 0; w < W; w++) {
+            if (active != NULL && !active[w]) continue;
+            int64_t K = c_off[w + 1] - c_off[w];
+            if (K <= 0 || K > 255) continue;
+            if (obs != NULL && obs[w] == 0) continue;
+            int is_m = (obs != NULL && obs[w] < 2 * N) ? 1 : 0;
+            int b = (K == 255 && is_m) ? 256 : (int)K;
+            b_cnt[b]++;
+            if (is_m) b_has_miss[b] = 1;
+            total_act++;
+        }
+        if (total_act == 0) return 0;
+
+        int b_cur[257];
+        int run = 0;
+        for (int b = 0; b < 257; b++) {
+            b_cur[b] = run;
+            run += b_cnt[b];
+        }
+
+        int* order = (int*)malloc((size_t)total_act * sizeof(int));
+        int* order_b = (int*)malloc((size_t)total_act * sizeof(int));
+        if (!order || !order_b) {
+            free(order); free(order_b);
+            return -1;
+        }
+        for (Py_ssize_t w = 0; w < W; w++) {
+            if (active != NULL && !active[w]) continue;
+            int64_t K = c_off[w + 1] - c_off[w];
+            if (K <= 0 || K > 255) continue;
+            if (obs != NULL && obs[w] == 0) continue;
+            int is_m = (obs != NULL && obs[w] < 2 * N) ? 1 : 0;
+            int b = (K == 255 && is_m) ? 256 : (int)K;
+            int pos = b_cur[b]++;
+            order[pos] = (int)w;
+            order_b[pos] = b;
+        }
+
+        Py_ssize_t blk_cap = (total_act < max_wb) ? total_act : max_wb;
+        size_t ab_bytes = (size_t)n_panels * (size_t)blk_cap * 128u;
         void* ab_raw = malloc(ab_bytes + 64u);
-        int* src_w = (int*)malloc((size_t)max_wb * sizeof(int));
         int n_tiles = n_panels * (n_panels + 1) / 2;
         int* ti_arr = (int*)malloc((size_t)n_tiles * sizeof(int));
         int* tj_arr = (int*)malloc((size_t)n_tiles * sizeof(int));
-        if (!ab_raw || !src_w || !ti_arr || !tj_arr) {
-            free(ab_raw); free(src_w); free(ti_arr); free(tj_arr);
+        if (!ab_raw || !ti_arr || !tj_arr) {
+            free(order); free(order_b); free(ab_raw); free(ti_arr); free(tj_arr);
             return -1;
         }
         uint8_t* AB = (uint8_t*)(((uintptr_t)ab_raw + 63u) & ~(uintptr_t)63u);
@@ -894,54 +1028,32 @@ cdef extern from *:
 
         (void)use_avx512;
         (void)use_avx2;
-        int touched = 0;
+        int n_thr = 1;
+        #ifdef _OPENMP
+        n_thr = omp_get_max_threads();
+        if (n_thr < 1) n_thr = 1;
+        #endif
 
-        for (Py_ssize_t wb0 = 0; wb0 < W; wb0 += max_wb) {
-            Py_ssize_t wb1 = wb0 + max_wb;
-            if (wb1 > W) wb1 = W;
-            Py_ssize_t nw_blk = wb1 - wb0;
-
-            // Bucket active windows by (is_miss, K) -> 512 buckets
-            int counts[512];
-            memset(counts, 0, sizeof(counts));
-            for (Py_ssize_t j = 0; j < nw_blk; j++) {
-                Py_ssize_t w = wb0 + j;
-                if (active != NULL && !active[w]) continue;
-                int64_t K = c_off[w + 1] - c_off[w];
-                if (K <= 0 || K > 255) continue;
-                if (obs != NULL && obs[w] == 0) continue;
-                int is_m = (obs != NULL && obs[w] < 2 * N) ? 1 : 0;
-                counts[(is_m << 8) | (int)K]++;
-            }
+        for (Py_ssize_t pos0 = 0; pos0 < total_act; pos0 += max_wb) {
+            Py_ssize_t pos1 = pos0 + max_wb;
+            if (pos1 > total_act) pos1 = total_act;
+            int total_w = (int)(pos1 - pos0);
+            const int* src_w = order + pos0;
 
             int n_groups = 0;
-            int group_K[512], group_miss[512], group_off[513], cur_pos[512];
-            int total_w = 0;
-            for (int b = 0; b < 512; b++) {
-                if (counts[b] > 0) {
-                    group_K[n_groups] = b & 255;
-                    group_miss[n_groups] = b >> 8;
-                    group_off[n_groups] = total_w;
-                    cur_pos[b] = total_w;
-                    total_w += counts[b];
-                    n_groups++;
-                }
+            int group_K[257], group_miss[257], group_off[258];
+            int j = 0;
+            while (j < total_w) {
+                int b = order_b[pos0 + j];
+                int j0 = j;
+                while (j < total_w && order_b[pos0 + j] == b) j++;
+                group_off[n_groups] = j0;
+                group_K[n_groups] = (b == 256) ? 255 : b;
+                group_miss[n_groups] = (b == 256) ? 2 : (int)b_has_miss[b];
+                n_groups++;
             }
             group_off[n_groups] = total_w;
-            if (total_w == 0) continue;
-            touched = 1;
 
-            for (Py_ssize_t j = 0; j < nw_blk; j++) {
-                Py_ssize_t w = wb0 + j;
-                if (active != NULL && !active[w]) continue;
-                int64_t K = c_off[w + 1] - c_off[w];
-                if (K <= 0 || K > 255) continue;
-                if (obs != NULL && obs[w] == 0) continue;
-                int is_m = (obs != NULL && obs[w] < 2 * N) ? 1 : 0;
-                src_w[cur_pos[(is_m << 8) | (int)K]++] = (int)j;
-            }
-
-            const uint8_t* Z_blk = Z + wb0 * (2 * N);
             int par_pack = (n_panels >= 2 && (int64_t)total_w * N >= 131072);
             (void)par_pack;
             #pragma omp parallel for schedule(static) if (par_pack)
@@ -949,21 +1061,23 @@ cdef extern from *:
                 uint8_t* dst_p = AB + (size_t)p * (size_t)total_w * 128u;
                 #if HAPLA_AVX2
                 if (use_avx2) {
-                    hapla_pack_panel_avx2(Z_blk, src_w, total_w, N, p, dst_p);
+                    hapla_pack_panel_avx2(Z, src_w, total_w, N, p, dst_p);
                 } else
                 #endif
                 {
-                    hapla_pack_panel_default(Z_blk, src_w, total_w, N, p, dst_p);
+                    hapla_pack_panel_default(Z, src_w, total_w, N, p, dst_p);
                 }
             }
 
             int use_par = (n_tiles >= 4 && (int64_t)total_w * N * N >= 500000);
+            int dyn_chunk = (n_tiles < 16 * n_thr) ? 1 : 4;
             (void)use_par;
+            (void)dyn_chunk;
             #pragma omp parallel if (use_par)
             {
                 HAPLA_ALIGN(64) double tile[64][64];
                 HAPLA_ALIGN(64) uint32_t acc32[64][64];
-                #pragma omp for schedule(dynamic, 4)
+                #pragma omp for schedule(dynamic, dyn_chunk)
                 for (int t = 0; t < n_tiles; t++) {
                     int pi = ti_arr[t];
                     int pj = tj_arr[t];
@@ -999,7 +1113,7 @@ cdef extern from *:
                         #endif
                     }
 
-                    // Accumulate upper triangle only; mirror once after all chunks
+                    // Accumulate upper triangle only; mirror once after all chunks/files
                     for (int r = 0; r < ni; r++) {
                         double* __restrict__ sr = S + (Py_ssize_t)(i0 + r) * N + j0;
                         int c0 = (i0 == j0) ? r : 0;
@@ -1011,34 +1125,11 @@ cdef extern from *:
             }
         }
 
-        if (touched) {
-            int par_mir = (n_tiles >= 4 && N >= 256);
-            (void)par_mir;
-            #pragma omp parallel for schedule(dynamic, 4) if (par_mir)
-            for (int t = 0; t < n_tiles; t++) {
-                int i0 = ti_arr[t] * 64;
-                int j0 = tj_arr[t] * 64;
-                int ni = (N - i0 < 64) ? (int)(N - i0) : 64;
-                int nj = (N - j0 < 64) ? (int)(N - j0) : 64;
-                if (i0 == j0) {
-                    for (int r = 0; r < ni; r++) {
-                        for (int c = r + 1; c < nj; c++) {
-                            S[(Py_ssize_t)(i0 + c) * N + (i0 + r)] =
-                                S[(Py_ssize_t)(i0 + r) * N + (i0 + c)];
-                        }
-                    }
-                } else {
-                    for (int c = 0; c < nj; c++) {
-                        double* __restrict__ dst = S + (Py_ssize_t)(j0 + c) * N + i0;
-                        for (int r = 0; r < ni; r++) {
-                            dst[r] = S[(Py_ssize_t)(i0 + r) * N + (j0 + c)];
-                        }
-                    }
-                }
-            }
+        if (do_mirror) {
+            hapla_mirror_upper(S, N);
         }
 
-        free(ab_raw); free(src_w); free(ti_arr); free(tj_arr);
+        free(order); free(order_b); free(ab_raw); free(ti_arr); free(tj_arr);
         return 0;
     }
 
@@ -1462,98 +1553,72 @@ cdef extern from *:
         const __m512d vzero = _mm512_setzero_pd();
         const __m512d vone = _mm512_set1_pd(1.0);
         const __m512d vhalf = _mm512_set1_pd(0.5);
-        if (ni > 32) {
-            __m512d vl0 = vzero, vl1 = vzero, vl2 = vzero, vl3 = vzero;
-            __m512d vl4 = vzero, vl5 = vzero, vl6 = vzero, vl7 = vzero;
-            for (Py_ssize_t a = 0; a < M; a++) {
-                const double* HAPLA_RESTRICT aa = A + a * R;
-                __m512d va = _mm512_set1_pd(aa[0]);
-                __m512d p0 = _mm512_mul_pd(va, _mm512_loadu_pd(Ut +  0));
-                __m512d p1 = _mm512_mul_pd(va, _mm512_loadu_pd(Ut +  8));
-                __m512d p2 = _mm512_mul_pd(va, _mm512_loadu_pd(Ut + 16));
-                __m512d p3 = _mm512_mul_pd(va, _mm512_loadu_pd(Ut + 24));
-                __m512d p4 = _mm512_mul_pd(va, _mm512_loadu_pd(Ut + 32));
-                __m512d p5 = _mm512_mul_pd(va, _mm512_loadu_pd(Ut + 40));
-                __m512d p6 = _mm512_mul_pd(va, _mm512_loadu_pd(Ut + 48));
-                __m512d p7 = _mm512_mul_pd(va, _mm512_loadu_pd(Ut + 56));
-                for (Py_ssize_t r = 1; r < R; r++) {
-                    va = _mm512_set1_pd(aa[r]);
-                    const double* HAPLA_RESTRICT ur = Ut + r * 64;
-                    p0 = _mm512_fmadd_pd(va, _mm512_loadu_pd(ur +  0), p0);
-                    p1 = _mm512_fmadd_pd(va, _mm512_loadu_pd(ur +  8), p1);
-                    p2 = _mm512_fmadd_pd(va, _mm512_loadu_pd(ur + 16), p2);
-                    p3 = _mm512_fmadd_pd(va, _mm512_loadu_pd(ur + 24), p3);
-                    p4 = _mm512_fmadd_pd(va, _mm512_loadu_pd(ur + 32), p4);
-                    p5 = _mm512_fmadd_pd(va, _mm512_loadu_pd(ur + 40), p5);
-                    p6 = _mm512_fmadd_pd(va, _mm512_loadu_pd(ur + 48), p6);
-                    p7 = _mm512_fmadd_pd(va, _mm512_loadu_pd(ur + 56), p7);
-                }
-                __m512d vi = _mm512_set1_pd(row_invK[a]);
-                vl0 = _mm512_fmadd_pd(_mm512_max_pd(_mm512_mul_pd(p0, _mm512_fnmadd_pd(p0, vhalf, vone)), vzero), vi, vl0);
-                vl1 = _mm512_fmadd_pd(_mm512_max_pd(_mm512_mul_pd(p1, _mm512_fnmadd_pd(p1, vhalf, vone)), vzero), vi, vl1);
-                vl2 = _mm512_fmadd_pd(_mm512_max_pd(_mm512_mul_pd(p2, _mm512_fnmadd_pd(p2, vhalf, vone)), vzero), vi, vl2);
-                vl3 = _mm512_fmadd_pd(_mm512_max_pd(_mm512_mul_pd(p3, _mm512_fnmadd_pd(p3, vhalf, vone)), vzero), vi, vl3);
-                vl4 = _mm512_fmadd_pd(_mm512_max_pd(_mm512_mul_pd(p4, _mm512_fnmadd_pd(p4, vhalf, vone)), vzero), vi, vl4);
-                vl5 = _mm512_fmadd_pd(_mm512_max_pd(_mm512_mul_pd(p5, _mm512_fnmadd_pd(p5, vhalf, vone)), vzero), vi, vl5);
-                vl6 = _mm512_fmadd_pd(_mm512_max_pd(_mm512_mul_pd(p6, _mm512_fnmadd_pd(p6, vhalf, vone)), vzero), vi, vl6);
-                vl7 = _mm512_fmadd_pd(_mm512_max_pd(_mm512_mul_pd(p7, _mm512_fnmadd_pd(p7, vhalf, vone)), vzero), vi, vl7);
-            }
-            _mm512_storeu_pd(v_loc +  0, vl0); _mm512_storeu_pd(v_loc +  8, vl1);
-            _mm512_storeu_pd(v_loc + 16, vl2); _mm512_storeu_pd(v_loc + 24, vl3);
-            _mm512_storeu_pd(v_loc + 32, vl4); _mm512_storeu_pd(v_loc + 40, vl5);
-            _mm512_storeu_pd(v_loc + 48, vl6); _mm512_storeu_pd(v_loc + 56, vl7);
-            return;
-        }
         for (Py_ssize_t t = 0; t < ni; t += 32) {
             __m512d vl0 = vzero, vl1 = vzero, vl2 = vzero, vl3 = vzero;
             Py_ssize_t a = 0;
-            for (; a + 2 <= M; a += 2) {
-                const double* HAPLA_RESTRICT aa = A + a * R;
-                const double* HAPLA_RESTRICT ab = aa + R;
-                __m512d va = _mm512_set1_pd(aa[0]);
-                __m512d vb = _mm512_set1_pd(ab[0]);
-                __m512d u0 = _mm512_loadu_pd(Ut + t +  0);
-                __m512d u1 = _mm512_loadu_pd(Ut + t +  8);
-                __m512d u2 = _mm512_loadu_pd(Ut + t + 16);
-                __m512d u3 = _mm512_loadu_pd(Ut + t + 24);
-                __m512d p0 = _mm512_mul_pd(va, u0), p1 = _mm512_mul_pd(va, u1);
-                __m512d p2 = _mm512_mul_pd(va, u2), p3 = _mm512_mul_pd(va, u3);
-                __m512d q0 = _mm512_mul_pd(vb, u0), q1 = _mm512_mul_pd(vb, u1);
-                __m512d q2 = _mm512_mul_pd(vb, u2), q3 = _mm512_mul_pd(vb, u3);
+            for (; a + 4 <= M; a += 4) {
+                const double* HAPLA_RESTRICT a0 = A + (a + 0) * R;
+                const double* HAPLA_RESTRICT a1 = a0 + R;
+                const double* HAPLA_RESTRICT a2 = a1 + R;
+                const double* HAPLA_RESTRICT a3 = a2 + R;
+                __m512d u0 = _mm512_load_pd(Ut + t +  0);
+                __m512d u1 = _mm512_load_pd(Ut + t +  8);
+                __m512d u2 = _mm512_load_pd(Ut + t + 16);
+                __m512d u3 = _mm512_load_pd(Ut + t + 24);
+                __m512d va = _mm512_set1_pd(a0[0]);
+                __m512d p00 = _mm512_mul_pd(va, u0), p01 = _mm512_mul_pd(va, u1);
+                __m512d p02 = _mm512_mul_pd(va, u2), p03 = _mm512_mul_pd(va, u3);
+                va = _mm512_set1_pd(a1[0]);
+                __m512d p10 = _mm512_mul_pd(va, u0), p11 = _mm512_mul_pd(va, u1);
+                __m512d p12 = _mm512_mul_pd(va, u2), p13 = _mm512_mul_pd(va, u3);
+                va = _mm512_set1_pd(a2[0]);
+                __m512d p20 = _mm512_mul_pd(va, u0), p21 = _mm512_mul_pd(va, u1);
+                __m512d p22 = _mm512_mul_pd(va, u2), p23 = _mm512_mul_pd(va, u3);
+                va = _mm512_set1_pd(a3[0]);
+                __m512d p30 = _mm512_mul_pd(va, u0), p31 = _mm512_mul_pd(va, u1);
+                __m512d p32 = _mm512_mul_pd(va, u2), p33 = _mm512_mul_pd(va, u3);
                 for (Py_ssize_t r = 1; r < R; r++) {
-                    va = _mm512_set1_pd(aa[r]);
-                    vb = _mm512_set1_pd(ab[r]);
                     const double* HAPLA_RESTRICT ur = Ut + r * 64 + t;
-                    u0 = _mm512_loadu_pd(ur +  0); p0 = _mm512_fmadd_pd(va, u0, p0); q0 = _mm512_fmadd_pd(vb, u0, q0);
-                    u1 = _mm512_loadu_pd(ur +  8); p1 = _mm512_fmadd_pd(va, u1, p1); q1 = _mm512_fmadd_pd(vb, u1, q1);
-                    u2 = _mm512_loadu_pd(ur + 16); p2 = _mm512_fmadd_pd(va, u2, p2); q2 = _mm512_fmadd_pd(vb, u2, q2);
-                    u3 = _mm512_loadu_pd(ur + 24); p3 = _mm512_fmadd_pd(va, u3, p3); q3 = _mm512_fmadd_pd(vb, u3, q3);
+                    u0 = _mm512_load_pd(ur +  0); u1 = _mm512_load_pd(ur +  8);
+                    u2 = _mm512_load_pd(ur + 16); u3 = _mm512_load_pd(ur + 24);
+                    va = _mm512_set1_pd(a0[r]);
+                    p00 = _mm512_fmadd_pd(va, u0, p00); p01 = _mm512_fmadd_pd(va, u1, p01);
+                    p02 = _mm512_fmadd_pd(va, u2, p02); p03 = _mm512_fmadd_pd(va, u3, p03);
+                    va = _mm512_set1_pd(a1[r]);
+                    p10 = _mm512_fmadd_pd(va, u0, p10); p11 = _mm512_fmadd_pd(va, u1, p11);
+                    p12 = _mm512_fmadd_pd(va, u2, p12); p13 = _mm512_fmadd_pd(va, u3, p13);
+                    va = _mm512_set1_pd(a2[r]);
+                    p20 = _mm512_fmadd_pd(va, u0, p20); p21 = _mm512_fmadd_pd(va, u1, p21);
+                    p22 = _mm512_fmadd_pd(va, u2, p22); p23 = _mm512_fmadd_pd(va, u3, p23);
+                    va = _mm512_set1_pd(a3[r]);
+                    p30 = _mm512_fmadd_pd(va, u0, p30); p31 = _mm512_fmadd_pd(va, u1, p31);
+                    p32 = _mm512_fmadd_pd(va, u2, p32); p33 = _mm512_fmadd_pd(va, u3, p33);
                 }
-                __m512d vi0 = _mm512_set1_pd(row_invK[a]);
-                vl0 = _mm512_fmadd_pd(_mm512_max_pd(_mm512_mul_pd(p0, _mm512_fnmadd_pd(p0, vhalf, vone)), vzero), vi0, vl0);
-                vl1 = _mm512_fmadd_pd(_mm512_max_pd(_mm512_mul_pd(p1, _mm512_fnmadd_pd(p1, vhalf, vone)), vzero), vi0, vl1);
-                vl2 = _mm512_fmadd_pd(_mm512_max_pd(_mm512_mul_pd(p2, _mm512_fnmadd_pd(p2, vhalf, vone)), vzero), vi0, vl2);
-                vl3 = _mm512_fmadd_pd(_mm512_max_pd(_mm512_mul_pd(p3, _mm512_fnmadd_pd(p3, vhalf, vone)), vzero), vi0, vl3);
-                __m512d vi1 = _mm512_set1_pd(row_invK[a + 1]);
-                vl0 = _mm512_fmadd_pd(_mm512_max_pd(_mm512_mul_pd(q0, _mm512_fnmadd_pd(q0, vhalf, vone)), vzero), vi1, vl0);
-                vl1 = _mm512_fmadd_pd(_mm512_max_pd(_mm512_mul_pd(q1, _mm512_fnmadd_pd(q1, vhalf, vone)), vzero), vi1, vl1);
-                vl2 = _mm512_fmadd_pd(_mm512_max_pd(_mm512_mul_pd(q2, _mm512_fnmadd_pd(q2, vhalf, vone)), vzero), vi1, vl2);
-                vl3 = _mm512_fmadd_pd(_mm512_max_pd(_mm512_mul_pd(q3, _mm512_fnmadd_pd(q3, vhalf, vone)), vzero), vi1, vl3);
+                #define HAPLA_EVC512(P0, P1, P2, P3, VI) \
+                    vl0 = _mm512_fmadd_pd(_mm512_max_pd(_mm512_mul_pd(P0, _mm512_fnmadd_pd(P0, vhalf, vone)), vzero), VI, vl0); \
+                    vl1 = _mm512_fmadd_pd(_mm512_max_pd(_mm512_mul_pd(P1, _mm512_fnmadd_pd(P1, vhalf, vone)), vzero), VI, vl1); \
+                    vl2 = _mm512_fmadd_pd(_mm512_max_pd(_mm512_mul_pd(P2, _mm512_fnmadd_pd(P2, vhalf, vone)), vzero), VI, vl2); \
+                    vl3 = _mm512_fmadd_pd(_mm512_max_pd(_mm512_mul_pd(P3, _mm512_fnmadd_pd(P3, vhalf, vone)), vzero), VI, vl3)
+                HAPLA_EVC512(p00, p01, p02, p03, _mm512_set1_pd(row_invK[a + 0]));
+                HAPLA_EVC512(p10, p11, p12, p13, _mm512_set1_pd(row_invK[a + 1]));
+                HAPLA_EVC512(p20, p21, p22, p23, _mm512_set1_pd(row_invK[a + 2]));
+                HAPLA_EVC512(p30, p31, p32, p33, _mm512_set1_pd(row_invK[a + 3]));
+                #undef HAPLA_EVC512
             }
             for (; a < M; a++) {
                 const double* HAPLA_RESTRICT aa = A + a * R;
                 __m512d va = _mm512_set1_pd(aa[0]);
-                __m512d p0 = _mm512_mul_pd(va, _mm512_loadu_pd(Ut + t +  0));
-                __m512d p1 = _mm512_mul_pd(va, _mm512_loadu_pd(Ut + t +  8));
-                __m512d p2 = _mm512_mul_pd(va, _mm512_loadu_pd(Ut + t + 16));
-                __m512d p3 = _mm512_mul_pd(va, _mm512_loadu_pd(Ut + t + 24));
+                __m512d p0 = _mm512_mul_pd(va, _mm512_load_pd(Ut + t +  0));
+                __m512d p1 = _mm512_mul_pd(va, _mm512_load_pd(Ut + t +  8));
+                __m512d p2 = _mm512_mul_pd(va, _mm512_load_pd(Ut + t + 16));
+                __m512d p3 = _mm512_mul_pd(va, _mm512_load_pd(Ut + t + 24));
                 for (Py_ssize_t r = 1; r < R; r++) {
                     va = _mm512_set1_pd(aa[r]);
                     const double* HAPLA_RESTRICT ur = Ut + r * 64 + t;
-                    p0 = _mm512_fmadd_pd(va, _mm512_loadu_pd(ur +  0), p0);
-                    p1 = _mm512_fmadd_pd(va, _mm512_loadu_pd(ur +  8), p1);
-                    p2 = _mm512_fmadd_pd(va, _mm512_loadu_pd(ur + 16), p2);
-                    p3 = _mm512_fmadd_pd(va, _mm512_loadu_pd(ur + 24), p3);
+                    p0 = _mm512_fmadd_pd(va, _mm512_load_pd(ur +  0), p0);
+                    p1 = _mm512_fmadd_pd(va, _mm512_load_pd(ur +  8), p1);
+                    p2 = _mm512_fmadd_pd(va, _mm512_load_pd(ur + 16), p2);
+                    p3 = _mm512_fmadd_pd(va, _mm512_load_pd(ur + 24), p3);
                 }
                 __m512d vi = _mm512_set1_pd(row_invK[a]);
                 vl0 = _mm512_fmadd_pd(_mm512_max_pd(_mm512_mul_pd(p0, _mm512_fnmadd_pd(p0, vhalf, vone)), vzero), vi, vl0);
@@ -1561,10 +1626,10 @@ cdef extern from *:
                 vl2 = _mm512_fmadd_pd(_mm512_max_pd(_mm512_mul_pd(p2, _mm512_fnmadd_pd(p2, vhalf, vone)), vzero), vi, vl2);
                 vl3 = _mm512_fmadd_pd(_mm512_max_pd(_mm512_mul_pd(p3, _mm512_fnmadd_pd(p3, vhalf, vone)), vzero), vi, vl3);
             }
-            _mm512_storeu_pd(v_loc + t +  0, vl0);
-            _mm512_storeu_pd(v_loc + t +  8, vl1);
-            _mm512_storeu_pd(v_loc + t + 16, vl2);
-            _mm512_storeu_pd(v_loc + t + 24, vl3);
+            _mm512_store_pd(v_loc + t +  0, vl0);
+            _mm512_store_pd(v_loc + t +  8, vl1);
+            _mm512_store_pd(v_loc + t + 16, vl2);
+            _mm512_store_pd(v_loc + t + 24, vl3);
         }
     }
 
@@ -1573,7 +1638,6 @@ cdef extern from *:
         const double* HAPLA_RESTRICT A,
         const double* HAPLA_RESTRICT Ut,
         const double* HAPLA_RESTRICT row_invK,
-        const double* HAPLA_RESTRICT h_loc,
         const double* HAPLA_RESTRICT inv_h_loc,
         Py_ssize_t M,
         Py_ssize_t ni,
@@ -1583,10 +1647,10 @@ cdef extern from *:
         const __m512d vzero = _mm512_setzero_pd();
         const __m512d vone = _mm512_set1_pd(1.0);
         for (Py_ssize_t t = 0; t < ni; t += 32) {
-            const __m512d vh0 = _mm512_loadu_pd(h_loc + t +  0), vih0 = _mm512_loadu_pd(inv_h_loc + t +  0);
-            const __m512d vh1 = _mm512_loadu_pd(h_loc + t +  8), vih1 = _mm512_loadu_pd(inv_h_loc + t +  8);
-            const __m512d vh2 = _mm512_loadu_pd(h_loc + t + 16), vih2 = _mm512_loadu_pd(inv_h_loc + t + 16);
-            const __m512d vh3 = _mm512_loadu_pd(h_loc + t + 24), vih3 = _mm512_loadu_pd(inv_h_loc + t + 24);
+            const __m512d vih0 = _mm512_load_pd(inv_h_loc + t +  0);
+            const __m512d vih1 = _mm512_load_pd(inv_h_loc + t +  8);
+            const __m512d vih2 = _mm512_load_pd(inv_h_loc + t + 16);
+            const __m512d vih3 = _mm512_load_pd(inv_h_loc + t + 24);
             __m512d vl0 = vzero, vl1 = vzero, vl2 = vzero, vl3 = vzero;
             Py_ssize_t a = 0;
             for (; a + 2 <= M; a += 2) {
@@ -1594,10 +1658,10 @@ cdef extern from *:
                 const double* HAPLA_RESTRICT ab = aa + R;
                 __m512d va = _mm512_set1_pd(aa[0]);
                 __m512d vb = _mm512_set1_pd(ab[0]);
-                __m512d u0 = _mm512_loadu_pd(Ut + t +  0);
-                __m512d u1 = _mm512_loadu_pd(Ut + t +  8);
-                __m512d u2 = _mm512_loadu_pd(Ut + t + 16);
-                __m512d u3 = _mm512_loadu_pd(Ut + t + 24);
+                __m512d u0 = _mm512_load_pd(Ut + t +  0);
+                __m512d u1 = _mm512_load_pd(Ut + t +  8);
+                __m512d u2 = _mm512_load_pd(Ut + t + 16);
+                __m512d u3 = _mm512_load_pd(Ut + t + 24);
                 __m512d p0 = _mm512_mul_pd(va, u0), p1 = _mm512_mul_pd(va, u1);
                 __m512d p2 = _mm512_mul_pd(va, u2), p3 = _mm512_mul_pd(va, u3);
                 __m512d q0 = _mm512_mul_pd(vb, u0), q1 = _mm512_mul_pd(vb, u1);
@@ -1606,64 +1670,47 @@ cdef extern from *:
                     va = _mm512_set1_pd(aa[r]);
                     vb = _mm512_set1_pd(ab[r]);
                     const double* HAPLA_RESTRICT ur = Ut + r * 64 + t;
-                    u0 = _mm512_loadu_pd(ur +  0); p0 = _mm512_fmadd_pd(va, u0, p0); q0 = _mm512_fmadd_pd(vb, u0, q0);
-                    u1 = _mm512_loadu_pd(ur +  8); p1 = _mm512_fmadd_pd(va, u1, p1); q1 = _mm512_fmadd_pd(vb, u1, q1);
-                    u2 = _mm512_loadu_pd(ur + 16); p2 = _mm512_fmadd_pd(va, u2, p2); q2 = _mm512_fmadd_pd(vb, u2, q2);
-                    u3 = _mm512_loadu_pd(ur + 24); p3 = _mm512_fmadd_pd(va, u3, p3); q3 = _mm512_fmadd_pd(vb, u3, q3);
+                    u0 = _mm512_load_pd(ur +  0); p0 = _mm512_fmadd_pd(va, u0, p0); q0 = _mm512_fmadd_pd(vb, u0, q0);
+                    u1 = _mm512_load_pd(ur +  8); p1 = _mm512_fmadd_pd(va, u1, p1); q1 = _mm512_fmadd_pd(vb, u1, q1);
+                    u2 = _mm512_load_pd(ur + 16); p2 = _mm512_fmadd_pd(va, u2, p2); q2 = _mm512_fmadd_pd(vb, u2, q2);
+                    u3 = _mm512_load_pd(ur + 24); p3 = _mm512_fmadd_pd(va, u3, p3); q3 = _mm512_fmadd_pd(vb, u3, q3);
                 }
                 __m512d vi0 = _mm512_set1_pd(row_invK[a]);
                 __m512d vi1 = _mm512_set1_pd(row_invK[a + 1]);
-                __mmask8 m;
-                m = _mm512_cmp_pd_mask(p0, vzero, _CMP_GT_OQ) & _mm512_cmp_pd_mask(p0, vh0, _CMP_LT_OQ);
-                vl0 = _mm512_mask3_fmadd_pd(_mm512_mul_pd(p0, _mm512_fnmadd_pd(p0, vih0, vone)), vi0, vl0, m);
-                m = _mm512_cmp_pd_mask(q0, vzero, _CMP_GT_OQ) & _mm512_cmp_pd_mask(q0, vh0, _CMP_LT_OQ);
-                vl0 = _mm512_mask3_fmadd_pd(_mm512_mul_pd(q0, _mm512_fnmadd_pd(q0, vih0, vone)), vi1, vl0, m);
-
-                m = _mm512_cmp_pd_mask(p1, vzero, _CMP_GT_OQ) & _mm512_cmp_pd_mask(p1, vh1, _CMP_LT_OQ);
-                vl1 = _mm512_mask3_fmadd_pd(_mm512_mul_pd(p1, _mm512_fnmadd_pd(p1, vih1, vone)), vi0, vl1, m);
-                m = _mm512_cmp_pd_mask(q1, vzero, _CMP_GT_OQ) & _mm512_cmp_pd_mask(q1, vh1, _CMP_LT_OQ);
-                vl1 = _mm512_mask3_fmadd_pd(_mm512_mul_pd(q1, _mm512_fnmadd_pd(q1, vih1, vone)), vi1, vl1, m);
-
-                m = _mm512_cmp_pd_mask(p2, vzero, _CMP_GT_OQ) & _mm512_cmp_pd_mask(p2, vh2, _CMP_LT_OQ);
-                vl2 = _mm512_mask3_fmadd_pd(_mm512_mul_pd(p2, _mm512_fnmadd_pd(p2, vih2, vone)), vi0, vl2, m);
-                m = _mm512_cmp_pd_mask(q2, vzero, _CMP_GT_OQ) & _mm512_cmp_pd_mask(q2, vh2, _CMP_LT_OQ);
-                vl2 = _mm512_mask3_fmadd_pd(_mm512_mul_pd(q2, _mm512_fnmadd_pd(q2, vih2, vone)), vi1, vl2, m);
-
-                m = _mm512_cmp_pd_mask(p3, vzero, _CMP_GT_OQ) & _mm512_cmp_pd_mask(p3, vh3, _CMP_LT_OQ);
-                vl3 = _mm512_mask3_fmadd_pd(_mm512_mul_pd(p3, _mm512_fnmadd_pd(p3, vih3, vone)), vi0, vl3, m);
-                m = _mm512_cmp_pd_mask(q3, vzero, _CMP_GT_OQ) & _mm512_cmp_pd_mask(q3, vh3, _CMP_LT_OQ);
-                vl3 = _mm512_mask3_fmadd_pd(_mm512_mul_pd(q3, _mm512_fnmadd_pd(q3, vih3, vone)), vi1, vl3, m);
+                vl0 = _mm512_fmadd_pd(_mm512_max_pd(_mm512_mul_pd(p0, _mm512_fnmadd_pd(p0, vih0, vone)), vzero), vi0, vl0);
+                vl1 = _mm512_fmadd_pd(_mm512_max_pd(_mm512_mul_pd(p1, _mm512_fnmadd_pd(p1, vih1, vone)), vzero), vi0, vl1);
+                vl2 = _mm512_fmadd_pd(_mm512_max_pd(_mm512_mul_pd(p2, _mm512_fnmadd_pd(p2, vih2, vone)), vzero), vi0, vl2);
+                vl3 = _mm512_fmadd_pd(_mm512_max_pd(_mm512_mul_pd(p3, _mm512_fnmadd_pd(p3, vih3, vone)), vzero), vi0, vl3);
+                vl0 = _mm512_fmadd_pd(_mm512_max_pd(_mm512_mul_pd(q0, _mm512_fnmadd_pd(q0, vih0, vone)), vzero), vi1, vl0);
+                vl1 = _mm512_fmadd_pd(_mm512_max_pd(_mm512_mul_pd(q1, _mm512_fnmadd_pd(q1, vih1, vone)), vzero), vi1, vl1);
+                vl2 = _mm512_fmadd_pd(_mm512_max_pd(_mm512_mul_pd(q2, _mm512_fnmadd_pd(q2, vih2, vone)), vzero), vi1, vl2);
+                vl3 = _mm512_fmadd_pd(_mm512_max_pd(_mm512_mul_pd(q3, _mm512_fnmadd_pd(q3, vih3, vone)), vzero), vi1, vl3);
             }
             for (; a < M; a++) {
                 const double* HAPLA_RESTRICT aa = A + a * R;
                 __m512d va = _mm512_set1_pd(aa[0]);
-                __m512d p0 = _mm512_mul_pd(va, _mm512_loadu_pd(Ut + t +  0));
-                __m512d p1 = _mm512_mul_pd(va, _mm512_loadu_pd(Ut + t +  8));
-                __m512d p2 = _mm512_mul_pd(va, _mm512_loadu_pd(Ut + t + 16));
-                __m512d p3 = _mm512_mul_pd(va, _mm512_loadu_pd(Ut + t + 24));
+                __m512d p0 = _mm512_mul_pd(va, _mm512_load_pd(Ut + t +  0));
+                __m512d p1 = _mm512_mul_pd(va, _mm512_load_pd(Ut + t +  8));
+                __m512d p2 = _mm512_mul_pd(va, _mm512_load_pd(Ut + t + 16));
+                __m512d p3 = _mm512_mul_pd(va, _mm512_load_pd(Ut + t + 24));
                 for (Py_ssize_t r = 1; r < R; r++) {
                     va = _mm512_set1_pd(aa[r]);
                     const double* HAPLA_RESTRICT ur = Ut + r * 64 + t;
-                    p0 = _mm512_fmadd_pd(va, _mm512_loadu_pd(ur +  0), p0);
-                    p1 = _mm512_fmadd_pd(va, _mm512_loadu_pd(ur +  8), p1);
-                    p2 = _mm512_fmadd_pd(va, _mm512_loadu_pd(ur + 16), p2);
-                    p3 = _mm512_fmadd_pd(va, _mm512_loadu_pd(ur + 24), p3);
+                    p0 = _mm512_fmadd_pd(va, _mm512_load_pd(ur +  0), p0);
+                    p1 = _mm512_fmadd_pd(va, _mm512_load_pd(ur +  8), p1);
+                    p2 = _mm512_fmadd_pd(va, _mm512_load_pd(ur + 16), p2);
+                    p3 = _mm512_fmadd_pd(va, _mm512_load_pd(ur + 24), p3);
                 }
                 __m512d vi = _mm512_set1_pd(row_invK[a]);
-                __mmask8 m;
-                m = _mm512_cmp_pd_mask(p0, vzero, _CMP_GT_OQ) & _mm512_cmp_pd_mask(p0, vh0, _CMP_LT_OQ);
-                vl0 = _mm512_mask3_fmadd_pd(_mm512_mul_pd(p0, _mm512_fnmadd_pd(p0, vih0, vone)), vi, vl0, m);
-                m = _mm512_cmp_pd_mask(p1, vzero, _CMP_GT_OQ) & _mm512_cmp_pd_mask(p1, vh1, _CMP_LT_OQ);
-                vl1 = _mm512_mask3_fmadd_pd(_mm512_mul_pd(p1, _mm512_fnmadd_pd(p1, vih1, vone)), vi, vl1, m);
-                m = _mm512_cmp_pd_mask(p2, vzero, _CMP_GT_OQ) & _mm512_cmp_pd_mask(p2, vh2, _CMP_LT_OQ);
-                vl2 = _mm512_mask3_fmadd_pd(_mm512_mul_pd(p2, _mm512_fnmadd_pd(p2, vih2, vone)), vi, vl2, m);
-                m = _mm512_cmp_pd_mask(p3, vzero, _CMP_GT_OQ) & _mm512_cmp_pd_mask(p3, vh3, _CMP_LT_OQ);
-                vl3 = _mm512_mask3_fmadd_pd(_mm512_mul_pd(p3, _mm512_fnmadd_pd(p3, vih3, vone)), vi, vl3, m);
+                vl0 = _mm512_fmadd_pd(_mm512_max_pd(_mm512_mul_pd(p0, _mm512_fnmadd_pd(p0, vih0, vone)), vzero), vi, vl0);
+                vl1 = _mm512_fmadd_pd(_mm512_max_pd(_mm512_mul_pd(p1, _mm512_fnmadd_pd(p1, vih1, vone)), vzero), vi, vl1);
+                vl2 = _mm512_fmadd_pd(_mm512_max_pd(_mm512_mul_pd(p2, _mm512_fnmadd_pd(p2, vih2, vone)), vzero), vi, vl2);
+                vl3 = _mm512_fmadd_pd(_mm512_max_pd(_mm512_mul_pd(p3, _mm512_fnmadd_pd(p3, vih3, vone)), vzero), vi, vl3);
             }
-            _mm512_storeu_pd(v_loc + t +  0, vl0);
-            _mm512_storeu_pd(v_loc + t +  8, vl1);
-            _mm512_storeu_pd(v_loc + t + 16, vl2);
-            _mm512_storeu_pd(v_loc + t + 24, vl3);
+            _mm512_store_pd(v_loc + t +  0, vl0);
+            _mm512_store_pd(v_loc + t +  8, vl1);
+            _mm512_store_pd(v_loc + t + 16, vl2);
+            _mm512_store_pd(v_loc + t + 24, vl3);
         }
     }
     #endif
@@ -1690,10 +1737,10 @@ cdef extern from *:
                 const double* __restrict__ ab = aa + R;
                 __m256d va = _mm256_set1_pd(aa[0]);
                 __m256d vb = _mm256_set1_pd(ab[0]);
-                __m256d u0 = _mm256_loadu_pd(Ut + t +  0);
-                __m256d u1 = _mm256_loadu_pd(Ut + t +  4);
-                __m256d u2 = _mm256_loadu_pd(Ut + t +  8);
-                __m256d u3 = _mm256_loadu_pd(Ut + t + 12);
+                __m256d u0 = _mm256_load_pd(Ut + t +  0);
+                __m256d u1 = _mm256_load_pd(Ut + t +  4);
+                __m256d u2 = _mm256_load_pd(Ut + t +  8);
+                __m256d u3 = _mm256_load_pd(Ut + t + 12);
                 __m256d p0 = _mm256_mul_pd(va, u0), p1 = _mm256_mul_pd(va, u1);
                 __m256d p2 = _mm256_mul_pd(va, u2), p3 = _mm256_mul_pd(va, u3);
                 __m256d q0 = _mm256_mul_pd(vb, u0), q1 = _mm256_mul_pd(vb, u1);
@@ -1702,10 +1749,10 @@ cdef extern from *:
                     va = _mm256_set1_pd(aa[r]);
                     vb = _mm256_set1_pd(ab[r]);
                     const double* __restrict__ ur = Ut + r * 64 + t;
-                    u0 = _mm256_loadu_pd(ur +  0); p0 = _mm256_fmadd_pd(va, u0, p0); q0 = _mm256_fmadd_pd(vb, u0, q0);
-                    u1 = _mm256_loadu_pd(ur +  4); p1 = _mm256_fmadd_pd(va, u1, p1); q1 = _mm256_fmadd_pd(vb, u1, q1);
-                    u2 = _mm256_loadu_pd(ur +  8); p2 = _mm256_fmadd_pd(va, u2, p2); q2 = _mm256_fmadd_pd(vb, u2, q2);
-                    u3 = _mm256_loadu_pd(ur + 12); p3 = _mm256_fmadd_pd(va, u3, p3); q3 = _mm256_fmadd_pd(vb, u3, q3);
+                    u0 = _mm256_load_pd(ur +  0); p0 = _mm256_fmadd_pd(va, u0, p0); q0 = _mm256_fmadd_pd(vb, u0, q0);
+                    u1 = _mm256_load_pd(ur +  4); p1 = _mm256_fmadd_pd(va, u1, p1); q1 = _mm256_fmadd_pd(vb, u1, q1);
+                    u2 = _mm256_load_pd(ur +  8); p2 = _mm256_fmadd_pd(va, u2, p2); q2 = _mm256_fmadd_pd(vb, u2, q2);
+                    u3 = _mm256_load_pd(ur + 12); p3 = _mm256_fmadd_pd(va, u3, p3); q3 = _mm256_fmadd_pd(vb, u3, q3);
                 }
                 __m256d vi0 = _mm256_set1_pd(row_invK[a]);
                 vl0 = _mm256_fmadd_pd(_mm256_max_pd(_mm256_mul_pd(p0, _mm256_fnmadd_pd(p0, vhalf, vone)), vzero), vi0, vl0);
@@ -1721,17 +1768,17 @@ cdef extern from *:
             for (; a < M; a++) {
                 const double* __restrict__ aa = A + a * R;
                 __m256d va = _mm256_set1_pd(aa[0]);
-                __m256d p0 = _mm256_mul_pd(va, _mm256_loadu_pd(Ut + t +  0));
-                __m256d p1 = _mm256_mul_pd(va, _mm256_loadu_pd(Ut + t +  4));
-                __m256d p2 = _mm256_mul_pd(va, _mm256_loadu_pd(Ut + t +  8));
-                __m256d p3 = _mm256_mul_pd(va, _mm256_loadu_pd(Ut + t + 12));
+                __m256d p0 = _mm256_mul_pd(va, _mm256_load_pd(Ut + t +  0));
+                __m256d p1 = _mm256_mul_pd(va, _mm256_load_pd(Ut + t +  4));
+                __m256d p2 = _mm256_mul_pd(va, _mm256_load_pd(Ut + t +  8));
+                __m256d p3 = _mm256_mul_pd(va, _mm256_load_pd(Ut + t + 12));
                 for (Py_ssize_t r = 1; r < R; r++) {
                     va = _mm256_set1_pd(aa[r]);
                     const double* __restrict__ ur = Ut + r * 64 + t;
-                    p0 = _mm256_fmadd_pd(va, _mm256_loadu_pd(ur +  0), p0);
-                    p1 = _mm256_fmadd_pd(va, _mm256_loadu_pd(ur +  4), p1);
-                    p2 = _mm256_fmadd_pd(va, _mm256_loadu_pd(ur +  8), p2);
-                    p3 = _mm256_fmadd_pd(va, _mm256_loadu_pd(ur + 12), p3);
+                    p0 = _mm256_fmadd_pd(va, _mm256_load_pd(ur +  0), p0);
+                    p1 = _mm256_fmadd_pd(va, _mm256_load_pd(ur +  4), p1);
+                    p2 = _mm256_fmadd_pd(va, _mm256_load_pd(ur +  8), p2);
+                    p3 = _mm256_fmadd_pd(va, _mm256_load_pd(ur + 12), p3);
                 }
                 __m256d vi = _mm256_set1_pd(row_invK[a]);
                 vl0 = _mm256_fmadd_pd(_mm256_max_pd(_mm256_mul_pd(p0, _mm256_fnmadd_pd(p0, vhalf, vone)), vzero), vi, vl0);
@@ -1739,10 +1786,10 @@ cdef extern from *:
                 vl2 = _mm256_fmadd_pd(_mm256_max_pd(_mm256_mul_pd(p2, _mm256_fnmadd_pd(p2, vhalf, vone)), vzero), vi, vl2);
                 vl3 = _mm256_fmadd_pd(_mm256_max_pd(_mm256_mul_pd(p3, _mm256_fnmadd_pd(p3, vhalf, vone)), vzero), vi, vl3);
             }
-            _mm256_storeu_pd(v_loc + t +  0, vl0);
-            _mm256_storeu_pd(v_loc + t +  4, vl1);
-            _mm256_storeu_pd(v_loc + t +  8, vl2);
-            _mm256_storeu_pd(v_loc + t + 12, vl3);
+            _mm256_store_pd(v_loc + t +  0, vl0);
+            _mm256_store_pd(v_loc + t +  4, vl1);
+            _mm256_store_pd(v_loc + t +  8, vl2);
+            _mm256_store_pd(v_loc + t + 12, vl3);
         }
     }
 
@@ -1751,7 +1798,6 @@ cdef extern from *:
         const double* __restrict__ A,
         const double* __restrict__ Ut,
         const double* __restrict__ row_invK,
-        const double* __restrict__ h_loc,
         const double* __restrict__ inv_h_loc,
         Py_ssize_t M,
         Py_ssize_t ni,
@@ -1761,6 +1807,10 @@ cdef extern from *:
         const __m256d vzero = _mm256_setzero_pd();
         const __m256d vone = _mm256_set1_pd(1.0);
         for (Py_ssize_t t = 0; t < ni; t += 16) {
+            const __m256d vih0 = _mm256_load_pd(inv_h_loc + t +  0);
+            const __m256d vih1 = _mm256_load_pd(inv_h_loc + t +  4);
+            const __m256d vih2 = _mm256_load_pd(inv_h_loc + t +  8);
+            const __m256d vih3 = _mm256_load_pd(inv_h_loc + t + 12);
             __m256d vl0 = vzero, vl1 = vzero, vl2 = vzero, vl3 = vzero;
             Py_ssize_t a = 0;
             for (; a + 2 <= M; a += 2) {
@@ -1768,10 +1818,10 @@ cdef extern from *:
                 const double* __restrict__ ab = aa + R;
                 __m256d va = _mm256_set1_pd(aa[0]);
                 __m256d vb = _mm256_set1_pd(ab[0]);
-                __m256d u0 = _mm256_loadu_pd(Ut + t +  0);
-                __m256d u1 = _mm256_loadu_pd(Ut + t +  4);
-                __m256d u2 = _mm256_loadu_pd(Ut + t +  8);
-                __m256d u3 = _mm256_loadu_pd(Ut + t + 12);
+                __m256d u0 = _mm256_load_pd(Ut + t +  0);
+                __m256d u1 = _mm256_load_pd(Ut + t +  4);
+                __m256d u2 = _mm256_load_pd(Ut + t +  8);
+                __m256d u3 = _mm256_load_pd(Ut + t + 12);
                 __m256d p0 = _mm256_mul_pd(va, u0), p1 = _mm256_mul_pd(va, u1);
                 __m256d p2 = _mm256_mul_pd(va, u2), p3 = _mm256_mul_pd(va, u3);
                 __m256d q0 = _mm256_mul_pd(vb, u0), q1 = _mm256_mul_pd(vb, u1);
@@ -1780,72 +1830,47 @@ cdef extern from *:
                     va = _mm256_set1_pd(aa[r]);
                     vb = _mm256_set1_pd(ab[r]);
                     const double* __restrict__ ur = Ut + r * 64 + t;
-                    u0 = _mm256_loadu_pd(ur +  0); p0 = _mm256_fmadd_pd(va, u0, p0); q0 = _mm256_fmadd_pd(vb, u0, q0);
-                    u1 = _mm256_loadu_pd(ur +  4); p1 = _mm256_fmadd_pd(va, u1, p1); q1 = _mm256_fmadd_pd(vb, u1, q1);
-                    u2 = _mm256_loadu_pd(ur +  8); p2 = _mm256_fmadd_pd(va, u2, p2); q2 = _mm256_fmadd_pd(vb, u2, q2);
-                    u3 = _mm256_loadu_pd(ur + 12); p3 = _mm256_fmadd_pd(va, u3, p3); q3 = _mm256_fmadd_pd(vb, u3, q3);
+                    u0 = _mm256_load_pd(ur +  0); p0 = _mm256_fmadd_pd(va, u0, p0); q0 = _mm256_fmadd_pd(vb, u0, q0);
+                    u1 = _mm256_load_pd(ur +  4); p1 = _mm256_fmadd_pd(va, u1, p1); q1 = _mm256_fmadd_pd(vb, u1, q1);
+                    u2 = _mm256_load_pd(ur +  8); p2 = _mm256_fmadd_pd(va, u2, p2); q2 = _mm256_fmadd_pd(vb, u2, q2);
+                    u3 = _mm256_load_pd(ur + 12); p3 = _mm256_fmadd_pd(va, u3, p3); q3 = _mm256_fmadd_pd(vb, u3, q3);
                 }
                 __m256d vi0 = _mm256_set1_pd(row_invK[a]);
                 __m256d vi1 = _mm256_set1_pd(row_invK[a + 1]);
-                __m256d vh, vih, m;
-                vh = _mm256_loadu_pd(h_loc + t +  0); vih = _mm256_loadu_pd(inv_h_loc + t +  0);
-                m = _mm256_and_pd(_mm256_cmp_pd(p0, vzero, _CMP_GT_OQ), _mm256_cmp_pd(p0, vh, _CMP_LT_OQ));
-                vl0 = _mm256_fmadd_pd(_mm256_and_pd(m, _mm256_mul_pd(p0, _mm256_fnmadd_pd(p0, vih, vone))), vi0, vl0);
-                m = _mm256_and_pd(_mm256_cmp_pd(q0, vzero, _CMP_GT_OQ), _mm256_cmp_pd(q0, vh, _CMP_LT_OQ));
-                vl0 = _mm256_fmadd_pd(_mm256_and_pd(m, _mm256_mul_pd(q0, _mm256_fnmadd_pd(q0, vih, vone))), vi1, vl0);
-
-                vh = _mm256_loadu_pd(h_loc + t +  4); vih = _mm256_loadu_pd(inv_h_loc + t +  4);
-                m = _mm256_and_pd(_mm256_cmp_pd(p1, vzero, _CMP_GT_OQ), _mm256_cmp_pd(p1, vh, _CMP_LT_OQ));
-                vl1 = _mm256_fmadd_pd(_mm256_and_pd(m, _mm256_mul_pd(p1, _mm256_fnmadd_pd(p1, vih, vone))), vi0, vl1);
-                m = _mm256_and_pd(_mm256_cmp_pd(q1, vzero, _CMP_GT_OQ), _mm256_cmp_pd(q1, vh, _CMP_LT_OQ));
-                vl1 = _mm256_fmadd_pd(_mm256_and_pd(m, _mm256_mul_pd(q1, _mm256_fnmadd_pd(q1, vih, vone))), vi1, vl1);
-
-                vh = _mm256_loadu_pd(h_loc + t +  8); vih = _mm256_loadu_pd(inv_h_loc + t +  8);
-                m = _mm256_and_pd(_mm256_cmp_pd(p2, vzero, _CMP_GT_OQ), _mm256_cmp_pd(p2, vh, _CMP_LT_OQ));
-                vl2 = _mm256_fmadd_pd(_mm256_and_pd(m, _mm256_mul_pd(p2, _mm256_fnmadd_pd(p2, vih, vone))), vi0, vl2);
-                m = _mm256_and_pd(_mm256_cmp_pd(q2, vzero, _CMP_GT_OQ), _mm256_cmp_pd(q2, vh, _CMP_LT_OQ));
-                vl2 = _mm256_fmadd_pd(_mm256_and_pd(m, _mm256_mul_pd(q2, _mm256_fnmadd_pd(q2, vih, vone))), vi1, vl2);
-
-                vh = _mm256_loadu_pd(h_loc + t + 12); vih = _mm256_loadu_pd(inv_h_loc + t + 12);
-                m = _mm256_and_pd(_mm256_cmp_pd(p3, vzero, _CMP_GT_OQ), _mm256_cmp_pd(p3, vh, _CMP_LT_OQ));
-                vl3 = _mm256_fmadd_pd(_mm256_and_pd(m, _mm256_mul_pd(p3, _mm256_fnmadd_pd(p3, vih, vone))), vi0, vl3);
-                m = _mm256_and_pd(_mm256_cmp_pd(q3, vzero, _CMP_GT_OQ), _mm256_cmp_pd(q3, vh, _CMP_LT_OQ));
-                vl3 = _mm256_fmadd_pd(_mm256_and_pd(m, _mm256_mul_pd(q3, _mm256_fnmadd_pd(q3, vih, vone))), vi1, vl3);
+                vl0 = _mm256_fmadd_pd(_mm256_max_pd(_mm256_mul_pd(p0, _mm256_fnmadd_pd(p0, vih0, vone)), vzero), vi0, vl0);
+                vl1 = _mm256_fmadd_pd(_mm256_max_pd(_mm256_mul_pd(p1, _mm256_fnmadd_pd(p1, vih1, vone)), vzero), vi0, vl1);
+                vl2 = _mm256_fmadd_pd(_mm256_max_pd(_mm256_mul_pd(p2, _mm256_fnmadd_pd(p2, vih2, vone)), vzero), vi0, vl2);
+                vl3 = _mm256_fmadd_pd(_mm256_max_pd(_mm256_mul_pd(p3, _mm256_fnmadd_pd(p3, vih3, vone)), vzero), vi0, vl3);
+                vl0 = _mm256_fmadd_pd(_mm256_max_pd(_mm256_mul_pd(q0, _mm256_fnmadd_pd(q0, vih0, vone)), vzero), vi1, vl0);
+                vl1 = _mm256_fmadd_pd(_mm256_max_pd(_mm256_mul_pd(q1, _mm256_fnmadd_pd(q1, vih1, vone)), vzero), vi1, vl1);
+                vl2 = _mm256_fmadd_pd(_mm256_max_pd(_mm256_mul_pd(q2, _mm256_fnmadd_pd(q2, vih2, vone)), vzero), vi1, vl2);
+                vl3 = _mm256_fmadd_pd(_mm256_max_pd(_mm256_mul_pd(q3, _mm256_fnmadd_pd(q3, vih3, vone)), vzero), vi1, vl3);
             }
             for (; a < M; a++) {
                 const double* __restrict__ aa = A + a * R;
                 __m256d va = _mm256_set1_pd(aa[0]);
-                __m256d p0 = _mm256_mul_pd(va, _mm256_loadu_pd(Ut + t +  0));
-                __m256d p1 = _mm256_mul_pd(va, _mm256_loadu_pd(Ut + t +  4));
-                __m256d p2 = _mm256_mul_pd(va, _mm256_loadu_pd(Ut + t +  8));
-                __m256d p3 = _mm256_mul_pd(va, _mm256_loadu_pd(Ut + t + 12));
+                __m256d p0 = _mm256_mul_pd(va, _mm256_load_pd(Ut + t +  0));
+                __m256d p1 = _mm256_mul_pd(va, _mm256_load_pd(Ut + t +  4));
+                __m256d p2 = _mm256_mul_pd(va, _mm256_load_pd(Ut + t +  8));
+                __m256d p3 = _mm256_mul_pd(va, _mm256_load_pd(Ut + t + 12));
                 for (Py_ssize_t r = 1; r < R; r++) {
                     va = _mm256_set1_pd(aa[r]);
                     const double* __restrict__ ur = Ut + r * 64 + t;
-                    p0 = _mm256_fmadd_pd(va, _mm256_loadu_pd(ur +  0), p0);
-                    p1 = _mm256_fmadd_pd(va, _mm256_loadu_pd(ur +  4), p1);
-                    p2 = _mm256_fmadd_pd(va, _mm256_loadu_pd(ur +  8), p2);
-                    p3 = _mm256_fmadd_pd(va, _mm256_loadu_pd(ur + 12), p3);
+                    p0 = _mm256_fmadd_pd(va, _mm256_load_pd(ur +  0), p0);
+                    p1 = _mm256_fmadd_pd(va, _mm256_load_pd(ur +  4), p1);
+                    p2 = _mm256_fmadd_pd(va, _mm256_load_pd(ur +  8), p2);
+                    p3 = _mm256_fmadd_pd(va, _mm256_load_pd(ur + 12), p3);
                 }
                 __m256d vi = _mm256_set1_pd(row_invK[a]);
-                __m256d vh, vih, m;
-                vh = _mm256_loadu_pd(h_loc + t +  0); vih = _mm256_loadu_pd(inv_h_loc + t +  0);
-                m = _mm256_and_pd(_mm256_cmp_pd(p0, vzero, _CMP_GT_OQ), _mm256_cmp_pd(p0, vh, _CMP_LT_OQ));
-                vl0 = _mm256_fmadd_pd(_mm256_and_pd(m, _mm256_mul_pd(p0, _mm256_fnmadd_pd(p0, vih, vone))), vi, vl0);
-                vh = _mm256_loadu_pd(h_loc + t +  4); vih = _mm256_loadu_pd(inv_h_loc + t +  4);
-                m = _mm256_and_pd(_mm256_cmp_pd(p1, vzero, _CMP_GT_OQ), _mm256_cmp_pd(p1, vh, _CMP_LT_OQ));
-                vl1 = _mm256_fmadd_pd(_mm256_and_pd(m, _mm256_mul_pd(p1, _mm256_fnmadd_pd(p1, vih, vone))), vi, vl1);
-                vh = _mm256_loadu_pd(h_loc + t +  8); vih = _mm256_loadu_pd(inv_h_loc + t +  8);
-                m = _mm256_and_pd(_mm256_cmp_pd(p2, vzero, _CMP_GT_OQ), _mm256_cmp_pd(p2, vh, _CMP_LT_OQ));
-                vl2 = _mm256_fmadd_pd(_mm256_and_pd(m, _mm256_mul_pd(p2, _mm256_fnmadd_pd(p2, vih, vone))), vi, vl2);
-                vh = _mm256_loadu_pd(h_loc + t + 12); vih = _mm256_loadu_pd(inv_h_loc + t + 12);
-                m = _mm256_and_pd(_mm256_cmp_pd(p3, vzero, _CMP_GT_OQ), _mm256_cmp_pd(p3, vh, _CMP_LT_OQ));
-                vl3 = _mm256_fmadd_pd(_mm256_and_pd(m, _mm256_mul_pd(p3, _mm256_fnmadd_pd(p3, vih, vone))), vi, vl3);
+                vl0 = _mm256_fmadd_pd(_mm256_max_pd(_mm256_mul_pd(p0, _mm256_fnmadd_pd(p0, vih0, vone)), vzero), vi, vl0);
+                vl1 = _mm256_fmadd_pd(_mm256_max_pd(_mm256_mul_pd(p1, _mm256_fnmadd_pd(p1, vih1, vone)), vzero), vi, vl1);
+                vl2 = _mm256_fmadd_pd(_mm256_max_pd(_mm256_mul_pd(p2, _mm256_fnmadd_pd(p2, vih2, vone)), vzero), vi, vl2);
+                vl3 = _mm256_fmadd_pd(_mm256_max_pd(_mm256_mul_pd(p3, _mm256_fnmadd_pd(p3, vih3, vone)), vzero), vi, vl3);
             }
-            _mm256_storeu_pd(v_loc + t +  0, vl0);
-            _mm256_storeu_pd(v_loc + t +  4, vl1);
-            _mm256_storeu_pd(v_loc + t +  8, vl2);
-            _mm256_storeu_pd(v_loc + t + 12, vl3);
+            _mm256_store_pd(v_loc + t +  0, vl0);
+            _mm256_store_pd(v_loc + t +  4, vl1);
+            _mm256_store_pd(v_loc + t +  8, vl2);
+            _mm256_store_pd(v_loc + t + 12, vl3);
         }
     }
     #endif
@@ -1854,7 +1879,6 @@ cdef extern from *:
         const double* __restrict__ A,
         const double* __restrict__ Ut,
         const double* __restrict__ row_invK,
-        const double* __restrict__ h_loc,
         const double* __restrict__ inv_h_loc,
         Py_ssize_t M,
         Py_ssize_t ni,
@@ -1929,8 +1953,6 @@ cdef extern from *:
             }
         } else {
             for (Py_ssize_t t = 0; t < ni; t += 8) {
-                float64x2_t vh0 = vld1q_f64(h_loc + t + 0), vh1 = vld1q_f64(h_loc + t + 2);
-                float64x2_t vh2 = vld1q_f64(h_loc + t + 4), vh3 = vld1q_f64(h_loc + t + 6);
                 float64x2_t vih0 = vld1q_f64(inv_h_loc + t + 0), vih1 = vld1q_f64(inv_h_loc + t + 2);
                 float64x2_t vih2 = vld1q_f64(inv_h_loc + t + 4), vih3 = vld1q_f64(inv_h_loc + t + 6);
                 float64x2_t vl0 = vzero, vl1 = vzero, vl2 = vzero, vl3 = vzero;
@@ -1959,23 +1981,14 @@ cdef extern from *:
                     }
                     float64x2_t vi0 = vdupq_n_f64(row_invK[a]);
                     float64x2_t vi1 = vdupq_n_f64(row_invK[a + 1]);
-                    uint64x2_t m;
-                    m = vandq_u64(vcgtq_f64(p0, vzero), vcltq_f64(p0, vh0));
-                    vl0 = vfmaq_f64(vl0, vbslq_f64(m, vmulq_f64(p0, vfmsq_f64(vone, p0, vih0)), vzero), vi0);
-                    m = vandq_u64(vcgtq_f64(q0, vzero), vcltq_f64(q0, vh0));
-                    vl0 = vfmaq_f64(vl0, vbslq_f64(m, vmulq_f64(q0, vfmsq_f64(vone, q0, vih0)), vzero), vi1);
-                    m = vandq_u64(vcgtq_f64(p1, vzero), vcltq_f64(p1, vh1));
-                    vl1 = vfmaq_f64(vl1, vbslq_f64(m, vmulq_f64(p1, vfmsq_f64(vone, p1, vih1)), vzero), vi0);
-                    m = vandq_u64(vcgtq_f64(q1, vzero), vcltq_f64(q1, vh1));
-                    vl1 = vfmaq_f64(vl1, vbslq_f64(m, vmulq_f64(q1, vfmsq_f64(vone, q1, vih1)), vzero), vi1);
-                    m = vandq_u64(vcgtq_f64(p2, vzero), vcltq_f64(p2, vh2));
-                    vl2 = vfmaq_f64(vl2, vbslq_f64(m, vmulq_f64(p2, vfmsq_f64(vone, p2, vih2)), vzero), vi0);
-                    m = vandq_u64(vcgtq_f64(q2, vzero), vcltq_f64(q2, vh2));
-                    vl2 = vfmaq_f64(vl2, vbslq_f64(m, vmulq_f64(q2, vfmsq_f64(vone, q2, vih2)), vzero), vi1);
-                    m = vandq_u64(vcgtq_f64(p3, vzero), vcltq_f64(p3, vh3));
-                    vl3 = vfmaq_f64(vl3, vbslq_f64(m, vmulq_f64(p3, vfmsq_f64(vone, p3, vih3)), vzero), vi0);
-                    m = vandq_u64(vcgtq_f64(q3, vzero), vcltq_f64(q3, vh3));
-                    vl3 = vfmaq_f64(vl3, vbslq_f64(m, vmulq_f64(q3, vfmsq_f64(vone, q3, vih3)), vzero), vi1);
+                    vl0 = vfmaq_f64(vl0, vmaxnmq_f64(vmulq_f64(p0, vfmsq_f64(vone, p0, vih0)), vzero), vi0);
+                    vl1 = vfmaq_f64(vl1, vmaxnmq_f64(vmulq_f64(p1, vfmsq_f64(vone, p1, vih1)), vzero), vi0);
+                    vl2 = vfmaq_f64(vl2, vmaxnmq_f64(vmulq_f64(p2, vfmsq_f64(vone, p2, vih2)), vzero), vi0);
+                    vl3 = vfmaq_f64(vl3, vmaxnmq_f64(vmulq_f64(p3, vfmsq_f64(vone, p3, vih3)), vzero), vi0);
+                    vl0 = vfmaq_f64(vl0, vmaxnmq_f64(vmulq_f64(q0, vfmsq_f64(vone, q0, vih0)), vzero), vi1);
+                    vl1 = vfmaq_f64(vl1, vmaxnmq_f64(vmulq_f64(q1, vfmsq_f64(vone, q1, vih1)), vzero), vi1);
+                    vl2 = vfmaq_f64(vl2, vmaxnmq_f64(vmulq_f64(q2, vfmsq_f64(vone, q2, vih2)), vzero), vi1);
+                    vl3 = vfmaq_f64(vl3, vmaxnmq_f64(vmulq_f64(q3, vfmsq_f64(vone, q3, vih3)), vzero), vi1);
                 }
                 for (; a < M; a++) {
                     const double* __restrict__ aa = A + a * R;
@@ -1993,14 +2006,10 @@ cdef extern from *:
                         p3 = vfmaq_f64(p3, vaq, vld1q_f64(uq + 6));
                     }
                     float64x2_t vinv = vdupq_n_f64(row_invK[a]);
-                    uint64x2_t m0 = vandq_u64(vcgtq_f64(p0, vzero), vcltq_f64(p0, vh0));
-                    uint64x2_t m1 = vandq_u64(vcgtq_f64(p1, vzero), vcltq_f64(p1, vh1));
-                    uint64x2_t m2 = vandq_u64(vcgtq_f64(p2, vzero), vcltq_f64(p2, vh2));
-                    uint64x2_t m3 = vandq_u64(vcgtq_f64(p3, vzero), vcltq_f64(p3, vh3));
-                    vl0 = vfmaq_f64(vl0, vbslq_f64(m0, vmulq_f64(p0, vfmsq_f64(vone, p0, vih0)), vzero), vinv);
-                    vl1 = vfmaq_f64(vl1, vbslq_f64(m1, vmulq_f64(p1, vfmsq_f64(vone, p1, vih1)), vzero), vinv);
-                    vl2 = vfmaq_f64(vl2, vbslq_f64(m2, vmulq_f64(p2, vfmsq_f64(vone, p2, vih2)), vzero), vinv);
-                    vl3 = vfmaq_f64(vl3, vbslq_f64(m3, vmulq_f64(p3, vfmsq_f64(vone, p3, vih3)), vzero), vinv);
+                    vl0 = vfmaq_f64(vl0, vmaxnmq_f64(vmulq_f64(p0, vfmsq_f64(vone, p0, vih0)), vzero), vinv);
+                    vl1 = vfmaq_f64(vl1, vmaxnmq_f64(vmulq_f64(p1, vfmsq_f64(vone, p1, vih1)), vzero), vinv);
+                    vl2 = vfmaq_f64(vl2, vmaxnmq_f64(vmulq_f64(p2, vfmsq_f64(vone, p2, vih2)), vzero), vinv);
+                    vl3 = vfmaq_f64(vl3, vmaxnmq_f64(vmulq_f64(p3, vfmsq_f64(vone, p3, vih3)), vzero), vinv);
                 }
                 vst1q_f64(v_loc + t + 0, vl0);
                 vst1q_f64(v_loc + t + 2, vl1);
@@ -2024,15 +2033,13 @@ cdef extern from *:
             }
             if (!has_h) {
                 for (Py_ssize_t t = 0; t < ni; t++) {
-                    double pt = p[t];
-                    if (pt > 0.0 && pt < 2.0) v_loc[t] += pt * (1.0 - 0.5 * pt) * invK;
+                    double val = p[t] * (1.0 - 0.5 * p[t]);
+                    if (val > 0.0) v_loc[t] += val * invK;
                 }
             } else {
                 for (Py_ssize_t t = 0; t < ni; t++) {
-                    double pt = p[t];
-                    if (pt > 0.0 && pt < h_loc[t]) {
-                        v_loc[t] += pt * (1.0 - pt * inv_h_loc[t]) * invK;
-                    }
+                    double val = p[t] * (1.0 - p[t] * inv_h_loc[t]);
+                    if (val > 0.0) v_loc[t] += val * invK;
                 }
             }
         }
@@ -2084,12 +2091,16 @@ cdef extern from *:
         if (n_thr_max < 1) n_thr_max = 1;
         #endif
         int n_thr_v = ((Py_ssize_t)n_thr_max > n_tiles) ? (int)n_tiles : n_thr_max;
+        void* Ut_raw = NULL;
         double* Ut_heap = NULL;
         if (R > 64) {
-            Ut_heap = (double*)malloc((size_t)n_thr_v * (size_t)R * 64u * sizeof(double));
+            Ut_raw = malloc((size_t)n_thr_v * (size_t)R * 64u * sizeof(double) + 64u);
+            if (Ut_raw) {
+                Ut_heap = (double*)(((uintptr_t)Ut_raw + 63u) & ~(uintptr_t)63u);
+            }
         }
-        if (!A || !row_invK || !loc_off || (R > 64 && !Ut_heap)) {
-            free(A); free(row_invK); free(loc_off); free(Ut_heap);
+        if (!A || !row_invK || !loc_off || (R > 64 && !Ut_raw)) {
+            free(A); free(row_invK); free(loc_off); free(Ut_raw);
             return -1;
         }
 
@@ -2195,21 +2206,20 @@ cdef extern from *:
                 #ifdef _OPENMP
                 tid = omp_get_thread_num();
                 #endif
-                double Ut_stack[64 * 64];
+                HAPLA_ALIGN(64) double Ut_stack[64 * 64];
                 double* Ut = (R <= 64) ? Ut_stack : (Ut_heap + (size_t)tid * (size_t)R * 64u);
-                double v_loc[64];
-                double h_loc[64];
-                double inv_h_loc[64];
+                HAPLA_ALIGN(64) double v_loc[64];
+                HAPLA_ALIGN(64) double inv_h_loc[64];
                 #pragma omp for schedule(static)
                 for (Py_ssize_t tb = 0; tb < n_tiles; tb++) {
                     Py_ssize_t i0 = tb * 64;
                     Py_ssize_t ni = (N - i0 < 64) ? (N - i0) : 64;
-                    for (Py_ssize_t q = 0; q < R; q++) {
-                        double* __restrict__ uq = Ut + q * 64;
-                        for (Py_ssize_t t = 0; t < ni; t++) uq[t] = U[(i0 + t) * R + q];
-                        for (Py_ssize_t t = ni; t < 64; t++) uq[t] = 0.0;
-                    }
                     if (h == NULL) {
+                        for (Py_ssize_t q = 0; q < R; q++) {
+                            double* __restrict__ uq = Ut + q * 64;
+                            for (Py_ssize_t t = 0; t < ni; t++) uq[t] = U[(i0 + t) * R + q];
+                            for (Py_ssize_t t = ni; t < 64; t++) uq[t] = 0.0;
+                        }
                         #if HAPLA_AVX512
                         if (use_avx512) {
                             hapla_exp_var_complete_avx512(A, Ut, row_invK, bm, ni, R, v_loc);
@@ -2222,37 +2232,43 @@ cdef extern from *:
                         #endif
                         {
                             hapla_exp_var_tile_default(
-                                A, Ut, row_invK, NULL, NULL, bm, ni, R, 0, v_loc);
+                                A, Ut, row_invK, NULL, bm, ni, R, 0, v_loc);
                         }
                         for (Py_ssize_t t = 0; t < ni; t++) v[i0 + t] += v_loc[t];
                     } else {
                         int any_obs = 0;
                         for (Py_ssize_t t = 0; t < ni; t++) {
                             double ht = h[i0 + t];
-                            h_loc[t] = ht;
                             inv_h_loc[t] = (ht > 0.0) ? (1.0 / ht) : 0.0;
                             if (ht > 0.0) any_obs = 1;
                         }
                         for (Py_ssize_t t = ni; t < 64; t++) {
-                            h_loc[t] = 0.0;
                             inv_h_loc[t] = 0.0;
                         }
                         if (any_obs) {
+                            // Zero Ut where h <= 0 so max(p*(1 - p*inv_h), 0) is IEEE-754 exact
+                            for (Py_ssize_t q = 0; q < R; q++) {
+                                double* __restrict__ uq = Ut + q * 64;
+                                for (Py_ssize_t t = 0; t < ni; t++) {
+                                    uq[t] = (h[i0 + t] > 0.0) ? U[(i0 + t) * R + q] : 0.0;
+                                }
+                                for (Py_ssize_t t = ni; t < 64; t++) uq[t] = 0.0;
+                            }
                             #if HAPLA_AVX512
                             if (use_avx512) {
                                 hapla_exp_var_missing_avx512(
-                                    A, Ut, row_invK, h_loc, inv_h_loc, bm, ni, R, v_loc);
+                                    A, Ut, row_invK, inv_h_loc, bm, ni, R, v_loc);
                             } else
                             #endif
                             #if HAPLA_AVX2_FMA
                             if (use_avx2_fma) {
                                 hapla_exp_var_missing_avx2(
-                                    A, Ut, row_invK, h_loc, inv_h_loc, bm, ni, R, v_loc);
+                                    A, Ut, row_invK, inv_h_loc, bm, ni, R, v_loc);
                             } else
                             #endif
                             {
                                 hapla_exp_var_tile_default(
-                                    A, Ut, row_invK, h_loc, inv_h_loc, bm, ni, R, 1, v_loc);
+                                    A, Ut, row_invK, inv_h_loc, bm, ni, R, 1, v_loc);
                             }
                             for (Py_ssize_t t = 0; t < ni; t++) v[i0 + t] += v_loc[t];
                         }
@@ -2270,258 +2286,124 @@ cdef extern from *:
             }
         }
 
-        free(A); free(row_invK); free(loc_off); free(Ut_heap);
+        free(A); free(row_invK); free(loc_off); free(Ut_raw);
         return bad ? 1 : 0;
     }
 
     // -------------------------------------------------------------------------
-    // Cache-tiled symmetric rank-2k, symmetric transpose, correlation, and MGS
+    // Packed 48x64 outer-product symmetric rank-2k, symMatMul, correlation, MGS
     // -------------------------------------------------------------------------
 
-    #if HAPLA_AVX512
-    HAPLA_TARGET_AVX512_INL
-    static inline HAPLA_ALWAYS_INLINE double hapla_r2k_hsum512(__m512d v) {
-        __m256d s = _mm256_add_pd(_mm512_castpd512_pd256(v), _mm512_extractf64x4_pd(v, 1));
-        __m128d t = _mm_add_pd(_mm256_castpd256_pd128(s), _mm256_extractf128_pd(s, 1));
-        return _mm_cvtsd_f64(_mm_add_sd(t, _mm_unpackhi_pd(t, t)));
+    static inline void hapla_r2k_pack_block(
+        const double* HAPLA_RESTRICT M,
+        Py_ssize_t nrows,
+        Py_ssize_t k0,
+        Py_ssize_t kb,
+        Py_ssize_t ld,
+        double* HAPLA_RESTRICT dst
+    ) {
+        for (Py_ssize_t k = 0; k < kb; k++) {
+            double* HAPLA_RESTRICT dk = dst + k * 48;
+            for (Py_ssize_t r = 0; r < nrows; r++) {
+                dk[r] = M[r * ld + k0 + k];
+            }
+            for (Py_ssize_t r = nrows; r < 48; r++) {
+                dk[r] = 0.0;
+            }
+        }
     }
 
+    #if HAPLA_AVX512
     HAPLA_TARGET_AVX512
-    static void hapla_r2k_gemm_avx512(
-        const double* P,
-        const double* Q,
+    static void hapla_r2k_outer_avx512(
+        const double* HAPLA_RESTRICT Pp,
+        const double* HAPLA_RESTRICT Qp,
         double (* HAPLA_RESTRICT buf)[48],
         Py_ssize_t ni,
         Py_ssize_t nj,
-        Py_ssize_t K
+        Py_ssize_t kb
     ) {
-        Py_ssize_t k8 = K & ~((Py_ssize_t)7);
-        for (Py_ssize_t k0 = 0; k0 < k8; k0 += 512) {
-            Py_ssize_t k1 = (k0 + 512 < k8) ? (k0 + 512) : k8;
-            Py_ssize_t r = 0;
-            for (; r + 4 <= ni; r += 4) {
-                const double* p0 = P + (r + 0) * K;
-                const double* p1 = P + (r + 1) * K;
-                const double* p2 = P + (r + 2) * K;
-                const double* p3 = P + (r + 3) * K;
-                Py_ssize_t c = 0;
-                for (; c + 6 <= nj; c += 6) {
-                    const double* q0 = Q + (c + 0) * K;
-                    const double* q1 = Q + (c + 1) * K;
-                    const double* q2 = Q + (c + 2) * K;
-                    const double* q3 = Q + (c + 3) * K;
-                    const double* q4 = Q + (c + 4) * K;
-                    const double* q5 = Q + (c + 5) * K;
-                    __m512d s00 = _mm512_setzero_pd(), s01 = _mm512_setzero_pd();
-                    __m512d s02 = _mm512_setzero_pd(), s03 = _mm512_setzero_pd();
-                    __m512d s04 = _mm512_setzero_pd(), s05 = _mm512_setzero_pd();
-                    __m512d s10 = _mm512_setzero_pd(), s11 = _mm512_setzero_pd();
-                    __m512d s12 = _mm512_setzero_pd(), s13 = _mm512_setzero_pd();
-                    __m512d s14 = _mm512_setzero_pd(), s15 = _mm512_setzero_pd();
-                    __m512d s20 = _mm512_setzero_pd(), s21 = _mm512_setzero_pd();
-                    __m512d s22 = _mm512_setzero_pd(), s23 = _mm512_setzero_pd();
-                    __m512d s24 = _mm512_setzero_pd(), s25 = _mm512_setzero_pd();
-                    __m512d s30 = _mm512_setzero_pd(), s31 = _mm512_setzero_pd();
-                    __m512d s32 = _mm512_setzero_pd(), s33 = _mm512_setzero_pd();
-                    __m512d s34 = _mm512_setzero_pd(), s35 = _mm512_setzero_pd();
-                    for (Py_ssize_t k = k0; k < k1; k += 8) {
-                        __m512d b0 = _mm512_loadu_pd(q0 + k);
-                        __m512d b1 = _mm512_loadu_pd(q1 + k);
-                        __m512d b2 = _mm512_loadu_pd(q2 + k);
-                        __m512d b3 = _mm512_loadu_pd(q3 + k);
-                        __m512d b4 = _mm512_loadu_pd(q4 + k);
-                        __m512d b5 = _mm512_loadu_pd(q5 + k);
-                        __m512d a = _mm512_loadu_pd(p0 + k);
-                        s00 = _mm512_fmadd_pd(a, b0, s00); s01 = _mm512_fmadd_pd(a, b1, s01);
-                        s02 = _mm512_fmadd_pd(a, b2, s02); s03 = _mm512_fmadd_pd(a, b3, s03);
-                        s04 = _mm512_fmadd_pd(a, b4, s04); s05 = _mm512_fmadd_pd(a, b5, s05);
-                        a = _mm512_loadu_pd(p1 + k);
-                        s10 = _mm512_fmadd_pd(a, b0, s10); s11 = _mm512_fmadd_pd(a, b1, s11);
-                        s12 = _mm512_fmadd_pd(a, b2, s12); s13 = _mm512_fmadd_pd(a, b3, s13);
-                        s14 = _mm512_fmadd_pd(a, b4, s14); s15 = _mm512_fmadd_pd(a, b5, s15);
-                        a = _mm512_loadu_pd(p2 + k);
-                        s20 = _mm512_fmadd_pd(a, b0, s20); s21 = _mm512_fmadd_pd(a, b1, s21);
-                        s22 = _mm512_fmadd_pd(a, b2, s22); s23 = _mm512_fmadd_pd(a, b3, s23);
-                        s24 = _mm512_fmadd_pd(a, b4, s24); s25 = _mm512_fmadd_pd(a, b5, s25);
-                        a = _mm512_loadu_pd(p3 + k);
-                        s30 = _mm512_fmadd_pd(a, b0, s30); s31 = _mm512_fmadd_pd(a, b1, s31);
-                        s32 = _mm512_fmadd_pd(a, b2, s32); s33 = _mm512_fmadd_pd(a, b3, s33);
-                        s34 = _mm512_fmadd_pd(a, b4, s34); s35 = _mm512_fmadd_pd(a, b5, s35);
-                    }
-                    buf[r + 0][c + 0] += hapla_r2k_hsum512(s00);
-                    buf[r + 0][c + 1] += hapla_r2k_hsum512(s01);
-                    buf[r + 0][c + 2] += hapla_r2k_hsum512(s02);
-                    buf[r + 0][c + 3] += hapla_r2k_hsum512(s03);
-                    buf[r + 0][c + 4] += hapla_r2k_hsum512(s04);
-                    buf[r + 0][c + 5] += hapla_r2k_hsum512(s05);
-                    buf[r + 1][c + 0] += hapla_r2k_hsum512(s10);
-                    buf[r + 1][c + 1] += hapla_r2k_hsum512(s11);
-                    buf[r + 1][c + 2] += hapla_r2k_hsum512(s12);
-                    buf[r + 1][c + 3] += hapla_r2k_hsum512(s13);
-                    buf[r + 1][c + 4] += hapla_r2k_hsum512(s14);
-                    buf[r + 1][c + 5] += hapla_r2k_hsum512(s15);
-                    buf[r + 2][c + 0] += hapla_r2k_hsum512(s20);
-                    buf[r + 2][c + 1] += hapla_r2k_hsum512(s21);
-                    buf[r + 2][c + 2] += hapla_r2k_hsum512(s22);
-                    buf[r + 2][c + 3] += hapla_r2k_hsum512(s23);
-                    buf[r + 2][c + 4] += hapla_r2k_hsum512(s24);
-                    buf[r + 2][c + 5] += hapla_r2k_hsum512(s25);
-                    buf[r + 3][c + 0] += hapla_r2k_hsum512(s30);
-                    buf[r + 3][c + 1] += hapla_r2k_hsum512(s31);
-                    buf[r + 3][c + 2] += hapla_r2k_hsum512(s32);
-                    buf[r + 3][c + 3] += hapla_r2k_hsum512(s33);
-                    buf[r + 3][c + 4] += hapla_r2k_hsum512(s34);
-                    buf[r + 3][c + 5] += hapla_r2k_hsum512(s35);
+        for (Py_ssize_t r = 0; r < ni; r += 8) {
+            Py_ssize_t nr = (ni - r < 8) ? (ni - r) : 8;
+            for (Py_ssize_t c = 0; c < nj; c += 16) {
+                __m512d c00 = _mm512_load_pd(buf[r + 0] + c + 0), c01 = _mm512_load_pd(buf[r + 0] + c + 8);
+                __m512d c10 = (nr > 1) ? _mm512_load_pd(buf[r + 1] + c + 0) : _mm512_setzero_pd();
+                __m512d c11 = (nr > 1) ? _mm512_load_pd(buf[r + 1] + c + 8) : _mm512_setzero_pd();
+                __m512d c20 = (nr > 2) ? _mm512_load_pd(buf[r + 2] + c + 0) : _mm512_setzero_pd();
+                __m512d c21 = (nr > 2) ? _mm512_load_pd(buf[r + 2] + c + 8) : _mm512_setzero_pd();
+                __m512d c30 = (nr > 3) ? _mm512_load_pd(buf[r + 3] + c + 0) : _mm512_setzero_pd();
+                __m512d c31 = (nr > 3) ? _mm512_load_pd(buf[r + 3] + c + 8) : _mm512_setzero_pd();
+                __m512d c40 = (nr > 4) ? _mm512_load_pd(buf[r + 4] + c + 0) : _mm512_setzero_pd();
+                __m512d c41 = (nr > 4) ? _mm512_load_pd(buf[r + 4] + c + 8) : _mm512_setzero_pd();
+                __m512d c50 = (nr > 5) ? _mm512_load_pd(buf[r + 5] + c + 0) : _mm512_setzero_pd();
+                __m512d c51 = (nr > 5) ? _mm512_load_pd(buf[r + 5] + c + 8) : _mm512_setzero_pd();
+                __m512d c60 = (nr > 6) ? _mm512_load_pd(buf[r + 6] + c + 0) : _mm512_setzero_pd();
+                __m512d c61 = (nr > 6) ? _mm512_load_pd(buf[r + 6] + c + 8) : _mm512_setzero_pd();
+                __m512d c70 = (nr > 7) ? _mm512_load_pd(buf[r + 7] + c + 0) : _mm512_setzero_pd();
+                __m512d c71 = (nr > 7) ? _mm512_load_pd(buf[r + 7] + c + 8) : _mm512_setzero_pd();
+                for (Py_ssize_t k = 0; k < kb; k++) {
+                    const double* HAPLA_RESTRICT pk = Pp + k * 48 + r;
+                    const double* HAPLA_RESTRICT qk = Qp + k * 48 + c;
+                    __m512d b0 = _mm512_load_pd(qk + 0);
+                    __m512d b1 = _mm512_load_pd(qk + 8);
+                    __m512d a;
+                    a = _mm512_set1_pd(pk[0]); c00 = _mm512_fmadd_pd(a, b0, c00); c01 = _mm512_fmadd_pd(a, b1, c01);
+                    a = _mm512_set1_pd(pk[1]); c10 = _mm512_fmadd_pd(a, b0, c10); c11 = _mm512_fmadd_pd(a, b1, c11);
+                    a = _mm512_set1_pd(pk[2]); c20 = _mm512_fmadd_pd(a, b0, c20); c21 = _mm512_fmadd_pd(a, b1, c21);
+                    a = _mm512_set1_pd(pk[3]); c30 = _mm512_fmadd_pd(a, b0, c30); c31 = _mm512_fmadd_pd(a, b1, c31);
+                    a = _mm512_set1_pd(pk[4]); c40 = _mm512_fmadd_pd(a, b0, c40); c41 = _mm512_fmadd_pd(a, b1, c41);
+                    a = _mm512_set1_pd(pk[5]); c50 = _mm512_fmadd_pd(a, b0, c50); c51 = _mm512_fmadd_pd(a, b1, c51);
+                    a = _mm512_set1_pd(pk[6]); c60 = _mm512_fmadd_pd(a, b0, c60); c61 = _mm512_fmadd_pd(a, b1, c61);
+                    a = _mm512_set1_pd(pk[7]); c70 = _mm512_fmadd_pd(a, b0, c70); c71 = _mm512_fmadd_pd(a, b1, c71);
                 }
-                for (; c < nj; c++) {
-                    const double* q0 = Q + c * K;
-                    __m512d s0 = _mm512_setzero_pd(), s1 = _mm512_setzero_pd();
-                    __m512d s2 = _mm512_setzero_pd(), s3 = _mm512_setzero_pd();
-                    for (Py_ssize_t k = k0; k < k1; k += 8) {
-                        __m512d b0 = _mm512_loadu_pd(q0 + k);
-                        s0 = _mm512_fmadd_pd(_mm512_loadu_pd(p0 + k), b0, s0);
-                        s1 = _mm512_fmadd_pd(_mm512_loadu_pd(p1 + k), b0, s1);
-                        s2 = _mm512_fmadd_pd(_mm512_loadu_pd(p2 + k), b0, s2);
-                        s3 = _mm512_fmadd_pd(_mm512_loadu_pd(p3 + k), b0, s3);
-                    }
-                    buf[r + 0][c] += hapla_r2k_hsum512(s0);
-                    buf[r + 1][c] += hapla_r2k_hsum512(s1);
-                    buf[r + 2][c] += hapla_r2k_hsum512(s2);
-                    buf[r + 3][c] += hapla_r2k_hsum512(s3);
-                }
-            }
-            for (; r < ni; r++) {
-                const double* p0 = P + r * K;
-                for (Py_ssize_t c = 0; c < nj; c++) {
-                    const double* q0 = Q + c * K;
-                    __m512d s = _mm512_setzero_pd();
-                    for (Py_ssize_t k = k0; k < k1; k += 8) {
-                        s = _mm512_fmadd_pd(_mm512_loadu_pd(p0 + k), _mm512_loadu_pd(q0 + k), s);
-                    }
-                    buf[r][c] += hapla_r2k_hsum512(s);
-                }
-            }
-        }
-        if (k8 < K) {
-            for (Py_ssize_t r = 0; r < ni; r++) {
-                const double* p0 = P + r * K;
-                for (Py_ssize_t c = 0; c < nj; c++) {
-                    const double* q0 = Q + c * K;
-                    double d = 0.0;
-                    for (Py_ssize_t k = k8; k < K; k++) d += p0[k] * q0[k];
-                    buf[r][c] += d;
-                }
+                _mm512_store_pd(buf[r + 0] + c + 0, c00); _mm512_store_pd(buf[r + 0] + c + 8, c01);
+                if (nr > 1) { _mm512_store_pd(buf[r + 1] + c + 0, c10); _mm512_store_pd(buf[r + 1] + c + 8, c11); }
+                if (nr > 2) { _mm512_store_pd(buf[r + 2] + c + 0, c20); _mm512_store_pd(buf[r + 2] + c + 8, c21); }
+                if (nr > 3) { _mm512_store_pd(buf[r + 3] + c + 0, c30); _mm512_store_pd(buf[r + 3] + c + 8, c31); }
+                if (nr > 4) { _mm512_store_pd(buf[r + 4] + c + 0, c40); _mm512_store_pd(buf[r + 4] + c + 8, c41); }
+                if (nr > 5) { _mm512_store_pd(buf[r + 5] + c + 0, c50); _mm512_store_pd(buf[r + 5] + c + 8, c51); }
+                if (nr > 6) { _mm512_store_pd(buf[r + 6] + c + 0, c60); _mm512_store_pd(buf[r + 6] + c + 8, c61); }
+                if (nr > 7) { _mm512_store_pd(buf[r + 7] + c + 0, c70); _mm512_store_pd(buf[r + 7] + c + 8, c71); }
             }
         }
     }
     #endif
 
     #if HAPLA_AVX2_FMA
-    HAPLA_TARGET_AVX2_FMA_INL
-    static inline HAPLA_ALWAYS_INLINE double hapla_r2k_hsum256(__m256d v) {
-        __m128d t = _mm_add_pd(_mm256_castpd256_pd128(v), _mm256_extractf128_pd(v, 1));
-        return _mm_cvtsd_f64(_mm_add_sd(t, _mm_unpackhi_pd(t, t)));
-    }
-
     HAPLA_TARGET_AVX2_FMA
-    static void hapla_r2k_gemm_avx2(
-        const double* P,
-        const double* Q,
+    static void hapla_r2k_outer_avx2(
+        const double* HAPLA_RESTRICT Pp,
+        const double* HAPLA_RESTRICT Qp,
         double (* HAPLA_RESTRICT buf)[48],
         Py_ssize_t ni,
         Py_ssize_t nj,
-        Py_ssize_t K
+        Py_ssize_t kb
     ) {
-        Py_ssize_t k4 = K & ~((Py_ssize_t)3);
-        for (Py_ssize_t k0 = 0; k0 < k4; k0 += 512) {
-            Py_ssize_t k1 = (k0 + 512 < k4) ? (k0 + 512) : k4;
-            Py_ssize_t r = 0;
-            for (; r + 4 <= ni; r += 4) {
-                const double* p0 = P + (r + 0) * K;
-                const double* p1 = P + (r + 1) * K;
-                const double* p2 = P + (r + 2) * K;
-                const double* p3 = P + (r + 3) * K;
-                Py_ssize_t c = 0;
-                for (; c + 3 <= nj; c += 3) {
-                    const double* q0 = Q + (c + 0) * K;
-                    const double* q1 = Q + (c + 1) * K;
-                    const double* q2 = Q + (c + 2) * K;
-                    __m256d s00 = _mm256_setzero_pd(), s01 = _mm256_setzero_pd(), s02 = _mm256_setzero_pd();
-                    __m256d s10 = _mm256_setzero_pd(), s11 = _mm256_setzero_pd(), s12 = _mm256_setzero_pd();
-                    __m256d s20 = _mm256_setzero_pd(), s21 = _mm256_setzero_pd(), s22 = _mm256_setzero_pd();
-                    __m256d s30 = _mm256_setzero_pd(), s31 = _mm256_setzero_pd(), s32 = _mm256_setzero_pd();
-                    for (Py_ssize_t k = k0; k < k1; k += 4) {
-                        __m256d b0 = _mm256_loadu_pd(q0 + k);
-                        __m256d b1 = _mm256_loadu_pd(q1 + k);
-                        __m256d b2 = _mm256_loadu_pd(q2 + k);
-                        __m256d a = _mm256_loadu_pd(p0 + k);
-                        s00 = _mm256_fmadd_pd(a, b0, s00);
-                        s01 = _mm256_fmadd_pd(a, b1, s01);
-                        s02 = _mm256_fmadd_pd(a, b2, s02);
-                        a = _mm256_loadu_pd(p1 + k);
-                        s10 = _mm256_fmadd_pd(a, b0, s10);
-                        s11 = _mm256_fmadd_pd(a, b1, s11);
-                        s12 = _mm256_fmadd_pd(a, b2, s12);
-                        a = _mm256_loadu_pd(p2 + k);
-                        s20 = _mm256_fmadd_pd(a, b0, s20);
-                        s21 = _mm256_fmadd_pd(a, b1, s21);
-                        s22 = _mm256_fmadd_pd(a, b2, s22);
-                        a = _mm256_loadu_pd(p3 + k);
-                        s30 = _mm256_fmadd_pd(a, b0, s30);
-                        s31 = _mm256_fmadd_pd(a, b1, s31);
-                        s32 = _mm256_fmadd_pd(a, b2, s32);
-                    }
-                    buf[r + 0][c + 0] += hapla_r2k_hsum256(s00);
-                    buf[r + 0][c + 1] += hapla_r2k_hsum256(s01);
-                    buf[r + 0][c + 2] += hapla_r2k_hsum256(s02);
-                    buf[r + 1][c + 0] += hapla_r2k_hsum256(s10);
-                    buf[r + 1][c + 1] += hapla_r2k_hsum256(s11);
-                    buf[r + 1][c + 2] += hapla_r2k_hsum256(s12);
-                    buf[r + 2][c + 0] += hapla_r2k_hsum256(s20);
-                    buf[r + 2][c + 1] += hapla_r2k_hsum256(s21);
-                    buf[r + 2][c + 2] += hapla_r2k_hsum256(s22);
-                    buf[r + 3][c + 0] += hapla_r2k_hsum256(s30);
-                    buf[r + 3][c + 1] += hapla_r2k_hsum256(s31);
-                    buf[r + 3][c + 2] += hapla_r2k_hsum256(s32);
+        for (Py_ssize_t r = 0; r < ni; r += 4) {
+            Py_ssize_t nr = (ni - r < 4) ? (ni - r) : 4;
+            for (Py_ssize_t c = 0; c < nj; c += 8) {
+                __m256d c00 = _mm256_load_pd(buf[r + 0] + c + 0), c01 = _mm256_load_pd(buf[r + 0] + c + 4);
+                __m256d c10 = (nr > 1) ? _mm256_load_pd(buf[r + 1] + c + 0) : _mm256_setzero_pd();
+                __m256d c11 = (nr > 1) ? _mm256_load_pd(buf[r + 1] + c + 4) : _mm256_setzero_pd();
+                __m256d c20 = (nr > 2) ? _mm256_load_pd(buf[r + 2] + c + 0) : _mm256_setzero_pd();
+                __m256d c21 = (nr > 2) ? _mm256_load_pd(buf[r + 2] + c + 4) : _mm256_setzero_pd();
+                __m256d c30 = (nr > 3) ? _mm256_load_pd(buf[r + 3] + c + 0) : _mm256_setzero_pd();
+                __m256d c31 = (nr > 3) ? _mm256_load_pd(buf[r + 3] + c + 4) : _mm256_setzero_pd();
+                for (Py_ssize_t k = 0; k < kb; k++) {
+                    const double* HAPLA_RESTRICT pk = Pp + k * 48 + r;
+                    const double* HAPLA_RESTRICT qk = Qp + k * 48 + c;
+                    __m256d b0 = _mm256_load_pd(qk + 0);
+                    __m256d b1 = _mm256_load_pd(qk + 4);
+                    __m256d a;
+                    a = _mm256_set1_pd(pk[0]); c00 = _mm256_fmadd_pd(a, b0, c00); c01 = _mm256_fmadd_pd(a, b1, c01);
+                    a = _mm256_set1_pd(pk[1]); c10 = _mm256_fmadd_pd(a, b0, c10); c11 = _mm256_fmadd_pd(a, b1, c11);
+                    a = _mm256_set1_pd(pk[2]); c20 = _mm256_fmadd_pd(a, b0, c20); c21 = _mm256_fmadd_pd(a, b1, c21);
+                    a = _mm256_set1_pd(pk[3]); c30 = _mm256_fmadd_pd(a, b0, c30); c31 = _mm256_fmadd_pd(a, b1, c31);
                 }
-                for (; c < nj; c++) {
-                    const double* q0 = Q + c * K;
-                    __m256d s0 = _mm256_setzero_pd(), s1 = _mm256_setzero_pd();
-                    __m256d s2 = _mm256_setzero_pd(), s3 = _mm256_setzero_pd();
-                    for (Py_ssize_t k = k0; k < k1; k += 4) {
-                        __m256d b0 = _mm256_loadu_pd(q0 + k);
-                        s0 = _mm256_fmadd_pd(_mm256_loadu_pd(p0 + k), b0, s0);
-                        s1 = _mm256_fmadd_pd(_mm256_loadu_pd(p1 + k), b0, s1);
-                        s2 = _mm256_fmadd_pd(_mm256_loadu_pd(p2 + k), b0, s2);
-                        s3 = _mm256_fmadd_pd(_mm256_loadu_pd(p3 + k), b0, s3);
-                    }
-                    buf[r + 0][c] += hapla_r2k_hsum256(s0);
-                    buf[r + 1][c] += hapla_r2k_hsum256(s1);
-                    buf[r + 2][c] += hapla_r2k_hsum256(s2);
-                    buf[r + 3][c] += hapla_r2k_hsum256(s3);
-                }
-            }
-            for (; r < ni; r++) {
-                const double* p0 = P + r * K;
-                for (Py_ssize_t c = 0; c < nj; c++) {
-                    const double* q0 = Q + c * K;
-                    __m256d s = _mm256_setzero_pd();
-                    for (Py_ssize_t k = k0; k < k1; k += 4) {
-                        s = _mm256_fmadd_pd(_mm256_loadu_pd(p0 + k), _mm256_loadu_pd(q0 + k), s);
-                    }
-                    buf[r][c] += hapla_r2k_hsum256(s);
-                }
-            }
-        }
-        if (k4 < K) {
-            for (Py_ssize_t r = 0; r < ni; r++) {
-                const double* p0 = P + r * K;
-                for (Py_ssize_t c = 0; c < nj; c++) {
-                    const double* q0 = Q + c * K;
-                    double d = 0.0;
-                    for (Py_ssize_t k = k4; k < K; k++) d += p0[k] * q0[k];
-                    buf[r][c] += d;
-                }
+                _mm256_store_pd(buf[r + 0] + c + 0, c00); _mm256_store_pd(buf[r + 0] + c + 4, c01);
+                if (nr > 1) { _mm256_store_pd(buf[r + 1] + c + 0, c10); _mm256_store_pd(buf[r + 1] + c + 4, c11); }
+                if (nr > 2) { _mm256_store_pd(buf[r + 2] + c + 0, c20); _mm256_store_pd(buf[r + 2] + c + 4, c21); }
+                if (nr > 3) { _mm256_store_pd(buf[r + 3] + c + 0, c30); _mm256_store_pd(buf[r + 3] + c + 4, c31); }
             }
         }
     }
@@ -2534,167 +2416,95 @@ cdef extern from *:
         Py_ssize_t ni,
         Py_ssize_t nj,
         Py_ssize_t K,
+        Py_ssize_t ldP,
+        Py_ssize_t ldQ,
         int simd_lvl
     ) {
-        #if HAPLA_AVX512
-        if (simd_lvl >= 2 && K >= 8) {
-            hapla_r2k_gemm_avx512(P, Q, buf, ni, nj, K);
-            return;
-        }
-        #endif
-        #if HAPLA_AVX2_FMA
-        if (simd_lvl >= 1 && K >= 4) {
-            hapla_r2k_gemm_avx2(P, Q, buf, ni, nj, K);
-            return;
-        }
-        #else
         (void)simd_lvl;
-        #endif
-        #if HAPLA_NEON
-        Py_ssize_t k2 = K & ~((Py_ssize_t)1);
-        for (Py_ssize_t k0 = 0; k0 < k2; k0 += 512) {
-            Py_ssize_t k1 = (k0 + 512 < k2) ? (k0 + 512) : k2;
-            Py_ssize_t r = 0;
-            for (; r + 4 <= ni; r += 4) {
-                const double* p0 = P + (r + 0) * K;
-                const double* p1 = P + (r + 1) * K;
-                const double* p2 = P + (r + 2) * K;
-                const double* p3 = P + (r + 3) * K;
-                Py_ssize_t c = 0;
-                for (; c + 4 <= nj; c += 4) {
-                    const double* q0 = Q + (c + 0) * K;
-                    const double* q1 = Q + (c + 1) * K;
-                    const double* q2 = Q + (c + 2) * K;
-                    const double* q3 = Q + (c + 3) * K;
+        HAPLA_ALIGN(64) double Pp[64 * 48];
+        HAPLA_ALIGN(64) double Qp[64 * 48];
+        for (Py_ssize_t k0 = 0; k0 < K; k0 += 64) {
+            Py_ssize_t kb = (K - k0 < 64) ? (K - k0) : 64;
+            hapla_r2k_pack_block(P, ni, k0, kb, ldP, Pp);
+            hapla_r2k_pack_block(Q, nj, k0, kb, ldQ, Qp);
+            #if HAPLA_AVX512
+            if (simd_lvl >= 2) {
+                hapla_r2k_outer_avx512(Pp, Qp, buf, ni, nj, kb);
+                continue;
+            }
+            #endif
+            #if HAPLA_AVX2_FMA
+            if (simd_lvl >= 1) {
+                hapla_r2k_outer_avx2(Pp, Qp, buf, ni, nj, kb);
+                continue;
+            }
+            #endif
+            #if HAPLA_NEON
+            for (Py_ssize_t r = 0; r < ni; r += 4) {
+                Py_ssize_t nr = (ni - r < 4) ? (ni - r) : 4;
+                for (Py_ssize_t c = 0; c < nj; c += 8) {
                     float64x2_t z = vdupq_n_f64(0.0);
-                    float64x2_t s00 = z, s01 = z, s02 = z, s03 = z;
-                    float64x2_t s10 = z, s11 = z, s12 = z, s13 = z;
-                    float64x2_t s20 = z, s21 = z, s22 = z, s23 = z;
-                    float64x2_t s30 = z, s31 = z, s32 = z, s33 = z;
-                    for (Py_ssize_t k = k0; k < k1; k += 2) {
-                        float64x2_t b0 = vld1q_f64(q0 + k);
-                        float64x2_t b1 = vld1q_f64(q1 + k);
-                        float64x2_t b2 = vld1q_f64(q2 + k);
-                        float64x2_t b3 = vld1q_f64(q3 + k);
-                        float64x2_t a = vld1q_f64(p0 + k);
-                        s00 = vfmaq_f64(s00, a, b0); s01 = vfmaq_f64(s01, a, b1);
-                        s02 = vfmaq_f64(s02, a, b2); s03 = vfmaq_f64(s03, a, b3);
-                        a = vld1q_f64(p1 + k);
-                        s10 = vfmaq_f64(s10, a, b0); s11 = vfmaq_f64(s11, a, b1);
-                        s12 = vfmaq_f64(s12, a, b2); s13 = vfmaq_f64(s13, a, b3);
-                        a = vld1q_f64(p2 + k);
-                        s20 = vfmaq_f64(s20, a, b0); s21 = vfmaq_f64(s21, a, b1);
-                        s22 = vfmaq_f64(s22, a, b2); s23 = vfmaq_f64(s23, a, b3);
-                        a = vld1q_f64(p3 + k);
-                        s30 = vfmaq_f64(s30, a, b0); s31 = vfmaq_f64(s31, a, b1);
-                        s32 = vfmaq_f64(s32, a, b2); s33 = vfmaq_f64(s33, a, b3);
+                    float64x2_t c00 = vld1q_f64(buf[r + 0] + c + 0), c01 = vld1q_f64(buf[r + 0] + c + 2);
+                    float64x2_t c02 = vld1q_f64(buf[r + 0] + c + 4), c03 = vld1q_f64(buf[r + 0] + c + 6);
+                    float64x2_t c10 = (nr > 1) ? vld1q_f64(buf[r + 1] + c + 0) : z;
+                    float64x2_t c11 = (nr > 1) ? vld1q_f64(buf[r + 1] + c + 2) : z;
+                    float64x2_t c12 = (nr > 1) ? vld1q_f64(buf[r + 1] + c + 4) : z;
+                    float64x2_t c13 = (nr > 1) ? vld1q_f64(buf[r + 1] + c + 6) : z;
+                    float64x2_t c20 = (nr > 2) ? vld1q_f64(buf[r + 2] + c + 0) : z;
+                    float64x2_t c21 = (nr > 2) ? vld1q_f64(buf[r + 2] + c + 2) : z;
+                    float64x2_t c22 = (nr > 2) ? vld1q_f64(buf[r + 2] + c + 4) : z;
+                    float64x2_t c23 = (nr > 2) ? vld1q_f64(buf[r + 2] + c + 6) : z;
+                    float64x2_t c30 = (nr > 3) ? vld1q_f64(buf[r + 3] + c + 0) : z;
+                    float64x2_t c31 = (nr > 3) ? vld1q_f64(buf[r + 3] + c + 2) : z;
+                    float64x2_t c32 = (nr > 3) ? vld1q_f64(buf[r + 3] + c + 4) : z;
+                    float64x2_t c33 = (nr > 3) ? vld1q_f64(buf[r + 3] + c + 6) : z;
+                    for (Py_ssize_t k = 0; k < kb; k++) {
+                        const double* HAPLA_RESTRICT pk = Pp + k * 48 + r;
+                        const double* HAPLA_RESTRICT qk = Qp + k * 48 + c;
+                        float64x2_t b0 = vld1q_f64(qk + 0), b1 = vld1q_f64(qk + 2);
+                        float64x2_t b2 = vld1q_f64(qk + 4), b3 = vld1q_f64(qk + 6);
+                        float64x2_t a;
+                        a = vdupq_n_f64(pk[0]);
+                        c00 = vfmaq_f64(c00, a, b0); c01 = vfmaq_f64(c01, a, b1);
+                        c02 = vfmaq_f64(c02, a, b2); c03 = vfmaq_f64(c03, a, b3);
+                        a = vdupq_n_f64(pk[1]);
+                        c10 = vfmaq_f64(c10, a, b0); c11 = vfmaq_f64(c11, a, b1);
+                        c12 = vfmaq_f64(c12, a, b2); c13 = vfmaq_f64(c13, a, b3);
+                        a = vdupq_n_f64(pk[2]);
+                        c20 = vfmaq_f64(c20, a, b0); c21 = vfmaq_f64(c21, a, b1);
+                        c22 = vfmaq_f64(c22, a, b2); c23 = vfmaq_f64(c23, a, b3);
+                        a = vdupq_n_f64(pk[3]);
+                        c30 = vfmaq_f64(c30, a, b0); c31 = vfmaq_f64(c31, a, b1);
+                        c32 = vfmaq_f64(c32, a, b2); c33 = vfmaq_f64(c33, a, b3);
                     }
-                    buf[r + 0][c + 0] += vaddvq_f64(s00); buf[r + 0][c + 1] += vaddvq_f64(s01);
-                    buf[r + 0][c + 2] += vaddvq_f64(s02); buf[r + 0][c + 3] += vaddvq_f64(s03);
-                    buf[r + 1][c + 0] += vaddvq_f64(s10); buf[r + 1][c + 1] += vaddvq_f64(s11);
-                    buf[r + 1][c + 2] += vaddvq_f64(s12); buf[r + 1][c + 3] += vaddvq_f64(s13);
-                    buf[r + 2][c + 0] += vaddvq_f64(s20); buf[r + 2][c + 1] += vaddvq_f64(s21);
-                    buf[r + 2][c + 2] += vaddvq_f64(s22); buf[r + 2][c + 3] += vaddvq_f64(s23);
-                    buf[r + 3][c + 0] += vaddvq_f64(s30); buf[r + 3][c + 1] += vaddvq_f64(s31);
-                    buf[r + 3][c + 2] += vaddvq_f64(s32); buf[r + 3][c + 3] += vaddvq_f64(s33);
-                }
-                for (; c < nj; c++) {
-                    const double* q0 = Q + c * K;
-                    float64x2_t z = vdupq_n_f64(0.0);
-                    float64x2_t s0 = z, s1 = z, s2 = z, s3 = z;
-                    for (Py_ssize_t k = k0; k < k1; k += 2) {
-                        float64x2_t b0 = vld1q_f64(q0 + k);
-                        s0 = vfmaq_f64(s0, vld1q_f64(p0 + k), b0);
-                        s1 = vfmaq_f64(s1, vld1q_f64(p1 + k), b0);
-                        s2 = vfmaq_f64(s2, vld1q_f64(p2 + k), b0);
-                        s3 = vfmaq_f64(s3, vld1q_f64(p3 + k), b0);
+                    vst1q_f64(buf[r + 0] + c + 0, c00); vst1q_f64(buf[r + 0] + c + 2, c01);
+                    vst1q_f64(buf[r + 0] + c + 4, c02); vst1q_f64(buf[r + 0] + c + 6, c03);
+                    if (nr > 1) {
+                        vst1q_f64(buf[r + 1] + c + 0, c10); vst1q_f64(buf[r + 1] + c + 2, c11);
+                        vst1q_f64(buf[r + 1] + c + 4, c12); vst1q_f64(buf[r + 1] + c + 6, c13);
                     }
-                    buf[r + 0][c] += vaddvq_f64(s0); buf[r + 1][c] += vaddvq_f64(s1);
-                    buf[r + 2][c] += vaddvq_f64(s2); buf[r + 3][c] += vaddvq_f64(s3);
-                }
-            }
-            for (; r < ni; r++) {
-                const double* p0 = P + r * K;
-                for (Py_ssize_t c = 0; c < nj; c++) {
-                    const double* q0 = Q + c * K;
-                    float64x2_t s = vdupq_n_f64(0.0);
-                    for (Py_ssize_t k = k0; k < k1; k += 2) {
-                        s = vfmaq_f64(s, vld1q_f64(p0 + k), vld1q_f64(q0 + k));
+                    if (nr > 2) {
+                        vst1q_f64(buf[r + 2] + c + 0, c20); vst1q_f64(buf[r + 2] + c + 2, c21);
+                        vst1q_f64(buf[r + 2] + c + 4, c22); vst1q_f64(buf[r + 2] + c + 6, c23);
                     }
-                    buf[r][c] += vaddvq_f64(s);
+                    if (nr > 3) {
+                        vst1q_f64(buf[r + 3] + c + 0, c30); vst1q_f64(buf[r + 3] + c + 2, c31);
+                        vst1q_f64(buf[r + 3] + c + 4, c32); vst1q_f64(buf[r + 3] + c + 6, c33);
+                    }
                 }
             }
+            #else
+            for (Py_ssize_t k = 0; k < kb; k++) {
+                const double* HAPLA_RESTRICT pk = Pp + k * 48;
+                const double* HAPLA_RESTRICT qk = Qp + k * 48;
+                for (Py_ssize_t r = 0; r < ni; r++) {
+                    double a = pk[r];
+                    double* HAPLA_RESTRICT br = buf[r];
+                    for (Py_ssize_t c = 0; c < nj; c++) br[c] += a * qk[c];
+                }
+            }
+            #endif
         }
-        if (K & 1) {
-            for (Py_ssize_t r = 0; r < ni; r++) {
-                double pr = P[r * K + (K - 1)];
-                for (Py_ssize_t c = 0; c < nj; c++) buf[r][c] += pr * Q[c * K + (K - 1)];
-            }
-        }
-        #else
-        for (Py_ssize_t k0 = 0; k0 < K; k0 += 512) {
-            Py_ssize_t k1 = (k0 + 512 < K) ? (k0 + 512) : K;
-            Py_ssize_t r = 0;
-            for (; r + 4 <= ni; r += 4) {
-                const double* p0 = P + (r + 0) * K;
-                const double* p1 = P + (r + 1) * K;
-                const double* p2 = P + (r + 2) * K;
-                const double* p3 = P + (r + 3) * K;
-                Py_ssize_t c = 0;
-                for (; c + 4 <= nj; c += 4) {
-                    const double* q0 = Q + (c + 0) * K;
-                    const double* q1 = Q + (c + 1) * K;
-                    const double* q2 = Q + (c + 2) * K;
-                    const double* q3 = Q + (c + 3) * K;
-                    double s00 = buf[r + 0][c + 0], s01 = buf[r + 0][c + 1];
-                    double s02 = buf[r + 0][c + 2], s03 = buf[r + 0][c + 3];
-                    double s10 = buf[r + 1][c + 0], s11 = buf[r + 1][c + 1];
-                    double s12 = buf[r + 1][c + 2], s13 = buf[r + 1][c + 3];
-                    double s20 = buf[r + 2][c + 0], s21 = buf[r + 2][c + 1];
-                    double s22 = buf[r + 2][c + 2], s23 = buf[r + 2][c + 3];
-                    double s30 = buf[r + 3][c + 0], s31 = buf[r + 3][c + 1];
-                    double s32 = buf[r + 3][c + 2], s33 = buf[r + 3][c + 3];
-                    for (Py_ssize_t k = k0; k < k1; k++) {
-                        double a0 = p0[k], a1 = p1[k], a2 = p2[k], a3 = p3[k];
-                        double b0 = q0[k], b1 = q1[k], b2 = q2[k], b3 = q3[k];
-                        s00 += a0 * b0; s01 += a0 * b1; s02 += a0 * b2; s03 += a0 * b3;
-                        s10 += a1 * b0; s11 += a1 * b1; s12 += a1 * b2; s13 += a1 * b3;
-                        s20 += a2 * b0; s21 += a2 * b1; s22 += a2 * b2; s23 += a2 * b3;
-                        s30 += a3 * b0; s31 += a3 * b1; s32 += a3 * b2; s33 += a3 * b3;
-                    }
-                    buf[r + 0][c + 0] = s00; buf[r + 0][c + 1] = s01;
-                    buf[r + 0][c + 2] = s02; buf[r + 0][c + 3] = s03;
-                    buf[r + 1][c + 0] = s10; buf[r + 1][c + 1] = s11;
-                    buf[r + 1][c + 2] = s12; buf[r + 1][c + 3] = s13;
-                    buf[r + 2][c + 0] = s20; buf[r + 2][c + 1] = s21;
-                    buf[r + 2][c + 2] = s22; buf[r + 2][c + 3] = s23;
-                    buf[r + 3][c + 0] = s30; buf[r + 3][c + 1] = s31;
-                    buf[r + 3][c + 2] = s32; buf[r + 3][c + 3] = s33;
-                }
-                for (; c < nj; c++) {
-                    const double* q0 = Q + c * K;
-                    double s0 = buf[r + 0][c], s1 = buf[r + 1][c];
-                    double s2 = buf[r + 2][c], s3 = buf[r + 3][c];
-                    for (Py_ssize_t k = k0; k < k1; k++) {
-                        double b0 = q0[k];
-                        s0 += p0[k] * b0; s1 += p1[k] * b0;
-                        s2 += p2[k] * b0; s3 += p3[k] * b0;
-                    }
-                    buf[r + 0][c] = s0; buf[r + 1][c] = s1;
-                    buf[r + 2][c] = s2; buf[r + 3][c] = s3;
-                }
-            }
-            for (; r < ni; r++) {
-                const double* p0 = P + r * K;
-                for (Py_ssize_t c = 0; c < nj; c++) {
-                    const double* q0 = Q + c * K;
-                    double s = buf[r][c];
-                    for (Py_ssize_t k = k0; k < k1; k++) s += p0[k] * q0[k];
-                    buf[r][c] = s;
-                }
-            }
-        }
-        #endif
     }
 
     static void hapla_add_sym_rank2k(
@@ -2703,6 +2513,8 @@ cdef extern from *:
         const double* R,
         Py_ssize_t N,
         Py_ssize_t K,
+        Py_ssize_t ldL,
+        Py_ssize_t ldR,
         int simd_lvl
     ) {
         if (N <= 0 || K <= 0) return;
@@ -2718,14 +2530,12 @@ cdef extern from *:
             while (rv * (rv + 1) / 2 > u) rv--;
             Py_ssize_t bi = nb - 1 - rv;
             Py_ssize_t bj = bi + (u - rv * (rv + 1) / 2);
-            double buf[48][48];
+            HAPLA_ALIGN(64) double buf[48][48];
             Py_ssize_t i0 = bi * 48;
             Py_ssize_t ni = (N - i0 < 48) ? (N - i0) : 48;
             if (bi == bj) {
-                for (Py_ssize_t r = 0; r < ni; r++) {
-                    for (Py_ssize_t c = 0; c < ni; c++) buf[r][c] = 0.0;
-                }
-                hapla_r2k_gemm(L + i0 * K, R + i0 * K, buf, ni, ni, K, simd_lvl);
+                memset(buf, 0, (size_t)ni * 48u * sizeof(double));
+                hapla_r2k_gemm(L + i0 * ldL, R + i0 * ldR, buf, ni, ni, K, ldL, ldR, simd_lvl);
                 for (Py_ssize_t r = 0; r < ni; r++) {
                     A[(i0 + r) * N + (i0 + r)] += 2.0 * buf[r][r];
                     for (Py_ssize_t c = r + 1; c < ni; c++) {
@@ -2737,11 +2547,9 @@ cdef extern from *:
             } else {
                 Py_ssize_t j0 = bj * 48;
                 Py_ssize_t nj = (N - j0 < 48) ? (N - j0) : 48;
-                for (Py_ssize_t r = 0; r < ni; r++) {
-                    for (Py_ssize_t c = 0; c < nj; c++) buf[r][c] = 0.0;
-                }
-                hapla_r2k_gemm(L + i0 * K, R + j0 * K, buf, ni, nj, K, simd_lvl);
-                hapla_r2k_gemm(R + i0 * K, L + j0 * K, buf, ni, nj, K, simd_lvl);
+                memset(buf, 0, (size_t)ni * 48u * sizeof(double));
+                hapla_r2k_gemm(L + i0 * ldL, R + j0 * ldR, buf, ni, nj, K, ldL, ldR, simd_lvl);
+                hapla_r2k_gemm(R + i0 * ldR, L + j0 * ldL, buf, ni, nj, K, ldR, ldL, simd_lvl);
                 for (Py_ssize_t r = 0; r < ni; r++) {
                     double* HAPLA_RESTRICT ar = A + (i0 + r) * N + j0;
                     for (Py_ssize_t c = 0; c < nj; c++) ar[c] += buf[r][c];
@@ -2750,6 +2558,37 @@ cdef extern from *:
                     double* HAPLA_RESTRICT ac = A + (j0 + c) * N + i0;
                     for (Py_ssize_t r = 0; r < ni; r++) ac[r] += buf[r][c];
                 }
+            }
+        }
+    }
+
+    // Parallel B = C @ U for symmetric/dense C (N x N) and skinny U (N x R)
+    static void hapla_sym_matmul(
+        const double* HAPLA_RESTRICT C,
+        const double* HAPLA_RESTRICT U,
+        double* HAPLA_RESTRICT B,
+        Py_ssize_t N,
+        Py_ssize_t R
+    ) {
+        if (N <= 0 || R <= 0) return;
+        int use_par = (N >= 64 && N * N * R >= 262144);
+        (void)use_par;
+        #pragma omp parallel for schedule(static) if (use_par)
+        for (Py_ssize_t i = 0; i < N; i++) {
+            const double* HAPLA_RESTRICT ci = C + i * N;
+            double* HAPLA_RESTRICT bi = B + i * R;
+            memset(bi, 0, (size_t)R * sizeof(double));
+            for (Py_ssize_t j = 0; j < N; j++) {
+                double cij = ci[j];
+                const double* HAPLA_RESTRICT uj = U + j * R;
+                Py_ssize_t r = 0;
+                #if HAPLA_NEON
+                float64x2_t vc = vdupq_n_f64(cij);
+                for (; r + 2 <= R; r += 2) {
+                    vst1q_f64(bi + r, vfmaq_f64(vld1q_f64(bi + r), vc, vld1q_f64(uj + r)));
+                }
+                #endif
+                for (; r < R; r++) bi[r] += cij * uj[r];
             }
         }
     }
@@ -2803,12 +2642,17 @@ cdef extern from *:
         }
     }
 
-    static void hapla_correlation(
+    static int hapla_correlation(
         double* __restrict__ C,
         const double* __restrict__ d,
         Py_ssize_t N
     ) {
-        if (N <= 0) return;
+        if (N <= 0) return 0;
+        double* inv_d = (double*)malloc((size_t)N * sizeof(double));
+        if (!inv_d) return -1;
+        for (Py_ssize_t i = 0; i < N; i++) {
+            inv_d[i] = (d[i] > 0.0) ? (1.0 / d[i]) : 0.0;
+        }
         Py_ssize_t nb = (N + 63) / 64;
         int use_par = (N >= 256);
         (void)use_par;
@@ -2817,15 +2661,13 @@ cdef extern from *:
             double buf[64][64];
             Py_ssize_t i0 = bi * 64;
             Py_ssize_t ni = (N - i0 < 64) ? (N - i0) : 64;
-            // Diagonal tile
             for (Py_ssize_t r = 0; r < ni; r++) {
-                double di = d[i0 + r];
-                if (di > 0.0) {
-                    double inv_di = 1.0 / di;
+                double inv_di = inv_d[i0 + r];
+                if (inv_di > 0.0) {
                     buf[r][r] = 1.0;
                     for (Py_ssize_t c = r + 1; c < ni; c++) {
-                        double dj = d[i0 + c];
-                        double val = (dj > 0.0) ? (C[(i0 + r) * N + (i0 + c)] * (inv_di / dj)) : 0.0;
+                        double inv_dj = inv_d[i0 + c];
+                        double val = (inv_dj > 0.0) ? (C[(i0 + r) * N + (i0 + c)] * (inv_di * inv_dj)) : 0.0;
                         buf[r][c] = val;
                         buf[c][r] = val;
                     }
@@ -2840,18 +2682,16 @@ cdef extern from *:
                 double* __restrict__ cr = C + (i0 + r) * N + i0;
                 for (Py_ssize_t c = 0; c < ni; c++) cr[c] = buf[r][c];
             }
-            // Off-diagonal upper tiles and their transposed lower counterparts
             for (Py_ssize_t bj = bi + 1; bj < nb; bj++) {
                 Py_ssize_t j0 = bj * 64;
                 Py_ssize_t nj = (N - j0 < 64) ? (N - j0) : 64;
+                const double* __restrict__ idj = inv_d + j0;
                 for (Py_ssize_t r = 0; r < ni; r++) {
-                    double di = d[i0 + r];
+                    double inv_di = inv_d[i0 + r];
                     double* __restrict__ cr = C + (i0 + r) * N + j0;
-                    if (di > 0.0) {
-                        double inv_di = 1.0 / di;
+                    if (inv_di > 0.0) {
                         for (Py_ssize_t c = 0; c < nj; c++) {
-                            double dj = d[j0 + c];
-                            double val = (dj > 0.0) ? (cr[c] * (inv_di / dj)) : 0.0;
+                            double val = (idj[c] > 0.0) ? (cr[c] * (inv_di * idj[c])) : 0.0;
                             cr[c] = val;
                             buf[r][c] = val;
                         }
@@ -2868,35 +2708,64 @@ cdef extern from *:
                 }
             }
         }
+        free(inv_d);
+        return 0;
     }
 
-    // 2-pass Modified Gram-Schmidt for well-conditioned tall matrices (N > K):
-    // returns 1 if well-conditioned, 0 if ill-conditioned/rank-deficient, -1 on OOM
-    static int hapla_mgs2_qr(
-        const double* __restrict__ D,
+    // Exact upper-triangular Frobenius condition bound proving full numerical rank of R
+    static inline int hapla_r_full_rank_proof(
+        const double* HAPLA_RESTRICT R,
         Py_ssize_t N,
         Py_ssize_t K,
-        double* __restrict__ Q_out,
-        double* __restrict__ R_out
+        double* HAPLA_RESTRICT Rinv
     ) {
-        double* U = (double*)malloc((size_t)K * (size_t)N * sizeof(double));
-        if (!U) return -1;
-        memset(R_out, 0, (size_t)K * (size_t)K * sizeof(double));
-        for (Py_ssize_t j = 0; j < K; j++) {
-            double* __restrict__ uj = U + j * N;
-            for (Py_ssize_t i = 0; i < N; i++) uj[i] = D[i * K + j];
+        double frob_r2 = 0.0, frob_ri2 = 0.0;
+        for (Py_ssize_t i = 0; i < K; i++) {
+            double rii = R[i * K + i];
+            if (!(rii > 0.0) || !isfinite(rii)) return 0;
+            for (Py_ssize_t j = i; j < K; j++) {
+                double v = R[i * K + j];
+                frob_r2 += v * v;
+            }
         }
+        for (Py_ssize_t j = 0; j < K; j++) {
+            double diag = 1.0 / R[j * K + j];
+            Rinv[j * K + j] = diag;
+            frob_ri2 += diag * diag;
+            for (Py_ssize_t i = j - 1; i >= 0; i--) {
+                double s = 0.0;
+                for (Py_ssize_t l = i + 1; l <= j; l++) s += R[i * K + l] * Rinv[l * K + j];
+                double v = -s / R[i * K + i];
+                Rinv[i * K + j] = v;
+                frob_ri2 += v * v;
+            }
+        }
+        double bound = sqrt(frob_r2) * sqrt(frob_ri2);
+        double dim = (double)((N > K) ? N : K);
+        double limit = 0.5 / (2.220446049250313e-16 * dim);
+        return (isfinite(bound) && bound < limit) ? 1 : 0;
+    }
+
+    // 2-pass MGS on column-major U (K x N) in-place; returns 2=proven full rank, 1=well-cond, 0=ill-cond
+    static int hapla_mgs2_inplace(
+        double* HAPLA_RESTRICT U,
+        Py_ssize_t N,
+        Py_ssize_t K,
+        double* HAPLA_RESTRICT R_out,
+        double* HAPLA_RESTRICT Rinv
+    ) {
+        memset(R_out, 0, (size_t)K * (size_t)K * sizeof(double));
         double max_norm = 0.0;
         for (Py_ssize_t j = 0; j < K; j++) {
-            double* __restrict__ uj = U + j * N;
+            double* HAPLA_RESTRICT uj = U + j * N;
             double s0 = 0.0;
             for (Py_ssize_t i = 0; i < N; i++) s0 += uj[i] * uj[i];
             double n0 = sqrt(s0);
-            if (!(n0 > 0.0) || !isfinite(n0)) { free(U); return 0; }
+            if (!(n0 > 0.0) || !isfinite(n0)) return 0;
             if (n0 > max_norm) max_norm = n0;
             for (int pass = 0; pass < 2; pass++) {
                 for (Py_ssize_t k = 0; k < j; k++) {
-                    const double* __restrict__ uk = U + k * N;
+                    const double* HAPLA_RESTRICT uk = U + k * N;
                     double dot = 0.0;
                     for (Py_ssize_t i = 0; i < N; i++) dot += uk[i] * uj[i];
                     R_out[k * K + j] += dot;
@@ -2906,20 +2775,487 @@ cdef extern from *:
             double s1 = 0.0;
             for (Py_ssize_t i = 0; i < N; i++) s1 += uj[i] * uj[i];
             double n1 = sqrt(s1);
-            if (!(n1 > 1e-4 * max_norm) || !isfinite(n1)) {
-                free(U);
-                return 0;
-            }
+            if (!(n1 > 1e-4 * max_norm) || !isfinite(n1)) return 0;
             R_out[j * K + j] = n1;
             double inv = 1.0 / n1;
             for (Py_ssize_t i = 0; i < N; i++) uj[i] *= inv;
         }
-        for (Py_ssize_t i = 0; i < N; i++) {
-            double* __restrict__ qi = Q_out + i * K;
-            for (Py_ssize_t j = 0; j < K; j++) qi[j] = U[j * N + i];
+        if (Rinv != NULL && hapla_r_full_rank_proof(R_out, N, K, Rinv)) return 2;
+        return 1;
+    }
+
+    // 2-pass Modified Gram-Schmidt for well-conditioned tall matrices (N > K):
+    // returns 2 if proven full rank, 1 if well-conditioned, 0 if ill-conditioned, -1 on OOM
+    static int hapla_mgs2_qr(
+        const double* __restrict__ D,
+        Py_ssize_t N,
+        Py_ssize_t K,
+        double* __restrict__ Q_out,
+        double* __restrict__ R_out
+    ) {
+        double* U = (double*)malloc((size_t)K * (size_t)N * sizeof(double));
+        double* Rinv = (double*)malloc((size_t)K * (size_t)K * sizeof(double));
+        if (!U || !Rinv) {
+            free(U); free(Rinv);
+            return -1;
+        }
+        for (Py_ssize_t j = 0; j < K; j++) {
+            double* __restrict__ uj = U + j * N;
+            for (Py_ssize_t i = 0; i < N; i++) uj[i] = D[i * K + j];
+        }
+        int status = hapla_mgs2_inplace(U, N, K, R_out, Rinv);
+        if (status > 0) {
+            for (Py_ssize_t i = 0; i < N; i++) {
+                double* __restrict__ qi = Q_out + i * K;
+                for (Py_ssize_t j = 0; j < K; j++) qi[j] = U[j * N + i];
+            }
         }
         free(U);
-        return 1;
+        free(Rinv);
+        return status;
+    }
+
+    // SIMD missing-sample extraction for one window (count if idx_out == NULL, else fill + hash)
+    static inline uint64_t hapla_hash_mix(uint64_t h, uint64_t x) {
+        h ^= x + UINT64_C(0x9e3779b97f4a7c15) + (h << 6) + (h >> 2);
+        return h;
+    }
+
+    #if HAPLA_AVX2
+    HAPLA_TARGET_AVX2
+    static Py_ssize_t hapla_scan_miss_avx2(
+        const uint8_t* HAPLA_RESTRICT z,
+        Py_ssize_t N,
+        uint32_t* HAPLA_RESTRICT idx_out,
+        uint8_t* HAPLA_RESTRICT h_out,
+        uint64_t* HAPLA_RESTRICT hash_out
+    ) {
+        const __m256i v255 = _mm256_set1_epi8((char)255);
+        Py_ssize_t pos = 0, i = 0;
+        uint64_t hsh = UINT64_C(0xcbf29ce484222325);
+        for (; i + 16 <= N; i += 16) {
+            uint32_t mask = (uint32_t)_mm256_movemask_epi8(
+                _mm256_cmpeq_epi8(_mm256_loadu_si256((const __m256i*)(z + 2 * i)), v255)
+            );
+            if (!mask) continue;
+            for (Py_ssize_t d = 0; d < 16; d++) {
+                uint32_t pair = (mask >> (2 * d)) & 3u;
+                if (pair) {
+                    if (idx_out != NULL) {
+                        uint8_t hv = (uint8_t)(2u - (pair & 1u) - (pair >> 1));
+                        uint32_t si = (uint32_t)(i + d);
+                        idx_out[pos] = si;
+                        h_out[pos] = hv;
+                        hsh = hapla_hash_mix(hsh, ((uint64_t)si << 8) | (uint64_t)hv);
+                    }
+                    pos++;
+                }
+            }
+        }
+        for (; i < N; i++) {
+            uint8_t a = z[2 * i], b = z[2 * i + 1];
+            if (a == 255u || b == 255u) {
+                if (idx_out != NULL) {
+                    uint8_t hv = (uint8_t)((a != 255u) + (b != 255u));
+                    idx_out[pos] = (uint32_t)i;
+                    h_out[pos] = hv;
+                    hsh = hapla_hash_mix(hsh, ((uint64_t)(uint32_t)i << 8) | (uint64_t)hv);
+                }
+                pos++;
+            }
+        }
+        if (hash_out != NULL) *hash_out = hapla_hash_mix(hsh, (uint64_t)pos);
+        return pos;
+    }
+    #endif
+
+    static Py_ssize_t hapla_scan_miss_default(
+        const uint8_t* HAPLA_RESTRICT z,
+        Py_ssize_t N,
+        uint32_t* HAPLA_RESTRICT idx_out,
+        uint8_t* HAPLA_RESTRICT h_out,
+        uint64_t* HAPLA_RESTRICT hash_out
+    ) {
+        Py_ssize_t pos = 0, i = 0;
+        uint64_t hsh = UINT64_C(0xcbf29ce484222325);
+        #if HAPLA_NEON
+        const uint8x16_t v255 = vdupq_n_u8(255);
+        for (; i + 8 <= N; i += 8) {
+            if (!vmaxvq_u8(vceqq_u8(vld1q_u8(z + 2 * i), v255))) continue;
+            for (Py_ssize_t d = 0; d < 8; d++) {
+                uint8_t a = z[2 * (i + d)], b = z[2 * (i + d) + 1];
+                if (a == 255u || b == 255u) {
+                    if (idx_out != NULL) {
+                        uint8_t hv = (uint8_t)((a != 255u) + (b != 255u));
+                        uint32_t si = (uint32_t)(i + d);
+                        idx_out[pos] = si;
+                        h_out[pos] = hv;
+                        hsh = hapla_hash_mix(hsh, ((uint64_t)si << 8) | (uint64_t)hv);
+                    }
+                    pos++;
+                }
+            }
+        }
+        #endif
+        for (; i < N; i++) {
+            uint8_t a = z[2 * i], b = z[2 * i + 1];
+            if (a == 255u || b == 255u) {
+                if (idx_out != NULL) {
+                    uint8_t hv = (uint8_t)((a != 255u) + (b != 255u));
+                    idx_out[pos] = (uint32_t)i;
+                    h_out[pos] = hv;
+                    hsh = hapla_hash_mix(hsh, ((uint64_t)(uint32_t)i << 8) | (uint64_t)hv);
+                }
+                pos++;
+            }
+        }
+        if (hash_out != NULL) *hash_out = hapla_hash_mix(hsh, (uint64_t)pos);
+        return pos;
+    }
+
+    static inline Py_ssize_t hapla_scan_miss(
+        const uint8_t* HAPLA_RESTRICT z,
+        Py_ssize_t N,
+        uint32_t* HAPLA_RESTRICT idx_out,
+        uint8_t* HAPLA_RESTRICT h_out,
+        uint64_t* HAPLA_RESTRICT hash_out,
+        int use_avx2
+    ) {
+        (void)use_avx2;
+        #if HAPLA_AVX2
+        if (use_avx2) return hapla_scan_miss_avx2(z, N, idx_out, h_out, hash_out);
+        #endif
+        return hapla_scan_miss_default(z, N, idx_out, h_out, hash_out);
+    }
+
+    // Batched parallel evaluation of independent missingness patterns directly into staging buffers
+    static int hapla_eval_patterns(
+        const uint8_t* const* Z_list,
+        const int64_t* const* c_list,
+        const double* HAPLA_RESTRICT Q_T,
+        Py_ssize_t N,
+        Py_ssize_t K,
+        Py_ssize_t n_pat,
+        const int64_t* HAPLA_RESTRICT pat_m_off,
+        const uint32_t* HAPLA_RESTRICT pat_m_idx,
+        const uint8_t* HAPLA_RESTRICT pat_m_h,
+        const int64_t* HAPLA_RESTRICT pat_w_off,
+        const int32_t* HAPLA_RESTRICT pat_f,
+        const int64_t* HAPLA_RESTRICT pat_w,
+        double* HAPLA_RESTRICT buf_LC,
+        double* HAPLA_RESTRICT buf_RC,
+        double* HAPLA_RESTRICT buf_LE,
+        double* HAPLA_RESTRICT buf_RE,
+        Py_ssize_t cap,
+        double* HAPLA_RESTRICT V,
+        uint8_t* HAPLA_RESTRICT status,
+        uint8_t* HAPLA_RESTRICT has_v,
+        int use_avx512,
+        int use_avx2,
+        int use_avx2_fma,
+        Py_ssize_t* out_cols_C,
+        Py_ssize_t* out_cols_E
+    ) {
+        (void)use_avx512; (void)use_avx2; (void)use_avx2_fma;
+        double* V_all = (double*)malloc((size_t)n_pat * (size_t)N * sizeof(double));
+        if (!V_all) return -1;
+
+        int n_thr = 1;
+        #ifdef _OPENMP
+        n_thr = omp_get_max_threads();
+        if (n_thr < 1) n_thr = 1;
+        #endif
+        if ((Py_ssize_t)n_thr > n_pat) n_thr = (int)n_pat;
+
+        int bad = 0;
+        int oom = 0;
+
+        #pragma omp parallel num_threads(n_thr) reduction(|:bad, oom) if (n_thr > 1)
+        {
+            double* U_T = (double*)malloc((size_t)K * (size_t)N * sizeof(double));
+            double* u = (double*)malloc((size_t)N * (size_t)K * sizeof(double));
+            double* B_p = (double*)malloc((size_t)N * (size_t)K * sizeof(double));
+            double* h_arr = (double*)malloc((size_t)N * sizeof(double));
+            double* R_mat = (double*)malloc((size_t)K * (size_t)K * sizeof(double));
+            double* Rinv = (double*)malloc((size_t)K * (size_t)K * sizeof(double));
+            double* ATA = (double*)malloc((size_t)K * (size_t)K * sizeof(double));
+            double* Me = (double*)malloc((size_t)K * (size_t)K * sizeof(double));
+            double* Aw = (double*)malloc(256u * (size_t)K * sizeof(double));
+            double* row_invK = (double*)malloc(256u * sizeof(double));
+            void* Ut_raw = (K > 64) ? malloc((size_t)K * 64u * sizeof(double) + 64u) : NULL;
+            double* Ut_heap = Ut_raw ? (double*)(((uintptr_t)Ut_raw + 63u) & ~(uintptr_t)63u) : NULL;
+            HAPLA_ALIGN(64) double Ut_stack[64 * 64];
+            double* Ut = (K <= 64) ? Ut_stack : Ut_heap;
+            HAPLA_ALIGN(64) double v_loc[64];
+            HAPLA_ALIGN(64) double inv_h_loc[64];
+
+            int ok = (
+                U_T != NULL && u != NULL && B_p != NULL && h_arr != NULL
+                && R_mat != NULL && Rinv != NULL && ATA != NULL && Me != NULL
+                && Aw != NULL && row_invK != NULL && (K <= 64 || Ut_raw != NULL)
+            );
+            if (!ok) oom = 1;
+            #pragma omp for schedule(dynamic, 1)
+            for (Py_ssize_t p = 0; p < n_pat; p++) {
+                status[p] = 0;
+                has_v[p] = 0;
+                if (!ok || bad) continue;
+                    int64_t m0 = pat_m_off[p], m1 = pat_m_off[p + 1];
+                    Py_ssize_t n_zero = 0;
+                    for (int64_t e = m0; e < m1; e++) {
+                        if (pat_m_h[e] == 0) n_zero++;
+                    }
+                    Py_ssize_t n_obs = N - n_zero;
+                    if (n_obs <= K || N <= K) {
+                        status[p] = 0;
+                        continue;
+                    }
+                    // Build column-major D_T = Q_T * h without copying Q
+                    for (Py_ssize_t j = 0; j < K; j++) {
+                        const double* HAPLA_RESTRICT qj = Q_T + j * N;
+                        double* HAPLA_RESTRICT uj = U_T + j * N;
+                        for (Py_ssize_t i = 0; i < N; i++) uj[i] = 2.0 * qj[i];
+                        for (int64_t e = m0; e < m1; e++) {
+                            uint32_t si = pat_m_idx[e];
+                            uj[si] = (double)pat_m_h[e] * qj[si];
+                        }
+                    }
+                    int qr_st = hapla_mgs2_inplace(U_T, N, K, R_mat, Rinv);
+                    if (qr_st != 2) {
+                        status[p] = 0;
+                        continue;
+                    }
+                    if (K == n_obs) {
+                        status[p] = 2;
+                        continue;
+                    }
+                    for (Py_ssize_t i = 0; i < N; i++) {
+                        double* HAPLA_RESTRICT ui = u + i * K;
+                        for (Py_ssize_t j = 0; j < K; j++) ui[j] = U_T[j * N + i];
+                        h_arr[i] = 2.0;
+                    }
+                    for (int64_t e = m0; e < m1; e++) h_arr[pat_m_idx[e]] = (double)pat_m_h[e];
+
+                    double* HAPLA_RESTRICT part_v = V_all + p * N;
+                    memset(part_v, 0, (size_t)N * sizeof(double));
+                    memset(B_p, 0, (size_t)N * (size_t)K * sizeof(double));
+                    memset(ATA, 0, (size_t)K * (size_t)K * sizeof(double));
+
+                    int64_t w0 = pat_w_off[p], w1 = pat_w_off[p + 1];
+                    int loc_bad = 0;
+                    for (int64_t wi = w0; wi < w1; wi++) {
+                        int32_t fi = pat_f[wi];
+                        int64_t w = pat_w[wi];
+                        const uint8_t* zw = Z_list[fi] + w * (2 * N);
+                        const int64_t* cf = c_list[fi];
+                        Py_ssize_t Kw = cf[w + 1] - cf[w];
+                        if (Kw <= 0 || Kw > 255) continue;
+                        double invK = 1.0 / (double)Kw;
+                        for (Py_ssize_t k = 0; k < Kw; k++) row_invK[k] = invK;
+                        memset(Aw, 0, (size_t)Kw * (size_t)K * sizeof(double));
+                        #if HAPLA_AVX512
+                        if (use_avx512 && K > 4) {
+                            loc_bad |= hapla_proj_win_avx512(zw, u, N, K, Kw, Aw);
+                        } else
+                        #endif
+                        #if HAPLA_AVX2
+                        if (use_avx2) {
+                            loc_bad |= hapla_proj_win_avx2(zw, u, N, K, Kw, Aw);
+                        } else
+                        #endif
+                        {
+                            loc_bad |= hapla_proj_win_default(zw, u, N, K, Kw, Aw);
+                        }
+                        if (loc_bad) break;
+
+                        int64_t loc_off[2];
+                        loc_off[0] = 0;
+                        loc_off[1] = Kw;
+                        #if HAPLA_AVX512
+                        if (use_avx512 && K > 4) {
+                            hapla_backproj_tile_avx512(Z_list[fi], &w, loc_off, Aw, row_invK, 1, N, K, 0, N, B_p);
+                        } else
+                        #endif
+                        #if HAPLA_AVX2
+                        if (use_avx2) {
+                            hapla_backproj_tile_avx2(Z_list[fi], &w, loc_off, Aw, row_invK, 1, N, K, 0, N, B_p);
+                        } else
+                        #endif
+                        {
+                            hapla_backproj_tile_default(Z_list[fi], &w, loc_off, Aw, row_invK, 1, N, K, 0, N, B_p);
+                        }
+
+                        for (Py_ssize_t k = 0; k < Kw; k++) {
+                            const double* HAPLA_RESTRICT ap = Aw + k * K;
+                            for (Py_ssize_t q = 0; q < K; q++) {
+                                double sv = invK * ap[q];
+                                double* HAPLA_RESTRICT rq = ATA + q * K;
+                                for (Py_ssize_t j = q; j < K; j++) rq[j] += sv * ap[j];
+                            }
+                        }
+
+                        for (Py_ssize_t i0 = 0; i0 < N; i0 += 64) {
+                            Py_ssize_t ni = (N - i0 < 64) ? (N - i0) : 64;
+                            int any_obs = 0;
+                            for (Py_ssize_t t = 0; t < ni; t++) {
+                                double ht = h_arr[i0 + t];
+                                inv_h_loc[t] = (ht > 0.0) ? (1.0 / ht) : 0.0;
+                                if (ht > 0.0) any_obs = 1;
+                            }
+                            for (Py_ssize_t t = ni; t < 64; t++) inv_h_loc[t] = 0.0;
+                            if (!any_obs) continue;
+                            for (Py_ssize_t q = 0; q < K; q++) {
+                                double* HAPLA_RESTRICT uq = Ut + q * 64;
+                                for (Py_ssize_t t = 0; t < ni; t++) {
+                                    uq[t] = (h_arr[i0 + t] > 0.0) ? u[(i0 + t) * K + q] : 0.0;
+                                }
+                                for (Py_ssize_t t = ni; t < 64; t++) uq[t] = 0.0;
+                            }
+                            #if HAPLA_AVX512
+                            if (use_avx512) {
+                                hapla_exp_var_missing_avx512(Aw, Ut, row_invK, inv_h_loc, Kw, ni, K, v_loc);
+                            } else
+                            #endif
+                            #if HAPLA_AVX2_FMA
+                            if (use_avx2_fma) {
+                                hapla_exp_var_missing_avx2(Aw, Ut, row_invK, inv_h_loc, Kw, ni, K, v_loc);
+                            } else
+                            #endif
+                            {
+                                hapla_exp_var_tile_default(Aw, Ut, row_invK, inv_h_loc, Kw, ni, K, 1, v_loc);
+                            }
+                            for (Py_ssize_t t = 0; t < ni; t++) part_v[i0 + t] += v_loc[t];
+                        }
+                    }
+                    if (loc_bad) {
+                        bad = 1;
+                        continue;
+                    }
+                    for (Py_ssize_t q = 0; q < K; q++) {
+                        for (Py_ssize_t j = q + 1; j < K; j++) ATA[j * K + q] = ATA[q * K + j];
+                    }
+
+                    Py_ssize_t col = p * K;
+                    for (Py_ssize_t i = 0; i < N; i++) {
+                        const double* HAPLA_RESTRICT ui = u + i * K;
+                        const double* HAPLA_RESTRICT bi = B_p + i * K;
+                        double* HAPLA_RESTRICT lc = buf_LC + i * cap + col;
+                        double* HAPLA_RESTRICT rc = buf_RC + i * cap + col;
+                        for (Py_ssize_t q = 0; q < K; q++) {
+                            double s = 0.0;
+                            for (Py_ssize_t j = 0; j < K; j++) s += ui[j] * ATA[j * K + q];
+                            lc[q] = 0.5 * s - bi[q];
+                            rc[q] = ui[q];
+                        }
+                    }
+
+                    int any_v = 0;
+                    for (Py_ssize_t i = 0; i < N; i++) {
+                        if (part_v[i] != 0.0) { any_v = 1; break; }
+                    }
+                    if (any_v) {
+                        has_v[p] = 1;
+                        memset(Me, 0, (size_t)K * (size_t)K * sizeof(double));
+                        for (Py_ssize_t i = 0; i < N; i++) {
+                            double vi = part_v[i];
+                            if (vi == 0.0) continue;
+                            const double* HAPLA_RESTRICT ui = u + i * K;
+                            for (Py_ssize_t q = 0; q < K; q++) {
+                                double sv = vi * ui[q];
+                                double* HAPLA_RESTRICT mq = Me + q * K;
+                                for (Py_ssize_t j = q; j < K; j++) mq[j] += sv * ui[j];
+                            }
+                        }
+                        for (Py_ssize_t q = 0; q < K; q++) {
+                            for (Py_ssize_t j = q + 1; j < K; j++) Me[j * K + q] = Me[q * K + j];
+                        }
+                        for (Py_ssize_t i = 0; i < N; i++) {
+                            const double* HAPLA_RESTRICT ui = u + i * K;
+                            double vi = part_v[i];
+                            double* HAPLA_RESTRICT le = buf_LE + i * cap + col;
+                            double* HAPLA_RESTRICT re = buf_RE + i * cap + col;
+                            for (Py_ssize_t q = 0; q < K; q++) {
+                                double s = 0.0;
+                                for (Py_ssize_t j = 0; j < K; j++) s += ui[j] * Me[j * K + q];
+                                le[q] = 0.5 * s - vi * ui[q];
+                                re[q] = ui[q];
+                            }
+                        }
+                    }
+                    status[p] = 1;
+            }
+
+            free(U_T); free(u); free(B_p); free(h_arr); free(R_mat);
+            free(Rinv); free(ATA); free(Me); free(Aw); free(row_invK); free(Ut_raw);
+        }
+
+        if (oom) {
+            free(V_all);
+            return -1;
+        }
+        if (bad) {
+            free(V_all);
+            return 1;
+        }
+
+        // Accumulate V in exact deterministic pattern order and compact valid C/E columns
+        Py_ssize_t n_ok_C = 0, n_ok_E = 0;
+        int need_comp_C = 0, need_comp_E = 0;
+        for (Py_ssize_t p = 0; p < n_pat; p++) {
+            if (status[p] == 1) {
+                if (n_ok_C != p) need_comp_C = 1;
+                n_ok_C++;
+                if (has_v[p]) {
+                    const double* HAPLA_RESTRICT pv = V_all + p * N;
+                    for (Py_ssize_t i = 0; i < N; i++) V[i] += pv[i];
+                    if (n_ok_E != p) need_comp_E = 1;
+                    n_ok_E++;
+                } else {
+                    need_comp_E = 1;
+                }
+            } else {
+                need_comp_C = 1;
+                need_comp_E = 1;
+            }
+        }
+        if (need_comp_C && n_ok_C > 0) {
+            #pragma omp parallel for schedule(static) if (N >= 64)
+            for (Py_ssize_t i = 0; i < N; i++) {
+                double* lc = buf_LC + i * cap;
+                double* rc = buf_RC + i * cap;
+                Py_ssize_t dst = 0;
+                for (Py_ssize_t p = 0; p < n_pat; p++) {
+                    if (status[p] == 1) {
+                        if (dst != p) {
+                            memmove(lc + dst * K, lc + p * K, (size_t)K * sizeof(double));
+                            memmove(rc + dst * K, rc + p * K, (size_t)K * sizeof(double));
+                        }
+                        dst++;
+                    }
+                }
+            }
+        }
+        if (need_comp_E && n_ok_E > 0) {
+            #pragma omp parallel for schedule(static) if (N >= 64)
+            for (Py_ssize_t i = 0; i < N; i++) {
+                double* le = buf_LE + i * cap;
+                double* re = buf_RE + i * cap;
+                Py_ssize_t dst = 0;
+                for (Py_ssize_t p = 0; p < n_pat; p++) {
+                    if (status[p] == 1 && has_v[p]) {
+                        if (dst != p) {
+                            memmove(le + dst * K, le + p * K, (size_t)K * sizeof(double));
+                            memmove(re + dst * K, re + p * K, (size_t)K * sizeof(double));
+                        }
+                        dst++;
+                    }
+                }
+            }
+        }
+        *out_cols_C = n_ok_C * K;
+        *out_cols_E = n_ok_E * K;
+        free(V_all);
+        return 0;
     }
 
     // -------------------------------------------------------------------------
@@ -2987,7 +3323,7 @@ cdef extern from *:
             return (fclose(out) == 0) ? 0 : -4;
         }
 
-        size_t width = (size_t)32 * (size_t)N + 1u;
+        size_t width = (size_t)8 * (size_t)N + 32u;
         Py_ssize_t batch = (Py_ssize_t)((16u * 1024u * 1024u) / width);
         if (batch < 1) batch = 1;
         if (batch > 256) batch = 256;
@@ -3004,11 +3340,23 @@ cdef extern from *:
         }
         #endif
         Py_ssize_t per_thr = (batch + max_thr - 1) / max_thr;
-        size_t stride_thr = (size_t)per_thr * width;
-        char* buf = (char*)malloc((size_t)max_thr * stride_thr);
+        size_t init_cap = (size_t)per_thr * width + 64u;
+        char** tbuf = (char**)calloc((size_t)max_thr, sizeof(char*));
+        size_t* tcap = (size_t*)calloc((size_t)max_thr, sizeof(size_t));
         size_t* tlen = (size_t*)calloc((size_t)max_thr, sizeof(size_t));
-        if (!buf || !tlen) {
-            free(buf); free(tlen);
+        int alloc_ok = (tbuf != NULL && tcap != NULL && tlen != NULL);
+        if (alloc_ok) {
+            for (int tid = 0; tid < max_thr; tid++) {
+                tbuf[tid] = (char*)malloc(init_cap);
+                tcap[tid] = init_cap;
+                if (!tbuf[tid]) { alloc_ok = 0; break; }
+            }
+        }
+        if (!alloc_ok) {
+            if (tbuf) {
+                for (int tid = 0; tid < max_thr; tid++) free(tbuf[tid]);
+            }
+            free(tbuf); free(tcap); free(tlen);
             fclose(out);
             return -3;
         }
@@ -3027,34 +3375,31 @@ cdef extern from *:
             for (int tid = 0; tid < nt; tid++) {
                 Py_ssize_t r0 = ((Py_ssize_t)tid * end) / nt;
                 Py_ssize_t r1 = ((Py_ssize_t)(tid + 1) * end) / nt;
-                char* __restrict__ dst = buf + (size_t)tid * stride_thr;
+                char* dst = tbuf[tid];
+                size_t cap_i = tcap[tid];
                 size_t pos = 0;
                 int loc_bad = 0;
-                if (B == NULL) {
-                    for (Py_ssize_t i = r0; i < r1; i++) {
-                        const double* __restrict__ ar = A + (start + i) * N;
-                        for (Py_ssize_t j = 0; j < N; j++) {
-                            int d = hapla_fixed4(ar[j], dst + pos);
-                            if (d < 0 || d >= 32) { loc_bad = 1; break; }
-                            pos += (size_t)d;
-                            dst[pos++] = ' ';
+                for (Py_ssize_t i = r0; i < r1; i++) {
+                    const double* __restrict__ ar = A + (start + i) * N;
+                    const double* __restrict__ br = (B != NULL) ? (B + (start + i) * N) : NULL;
+                    for (Py_ssize_t j = 0; j < N; j++) {
+                        if (pos + 36u > cap_i) {
+                            size_t ncap = cap_i * 2u + 64u;
+                            char* nb = (char*)realloc(dst, ncap);
+                            if (!nb) { loc_bad = 1; break; }
+                            dst = nb;
+                            cap_i = ncap;
+                            tbuf[tid] = dst;
+                            tcap[tid] = cap_i;
                         }
-                        if (loc_bad) break;
-                        dst[pos - 1] = '\n';
+                        double val = (br == NULL) ? ar[j] : (ar[j] - br[j]);
+                        int d = hapla_fixed4(val, dst + pos);
+                        if (d < 0 || d >= 32) { loc_bad = 1; break; }
+                        pos += (size_t)d;
+                        dst[pos++] = ' ';
                     }
-                } else {
-                    for (Py_ssize_t i = r0; i < r1; i++) {
-                        const double* __restrict__ ar = A + (start + i) * N;
-                        const double* __restrict__ br = B + (start + i) * N;
-                        for (Py_ssize_t j = 0; j < N; j++) {
-                            int d = hapla_fixed4(ar[j] - br[j], dst + pos);
-                            if (d < 0 || d >= 32) { loc_bad = 1; break; }
-                            pos += (size_t)d;
-                            dst[pos++] = ' ';
-                        }
-                        if (loc_bad) break;
-                        dst[pos - 1] = '\n';
-                    }
+                    if (loc_bad) break;
+                    dst[pos - 1] = '\n';
                 }
                 tlen[tid] = pos;
                 bad |= loc_bad;
@@ -3062,7 +3407,7 @@ cdef extern from *:
             if (bad) break;
             for (int tid = 0; tid < nt; tid++) {
                 size_t len = tlen[tid];
-                if (len > 0 && fwrite(buf + (size_t)tid * stride_thr, 1, len, out) != len) {
+                if (len > 0 && fwrite(tbuf[tid], 1, len, out) != len) {
                     bad = 1;
                     break;
                 }
@@ -3071,14 +3416,17 @@ cdef extern from *:
             start += end;
         }
 
-        free(buf);
+        for (int tid = 0; tid < max_thr; tid++) free(tbuf[tid]);
+        free(tbuf);
+        free(tcap);
         free(tlen);
         if (fclose(out) != 0) bad = 1;
         return bad ? -4 : 0;
     }
     """
+    void hapla_mirror_upper(f64*, Py_ssize_t) noexcept nogil
     int hapla_gram_accum(
-        const u8*, const i64*, const u8*, const i64*, Py_ssize_t, Py_ssize_t, f64*, int, int
+        const u8*, const i64*, const u8*, const i64*, Py_ssize_t, Py_ssize_t, f64*, int, int, int
     ) noexcept nogil
     int hapla_eval_windows(
         const u8*, const i64*, const i64*, Py_ssize_t,
@@ -3086,12 +3434,42 @@ cdef extern from *:
         const f64*, f64*, f64*, f64*, int, int, int
     ) noexcept nogil
     void hapla_add_sym_rank2k(
-        f64*, const f64*, const f64*, Py_ssize_t, Py_ssize_t, int
+        f64*, const f64*, const f64*, Py_ssize_t, Py_ssize_t, Py_ssize_t, Py_ssize_t, int
     ) noexcept nogil
+    void hapla_sym_matmul(const f64*, const f64*, f64*, Py_ssize_t, Py_ssize_t) noexcept nogil
     void hapla_add_sym_transpose(f64*, const f64*, Py_ssize_t) noexcept nogil
-    void hapla_correlation(f64*, const f64*, Py_ssize_t) noexcept nogil
+    int hapla_correlation(f64*, const f64*, Py_ssize_t) noexcept nogil
     int hapla_mgs2_qr(const f64*, Py_ssize_t, Py_ssize_t, f64*, f64*) noexcept nogil
+    Py_ssize_t hapla_scan_miss(const u8*, Py_ssize_t, u32*, u8*, u64*, int) noexcept nogil
+    int hapla_eval_patterns(
+        const u8* const*, const i64* const*, const f64*, Py_ssize_t, Py_ssize_t, Py_ssize_t,
+        const i64*, const u32*, const u8*, const i64*, const i32*, const i64*,
+        f64*, f64*, f64*, f64*, Py_ssize_t, f64*, u8*, u8*,
+        int, int, int, Py_ssize_t*, Py_ssize_t*
+    ) noexcept nogil
     int hapla_write_matrix(int, const f64*, const f64*, Py_ssize_t, Py_ssize_t) noexcept nogil
+
+
+### Mirror the upper triangle of a symmetric N x N matrix into the lower triangle
+def mirrorUpper(f64[:, ::1] S):
+    cdef Py_ssize_t N = S.shape[0]
+    if S.shape[1] != N:
+        raise ValueError("Symmetric matrix dimensions differ")
+    if N > 1:
+        with nogil:
+            hapla_mirror_upper(&S[0, 0], N)
+
+
+### Compute B = C @ U in parallel under blasThreads(1)
+def symMatMul(const f64[:, ::1] C, const f64[:, ::1] U):
+    cdef Py_ssize_t N = C.shape[0], R = U.shape[1]
+    if C.shape[1] != N or U.shape[0] != N:
+        raise ValueError("Matrix multiplication dimensions differ")
+    cdef f64[:, ::1] B = np.empty((N, R), dtype=np.float64)
+    if N > 0 and R > 0:
+        with nogil:
+            hapla_sym_matmul(&C[0, 0], &U[0, 0], &B[0, 0], N, R)
+    return np.asarray(B)
 
 
 ### Accumulate X'X / K across active windows into a symmetric N x N matrix
@@ -3101,12 +3479,14 @@ def gramAccum(
     f64[:, ::1] S,
     const u8[::1] active = None,
     const i64[::1] obs = None,
+    bint mirror = True,
 ):
     cdef:
         Py_ssize_t W = Z.shape[0], N = Z.shape[1] // 2
         const u8* act_ptr = NULL
         const i64* obs_ptr = NULL
         int err = 0, use_avx512 = hapla_has_avx512(), use_avx2 = hapla_has_avx2()
+        int do_mir = 1 if mirror else 0
     if Z.shape[1] % 2 or c.shape[0] != W + 1 or S.shape[0] != N or S.shape[1] != N:
         raise ValueError("Invalid Gram matrix dimensions")
     if active is not None and active.shape[0] != W:
@@ -3119,7 +3499,7 @@ def gramAccum(
     obs_ptr = &obs[0] if obs is not None else NULL
     with nogil:
         err = hapla_gram_accum(
-            &Z[0, 0], &c[0], act_ptr, obs_ptr, W, N, &S[0, 0], use_avx512, use_avx2
+            &Z[0, 0], &c[0], act_ptr, obs_ptr, W, N, &S[0, 0], use_avx512, use_avx2, do_mir
         )
     if err != 0:
         raise MemoryError("Cannot allocate Gram matrix workspace")
@@ -3183,28 +3563,140 @@ def evalWindows(
 ### Extract sparse missingness pattern (sample indices and h in {0, 1}) for one window
 def missingPattern(const u8[::1] z):
     cdef:
-        Py_ssize_t N, i, count = 0, pos = 0
-        u8 a, b
+        Py_ssize_t N, count
+        int use_avx2 = hapla_has_avx2()
     if z.shape[0] % 2:
         raise ValueError("Missingness pattern requires diploid haplotype rows")
     N = z.shape[0] // 2
-    for i in range(N):
-        if z[2 * i] == 255 or z[2 * i + 1] == 255:
-            count += 1
+    if N == 0:
+        return np.empty(0, dtype=np.uint32), np.empty(0, dtype=np.uint8)
+    with nogil:
+        count = hapla_scan_miss(&z[0], N, NULL, NULL, NULL, use_avx2)
     cdef u32[::1] idx = np.empty(count, dtype=np.uint32)
     cdef u8[::1] h_val = np.empty(count, dtype=np.uint8)
-    with nogil:
-        for i in range(N):
-            a, b = z[2 * i], z[2 * i + 1]
-            if a == 255 or b == 255:
-                idx[pos] = <u32>i
-                h_val[pos] = <u8>((a != 255) + (b != 255))
-                pos += 1
+    if count > 0:
+        with nogil:
+            hapla_scan_miss(&z[0], N, &idx[0], &h_val[0], NULL, use_avx2)
     return np.asarray(idx), np.asarray(h_val)
 
 
-### Fast 2-pass MGS QR for well-conditioned tall matrices; returns None on ill-conditioning
-def mgsQR(const f64[:, ::1] D):
+### Extract CSR missingness patterns and 64-bit hashes for a batch of windows in parallel
+def missingPatterns(const u8[:, ::1] Z, const i64[::1] w_miss):
+    cdef:
+        Py_ssize_t W = Z.shape[0], N = Z.shape[1] // 2, nw = w_miss.shape[0], m, total = 0
+        int use_avx2 = hapla_has_avx2()
+        i64[::1] counts = np.empty(nw, dtype=np.int64)
+        i64[::1] offsets = np.empty(nw + 1, dtype=np.int64)
+        u64[::1] hashes = np.empty(nw, dtype=np.uint64)
+        u32[::1] idx_all
+        u8[::1] h_all
+    if Z.shape[1] % 2:
+        raise ValueError("Missingness pattern requires diploid haplotype rows")
+    for m in range(nw):
+        if w_miss[m] < 0 or w_miss[m] >= W:
+            raise ValueError("Window index out of bounds")
+    if nw == 0:
+        offsets[0] = 0
+        return (
+            np.asarray(hashes),
+            np.asarray(offsets),
+            np.empty(0, dtype=np.uint32),
+            np.empty(0, dtype=np.uint8),
+        )
+    for m in prange(nw, nogil=True, schedule="static", use_threads_if=nw * N >= 65536):
+        counts[m] = hapla_scan_miss(&Z[w_miss[m], 0], N, NULL, NULL, NULL, use_avx2)
+    with nogil:
+        offsets[0] = 0
+        for m in range(nw):
+            total += counts[m]
+            offsets[m + 1] = total
+    idx_all = np.empty(total, dtype=np.uint32)
+    h_all = np.empty(total, dtype=np.uint8)
+    for m in prange(nw, nogil=True, schedule="static", use_threads_if=nw * N >= 65536):
+        if counts[m] > 0:
+            hapla_scan_miss(
+                &Z[w_miss[m], 0], N, &idx_all[offsets[m]], &h_all[offsets[m]], &hashes[m], use_avx2
+            )
+        else:
+            hashes[m] = 0
+    return np.asarray(hashes), np.asarray(offsets), np.asarray(idx_all), np.asarray(h_all)
+
+
+### Evaluate a batch of independent missingness patterns in parallel directly into staging buffers
+def evalPatterns(
+    list data,
+    const f64[:, ::1] Q_T,
+    const i64[::1] pat_m_off,
+    const u32[::1] pat_m_idx,
+    const u8[::1] pat_m_h,
+    const i64[::1] pat_w_off,
+    const i32[::1] pat_f,
+    const i64[::1] pat_w,
+    f64[:, ::1] buf_LC,
+    f64[:, ::1] buf_RC,
+    f64[:, ::1] buf_LE,
+    f64[:, ::1] buf_RE,
+    f64[::1] V,
+):
+    cdef:
+        Py_ssize_t n_files = len(data), K = Q_T.shape[0], N = Q_T.shape[1]
+        Py_ssize_t n_pat = pat_m_off.shape[0] - 1, cap = buf_LC.shape[1]
+        Py_ssize_t cols_C = 0, cols_E = 0, f
+        int err = 0
+        int use_avx512 = hapla_has_avx512()
+        int use_avx2 = hapla_has_avx2()
+        int use_avx2_fma = hapla_has_avx2_fma()
+        u8[::1] status = np.zeros(n_pat, dtype=np.uint8)
+        u8[::1] has_v = np.zeros(n_pat, dtype=np.uint8)
+        const u8** Z_list = NULL
+        const i64** c_list = NULL
+        const u8[:, ::1] Z_view
+        const i64[::1] c_view
+    if n_pat <= 0 or N == 0 or K == 0:
+        return np.asarray(status), 0, 0
+    if (
+        buf_LC.shape[0] != N or buf_RC.shape[0] != N or buf_LE.shape[0] != N or buf_RE.shape[0] != N
+        or buf_RC.shape[1] != cap or buf_LE.shape[1] != cap or buf_RE.shape[1] != cap
+        or cap < n_pat * K or V.shape[0] != N
+    ):
+        raise ValueError("Pattern staging buffer dimensions differ")
+    Z_list = <const u8**>malloc(<size_t>n_files * sizeof(const u8*))
+    c_list = <const i64**>malloc(<size_t>n_files * sizeof(const i64*))
+    if Z_list == NULL or c_list == NULL:
+        free(Z_list)
+        free(c_list)
+        raise MemoryError("Cannot allocate pattern file pointer table")
+    try:
+        for f in range(n_files):
+            Z_view = data[f][0]
+            c_view = data[f][1]
+            Z_list[f] = &Z_view[0, 0] if Z_view.shape[0] > 0 else NULL
+            c_list[f] = &c_view[0]
+        with nogil:
+            err = hapla_eval_patterns(
+                Z_list, c_list, &Q_T[0, 0], N, K, n_pat,
+                &pat_m_off[0],
+                &pat_m_idx[0] if pat_m_idx.shape[0] > 0 else NULL,
+                &pat_m_h[0] if pat_m_h.shape[0] > 0 else NULL,
+                &pat_w_off[0],
+                &pat_f[0] if pat_f.shape[0] > 0 else NULL,
+                &pat_w[0] if pat_w.shape[0] > 0 else NULL,
+                &buf_LC[0, 0], &buf_RC[0, 0], &buf_LE[0, 0], &buf_RE[0, 0], cap,
+                &V[0], &status[0], &has_v[0],
+                use_avx512, use_avx2, use_avx2_fma, &cols_C, &cols_E,
+            )
+    finally:
+        free(Z_list)
+        free(c_list)
+    if err < 0:
+        raise MemoryError("Cannot allocate pattern evaluation workspace")
+    if err > 0:
+        raise ValueError("Cluster label exceeds window cluster count")
+    return np.asarray(status), cols_C, cols_E
+
+
+### Two-pass MGS QR for well-conditioned tall matrices with optional exact full-rank proof
+def mgsQR(const f64[:, ::1] D, bint check_rank = False):
     cdef:
         Py_ssize_t N = D.shape[0], K = D.shape[1]
         f64[:, ::1] Q_out
@@ -3220,6 +3712,8 @@ def mgsQR(const f64[:, ::1] D):
         raise MemoryError("Cannot allocate QR workspace")
     if status == 0:
         return None
+    if check_rank:
+        return np.asarray(Q_out), np.asarray(R_out), status == 2
     return np.asarray(Q_out), np.asarray(R_out)
 
 
@@ -3275,16 +3769,25 @@ def subsetLabels(
 
 
 ### Add L R' + R L' directly into symmetric matrix A without an N x N temporary
-def addSymRank2k(f64[:, ::1] A, const f64[:, ::1] L, const f64[:, ::1] R):
+def addSymRank2k(f64[:, ::1] A, const f64[:, ::1] L, const f64[:, ::1] R, Py_ssize_t cols = -1):
     cdef:
-        Py_ssize_t N = A.shape[0], K = L.shape[1]
+        Py_ssize_t N = A.shape[0], ldL = L.shape[1], ldR = R.shape[1]
+        Py_ssize_t K = ldL if cols < 0 else cols
         int simd_lvl = 2 if hapla_has_avx512() else (1 if hapla_has_avx2_fma() else 0)
-    if A.shape[1] != N or L.shape[0] != N or R.shape[0] != N or R.shape[1] != K:
+    if (
+        A.shape[1] != N
+        or L.shape[0] != N
+        or R.shape[0] != N
+        or K < 0
+        or K > ldL
+        or K > ldR
+        or (cols < 0 and ldL != ldR)
+    ):
         raise ValueError("Symmetric rank-2k dimensions differ")
     if N == 0 or K == 0:
         return
     with nogil:
-        hapla_add_sym_rank2k(&A[0, 0], &L[0, 0], &R[0, 0], N, K, simd_lvl)
+        hapla_add_sym_rank2k(&A[0, 0], &L[0, 0], &R[0, 0], N, K, ldL, ldR, simd_lvl)
 
 
 ### Add (tmp + tmp') in one parallel pass over symmetric matrix A
@@ -3301,11 +3804,14 @@ def addSymTranspose(f64[:, ::1] A, const f64[:, ::1] tmp):
 ### Convert each symmetric covariance entry once using saved standard deviations
 def correlation(f64[:, ::1] C, const f64[::1] d):
     cdef Py_ssize_t N = C.shape[0]
+    cdef int err = 0
     if C.shape[1] != N or d.shape[0] != N:
         raise ValueError("Correlation matrix dimensions differ")
     if N > 0:
         with nogil:
-            hapla_correlation(&C[0, 0], &d[0], N)
+            err = hapla_correlation(&C[0, 0], &d[0], N)
+        if err != 0:
+            raise MemoryError("Cannot allocate inverse standard deviation buffer")
 
 
 ### Stream bounded text blocks with optional subtraction to avoid another square matrix

@@ -81,7 +81,7 @@ def readQ(pth, N, minimum=1, maximum=255):
 
 
 ### Format numeric matrices in bounded blocks with the existing text precision
-def writeMatrix(path, X, fmt="%.10g"):
+def writeMatrix(path, X, fmt="%.10g", *, hasher=None):
     X = np.asarray(X)
     if X.ndim == 1:
         X = X[:, None]
@@ -94,14 +94,20 @@ def writeMatrix(path, X, fmt="%.10g"):
         with open(path, "wb", buffering=1024**2) as dst:
             for beg in range(0, len(X), chunk):
                 block = np.ascontiguousarray(X[beg : beg + chunk], dtype=np.float64)
-                dst.write(cy.formatMatrix(block))
+                raw = cy.formatMatrix(block)
+                if hasher is not None:
+                    hasher.update(raw)
+                dst.write(raw)
         return
     row = " ".join([fmt] * X.shape[1]) + "\n"
     chunk = max(1, 8192 // max(1, X.shape[1]))
     with nullcontext(path) if hasattr(path, "write") else open(path, "w", encoding="utf-8") as dst:
         for beg in range(0, len(X), chunk):
             block = X[beg : beg + chunk]
-            dst.write((row * len(block)) % tuple(block.flat))
+            text = (row * len(block)) % tuple(block.flat)
+            if hasher is not None:
+                hasher.update(text.encode("utf-8"))
+            dst.write(text)
 
 
 ### Check the sample sidecar when reading a saved Hapla Q matrix
@@ -126,7 +132,15 @@ def readWindows(pfx):
             if len(fields) != 6:
                 raise ValueError("Window metadata requires six fields per row")
             chrom, beg, end, length, size, count = fields[0], *map(int, fields[1:])
-            if beg < 1 or end < beg or length != end - beg or size < 1 or not 0 <= count <= 255:
+            max_i64 = (1 << 63) - 1
+            if (
+                beg < 1
+                or end < beg
+                or end > max_i64
+                or length != end - beg
+                or not 1 <= size <= max_i64
+                or not 0 <= count <= 255
+            ):
                 raise ValueError(
                     "Invalid window coordinates, size, or cluster count (expected 0..255)"
                 )
@@ -197,8 +211,11 @@ def mapLabels(pfx, W, N):
 
 ### Map reference medians for each prediction kernel to validate its slice
 def readMedians(prefix, K, sizes):
-    counts = np.asarray(K, dtype=np.int64).reshape(-1)
-    widths = np.asarray(sizes, dtype=np.int64).reshape(-1)
+    try:
+        counts = np.asarray(K, dtype=np.int64).reshape(-1)
+        widths = np.asarray(sizes, dtype=np.int64).reshape(-1)
+    except OverflowError as err:
+        raise ValueError("Invalid median metadata") from err
     path = Path(f"{prefix}.bcm")
     with path.open("rb") as handle:
         readHeader(handle)
@@ -206,7 +223,7 @@ def readMedians(prefix, K, sizes):
         raise ValueError("Invalid median metadata")
     if np.any(counts > MAX_CLUSTERS):
         raise ValueError("Cluster count exceeds the median format's limit")
-    size = sum(int(k) * int(b) for k, b in zip(counts, widths))
+    size = sum(int(k) * int(b) for k, b in zip(counts.tolist(), widths.tolist()))
     if path.stat().st_size != len(MAGIC) + size:
         raise ValueError("Invalid binary median payload dimensions")
     return (
@@ -281,20 +298,3 @@ def openOutputs(stack, out, ids, dup=False, *, hashes=None):
         files[".bed"].write(bytes((108, 27, 1)))
     files[".win"].write("#CHROM\tSTART\tEND\tLENGTH\tSIZE\tK\n")
     return files
-
-
-### Write one window and optional PLINK cluster dosages
-def writeWindow(files, meta, z, K, w, bed=None):
-    _, chrom, beg, end, B = meta
-    files[".bca"].write(z)
-    files[".win"].write(f"{chrom}\t{beg}\t{end}\t{end - beg}\t{B}\t{K}\n")
-    if ".bed" in files:
-        if bed is None:
-            from hapla import packed_cy
-
-            bed = packed_cy.plinkWindow(z, K)
-        files[".bed"].write(bed)
-        if K:
-            pre = f"{chrom}\t{chrom}_W{w}_K"
-            suf = f"_B{B}\t0\t{beg}\tK\t0\n"
-            files[".bim"].write("".join([f"{pre}{k}{suf}" for k in range(1, K + 1)]))

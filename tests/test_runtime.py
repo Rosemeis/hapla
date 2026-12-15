@@ -16,7 +16,7 @@ from unittest.mock import patch
 from helpers import TemporaryTests, command, writeVcf
 
 import hapla
-from hapla.runtime import batches, batchSize, openReader, runBatches
+from hapla.runtime import batchSize, openReader, runBatches
 
 
 ### Check reader diagnostics and command output
@@ -142,8 +142,13 @@ class SchedulingTests(unittest.TestCase):
 import ctypes
 import json
 import os
-from hapla.runtime import configureThreads
-configureThreads(3, blas=1)
+import sys
+from hapla.main import main
+sys.argv = "hapla local --threads 3 --clusters a --qfile q --pfile p --min-length 0".split()
+try:
+    main()
+except SystemExit as err:
+    assert err.code == 2
 from hapla import local_cy
 lib = ctypes.CDLL(local_cy.__file__)
 print(json.dumps([
@@ -185,6 +190,7 @@ print(json.dumps([
             timeout=30,
         )
         self.assertEqual(json.loads(res.stdout), [3, 3, 0, 1, ["1"] * 11, False])
+        self.assertIn("Window length bounds", res.stderr)
         self.assertNotIn("OMP:", res.stderr)
         self.assertNotIn("KMP:", res.stderr)
 
@@ -277,17 +283,16 @@ print(json.dumps([ctypes.CDLL(admix_cy.__file__).omp_get_max_threads(),
             with lock:
                 threads.add(threading.get_ident())
             ready.wait()
-            return batch
+            return batch[1]
 
-        items = list(range(count * workers * 2))
+        items = list(range(workers * 2))
         runBatches(
-            batches(iter(items), count),
+            ((count * window_bytes, i) for i in items),
             fit,
             output.append,
             workers=workers,
             par=True,
             b_buf=queue_bytes,
-            size_of=lambda batch: len(batch) * window_bytes,
         )
         self.assertEqual(len(threads), workers)
         self.assertEqual(output, items)
@@ -301,17 +306,9 @@ print(json.dumps([ctypes.CDLL(admix_cy.__file__).omp_get_max_threads(),
             for value in range(100):
                 produced += 1
                 peak = max(peak, produced - len(output))
-                yield [value]
+                yield 4096, value
 
-        runBatches(
-            inputs(),
-            lambda batch: batch,
-            output.append,
-            workers=4,
-            par=True,
-            b_buf=8192,
-            size_of=lambda batch: 4096,
-        )
+        runBatches(inputs(), lambda batch: batch[1], output.append, workers=4, par=True, b_buf=8192)
 
         # Two submitted batches and one producer batch may be retained
         self.assertLessEqual(peak, 3)
