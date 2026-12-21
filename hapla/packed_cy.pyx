@@ -3122,9 +3122,9 @@ cdef extern from *:
                         uint8x16_t c = vbicq_u8(vr, is_ff);
                         uint8x16_t m = vandq_u8(is_ff, v1);
                         vmiss_all = vorrq_u8(vmiss_all, m);
-                        uint8x16_t sh = vdupq_n_s8((int8_t)r);
-                        x_acc = vorrq_u8(x_acc, vshlq_u8(c, vreinterpretq_s8_u8(sh)));
-                        m_acc = vorrq_u8(m_acc, vshlq_u8(m, vreinterpretq_s8_u8(sh)));
+                        int8x16_t sh = vdupq_n_s8((int8_t)r);
+                        x_acc = vorrq_u8(x_acc, vshlq_u8(c, sh));
+                        m_acc = vorrq_u8(m_acc, vshlq_u8(m, sh));
                     }
                     b[g] = x_acc;
                     mb[g] = m_acc;
