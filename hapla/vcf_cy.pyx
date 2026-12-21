@@ -123,6 +123,23 @@ cdef extern from *:
         return NULL;
     }
 
+    static inline int hapla_clamp_threads(int req, int use_omp) {
+        int nt = req > 1 ? req : 1;
+        if (use_omp) {
+            #ifdef _OPENMP
+            int cap = omp_get_max_threads();
+            int lim = omp_get_thread_limit();
+            if (lim > 0 && lim < cap) cap = lim;
+            if (cap < 1) cap = 1;
+            if (nt > cap) nt = cap;
+            #else
+            nt = 1;
+            #endif
+        }
+        if (nt > 256) nt = 256;
+        return nt < 1 ? 1 : nt;
+    }
+
     static void hapla_pfor(int nt, hapla_pfor_fn fn, void *ctx) {
         if (nt <= 1) {
             fn(0, 1, ctx);
@@ -162,6 +179,56 @@ cdef extern from *:
             ret = hts_getline(fp, '\n', line);
         } while (ret == 0);
         return ret;
+    }
+
+    static inline int hapla_bcf_read_str(
+        const uint8_t **io_p, const uint8_t *end, const char **out_s, size_t *out_len
+    ) {
+        const uint8_t *p = *io_p;
+        if (p >= end) return 0;
+        uint8_t hdr = *p++;
+        if ((hdr & 0x0Fu) != (uint8_t)BCF_BT_CHAR) return 0;
+        size_t len = (size_t)(hdr >> 4);
+        if (len == 15u) {
+            if (p >= end) return 0;
+            uint8_t th = *p;
+            if ((th >> 4) != 1u) return 0;
+            uint8_t t = th & 0x0Fu;
+            size_t klen = (t == BCF_BT_INT8) ? 2u : ((t == BCF_BT_INT16) ? 3u : ((t == BCF_BT_INT32) ? 5u : 0u));
+            if (klen == 0u || (size_t)(end - p) < klen) return 0;
+            uint8_t *q = (uint8_t *)p;
+            int64_t n = bcf_dec_typed_int1(p, &q);
+            if (q != p + klen || n < 0) return 0;
+            len = (size_t)n;
+            p = q;
+        }
+        if ((size_t)(end - p) < len) return 0;
+        *out_s = (const char *)p;
+        *out_len = len;
+        *io_p = p + len;
+        return 1;
+    }
+
+    static inline int hapla_bcf_ref_alt(
+        const bcf1_t *rec, const char **out_a0, size_t *out_l0, const char **out_a1, size_t *out_l1
+    ) {
+        if (rec->n_allele != 2 || rec->shared.s == NULL || rec->d.shared_dirty) return 0;
+        const uint8_t *p = (const uint8_t *)rec->shared.s;
+        const uint8_t *end = p + rec->shared.l;
+        const char *id_s, *a0, *a1;
+        size_t id_l, l0, l1;
+        if (!hapla_bcf_read_str(&p, end, &id_s, &id_l)) return 0;
+        if (!hapla_bcf_read_str(&p, end, &a0, &l0) || l0 == 0u) return 0;
+        if (!hapla_bcf_read_str(&p, end, &a1, &l1) || l1 == 0u) return 0;
+        if ((l0 == 1u ? a0[0] == '\0' : memchr(a0, '\0', l0) != NULL)
+            || (l1 == 1u ? a1[0] == '\0' : memchr(a1, '\0', l1) != NULL)) {
+            return 0;
+        }
+        *out_a0 = a0;
+        *out_l0 = l0;
+        *out_a1 = a1;
+        *out_l1 = l1;
+        return 1;
     }
 
     static inline int hapla_bcf_first_gt8(
@@ -530,7 +597,7 @@ cdef extern from *:
         Py_ssize_t *srow0,
         Py_ssize_t *out_total
     ) {
-        int ns = nt > 256 ? 256 : (nt < 1 ? 1 : nt);
+        int ns = hapla_clamp_threads(nt, use_omp);
         sbeg[0] = 0;
         for (int t = 1; t < ns; t++) {
             size_t cut = (size_t)(((uint64_t)fsize * (uint64_t)t) / (uint64_t)ns);
@@ -939,9 +1006,8 @@ cdef extern from *:
     ) {
         FILE *fp = fopen(path, "rb");
         if (!fp) return 1;
-        int nt = threads > 1 ? threads : 1;
+        int nt = hapla_clamp_threads(threads, use_omp);
         if ((Py_ssize_t)nt > H) nt = (int)H;
-        if (nt > 256) nt = 256;
         if (nt < 1) nt = 1;
         int use_avx2 = hapla_has_avx2();
         size_t fsize = 0;
@@ -1403,9 +1469,8 @@ cdef extern from *:
         }
         FILE *fp = fopen(path, "rb");
         if (!fp) return 1;
-        int nt = threads > 1 ? threads : 1;
+        int nt = hapla_clamp_threads(threads, use_omp);
         if ((Py_ssize_t)nt > H) nt = (int)H;
-        if (nt > 256) nt = 256;
         if (nt < 1) nt = 1;
         size_t fsize = 0;
         const char *mapped = hapla_try_mmap_file(fp, &fsize);
@@ -1619,9 +1684,8 @@ cdef extern from *:
         int16_t *__restrict arr, Py_ssize_t N, Py_ssize_t W, int threads, int use_omp
     ) {
         if (N <= 0 || W <= 0) return;
-        int nt = threads > 1 ? threads : 1;
+        int nt = hapla_clamp_threads(threads, use_omp);
         if ((Py_ssize_t)nt > N) nt = (int)N;
-        if (nt > 256) nt = 256;
         if (nt < 1) nt = 1;
         int use_avx2 = hapla_has_avx2();
         if (nt > 1 && N >= 16 && (use_omp || N * W >= 32768)) {
@@ -1720,9 +1784,8 @@ cdef extern from *:
     ) {
         int use_bp = beg_bp != NULL && end_bp != NULL && min_bp > 0;
         if ((min_len <= 1 && !use_bp) || W <= 0 || H <= 0) return;
-        int nt = threads > 1 ? threads : 1;
+        int nt = hapla_clamp_threads(threads, use_omp);
         if ((Py_ssize_t)nt > H) nt = (int)H;
-        if (nt > 256) nt = 256;
         if (nt < 1) nt = 1;
         if (nt > 1 && H >= 16 && (use_omp || H * W >= 65536)) {
             if (use_omp) {
@@ -1923,7 +1986,7 @@ cdef extern from *:
         FILE *fp = fopen(path, "wb");
         if (!fp) return 1;
         setvbuf(fp, NULL, _IONBF, 0);
-        int nt = threads > 1 ? threads : 1;
+        int nt = hapla_clamp_threads(threads, 1);
         if ((Py_ssize_t)nt > H) nt = (int)H;
         if (nt < 1) nt = 1;
         int use_avx2 = hapla_has_avx2();
@@ -2067,9 +2130,8 @@ cdef extern from *:
         int use_omp
     ) {
         if (N <= 0 || W <= 0 || K <= 0) return;
-        int nt = threads > 1 ? threads : 1;
+        int nt = hapla_clamp_threads(threads, use_omp);
         if ((Py_ssize_t)nt > N) nt = (int)N;
-        if (nt > 256) nt = 256;
         if (nt < 1) nt = 1;
         if (nt > 1 && N >= 16 && (use_omp || N * W >= 32768)) {
             if (use_omp) {
@@ -2237,8 +2299,7 @@ cdef extern from *:
         int threads,
         int use_omp
     ) {
-        int nt = threads > 1 ? threads : 1;
-        if (nt > 256) nt = 256;
+        int nt = hapla_clamp_threads(threads, use_omp);
         if (nt > 1 && W < (Py_ssize_t)nt && N >= 256 && (use_omp || W * N >= 65536)) {
             int init_nt = (Py_ssize_t)nt > W ? (int)W : nt;
             Py_ssize_t n_istrip = (N + 255) / 256;
@@ -2523,6 +2584,11 @@ cdef extern from *:
         char fmt_buf[64];
         size_t fmt_len;
         int fmt_gt_only;
+        int fmt_n;
+        uint8_t fmt_types[32];
+        char info_tags[16][64];
+        size_t info_lens[16];
+        int info_n;
     } hapla_vcf_cache_t;
 
     #if HAPLA_AVX2
@@ -2565,15 +2631,19 @@ cdef extern from *:
             cache->fmt_buf[1] = 'T';
             cache->fmt_len = 2;
             cache->fmt_gt_only = 1;
+            cache->fmt_n = 1;
+            cache->fmt_types[0] = BCF_HT_STR;
             return 1;
         }
         if (len < 4 || s[0] != 'G' || s[1] != 'T' || s[2] != ':' || s[len - 1] == ':') return 0;
         if (len == cache->fmt_len && memcmp(s, cache->fmt_buf, len) == 0) return 1;
         if (len > sizeof(cache->fmt_buf)) return 0;
         int seen[32];
+        uint8_t types[32];
         int gt_id = bcf_hdr_id2int(hdr, BCF_DT_ID, "GT");
         if (gt_id < 0 || !bcf_hdr_idinfo_exists(hdr, BCF_HL_FMT, gt_id)) return 0;
         seen[0] = gt_id;
+        types[0] = BCF_HT_STR;
         int n_seen = 1;
         const char *p = s + 3;
         const char *end = s + len;
@@ -2581,7 +2651,7 @@ cdef extern from *:
             const char *colon = (const char *)memchr(p, ':', (size_t)(end - p));
             const char *te = colon ? colon : end;
             size_t tlen = (size_t)(te - p);
-            if (tlen == 0 || tlen >= 64 || memchr(p, '\0', tlen) != NULL) return 0;
+            if (tlen == 0 || tlen >= 64) return 0;
             char tag[64];
             memcpy(tag, p, tlen);
             tag[tlen] = '\0';
@@ -2591,12 +2661,126 @@ cdef extern from *:
                 if (seen[k] == fid) return 0;
             }
             if (n_seen >= 32) return 0;
-            seen[n_seen++] = fid;
+            seen[n_seen] = fid;
+            types[n_seen] = (uint8_t)bcf_hdr_id2type(hdr, BCF_HL_FMT, fid);
+            n_seen++;
             p = colon ? (colon + 1) : end;
         }
         memcpy(cache->fmt_buf, s, len);
         cache->fmt_len = len;
         cache->fmt_gt_only = 0;
+        cache->fmt_n = n_seen;
+        memcpy(cache->fmt_types, types, (size_t)n_seen);
+        return 1;
+    }
+
+    static inline int hapla_vcf_validate_info(
+        const bcf_hdr_t *hdr, const char *s, size_t len, hapla_vcf_cache_t *cache
+    ) {
+        if (len == 1 && s[0] == '.') return 1;
+        const char *p = s;
+        const char *end = s + len;
+        while (p < end) {
+            const char *semi = (const char *)memchr(p, ';', (size_t)(end - p));
+            const char *ee = semi ? semi : end;
+            if (ee == p) return 0;
+            const char *eq = (const char *)memchr(p, '=', (size_t)(ee - p));
+            const char *ke = eq ? eq : ee;
+            size_t klen = (size_t)(ke - p);
+            if (klen == 0 || klen >= 64) return 0;
+            for (const char *q = p; q < ee; q++) {
+                if ((unsigned char)*q < 0x20u) return 0;
+            }
+            int hit = 0;
+            for (int i = 0; i < cache->info_n; i++) {
+                if (cache->info_lens[i] == klen && memcmp(cache->info_tags[i], p, klen) == 0) {
+                    hit = 1;
+                    break;
+                }
+            }
+            if (!hit) {
+                char key[64];
+                memcpy(key, p, klen);
+                key[klen] = '\0';
+                int iid = bcf_hdr_id2int(hdr, BCF_DT_ID, key);
+                if (iid < 0 || !bcf_hdr_idinfo_exists(hdr, BCF_HL_INFO, iid)) return 0;
+                if (cache->info_n < 16) {
+                    memcpy(cache->info_tags[cache->info_n], p, klen);
+                    cache->info_lens[cache->info_n] = klen;
+                    cache->info_n++;
+                }
+            }
+            p = semi ? (semi + 1) : end;
+        }
+        return 1;
+    }
+
+    static inline int hapla_vcf_skip_subfields(
+        const char **io_p, const char *end, const hapla_vcf_cache_t *cache
+    ) {
+        const char *p = *io_p;
+        int f = 1;
+        while (p < end && *p == ':') {
+            if (f >= cache->fmt_n) return 0;
+            p++;
+            const char *s = p;
+            while (p < end && *p != ':' && *p != '\t') p++;
+            if (p == s) return 0;
+            uint8_t ht = cache->fmt_types[f];
+            if (ht == BCF_HT_INT) {
+                const char *q = s;
+                while (q < p) {
+                    const char *t0 = q;
+                    if (*q == '.') {
+                        q++;
+                    } else {
+                        if (*q == '-') q++;
+                        const char *d0 = q;
+                        while (q < p && (unsigned char)(*q - '0') <= 9u) q++;
+                        if (q == d0 || (size_t)(q - d0) > 9u) return 0;
+                    }
+                    if (q < p) {
+                        if (*q != ',' || q + 1 == p) return 0;
+                        q++;
+                    } else if (q == t0) {
+                        return 0;
+                    }
+                }
+            } else if (ht == BCF_HT_REAL) {
+                const char *q = s;
+                while (q < p) {
+                    if (*q == '.' && (q + 1 == p || q[1] == ',')) {
+                        q++;
+                    } else {
+                        if (*q == '-' || *q == '+') q++;
+                        int has_dig = 0;
+                        while (q < p && (unsigned char)(*q - '0') <= 9u) { has_dig = 1; q++; }
+                        if (q < p && *q == '.') {
+                            q++;
+                            while (q < p && (unsigned char)(*q - '0') <= 9u) { has_dig = 1; q++; }
+                        }
+                        if (!has_dig) return 0;
+                        if (q < p && (*q == 'e' || *q == 'E')) {
+                            q++;
+                            if (q < p && (*q == '-' || *q == '+')) q++;
+                            const char *e0 = q;
+                            while (q < p && (unsigned char)(*q - '0') <= 9u) q++;
+                            if (q == e0) return 0;
+                        }
+                    }
+                    if (q < p) {
+                        if (*q != ',' || q + 1 == p) return 0;
+                        q++;
+                    }
+                }
+            } else {
+                for (const char *q = s; q < p; q++) {
+                    if ((unsigned char)*q < 0x20u) return 0;
+                }
+            }
+            f++;
+        }
+        *io_p = p;
         return 1;
     }
 
@@ -2616,7 +2800,12 @@ cdef extern from *:
         uint8_t *out_missing,
         kstring_t *sbuf
     ) {
-        if (line->l < 16 || line->s == NULL || line->s[0] == '#') return 0;
+        if (
+            line->l < 16 || line->s == NULL || line->s[0] == '#'
+            || memchr(line->s, '\0', line->l) != NULL
+        ) {
+            return 0;
+        }
         const char *p = line->s;
         const char *end = p + line->l;
 
@@ -2702,9 +2891,8 @@ cdef extern from *:
         p = t + 1;
         t = (const char *)memchr(p, '\t', (size_t)(end - p));
         if (!t || t == p) return 0;
+        if (!hapla_vcf_validate_info(hdr, p, (size_t)(t - p), cache)) return 0;
         p = t + 1;
-
-        // 8: FORMAT
         t = (const char *)memchr(p, '\t', (size_t)(end - p));
         if (!t || t == p) return 0;
         if (!hapla_vcf_validate_fmt(hdr, p, (size_t)(t - p), cache)) return 0;
@@ -2784,8 +2972,7 @@ cdef extern from *:
             out[2 * i + 1] = a1;
             p += 3;
             if (!gt_only && p < end && *p == ':') {
-                const char *ntab = (const char *)memchr(p + 1, '\t', (size_t)(end - (p + 1)));
-                p = ntab ? ntab : end;
+                if (!hapla_vcf_skip_subfields(&p, end, cache)) return 0;
             }
             if (i + 1 < N) {
                 if (p >= end || *p != '\t') return 0;
@@ -2815,14 +3002,25 @@ cdef extern from *:
         char fmt_buf[64]
         size_t fmt_len
         int fmt_gt_only
+        int fmt_n
+        uint8_t fmt_types[32]
+        char info_tags[16][64]
+        size_t info_lens[16]
+        int info_n
     int hapla_hts_is_vcf(htsFile*) noexcept nogil
     int hapla_hts_read_line(htsFile*, kstring_t*) noexcept nogil
     int hapla_bcf_first_gt8(const bcf1_t*, int, Py_ssize_t, const int8_t**) noexcept nogil
+    int hapla_bcf_ref_alt(
+        const bcf1_t*, const char**, size_t*, const char**, size_t*
+    ) noexcept nogil
     int hapla_parse_vcf_fast(
         const kstring_t*, const bcf_hdr_t*, int, int32_t, int64_t, int, int,
         hapla_vcf_cache_t*, uint8_t*, int64_t*, int32_t*, uint8_t*, kstring_t*
     ) noexcept nogil
     int hapla_decode8(const int8_t*, uint8_t*, int, uint8_t*, int) noexcept nogil
+    int hapla_append_site_len(
+        kstring_t*, const char*, size_t, int64_t, const char*, size_t, const char*, size_t
+    ) noexcept nogil
     int hapla_append_site(kstring_t*, const char*, size_t, int64_t, const char*, const char*) noexcept nogil
     int hapla_validate_gt8(const int8_t*, Py_ssize_t, int) noexcept nogil
     int hapla_bcf_init_gt8(kstring_t*, int, Py_ssize_t, int8_t**) noexcept nogil
@@ -3687,6 +3885,8 @@ cdef class Reader:
         self.vcache.cname_len = 0
         self.vcache.fmt_len = 0
         self.vcache.fmt_gt_only = 0
+        self.vcache.fmt_n = 0
+        self.vcache.info_n = 0
 
     ### Validate the header and retain one reusable record and GT buffer
     def __init__(self, path, int threads = 0, bint save = False):
@@ -3705,6 +3905,8 @@ cdef class Reader:
         self.vcache.cname_len = 0
         self.vcache.fmt_len = 0
         self.vcache.fmt_gt_only = 0
+        self.vcache.fmt_n = 0
+        self.vcache.info_n = 0
         self.is_vcf = False
         self.finished = False
         self.failed = False
@@ -3823,7 +4025,9 @@ cdef class Reader:
             bcf_fmt_t* fmt
             const int8_t* raw = NULL
             const char* cname = NULL
-            size_t cname_len = 0
+            const char* ref_p = NULL
+            const char* alt_p = NULL
+            size_t cname_len = 0, ref_len = 0, alt_len = 0
             bint decoded, is_int8
         if self.busy:
             raise RuntimeError("Concurrent calls on the same genotype reader are unsupported")
@@ -3962,26 +4166,42 @@ cdef class Reader:
                 if error:
                     break
                 if self.save:
-                    if (
-                        bcf_unpack(self.record, BCF_UN_STR) < 0
-                        or self.record.d.allele == NULL
-                        or self.record.d.allele[0] == NULL
-                        or self.record.d.allele[1] == NULL
+                    if not self.is_vcf and hapla_bcf_ref_alt(
+                        self.record, &ref_p, &ref_len, &alt_p, &alt_len
                     ):
-                        error = 1
-                        break
+                        if hapla_append_site_len(
+                            &self.sbuf,
+                            cname,
+                            cname_len,
+                            self.record.pos + 1,
+                            ref_p,
+                            ref_len,
+                            alt_p,
+                            alt_len,
+                        ) < 0:
+                            error = 9
+                            break
+                    else:
+                        if (
+                            bcf_unpack(self.record, BCF_UN_STR) < 0
+                            or self.record.d.allele == NULL
+                            or self.record.d.allele[0] == NULL
+                            or self.record.d.allele[1] == NULL
+                        ):
+                            error = 1
+                            break
 
-                    # Format a whole read block without taking the GIL for each variant
-                    if hapla_append_site(
-                        &self.sbuf,
-                        cname,
-                        cname_len,
-                        self.record.pos + 1,
-                        self.record.d.allele[0],
-                        self.record.d.allele[1],
-                    ) < 0:
-                        error = 9
-                        break
+                        # Format a whole read block without taking the GIL for each variant
+                        if hapla_append_site(
+                            &self.sbuf,
+                            cname,
+                            cname_len,
+                            self.record.pos + 1,
+                            self.record.d.allele[0],
+                            self.record.d.allele[1],
+                        ) < 0:
+                            error = 9
+                            break
                 pos[row] = self.record.pos + 1
                 contigs[row] = self.record.rid
                 self.rid0, self.pos0 = self.record.rid, self.record.pos

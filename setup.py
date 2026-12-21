@@ -41,7 +41,7 @@ def _probeLinkFlags(compiler):
         shlex.split(sysconfig.get_config_var("CFLAGS") or ""),
     )
     out = []
-    have_arch = False
+    have_arch = bool(seen)
     have_sysroot = "-isysroot" in exe or "-isysroot" in extra
     have_min = any(t.startswith("-mmacosx-version-min") for t in (*exe, *extra))
     for toks in srcs:
@@ -230,12 +230,18 @@ class BuildExt(build_ext):
                 "static int probe(const void *p) {\n"
                 "    __m512i a = _mm512_loadu_si512(p);\n"
                 "    __mmask64 m = _mm512_cmpneq_epu8_mask(a, _mm512_set1_epi8(1));\n"
+                "    __m512i z = _mm512_maskz_loadu_epi8(m, p);\n"
+                "    __m128i z16 = _mm_maskz_loadu_epi8((__mmask16)m, p);\n"
                 "    __m512d d = _mm512_loadu_pd((const double *)p);\n"
                 "    d = _mm512_mask3_fmadd_pd(d, d, d, (__mmask8)m);\n"
                 "    __m256d h = _mm512_extractf64x4_pd(d, 1);\n"
                 "    __mmask8 v = _mm256_cmple_epu32_mask(\n"
                 "        _mm256_loadu_si256((const __m256i *)p), _mm256_set1_epi32(7));\n"
-                "    return (int)(m & 1U) + (int)v +\n"
+                "    unsigned rmax = _mm512_reduce_max_epu32(z);\n"
+                "    unsigned long long rmin = _mm512_reduce_min_epu64(a);\n"
+                "    double dmax = _mm512_reduce_max_pd(d);\n"
+                "    return (int)(m & 1U) + (int)v + (int)(rmax & 1U) + (int)(rmin & 1ULL) +\n"
+                "        _mm_cvtsi128_si32(z16) + (dmax > 0.0) +\n"
                 "        (_mm_cvtsd_f64(_mm256_castpd256_pd128(h)) > 0);\n"
                 "}\n"
                 "int main(int argc, char **argv) { return probe(argv[0]) + argc; }\n"

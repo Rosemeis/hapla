@@ -333,3 +333,52 @@ class EvaluationPipeline(TemporaryTests):
             np.testing.assert_array_equal(R_big[:, idx], 0.0)
             self.assertFalse(np.any(np.signbit(R_big[idx, :])))
             self.assertFalse(np.any(np.signbit(R_big[:, idx])))
+
+        # gramAccum(mirror=True) must mirror upper triangle even on empty W=0
+        S_empty = np.array([[1.0, 2.0], [0.0, 3.0]])
+        eval_cy.gramAccum(np.zeros((0, 4), np.uint8), np.zeros(1, np.int64), S_empty, mirror=True)
+        self.assertEqual(S_empty[1, 0], 2.0)
+
+        # evalPatterns must reject empty pat_m_off and use zero-residual status 2 when n_obs == K
+        with self.assertRaises(ValueError):
+            eval_cy.evalPatterns(
+                [(np.zeros((1, 4), np.uint8), np.array([0, 2], np.int64))],
+                np.eye(2),
+                np.zeros(0, np.int64),
+                np.zeros(0, np.uint32),
+                np.zeros(0, np.uint8),
+                np.zeros(1, np.int64),
+                np.zeros(0, np.int32),
+                np.zeros(0, np.int64),
+                np.zeros((2, 2)),
+                np.zeros((2, 2)),
+                np.zeros((2, 2)),
+                np.zeros((2, 2)),
+                np.zeros(2),
+            )
+        st_eq, _, _ = eval_cy.evalPatterns(
+            [(np.array([[0, 1, 1, 0]], np.uint8), np.array([0, 2], np.int64))],
+            np.eye(2),
+            np.array([0, 0], np.int64),
+            np.zeros(0, np.uint32),
+            np.zeros(0, np.uint8),
+            np.array([0, 1], np.int64),
+            np.array([0], np.int32),
+            np.array([0], np.int64),
+            np.zeros((2, 2)),
+            np.zeros((2, 2)),
+            np.zeros((2, 2)),
+            np.zeros((2, 2)),
+            np.zeros(2),
+        )
+        self.assertEqual(int(st_eq[0]), 2)
+
+        # writeMatrix must format large finite floats (|val| >= 1e26) without raising OSError
+        huge = np.array([[1e26, -1e30], [1e300, -1e300]], dtype=np.float64)
+        huge_path = self.root / "huge.txt"
+        with open(huge_path, "wb") as dst:
+            writeMatrix(dst.fileno(), huge)
+        lines = huge_path.read_text(encoding="ascii").splitlines()
+        self.assertEqual(len(lines), 2)
+        for row_s, row_v in zip(lines, huge):
+            self.assertEqual(row_s, " ".join(f"{v:.4f}" for v in row_v))

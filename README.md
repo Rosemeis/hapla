@@ -77,8 +77,8 @@ hapla local --clusters chr{1..22} \
 
 **Conventions shared across commands:**
 
-- Pass multiple cluster prefixes via shell expansion (`--clusters chr{1..22}`) or
-  `--filelist prefixes.txt` in genomic order. Sample IDs and order must match
+- Pass cluster prefixes in genomic order via shell expansion (`--clusters chr{1..29}`)
+  or `--filelist prefixes.txt`. Chromosome numbers can exceed 22. Sample IDs and order must match
   across files. `P` lists must follow cluster order and `Q` rows must follow sample order.
 - Keep `.bca`, `.ids`, `.win`, and `.ref` together (plus `.bcm`, `.blk`, `.wix`,
   and `.sites` when `--medians` is used).
@@ -90,8 +90,8 @@ hapla local --clusters chr{1..22} \
 
 Genotype inputs (`--vcf` / `--bcf`) must be sorted, diploid, and biallelic with
 phased heterozygous calls. Missing alleles exclude the affected haplotype from
-that window by default (`--missing window`), or fail immediately with
-`--missing error`. Windows never cross chromosome boundaries.
+that window by default. `cluster` also accepts `--missing error` to fail
+immediately. Windows never cross chromosome boundaries.
 
 ### Windowing modes (`cluster`)
 
@@ -104,7 +104,10 @@ Choose one windowing scheme:
 - `--windows FILE [FILE ...]`: custom window-start files, one per input in matching order.
 - `--adaptive`: selects window sizes by compression cost. Set
   `--min-size` (8), `--max-size` (64), `--max-length` (100000 bp), and optional
-  genetic span caps via `--map FILE --max-cm FLOAT` (0.1 cM).
+  genetic span caps via `--map FILE --max-cm FLOAT` (0.1 cM). Span limits can
+  produce windows below `--min-size`. Check the SNP and cluster counts in `.win`.
+  For dense panels with few clusters per window, try `--max-size 16`. For sparse
+  panels, try wider span limits. Check both global and local ancestry when tuning.
 
 ### Clustering options and outputs
 
@@ -194,7 +197,7 @@ hapla admix --clusters chr{1..22} --K 5 --threads 8 --out fit
 - **Initialization & convergence**: initialized via subsampled SVD/ALS
   (`--subsampling` 4, `--als-iter` 1000, `--als-tole` 1e-4, `--power` 11,
   `--chunk` 4096) followed by float64 mini-batch warm-up (`--batches` 16,
-  skipped for `--projection` or small window counts), or `--random-init`.
+  skipped for `--projection`, `--snp-vcf`/`--bcf`, or small window counts), or `--random-init`.
   Control main optimization with `--iter` (1000), `--tole` (1e-9), and
   `--seed` (42). Compare multiple seeds per `K` as component order can vary.
 - **Subsetting & outputs**: `--keep FILE` restricts analysis to listed sample IDs.
@@ -216,10 +219,10 @@ hapla local --clusters chr{1..22} \
 
 ### Transition parameterizations
 
-- **Admixture dating (`--dating`, default)**: fits one admixture time in generations by
-  maximum likelihood and writes `.date`. Distances are genetic Morgans with
-  `--map FILE`, otherwise physical window midpoints at 1 cM/Mb. With more than
-  5,000 samples, the emission weight and the date are fitted on 5,000 spread
+- **Admixture dating (`--dating`, default)**: fits a shared rate by maximum
+  likelihood and writes `.date`. Under a single pulse the rate estimates generations
+  since admixture. With multiple events it summarizes the combined history.
+  Above 5,000 samples, the emission weight and date are fitted on 5,000 spread
   evenly over the input order. The final refit and decoding use everyone.
   `--date-samples FILE` overrides the dating subset only. Set bounds with
   `--date-min` (1) and `--date-max` (500).
@@ -229,17 +232,23 @@ hapla local --clusters chr{1..22} \
 - **Constant per-window rate (`--alpha FLOAT`)**: single transition rate per
   window without distance scaling.
 
-Genetic maps provide chromosome, position in bp, and cumulative cM, and must cover
-all cluster windows.
+Use `--map FILE` for a genetic map matching the species and genome assembly.
+Supply chromosome, position in bp and cumulative cM covering all windows.
+Without a map, dating and fixed time assume 1 cM/Mb between window midpoints.
 
 ### Model fitting, decoding, and filtering
 
 - **Emission weight**: `--emission-weight auto` accounts for correlated windows
   by raising emissions to the power `1/tau`. The integrated autocorrelation time
   `tau` is estimated from run-mean-centred log-likelihood ratios within ancestry
-  tracts for up to 200 evenly spaced individuals. Fitting starts at weight 1 and
-  iterates `1/tau` to convergence (up to 6 rounds, tolerance 0.005). When dating,
-  these fits use 20 generations and the converged fit supplies the dating model.
+  tracts for up to 200 evenly spaced individuals. All chromosomes share one
+  weight, starting at 0.5 (6 rounds at most, tolerance 0.005). Dating uses
+  20 generations for calibration. The first round uses up to five EM steps.
+  If this cap shortens the fit, calibration continues with the full `--iter` budget.
+  Without usable runs in the first round, the weight defaults to 1.
+  For multiple chromosomes, the log also reports qualifying runs, observed
+  haplotype-windows and the diagnostic weight per chromosome at the shared lag.
+  `NA` indicates insufficient runs or no variation in the evidence.
   `--emission-weight FLOAT` fixes the weight in `(0, 1]`. The default is 1
   with `--alpha` or `--medians`.
 - **Refinement**: Baum–Welch (`--regularized` by default) uses Dirichlet priors toward the input
@@ -247,14 +256,31 @@ all cluster windows.
   `--no-regularized` removes the priors. `--fixed-model` skips refinement.
   `--medians` uses soft cluster likelihoods from `.blk`, implies a fixed model,
   and requires `--time` or `--alpha`.
-- **Decoding**: posterior decoding is the default. `--save-posteriors` writes
-  the probability of each call to `.prob`. In simulations, the estimated weight
-  gave slightly overconfident calls above 0.95. A weight of 1 overstated
-  certainty. `--viterbi` gives Viterbi paths. `--phase-correct [INT]` corrects
-  reciprocal phase switches within a window distance (default 0).
+- **Q pooling** applies to regularized fits with `--dating` or `--time`. Final decoding
+  moves each individual's `Q` toward the cohort mean over their positive ancestries.
+  Pooling decreases with more chromosomes, longer maps and less admixture. It leaves
+  fitted `P`, `Q`, dates and matching votes unchanged. `--q-prior 0` disables both
+  the Q prior and pooling.
+- **Matching** uses haplotypes from other individuals with the same three consecutive
+  cluster labels. Their ancestry posteriors contribute 25% of the log emission weight
+  during decoding. Fitted `P`, `Q` and dates stay unchanged. Matching skips missing or
+  filtered windows and gaps of at least 0.4 cM when using distances. It is on by default
+  with `--regularized`. Use `--no-match` to disable it or `--match` with `--fixed-model`
+  or `--no-regularized`. Matching requires hard labels and excludes `--medians`.
+- **Decoding**: posterior decoding assigns each window to its most probable ancestry.
+  `--save-posteriors` writes the probability of each call to `.prob`. In simulations,
+  the estimated weight gave slightly overconfident calls above 0.95. A weight of 1
+  overstated certainty.
+- **Phase switches**: `--phase-correct` compares the likelihood of keeping or swapping
+  the two haplotypes after each window. Within each run favoring a swap, decoding
+  uses the strongest switch if the likelihood ratio exceeds 10. Calls and probabilities
+  follow the input haplotype order. Genotypes, fitted `P`, `Q` and dates stay unchanged.
+  Use this for statistically phased data and leave it off for trusted phase.
 - **Filtering and memory**: filter by physical window length with `--min-length`,
   `--max-length`, or `--quantile`. `--buffer-mb` (256) budgets HMM batches and
   scratch space. Model parameters and emission tables use additional memory.
+  When matching needs multiple passes, it targets 128 MiB per batch.
+  Match indices and totals use additional memory and spill to `$TMPDIR` when large.
 - **Outputs**: `--prefix` (`chr`) names per-file outputs (`.path`, `.P`, optional
   `.prob`). Other files include `.plist`, `.Q`, `.ids`, `.log`, and optional `.date`.
 

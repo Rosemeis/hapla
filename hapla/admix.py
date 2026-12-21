@@ -206,6 +206,7 @@ def main(args):
     del z_tmp
 
     # Give every cluster window one unit of total SNP weight
+    W_clusters = int(f_vec[-1])
     weights = None
     snp_count = 0
     if snp_vcf is not None:
@@ -265,7 +266,7 @@ def main(args):
     del obs, miss_rows
     c_vec = c_tmp * args.K
 
-    print(f"Data size: {N:,} samples, {W:,} windows, {M_clusters:,} clusters", flush=True)
+    print(f"Data size: {N:,} samples, {W_clusters:,} windows, {M_clusters:,} clusters", flush=True)
     printMissing(n_miss, W * 2 * N)
     print("\nInitialization:", flush=True)
 
@@ -426,7 +427,7 @@ def main(args):
 
     stats = dict(
         samples=N,
-        windows=W,
+        windows=W_clusters,
         clusters=int(M_clusters),
         K=args.K,
         threads=args.threads,

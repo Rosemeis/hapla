@@ -278,29 +278,58 @@ class ClusterInputTests(TemporaryTests):
         )
         self.assertIn("must not be empty", res_map.stderr)
 
-        # Fast VCF parser must reject embedded NUL, trailing colons, and duplicate FORMAT tags
+        # Fast VCF parser must match HTSlib on NUL bytes, INFO tags, and non-GT sample subfields
         hdr = (
             b"##fileformat=VCFv4.2\n"
             b"##contig=<ID=1>\n"
+            b'##INFO=<ID=AF,Number=A,Type=Float,Description="Allele Frequency">\n'
+            b'##INFO=<ID=DB,Number=0,Type=Flag,Description="dbSNP">\n'
             b'##FORMAT=<ID=GT,Number=1,Type=String,Description="Genotype">\n'
             b'##FORMAT=<ID=DP,Number=1,Type=Integer,Description="Depth">\n'
+            b'##FORMAT=<ID=DS,Number=1,Type=Float,Description="Dosage">\n'
             b"#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\ts0\n"
         )
         for name, body in (
             ("nul_chr.vcf", b"1\x00junk\t10\t.\tA\tG\t.\tPASS\t.\tGT\t0|1\n"),
+            ("nul_id.vcf", b"1\t10\trs1\x00x\tA\tG\t.\tPASS\t.\tGT\t0|1\n"),
+            ("nul_qual.vcf", b"1\t10\t.\tA\tG\t10\x00x\tPASS\t.\tGT\t0|1\n"),
+            ("nul_info.vcf", b"1\t10\t.\tA\tG\t.\tPASS\tAF=0.5\x00x\tGT\t0|1\n"),
             ("nul_fmt.vcf", b"1\t10\t.\tA\tG\t.\tPASS\t.\tGT:DP\x00x\t0|1:5\n"),
+            ("nul_samp.vcf", b"1\t10\t.\tA\tG\t.\tPASS\t.\tGT:DP\t0|1:5\x00x\n"),
             ("trail_fmt1.vcf", b"1\t10\t.\tA\tG\t.\tPASS\t.\tGT:\t0|1\n"),
             ("trail_fmt2.vcf", b"1\t10\t.\tA\tG\t.\tPASS\t.\tGT:DP:\t0|1:5\n"),
             ("dup_fmt1.vcf", b"1\t10\t.\tA\tG\t.\tPASS\t.\tGT:GT\t0|1:0|1\n"),
             ("dup_fmt2.vcf", b"1\t10\t.\tA\tG\t.\tPASS\t.\tGT:DP:DP\t0|1:5:6\n"),
+            ("undef_info.vcf", b"1\t10\t.\tA\tG\t.\tPASS\tNOPE=1\tGT\t0|1\n"),
+            ("cr_info.vcf", b"1\t10\t.\tA\tG\t.\tPASS\tDB\rx\tGT\t0|1\n"),
+            ("bad_fmt_int.vcf", b"1\t10\t.\tA\tG\t.\tPASS\t.\tGT:DP\t0|1:abc\n"),
+            ("bad_fmt_flt.vcf", b"1\t10\t.\tA\tG\t.\tPASS\t.\tGT:DS\t0|1:xyz\n"),
+            ("extra_colon.vcf", b"1\t10\t.\tA\tG\t.\tPASS\t.\tGT:DP\t0|1:5:99\n"),
+            ("cr_samp.vcf", b"1\t10\t.\tA\tG\t.\tPASS\t.\tGT:DP\t0|1:5\rx\n"),
         ):
             bad_vcf = self.root / name
             bad_vcf.write_bytes(hdr + body)
             with vcf_cy.Reader(bad_vcf) as reader:
-                with self.assertRaises((OSError, ValueError)):
+                with self.assertRaises((OSError, ValueError), msg=name):
                     reader.readInto(
                         np.empty((2, 2), np.uint8),
                         np.empty(2, np.int64),
                         np.empty(2, np.int32),
                         np.empty(2, np.uint8),
                     )
+
+        # Valid INFO tags, truncated trailing FORMAT subfields, and valid DP/DS must stay accepted
+        good_vcf = self.root / "good_subfields.vcf"
+        good_vcf.write_bytes(
+            hdr
+            + b"1\t10\t.\tA\tG\t.\tPASS\tAF=0.25;DB\tGT:DP:DS\t0|1:12:1.0\n"
+            + b"1\t20\t.\tA\tG\t.\tPASS\tDB\tGT:DP:DS\t1|0:.\n"
+            + b"1\t30\t.\tA\tG\t.\tPASS\t.\tGT:DP\t1|1\n"
+        )
+        with vcf_cy.Reader(good_vcf) as reader:
+            G_v = np.empty((4, 2), np.uint8)
+            pos_v = np.empty(4, np.int64)
+            c_v = np.empty(4, np.int32)
+            m_v = np.empty(4, np.uint8)
+            self.assertEqual(reader.readInto(G_v, pos_v, c_v, m_v), 3)
+            np.testing.assert_array_equal(G_v[:3], [[0, 1], [1, 0], [1, 1]])

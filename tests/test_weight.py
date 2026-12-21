@@ -38,17 +38,17 @@ class Weight(TemporaryTests):
             x[:, w] = phi * x[:, w - 1] + np.sqrt(1 - phi**2) * rng.normal(size=H)
         # One cluster per haplotype and window carries its evidence for ancestry 0 over 1
         c = np.arange(0, H * W + 1, H, dtype=np.int64)
-        table = np.zeros(H * W * 2)
-        table[0::2] = x.T.ravel()
+        p = np.exp(x.T.ravel())
+        p = np.column_stack((p / (1 + p), 1 / (1 + p))).ravel()
         z = np.tile(np.arange(H, dtype=np.uint8), (W, 1)).T.copy()
         D = np.zeros((H, W), np.uint8)
         data = [(None, c, np.ones(W, np.uint8), [(0, W)], H)]
-        t, runs, rho1 = weight.tau([(z, table, D)], data, 2, L)
+        t, runs, rho1 = weight.tau([(z, p, D)], data, 2, L)
         self.assertEqual(runs, H)
         self.assertAlmostEqual(rho1, phi, delta=0.03)
         self.assertAlmostEqual(t, (1 + phi) / (1 - phi), delta=0.3)
         # Runs shorter than three horizons are skipped and leave the weight at one
-        self.assertEqual(weight.tau([(z, table, D)], data, 2, W)[:2], (1.0, 0))
+        self.assertEqual(weight.tau([(z, p, D)], data, 2, W)[:2], (1.0, 0))
 
     def test_subset_dating_matches_sample_file(self):
         from contextlib import redirect_stdout
@@ -76,17 +76,16 @@ class Weight(TemporaryTests):
         data = [(Z, c, np.ones(W, np.uint8), [(0, W)], 16)]
         ids = np.array([f"s{i}" for i in range(N)])
         args = SimpleNamespace(date_samples=None, date_min=1, date_max=500, date_jackknife=False)
-        args.__dict__.update(viterbi=False, fixed_model=False, save_posteriors=False)
+        args.__dict__.update(fixed_model=False, save_posteriors=False)
         args.__dict__.update(buffer_mb=256, threads=1)
         pick = weight.spread(N, 10)
         self.assertEqual(pick.tolist(), [0, 4, 8, 13, 17, 21, 26, 30, 34, 39])
         sub = self.root / "sub.txt"
         sub.write_text("\n".join(ids[pick]) + "\n")
-        part, q, names = subset(data, Q, list(ids), 10, args)
-        self.assertEqual(names, list(ids[pick]))
+        part = subset(data, pick, Q.shape[1], args)
         np.testing.assert_array_equal(part[0][0], Z[:, (2 * pick[:, None] + [0, 1]).ravel()])
         with redirect_stdout(StringIO()):
-            dates = [fit(part, [p], q, [["1"]], names, [d], args, self.root)]
+            dates = [fit(part, [p], Q[pick], [["1"]], ids[pick], [d], args, self.root)]
             args.date_samples = sub
             dates.append(fit(data, [p], Q, [["1"]], ids, [d], args, self.root))
         self.assertEqual(dates[0]["samples"], 10)
@@ -134,22 +133,19 @@ class Weight(TemporaryTests):
         return ref, g
 
     def test_auto_weight_reduces_spurious_switches_and_is_thread_invariant(self):
-        ref, g = self.fixture()
+        ref, _ = self.fixture()
         opts = ["--clusters", ref, "--pfile", f"{ref}.P", "--qfile", f"{ref}.Q", "--time", 20]
-        opts += ["--regularized"]
         command("local", *opts, "--emission-weight", 1, "--out", self.root / "plain")
-        runs = {}
+        self.assertNotIn("Contributing chromosomes", readLog(self.root / "plain"))
+        runs = []
         for threads in (1, 4):
             out = self.root / f"auto{threads}"
             command("local", *opts, "--emission-weight", "auto", "--threads", threads, "--out", out)
-            runs[threads] = (
-                Path(f"{out}.path").read_bytes(),
-                np.loadtxt(f"{out}.P"),
-                np.loadtxt(f"{out}.Q"),
-            )
-        self.assertEqual(runs[1][0], runs[4][0])
-        np.testing.assert_allclose(runs[1][1], runs[4][1], rtol=1e-9, atol=1e-9)
-        np.testing.assert_allclose(runs[1][2], runs[4][2], rtol=1e-9, atol=1e-9)
+            self.assertEqual(readLog(out)["Contributing chromosomes"], "2/2")
+            log = out.with_suffix(".log").read_text()
+            table = log.split("Chromosome ", 1)[1].split("\n\n", 1)[0]
+            runs.append([table] + [out.with_suffix(s).read_bytes() for s in (".path", ".P", ".Q")])
+        self.assertEqual(runs[0], runs[1])
         w = float(readLog(self.root / "auto1")["Emission weight"])
         self.assertTrue(0.05 < w < 0.3, w)
         switches = {}
@@ -157,6 +153,27 @@ class Weight(TemporaryTests):
             path = np.loadtxt(f"{self.root / name}.path")[:32]  # unadmixed individuals
             switches[name] = int(np.count_nonzero(np.diff(path, axis=1)))
         self.assertLess(switches["auto1"], switches["plain"] / 2)
+
+    def test_chromosome_weights_use_shared_lag_and_skip_short_chains(self):
+        ref, _ = self.fixture()
+        # Keep a short tail on X and group the two chains labelled 1 and chr1
+        win = ref.with_suffix(".win")
+        rows = win.read_text().replace("\n2 ", "\nchr1 ").splitlines()
+        rows[-30:] = [r.replace("chr1", "chrX") for r in rows[-30:]]
+        win.write_text("\n".join(rows) + "\n")
+        out = self.root / "auto"
+        opts = ["--clusters", ref, "--pfile", f"{ref}.P", "--qfile", f"{ref}.Q"]
+        res = command("local", *opts, "--time", 20, "--out", out)
+        self.assertEqual(res.stdout.count("Only chromosome 1"), 1)
+        log = readLog(out)
+        self.assertEqual(log["Contributing chromosomes"], "1/2")
+        table = out.with_suffix(".log").read_text().split("Chromosome ", 1)[1]
+        a, b = table.splitlines()[1:3]
+        name, runs, obs, w = a.split()
+        self.assertEqual((name, runs), ("1", log["Runs"].split()[-1]))
+        self.assertGreater(int(obs.replace(",", "")), 0)
+        self.assertEqual(w, f"{float(log['Emission weight']):.4f}")
+        self.assertEqual(b.split(), ["X", "0", "0", "NA"])
 
     def test_auto_weight_dates_refined_model(self):
         ref, g = self.fixture()
@@ -186,14 +203,18 @@ class Weight(TemporaryTests):
     def test_defaults_estimate_weight_date_and_regularize(self):
         ref, g = self.fixture()
         opts = ["--clusters", ref, "--pfile", f"{ref}.P", "--qfile", f"{ref}.Q"]
-        sfx = (".path", ".P", ".Q", ".date")
-        flags = ["--dating", "--regularized", "--emission-weight", "auto"]
-        for name, extra in (("default", []), ("explicit", flags)):
-            command("local", *opts, "--map", g, *extra, "--out", self.root / name)
-        for s in sfx:
-            self.assertEqual(
-                *(Path(f"{self.root / n}{s}").read_bytes() for n in ("default", "explicit"))
-            )
+        flags = ["--dating", "--regularized", "--match", "--emission-weight", "auto"]
+        base = self.root / "default"
+        command("local", *opts, "--map", g, "--out", base)
+        self.assertEqual(readLog(base)["Matching"], "yes")
+        # Matching only affects the final decode
+        for name, extra, match in (("explicit", flags, "yes"), ("unmatched", ["--no-match"], "no")):
+            out = self.root / name
+            command("local", *opts, "--map", g, *extra, "--out", out)
+            self.assertEqual(readLog(out)["Matching"], match)
+            sfx = (".P", ".Q", ".date") + ((".path",) if match == "yes" else ())
+            for s in sfx:
+                self.assertEqual(base.with_suffix(s).read_bytes(), out.with_suffix(s).read_bytes())
         # Without a map, dating uses the 1 cM/Mb physical proxy
         command("local", *opts, "--out", self.root / "proxy")
         log = readLog(self.root / "proxy")
@@ -231,7 +252,6 @@ class Weight(TemporaryTests):
         c = np.arange(0, C * W + 1, C, dtype=np.int64)
         P1 = np.array([[0.45, 0.05], [0.45, 0.05], [0.05, 0.45], [0.05, 0.45]])
         p = np.tile(P1, (W, 1)).ravel()
-        table = np.maximum(np.log(p), weight.FLOOR)
         z_ind = np.empty((H, W), dtype=np.uint8)
         z_ld = np.empty((H, W), dtype=np.uint8)
         for h in range(H):
@@ -241,11 +261,11 @@ class Weight(TemporaryTests):
         D = np.zeros((H, W), dtype=np.uint8)
         data = [(None, c, np.ones(W, np.uint8), [(0, W)], H)]
 
-        t_ind, _, rho1_ind = weight.tau([(z_ind, table, D)], data, 2, L)
+        t_ind, _, rho1_ind = weight.tau([(z_ind, p, D)], data, 2, L)
         self.assertAlmostEqual(t_ind, 1.0, delta=0.25)
         self.assertAlmostEqual(rho1_ind, 0.0, delta=0.05)
 
-        t_ld, _, rho1_ld = weight.tau([(z_ld, table, D)], data, 2, L)
+        t_ld, _, rho1_ld = weight.tau([(z_ld, p, D)], data, 2, L)
         self.assertGreater(t_ld, 2.5)
         self.assertGreater(rho1_ld, 0.15)
 
@@ -306,19 +326,44 @@ class Weight(TemporaryTests):
         data = [(Z, c, np.ones(W, np.uint8), [(0, W)], H)]
         d = np.full(W, 25000 * 1e-8)
         d[0] = 0.0
-        a_ns = SimpleNamespace(iter=5, viterbi=False, threads=1)
+        a_ns = SimpleNamespace(iter=5, threads=1)
         # A long file split into short chains cannot supply a run, even at the minimum lag
         short = [(Z, c, data[0][2], [(0, 40), (40, 80), (80, W)], H)]
         with redirect_stdout(StringIO()):
-            ew, info, last = weight.estimate(short, Q, 20.0, [d], a_ns, 60, None)
+            ew, info, last = weight.estimate(short, Q, 20.0, [d], a_ns, 60, None, [["1", "2", "3"]])
         self.assertEqual((ew, info["runs"], last), (1.0, [0], None))
+        self.assertEqual(info["contributing_chromosomes"], "0/3")
+        self.assertEqual(info["chromosome_weights"], [(s, 0, 0, None) for s in "123"])
 
         with redirect_stdout(StringIO()):
-            ew, info, _ = weight.estimate(data, Q, 20.0, [d], a_ns, 60, lambda w, it: ([p], Q))
+            ew, info, _ = weight.estimate(
+                data, Q, 20.0, [d], a_ns, 60, lambda w, it: ([p], Q, True)
+            )
         self.assertEqual(info["max_lag"], 30)
         self.assertTrue(0.05 < ew < 0.5, ew)
+        self.assertNotIn("chromosome_weights", info)
 
-        # Fixed-point calibration starts at 1.0, reuses converged full fit for dating, then final
+        # A failed second round keeps the first round's lag and chromosome evidence
+        z, D = Z.T.copy(), np.zeros((H, W), np.uint8)
+        z[0, 0] = 255
+        good = z, p, D
+        flat = z, np.full_like(p, 0.25), D
+        chroms = [["1"], ["2"], ["chr1"]]
+        with (
+            patch.object(weight, "calls", side_effect=[[good, flat, good], [flat] * 3]),
+            redirect_stdout(StringIO()),
+        ):
+            ew, info, _ = weight.estimate(
+                data * 3, Q, 20.0, [d] * 3, a_ns, 60, lambda w, it: ([p] * 3, Q, True), chroms
+            )
+        self.assertEqual(info["max_lag"], 30)
+        self.assertEqual(info["weights"], [round(ew, 4)])
+        a, b = info["chromosome_weights"]
+        self.assertEqual(a[:3], ("1", 2 * H, 2 * (H * W - 1)))
+        self.assertEqual(b, ("2", H, H * W - 1, None))
+        self.assertAlmostEqual(a[3], 1 / weight.tau([good], data, K, 30)[0])
+
+        # Reuse the converged full fit for dating
         ref, g = self.fixture(seed=13)
 
         def baseArgs(out, **kw):
@@ -336,9 +381,8 @@ class Weight(TemporaryTests):
                 quantile=None,
                 alpha=None,
                 medians=False,
-                viterbi=False,
                 save_posteriors=False,
-                phase_correct=None,
+                phase_correct=False,
                 prefix="chr",
                 dating=None,
                 time=None,
@@ -365,13 +409,13 @@ class Weight(TemporaryTests):
         with self.assertRaisesRegex(ValueError, "emission-weight"):
             local.checkArgs(baseArgs(self.root / "bool_w", emission_weight=True))
 
-        # Round 1 starts at 1.0 (FIRST=5), round 2 converges at 0.25 and is reused for dating
+        # Start at 0.5 and converge at 0.25 in the second round
         refine_calls = []
         real_refine = local.refine
 
-        def spyRefine(data_in, P_in, Q_in, rates_in, args_in, dist_in=None, ew_in=None, iters=None):
-            refine_calls.append((ew_in, iters))
-            return real_refine(data_in, P_in, Q_in, rates_in, args_in, dist_in, ew_in, iters)
+        def spyRefine(data, P, Q, rate, args, dist, ew, iters=None, obs=None):
+            refine_calls.append((ew, iters))
+            return real_refine(data, P, Q, rate, args, dist, ew, iters, obs)
 
         with (
             patch.object(local, "refine", side_effect=spyRefine),
@@ -379,10 +423,22 @@ class Weight(TemporaryTests):
             redirect_stdout(StringIO()),
         ):
             local.main(baseArgs(self.root / "fixed_pt", iter=8))
-        self.assertEqual(refine_calls, [(1.0, weight.FIRST), (0.25, None), (0.25, None)])
+        self.assertEqual(refine_calls, [(0.5, weight.FIRST), (0.25, None), (0.25, None)])
         self.assertEqual(readLog(self.root / "fixed_pt")["Converged"], "yes")
 
-        # If round 1 finds no usable runs, weight stays 1.0 and runs full pre-date fit
+        # A stable weight after five steps only suffices if EM also converged
+        for tole, rounds in ((1e-14, 2), (1.0, 1)):
+            refine_calls.clear()
+            with (
+                patch.object(local, "refine", side_effect=spyRefine),
+                patch.object(weight, "tau", return_value=(2.0, 10, 0.5)) as tau,
+                redirect_stdout(StringIO()),
+            ):
+                local.main(baseArgs(self.root / "pilot", iter=8, tole=tole))
+            self.assertEqual(tau.call_count, rounds)
+            self.assertEqual(refine_calls, [(0.5, weight.FIRST)] + [(0.5, None)] * rounds)
+
+        # No usable runs in round one, revert to 1.0 and refit before dating
         refine_calls.clear()
         with (
             patch.object(local, "refine", side_effect=spyRefine),
@@ -390,7 +446,7 @@ class Weight(TemporaryTests):
             redirect_stdout(StringIO()),
         ):
             local.main(baseArgs(self.root / "no_runs", iter=8))
-        self.assertEqual(refine_calls, [(1.0, weight.FIRST), (1.0, None), (1.0, None)])
+        self.assertEqual(refine_calls, [(0.5, weight.FIRST), (1.0, None), (1.0, None)])
         self.assertEqual(float(readLog(self.root / "no_runs")["Emission weight"]), 1.0)
         self.assertEqual(readLog(self.root / "no_runs")["Converged"], "no")
 
@@ -412,7 +468,7 @@ class Weight(TemporaryTests):
         W, H, K = 700, 8, 3
         c = np.arange(0, 4 * W + 1, 4, dtype=np.int64)
         P = np.vstack([rng.dirichlet(np.ones(4), K).T for _ in range(W)]).astype(np.float64)
-        table = np.maximum(np.log(np.maximum(P, 1e-300)), weight.FLOOR).ravel()
+        table = np.maximum(np.log(P), weight.FLOOR)
         Z = rng.integers(0, 4, (H, W), dtype=np.uint8)
         Z[0, 50] = 255
         D = np.zeros((H, W), dtype=np.uint8)
@@ -422,18 +478,17 @@ class Weight(TemporaryTests):
         data = [(None, c, use, [(0, W)], 2)]
         # Verify both direct SIMD path (L=40) and radix-2 FFT path (L=160 > 128)
         for L in (40, 160):
-            t1, r1, rho1 = weight.tau([(Z, table, D)], data, K, L, threads=1)
-            t4, r4, rho4 = weight.tau([(Z, table, D)], data, K, L, threads=4)
+            t1, r1, rho1 = weight.tau([(Z, P.ravel(), D)], data, K, L, threads=1)
+            t4, r4, rho4 = weight.tau([(Z, P.ravel(), D)], data, K, L, threads=4)
             self.assertEqual(r1, r4)
             np.testing.assert_allclose([t1, rho1], [t4, rho4], rtol=1e-12, atol=1e-12)
             self.assertEqual(r1, H)
             # Compare against pure-Python run-mean acov reference
             num_ref, den_ref = np.zeros(L + 1), np.zeros(L + 1)
-            tbl = table.reshape(-1, K)
             for h in range(H):
                 a = int(D[h, 0])
                 mask = (Z[h] != 255) & use.astype(bool)
-                e_run = tbl[c[:-1][mask] + Z[h, mask]]
+                e_run = table[c[:-1][mask] + Z[h, mask]]
                 tot = e_run.sum(0)
                 tot[a] = -np.inf
                 b = int(tot.argmax())
@@ -455,11 +510,10 @@ class Weight(TemporaryTests):
         W_c, H_c, K_c, L_c = 120, 4, 2, 20
         c_c = np.arange(0, 2 * W_c + 1, 2, dtype=np.int64)
         P_c = np.tile(np.array([[0.3, 0.7], [0.7, 0.3]]), (W_c, 1)).ravel()
-        tbl_c = np.log(P_c)
         Z_c = np.zeros((H_c, W_c), dtype=np.uint8)
         D_c = np.zeros((H_c, W_c), dtype=np.uint8)
         data_c = [(None, c_c, np.ones(W_c, np.uint8), [(0, W_c)], H_c)]
-        t_c, runs_c, rho_c = weight.tau([(Z_c, tbl_c, D_c)], data_c, K_c, L_c, threads=1)
+        t_c, runs_c, rho_c = weight.tau([(Z_c, P_c, D_c)], data_c, K_c, L_c, threads=1)
         self.assertEqual((t_c, runs_c), (1.0, H_c))
         self.assertTrue(np.isnan(rho_c))
 

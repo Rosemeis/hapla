@@ -10,17 +10,24 @@ import numpy as np
 cimport openmp as omp
 from cython.parallel cimport prange, threadid
 from libc.math cimport INFINITY, exp, expm1, fabs, isfinite, log, log1p
-from libc.stdint cimport int64_t, uint8_t
+from libc.stdint cimport int32_t, int64_t, uint8_t, uint32_t, uint64_t
 from libc.stdio cimport FILE, fclose, fdopen, fwrite
-from libc.string cimport memset
+from libc.string cimport memchr, memcpy, memset
 from posix.unistd cimport close, dup
 
 from hapla._simd cimport hapla_has_avx2_fma, hapla_has_avx512, hapla_omp_barrier, hapla_simd_caps
 
 ctypedef uint8_t u8
+ctypedef int32_t i32
+ctypedef uint32_t u32
+ctypedef uint64_t u64
 ctypedef int64_t i64
 ctypedef double f64
 ctypedef float f32
+
+ctypedef fused idx_t:
+    short
+    int
 
 cdef extern from *:
     """
@@ -189,18 +196,7 @@ cdef extern from *:
         }
     }
 
-    static inline double hapla_log_add(double a, double b) {
-        if (a == -INFINITY) return b;
-        if (b == -INFINITY) return a;
-        if (a < b) {
-            double t = a;
-            a = b;
-            b = t;
-        }
-        return a + log1p(exp(b - a));
-    }
-
-    // Full-precision polynomial -expm1(-a) and log1p(-x) for small a, x <= 0.02
+    // Full-precision polynomial -expm1(-a) for small a <= 0.02
     static inline double hapla_small_s(double a) {
         return a * (1.0 - a * (0.5 - a * (
             (1.0 / 6.0) - a * ((1.0 / 24.0) - a * ((1.0 / 120.0) - a * (
@@ -209,15 +205,7 @@ cdef extern from *:
         )));
     }
 
-    static inline double hapla_small_log1m(double x) {
-        return -x * (1.0 + x * (0.5 + x * (
-            (1.0 / 3.0) + x * (0.25 + x * (0.2 + x * (
-                (1.0 / 6.0) + x * ((1.0 / 7.0) + x * (0.125 + x / 9.0))
-            )))
-        )));
-    }
-
-    // Probability-space forward/backward fallback (lsq < -160; constant alpha or variable steps)
+    // Probability-space forward/backward fallback (lsq < -160, constant alpha or variable steps)
     static double hapla_fb_prob_dispatch(
         const double *HAPLA_RESTRICT S,
         double shift_sum,
@@ -322,7 +310,9 @@ cdef extern from *:
                 double e_inv = e * inv, st_inv = (s * total) * inv;
                 for (int64_t k = 0; k < K; k++) {
                     double bk = e_inv * v[k] + st_inv;
-                    if (var_mode && !(bk <= 1e140)) return -INFINITY;
+                    if (var_mode && (!(bk <= 1e140)
+                        || (s == 0.0 && b[k] > 0.0 && sw[k] > 0.0 && (v[k] < 1e-200 || bk < 1e-200))))
+                        return -INFINITY;
                     b[k] = bk;
                 }
             }
@@ -356,13 +346,17 @@ cdef extern from *:
                 for (int64_t k = 0; k < K; k++) {
                     c_acc[k] += s_inv * qv[k];
                     double bk = e_inv * v[k] + st_inv;
-                    if (var_mode && !(bk <= 1e140)) return -INFINITY;
+                    if (var_mode && (!(bk <= 1e140)
+                        || (s == 0.0 && b[k] > 0.0 && sw[k] > 0.0 && (v[k] < 1e-200 || bk < 1e-200))))
+                        return -INFINITY;
                     b[k] = bk;
                 }
             } else {
                 for (int64_t k = 0; k < K; k++) {
                     double bk = e_inv * v[k] + st_inv;
-                    if (var_mode && !(bk <= 1e140)) return -INFINITY;
+                    if (var_mode && (!(bk <= 1e140)
+                        || (s == 0.0 && b[k] > 0.0 && sw[k] > 0.0 && (v[k] < 1e-200 || bk < 1e-200))))
+                        return -INFINITY;
                     b[k] = bk;
                 }
             }
@@ -375,1038 +369,11 @@ cdef extern from *:
         return ll;
     }
 
-    // Portable single-rate Viterbi (constant alpha or variable distance steps)
-    static int hapla_viterbi_base(
-        int var_mode,
-        const double *HAPLA_RESTRICT E, const uint8_t *HAPLA_RESTRICT z,
-        const double *HAPLA_RESTRICT table, const int64_t *HAPLA_RESTRICT c,
-        const uint8_t *HAPLA_RESTRICT use, int64_t beg,
-        const double *HAPLA_RESTRICT q, uint8_t *HAPLA_RESTRICT D_out,
-        uint8_t *HAPLA_RESTRICT prev, int64_t W, int64_t K,
-        double alpha, const double *HAPLA_RESTRICT step_a,
-        const double *HAPLA_RESTRICT step_ls
-    ) {
-        double v[256], diag0[256], off0[256], lq[256], omq[256];
-        double neg_a0 = var_mode ? 0.0 : -alpha;
-        double ls0 = var_mode ? 0.0 : log(-expm1(neg_a0));
-        double norm = -INFINITY;
-        const double *e0 = NULL;
-        if (E != NULL) {
-            e0 = E;
-        } else if (use[beg] && z[beg] != 255) {
-            if (z[beg] >= c[beg + 1] - c[beg]) return -1;
-            e0 = table + (c[beg] + z[beg]) * K;
-        }
-        for (int64_t k = 0; k < K; k++) {
-            double lqk = q[k] > 0.0 ? log(q[k]) : -INFINITY;
-            lq[k] = lqk; omq[k] = 1.0 - q[k];
-            double ek = e0 != NULL ? e0[k] : 0.0;
-            if (ek != ek || ek == INFINITY) return -1;
-            double v0 = ek + lqk;
-            if (!var_mode) {
-                double ok = q[k] > 0.0 ? ls0 + lqk : -INFINITY;
-                off0[k] = ok;
-                diag0[k] = hapla_log_add(neg_a0, ok);
-            } else {
-                off0[k] = 0.0; diag0[k] = 0.0;
-            }
-            v[k] = v0;
-            if (v0 > norm) norm = v0;
-        }
-        if (norm == -INFINITY) return -1;
-        if (norm < -1e4 || norm > 1e4) {
-            for (int64_t k = 0; k < K; k++) v[k] -= norm;
-        }
-        for (int64_t w = 1; w < W; w++) {
-            int64_t first = 0;
-            double best = v[0];
-            for (int64_t k = 1; k < K; k++) {
-                if (v[k] > best) { best = v[k]; first = k; }
-            }
-            double aw = var_mode ? step_a[w] : 0.0;
-            double lsw = var_mode ? step_ls[w] : 0.0;
-            double sw = 0.0;
-            int fast_step = 0;
-            if (var_mode) {
-                if (aw <= 0.02) { sw = hapla_small_s(aw); fast_step = 1; }
-                else { sw = aw <= 0.5 ? -expm1(-aw) : -1.0; }
-            }
-            const double *ew = NULL;
-            if (E != NULL) {
-                ew = E + w * K;
-            } else {
-                int64_t a = beg + w;
-                if (use[a] && z[a] != 255) {
-                    if (z[a] >= c[a + 1] - c[a]) return -1;
-                    ew = table + (c[a] + z[a]) * K;
-                }
-            }
-            uint8_t *pw = prev + w * K;
-            norm = -INFINITY;
-            for (int64_t k = 0; k < K; k++) {
-                double ek = ew != NULL ? ew[k] : 0.0;
-                if (ek != ek || ek == INFINITY) return -1;
-                double ok, dk;
-                if (!var_mode) {
-                    ok = off0[k]; dk = diag0[k];
-                } else {
-                    double lqk = lq[k], rk = omq[k];
-                    ok = lqk > -INFINITY ? lsw + lqk : -INFINITY;
-                    dk = fast_step ? hapla_small_log1m(sw * rk)
-                        : (sw >= 0.0 ? log1p(-sw * rk) : hapla_log_add(-aw, ok));
-                }
-                double jump = best + ok, stay = v[k] + dk;
-                int64_t dst = k;
-                if (jump > stay || (jump == stay && first < k)) { stay = jump; dst = first; }
-                pw[k] = (uint8_t)dst;
-                double uk = stay + ek;
-                v[k] = uk;
-                if (uk > norm) norm = uk;
-            }
-            if (norm == -INFINITY) return -1;
-            if ((w & 63) == 0 || norm < -1e4 || norm > 1e4) {
-                for (int64_t k = 0; k < K; k++) v[k] -= norm;
-            }
-        }
-        int64_t dst = 0;
-        double best = v[0];
-        for (int64_t k = 1; k < K; k++) {
-            if (v[k] > best) { best = v[k]; dst = k; }
-        }
-        if (best == -INFINITY) return -1;
-        uint8_t cur = (uint8_t)dst;
-        for (int64_t w = W - 1; w >= 0; w--) {
-            D_out[w] = cur;
-            if (w > 0) cur = prev[w * K + cur];
-        }
-        return 0;
-    }
-
-    #if HAPLA_AVX2_FMA
-    // K-vectorized branchless AVX2+FMA single-rate Viterbi with compact bitmask traceback (2 <= K <= 16)
-    #define HAPLA_DEFINE_VITERBI_AVX2(NV)                                                   \
-    HAPLA_TARGET_AVX2_FMA                                                                   \
-    static int hapla_viterbi_avx2_v##NV(                                                    \
-        int var_mode,                                                                       \
-        const double *HAPLA_RESTRICT E, const uint8_t *HAPLA_RESTRICT z,                    \
-        const double *HAPLA_RESTRICT table, const int64_t *HAPLA_RESTRICT c,                \
-        const uint8_t *HAPLA_RESTRICT use, int64_t beg,                                     \
-        const double *HAPLA_RESTRICT q, uint8_t *HAPLA_RESTRICT D_out,                      \
-        uint8_t *HAPLA_RESTRICT prev, int64_t W, int64_t K,                                 \
-        double alpha, const double *HAPLA_RESTRICT step_a,                                  \
-        const double *HAPLA_RESTRICT step_ls                                                \
-    ) {                                                                                     \
-        const int64_t K4 = (NV - 1) * 4;                                                    \
-        const int k_rem = (int)(K - K4);                                                    \
-        const int rec_bytes = (NV <= 2) ? 2 : 4;                                            \
-        double lq_p[4 * NV], omq_p[4 * NV], off_p[4 * NV], diag_p[4 * NV], e_p[4 * NV];     \
-        double neg_a0 = var_mode ? 0.0 : -alpha;                                            \
-        double ls0 = var_mode ? 0.0 : log(-expm1(neg_a0));                                  \
-        const double *e0 = NULL;                                                            \
-        if (E != NULL) {                                                                    \
-            e0 = E;                                                                         \
-        } else if (use[beg] && z[beg] != 255) {                                             \
-            if (z[beg] >= c[beg + 1] - c[beg]) return -1;                                   \
-            e0 = table + (c[beg] + z[beg]) * K;                                             \
-        }                                                                                   \
-        for (int64_t k = 0; k < 4 * NV; k++) {                                              \
-            if (k < K) {                                                                    \
-                double lqk = q[k] > 0.0 ? log(q[k]) : -INFINITY;                            \
-                lq_p[k] = lqk; omq_p[k] = 1.0 - q[k];                                       \
-                double ek = e0 != NULL ? e0[k] : 0.0;                                       \
-                if (ek != ek || ek == INFINITY) return -1;                                  \
-                e_p[k] = ek;                                                                \
-                if (!var_mode) {                                                            \
-                    double ok = q[k] > 0.0 ? ls0 + lqk : -INFINITY;                         \
-                    off_p[k] = ok;                                                          \
-                    diag_p[k] = hapla_log_add(neg_a0, ok);                                  \
-                } else {                                                                    \
-                    off_p[k] = -INFINITY; diag_p[k] = -INFINITY;                            \
-                }                                                                           \
-            } else {                                                                        \
-                lq_p[k] = -INFINITY; omq_p[k] = 0.0; e_p[k] = -INFINITY;                    \
-                off_p[k] = -INFINITY; diag_p[k] = -INFINITY;                                \
-            }                                                                               \
-        }                                                                                   \
-        __m256d vlq[NV], vomq[NV], vv[NV], voff[NV], vdiag[NV], vk_idx[NV];                 \
-        for (int v = 0; v < NV; v++) {                                                      \
-            vlq[v] = _mm256_loadu_pd(lq_p + 4 * v);                                         \
-            vomq[v] = _mm256_loadu_pd(omq_p + 4 * v);                                       \
-            vk_idx[v] = _mm256_set_pd(                                                      \
-                (double)(4 * v + 3), (double)(4 * v + 2),                                   \
-                (double)(4 * v + 1), (double)(4 * v));                                      \
-            vv[v] = _mm256_add_pd(_mm256_loadu_pd(e_p + 4 * v), vlq[v]);                    \
-            voff[v] = _mm256_loadu_pd(off_p + 4 * v);                                       \
-            vdiag[v] = _mm256_loadu_pd(diag_p + 4 * v);                                     \
-        }                                                                                   \
-        double best;                                                                        \
-        int first;                                                                          \
-        {                                                                                   \
-            __m256d vm = vv[0];                                                             \
-            for (int v = 1; v < NV; v++) vm = _mm256_max_pd(vm, vv[v]);                     \
-            __m128d lo = _mm256_castpd256_pd128(vm);                                        \
-            __m128d hi = _mm256_extractf128_pd(vm, 1);                                      \
-            __m128d m2 = _mm_max_pd(lo, hi);                                                \
-            best = _mm_cvtsd_f64(_mm_max_sd(m2, _mm_unpackhi_pd(m2, m2)));                  \
-            if (!(best > -INFINITY) || best == INFINITY) return -1;                         \
-            __m256d vb0 = _mm256_set1_pd(best);                                             \
-            unsigned eq = 0;                                                                \
-            for (int v = 0; v < NV; v++)                                                    \
-                eq |= (unsigned)_mm256_movemask_pd(_mm256_cmp_pd(vv[v], vb0, _CMP_EQ_OQ))   \
-                    << (4 * v);                                                             \
-            if (!eq) return -1;                                                             \
-            first = __builtin_ctz(eq);                                                      \
-            if (best < -1e4 || best > 1e4) {                                                \
-                for (int v = 0; v < NV; v++) vv[v] = _mm256_sub_pd(vv[v], vb0);             \
-                best = 0.0;                                                                 \
-            }                                                                               \
-        }                                                                                   \
-        const __m256d v_zero = _mm256_setzero_pd();                                         \
-        const __m256d v_ninf = _mm256_set1_pd(-INFINITY);                                   \
-        const __m256d v_pinf = _mm256_set1_pd(INFINITY);                                    \
-        const __m256i v_tmask = hapla_tail_mask256(k_rem);                                  \
-        const __m256d v_tmask_pd = _mm256_castsi256_pd(v_tmask);                            \
-        const __m256d v_zero_tail = _mm256_blendv_pd(v_ninf, v_zero, v_tmask_pd);           \
-        const __m256d v_c1 = _mm256_set1_pd(1.0), v_c2 = _mm256_set1_pd(0.5);               \
-        const __m256d v_c3 = _mm256_set1_pd(1.0 / 3.0), v_c4 = _mm256_set1_pd(0.25);        \
-        const __m256d v_c5 = _mm256_set1_pd(0.2), v_c6 = _mm256_set1_pd(1.0 / 6.0);         \
-        const __m256d v_c7 = _mm256_set1_pd(1.0 / 7.0), v_c8 = _mm256_set1_pd(0.125);       \
-        const __m256d v_c9 = _mm256_set1_pd(1.0 / 9.0);                                     \
-        for (int64_t w = 1; w < W; w++) {                                                   \
-            const double *ew = NULL;                                                        \
-            if (E != NULL) {                                                                \
-                ew = E + w * K;                                                             \
-            } else {                                                                        \
-                int64_t a = beg + w;                                                        \
-                if (w + 4 < W) {                                                            \
-                    int64_t ap = a + 4;                                                     \
-                    if (use[ap] && z[ap] != 255) {                                          \
-                        int64_t cp = c[ap];                                                 \
-                        if ((int64_t)z[ap] < c[ap + 1] - cp)                                \
-                            _mm_prefetch((const char *)(table + (cp + (int64_t)z[ap]) * K), \
-                                _MM_HINT_T0);                                               \
-                    }                                                                       \
-                }                                                                           \
-                if (use[a] && z[a] != 255) {                                                \
-                    if (z[a] >= c[a + 1] - c[a]) return -1;                                 \
-                    ew = table + (c[a] + z[a]) * K;                                         \
-                }                                                                           \
-            }                                                                               \
-            __m256d ve[NV];                                                                 \
-            if (ew != NULL) {                                                               \
-                __m256d vbad = v_zero;                                                      \
-                for (int v = 0; v < NV - 1; v++) {                                          \
-                    ve[v] = _mm256_loadu_pd(ew + 4 * v);                                    \
-                    vbad = _mm256_or_pd(vbad, _mm256_cmp_pd(ve[v], v_pinf, _CMP_NLT_UQ));   \
-                }                                                                           \
-                if (k_rem == 4) {                                                           \
-                    ve[NV - 1] = _mm256_loadu_pd(ew + K4);                                  \
-                } else {                                                                    \
-                    ve[NV - 1] = _mm256_blendv_pd(                                          \
-                        v_ninf, _mm256_maskload_pd(ew + K4, v_tmask), v_tmask_pd);          \
-                }                                                                           \
-                vbad = _mm256_or_pd(vbad, _mm256_cmp_pd(ve[NV - 1], v_pinf, _CMP_NLT_UQ));  \
-                if (_mm256_movemask_pd(vbad)) return -1;                                    \
-            } else {                                                                        \
-                for (int v = 0; v < NV - 1; v++) ve[v] = v_zero;                            \
-                ve[NV - 1] = (k_rem == 4) ? v_zero : v_zero_tail;                           \
-            }                                                                               \
-            const __m256d vbest = _mm256_set1_pd(best);                                     \
-            const int f_prev = first;                                                       \
-            const __m256d vfirst = _mm256_set1_pd((double)f_prev);                          \
-            double aw = 0.0, lsw = 0.0, sw = 0.0;                                           \
-            if (var_mode) {                                                                 \
-                aw = step_a[w]; lsw = step_ls[w];                                           \
-                sw = aw <= 0.02 ? hapla_small_s(aw) : (aw <= 0.5 ? -expm1(-aw) : -1.0);     \
-            }                                                                               \
-            unsigned jmask = 0;                                                             \
-            __m256d vm = v_ninf;                                                            \
-            for (int v = 0; v < NV; v++) {                                                  \
-                __m256d vok, vdk;                                                           \
-                if (!var_mode) {                                                            \
-                    vok = voff[v];                                                          \
-                    vdk = vdiag[v];                                                         \
-                } else if (aw <= 0.02) {                                                    \
-                    vok = _mm256_add_pd(_mm256_set1_pd(lsw), vlq[v]);                       \
-                    __m256d vx = _mm256_mul_pd(_mm256_set1_pd(sw), vomq[v]);                \
-                    __m256d vp = _mm256_fmadd_pd(vx, v_c9, v_c8);                           \
-                    vp = _mm256_fmadd_pd(vx, vp, v_c7);                                     \
-                    vp = _mm256_fmadd_pd(vx, vp, v_c6);                                     \
-                    vp = _mm256_fmadd_pd(vx, vp, v_c5);                                     \
-                    vp = _mm256_fmadd_pd(vx, vp, v_c4);                                     \
-                    vp = _mm256_fmadd_pd(vx, vp, v_c3);                                     \
-                    vp = _mm256_fmadd_pd(vx, vp, v_c2);                                     \
-                    vp = _mm256_fmadd_pd(vx, vp, v_c1);                                     \
-                    vdk = _mm256_sub_pd(v_zero, _mm256_mul_pd(vx, vp));                     \
-                } else {                                                                    \
-                    vok = _mm256_add_pd(_mm256_set1_pd(lsw), vlq[v]);                       \
-                    double dk_t[4];                                                         \
-                    for (int r = 0; r < 4; r++) {                                           \
-                        int64_t k = 4 * v + r;                                              \
-                        if (k < K) {                                                        \
-                            double ok_k = lq_p[k] > -INFINITY ? lsw + lq_p[k] : -INFINITY;  \
-                            dk_t[r] = sw >= 0.0 ? log1p(-sw * omq_p[k])                     \
-                                : hapla_log_add(-aw, ok_k);                                 \
-                        } else {                                                            \
-                            dk_t[r] = -INFINITY;                                            \
-                        }                                                                   \
-                    }                                                                       \
-                    vdk = _mm256_loadu_pd(dk_t);                                            \
-                }                                                                           \
-                __m256d vjump = _mm256_add_pd(vbest, vok);                                  \
-                __m256d vstay = _mm256_add_pd(vv[v], vdk);                                  \
-                __m256d vgt = _mm256_cmp_pd(vjump, vstay, _CMP_GT_OQ);                      \
-                __m256d veq = _mm256_cmp_pd(vjump, vstay, _CMP_EQ_OQ);                      \
-                __m256d vflt = _mm256_cmp_pd(vfirst, vk_idx[v], _CMP_LT_OQ);                \
-                __m256d vuse = _mm256_or_pd(vgt, _mm256_and_pd(veq, vflt));                 \
-                jmask |= (unsigned)_mm256_movemask_pd(vuse) << (4 * v);                     \
-                __m256d vuk = _mm256_add_pd(_mm256_blendv_pd(vstay, vjump, vuse), ve[v]);   \
-                vv[v] = vuk;                                                                \
-                vm = _mm256_max_pd(vm, vuk);                                                \
-            }                                                                               \
-            uint8_t *pw = prev + w * rec_bytes;                                             \
-            if (rec_bytes == 2) {                                                           \
-                uint16_t rec = (uint16_t)((uint8_t)f_prev) | ((uint16_t)jmask << 8);        \
-                memcpy(pw, &rec, 2);                                                        \
-            } else {                                                                        \
-                uint32_t rec = (uint32_t)((uint8_t)f_prev) | ((uint32_t)jmask << 16);       \
-                memcpy(pw, &rec, 4);                                                        \
-            }                                                                               \
-            __m128d lo = _mm256_castpd256_pd128(vm);                                        \
-            __m128d hi = _mm256_extractf128_pd(vm, 1);                                      \
-            __m128d m2 = _mm_max_pd(lo, hi);                                                \
-            best = _mm_cvtsd_f64(_mm_max_sd(m2, _mm_unpackhi_pd(m2, m2)));                  \
-            if (!(best > -INFINITY) || best == INFINITY) return -1;                         \
-            __m256d vb = _mm256_set1_pd(best);                                              \
-            unsigned eq = 0;                                                                \
-            for (int v = 0; v < NV; v++)                                                    \
-                eq |= (unsigned)_mm256_movemask_pd(                                         \
-                    _mm256_cmp_pd(vv[v], vb, _CMP_EQ_OQ)) << (4 * v);                       \
-            if (!eq) return -1;                                                             \
-            first = __builtin_ctz(eq);                                                      \
-            if ((w & 63) == 0 || best < -1e4 || best > 1e4) {                               \
-                for (int v = 0; v < NV; v++) vv[v] = _mm256_sub_pd(vv[v], vb);              \
-                best = 0.0;                                                                 \
-            }                                                                               \
-        }                                                                                   \
-        uint8_t cur = (uint8_t)first;                                                       \
-        for (int64_t w = W - 1; w >= 0; w--) {                                              \
-            D_out[w] = cur;                                                                 \
-            if (w > 0) {                                                                    \
-                const uint8_t *pw = prev + w * rec_bytes;                                   \
-                if (rec_bytes == 2) {                                                       \
-                    uint16_t rec; memcpy(&rec, pw, 2);                                      \
-                    if (((rec >> 8) >> cur) & 1U) cur = (uint8_t)(rec & 0xFFU);             \
-                } else {                                                                    \
-                    uint32_t rec; memcpy(&rec, pw, 4);                                      \
-                    if (((rec >> 16) >> cur) & 1U) cur = (uint8_t)(rec & 0xFFU);            \
-                }                                                                           \
-            }                                                                               \
-        }                                                                                   \
-        return 0;                                                                           \
-    }
-    HAPLA_DEFINE_VITERBI_AVX2(1)
-    HAPLA_DEFINE_VITERBI_AVX2(2)
-    HAPLA_DEFINE_VITERBI_AVX2(3)
-    HAPLA_DEFINE_VITERBI_AVX2(4)
-
-    // Diploid-paired AVX2+FMA variable-step Viterbi sharing transition math across both haplotypes (2 <= K <= 8)
-    #define HAPLA_VP_FIND_MAX(NV, VV, BEST, FIRST, NORM_COND) do {                          \
-        __m256d _vm = (VV)[0];                                                              \
-        for (int _v = 1; _v < (NV); _v++) _vm = _mm256_max_pd(_vm, (VV)[_v]);               \
-        __m128d _m2 = _mm_max_pd(_mm256_castpd256_pd128(_vm),                               \
-            _mm256_extractf128_pd(_vm, 1));                                                 \
-        (BEST) = _mm_cvtsd_f64(_mm_max_sd(_m2, _mm_unpackhi_pd(_m2, _m2)));                 \
-        if (!((BEST) > -INFINITY) || (BEST) == INFINITY) return -1;                         \
-        __m256d _vb = _mm256_set1_pd(BEST);                                                 \
-        unsigned _eq = 0;                                                                   \
-        for (int _v = 0; _v < (NV); _v++)                                                   \
-            _eq |= (unsigned)_mm256_movemask_pd(                                            \
-                _mm256_cmp_pd((VV)[_v], _vb, _CMP_EQ_OQ)) << (4 * _v);                      \
-        if (!_eq) return -1;                                                                \
-        (FIRST) = __builtin_ctz(_eq);                                                       \
-        if (NORM_COND) {                                                                    \
-            for (int _v = 0; _v < (NV); _v++) (VV)[_v] = _mm256_sub_pd((VV)[_v], _vb);      \
-            (BEST) = 0.0;                                                                   \
-        }                                                                                   \
-    } while (0)
-
-    #define HAPLA_VP_LOAD_E(NV, EW, VE) do {                                                \
-        if ((EW) != NULL) {                                                                 \
-            __m256d _vb = v_zero;                                                           \
-            for (int _v = 0; _v < (NV) - 1; _v++) {                                         \
-                (VE)[_v] = _mm256_loadu_pd((EW) + 4 * _v);                                  \
-                _vb = _mm256_or_pd(_vb, _mm256_cmp_pd((VE)[_v], v_pinf, _CMP_NLT_UQ));      \
-            }                                                                               \
-            (VE)[(NV) - 1] = (k_rem == 4) ? _mm256_loadu_pd((EW) + K4)                      \
-                : _mm256_blendv_pd(v_ninf, _mm256_maskload_pd((EW) + K4, v_tmask), v_tmask_pd); \
-            _vb = _mm256_or_pd(_vb, _mm256_cmp_pd((VE)[(NV) - 1], v_pinf, _CMP_NLT_UQ));    \
-            if (_mm256_movemask_pd(_vb)) return -1;                                         \
-        } else {                                                                            \
-            for (int _v = 0; _v < (NV) - 1; _v++) (VE)[_v] = v_zero;                        \
-            (VE)[(NV) - 1] = (k_rem == 4) ? v_zero : v_zero_tail;                           \
-        }                                                                                   \
-    } while (0)
-
-    #define HAPLA_DEFINE_VITERBI_PAIR_AVX2(NV)                                              \
-    HAPLA_TARGET_AVX2_FMA                                                                   \
-    static int hapla_viterbi_pair_avx2_v##NV(                                               \
-        const uint8_t *HAPLA_RESTRICT z0, const uint8_t *HAPLA_RESTRICT z1,                 \
-        const double *HAPLA_RESTRICT table, const int64_t *HAPLA_RESTRICT c,                \
-        const uint8_t *HAPLA_RESTRICT use, int64_t beg,                                     \
-        const double *HAPLA_RESTRICT q,                                                     \
-        uint8_t *HAPLA_RESTRICT D0, uint8_t *HAPLA_RESTRICT D1,                             \
-        uint8_t *HAPLA_RESTRICT prev0, uint8_t *HAPLA_RESTRICT prev1,                       \
-        int64_t W, int64_t K,                                                               \
-        const double *HAPLA_RESTRICT step_a, const double *HAPLA_RESTRICT step_ls           \
-    ) {                                                                                     \
-        const int64_t K4 = (NV - 1) * 4;                                                    \
-        const int k_rem = (int)(K - K4);                                                    \
-        double lq_p[4 * NV], omq_p[4 * NV], e0_p[4 * NV], e1_p[4 * NV];                     \
-        const double *ew0 = NULL, *ew1 = NULL;                                              \
-        if (use[beg]) {                                                                     \
-            int64_t kw = c[beg + 1] - c[beg];                                               \
-            if (z0[beg] != 255) {                                                           \
-                if (z0[beg] >= kw) return -1;                                               \
-                ew0 = table + (c[beg] + z0[beg]) * K;                                       \
-            }                                                                               \
-            if (z1[beg] != 255) {                                                           \
-                if (z1[beg] >= kw) return -1;                                               \
-                ew1 = table + (c[beg] + z1[beg]) * K;                                       \
-            }                                                                               \
-        }                                                                                   \
-        for (int64_t k = 0; k < 4 * NV; k++) {                                              \
-            if (k < K) {                                                                    \
-                lq_p[k] = q[k] > 0.0 ? log(q[k]) : -INFINITY;                               \
-                omq_p[k] = 1.0 - q[k];                                                      \
-                double x0 = ew0 != NULL ? ew0[k] : 0.0;                                     \
-                double x1 = ew1 != NULL ? ew1[k] : 0.0;                                     \
-                if (x0 != x0 || x0 == INFINITY || x1 != x1 || x1 == INFINITY) return -1;    \
-                e0_p[k] = x0; e1_p[k] = x1;                                                 \
-            } else {                                                                        \
-                lq_p[k] = -INFINITY; omq_p[k] = 0.0; e0_p[k] = -INFINITY; e1_p[k] = -INFINITY; \
-            }                                                                               \
-        }                                                                                   \
-        __m256d vlq[NV], vomq[NV], vv0[NV], vv1[NV], vk_idx[NV];                            \
-        for (int v = 0; v < NV; v++) {                                                      \
-            vlq[v] = _mm256_loadu_pd(lq_p + 4 * v);                                         \
-            vomq[v] = _mm256_loadu_pd(omq_p + 4 * v);                                       \
-            vk_idx[v] = _mm256_set_pd(                                                      \
-                (double)(4 * v + 3), (double)(4 * v + 2),                                   \
-                (double)(4 * v + 1), (double)(4 * v));                                      \
-            vv0[v] = _mm256_add_pd(_mm256_loadu_pd(e0_p + 4 * v), vlq[v]);                  \
-            vv1[v] = _mm256_add_pd(_mm256_loadu_pd(e1_p + 4 * v), vlq[v]);                  \
-        }                                                                                   \
-        double best0, best1;                                                                \
-        int first0, first1;                                                                 \
-        HAPLA_VP_FIND_MAX(NV, vv0, best0, first0, best0 < -1e4 || best0 > 1e4);             \
-        HAPLA_VP_FIND_MAX(NV, vv1, best1, first1, best1 < -1e4 || best1 > 1e4);             \
-        const __m256d v_zero = _mm256_setzero_pd();                                         \
-        const __m256d v_ninf = _mm256_set1_pd(-INFINITY);                                   \
-        const __m256d v_pinf = _mm256_set1_pd(INFINITY);                                    \
-        const __m256i v_tmask = hapla_tail_mask256(k_rem);                                  \
-        const __m256d v_tmask_pd = _mm256_castsi256_pd(v_tmask);                            \
-        const __m256d v_zero_tail = _mm256_blendv_pd(v_ninf, v_zero, v_tmask_pd);           \
-        const __m256d v_c1 = _mm256_set1_pd(1.0), v_c2 = _mm256_set1_pd(0.5);               \
-        const __m256d v_c3 = _mm256_set1_pd(1.0 / 3.0), v_c4 = _mm256_set1_pd(0.25);        \
-        const __m256d v_c5 = _mm256_set1_pd(0.2), v_c6 = _mm256_set1_pd(1.0 / 6.0);         \
-        const __m256d v_c7 = _mm256_set1_pd(1.0 / 7.0), v_c8 = _mm256_set1_pd(0.125);       \
-        const __m256d v_c9 = _mm256_set1_pd(1.0 / 9.0);                                     \
-        for (int64_t w = 1; w < W; w++) {                                                   \
-            int64_t a = beg + w;                                                            \
-            if (w + 4 < W && use[a + 4]) {                                                  \
-                int64_t cp = c[a + 4], kwp = c[a + 5] - cp;                                 \
-                if (z0[a + 4] != 255 && (int64_t)z0[a + 4] < kwp)                           \
-                    _mm_prefetch((const char *)(table + (cp + z0[a + 4]) * K), _MM_HINT_T0);\
-                if (z1[a + 4] != 255 && (int64_t)z1[a + 4] < kwp)                           \
-                    _mm_prefetch((const char *)(table + (cp + z1[a + 4]) * K), _MM_HINT_T0);\
-            }                                                                               \
-            ew0 = NULL; ew1 = NULL;                                                         \
-            if (use[a]) {                                                                   \
-                int64_t kw = c[a + 1] - c[a];                                               \
-                if (z0[a] != 255) {                                                         \
-                    if (z0[a] >= kw) return -1;                                             \
-                    ew0 = table + (c[a] + z0[a]) * K;                                       \
-                }                                                                           \
-                if (z1[a] != 255) {                                                         \
-                    if (z1[a] >= kw) return -1;                                             \
-                    ew1 = table + (c[a] + z1[a]) * K;                                       \
-                }                                                                           \
-            }                                                                               \
-            __m256d ve0[NV], ve1[NV];                                                       \
-            HAPLA_VP_LOAD_E(NV, ew0, ve0);                                                  \
-            HAPLA_VP_LOAD_E(NV, ew1, ve1);                                                  \
-            double aw = step_a[w], lsw = step_ls[w];                                        \
-            double sw = aw <= 0.02 ? hapla_small_s(aw) : (aw <= 0.5 ? -expm1(-aw) : -1.0);  \
-            const __m256d vbest0 = _mm256_set1_pd(best0), vbest1 = _mm256_set1_pd(best1);   \
-            const int fp0 = first0, fp1 = first1;                                           \
-            const __m256d vf0 = _mm256_set1_pd((double)fp0);                                \
-            const __m256d vf1 = _mm256_set1_pd((double)fp1);                                \
-            unsigned jm0 = 0, jm1 = 0;                                                      \
-            for (int v = 0; v < NV; v++) {                                                  \
-                __m256d vok = _mm256_add_pd(_mm256_set1_pd(lsw), vlq[v]), vdk;              \
-                if (aw <= 0.02) {                                                           \
-                    __m256d vx = _mm256_mul_pd(_mm256_set1_pd(sw), vomq[v]);                \
-                    __m256d vp = _mm256_fmadd_pd(vx, v_c9, v_c8);                           \
-                    vp = _mm256_fmadd_pd(vx, vp, v_c7);                                     \
-                    vp = _mm256_fmadd_pd(vx, vp, v_c6);                                     \
-                    vp = _mm256_fmadd_pd(vx, vp, v_c5);                                     \
-                    vp = _mm256_fmadd_pd(vx, vp, v_c4);                                     \
-                    vp = _mm256_fmadd_pd(vx, vp, v_c3);                                     \
-                    vp = _mm256_fmadd_pd(vx, vp, v_c2);                                     \
-                    vp = _mm256_fmadd_pd(vx, vp, v_c1);                                     \
-                    vdk = _mm256_sub_pd(v_zero, _mm256_mul_pd(vx, vp));                     \
-                } else {                                                                    \
-                    double dk_t[4];                                                         \
-                    for (int r = 0; r < 4; r++) {                                           \
-                        int64_t k = 4 * v + r;                                              \
-                        if (k < K) {                                                        \
-                            double ok_k = lq_p[k] > -INFINITY ? lsw + lq_p[k] : -INFINITY;  \
-                            dk_t[r] = sw >= 0.0 ? log1p(-sw * omq_p[k])                     \
-                                : hapla_log_add(-aw, ok_k);                                 \
-                        } else dk_t[r] = -INFINITY;                                         \
-                    }                                                                       \
-                    vdk = _mm256_loadu_pd(dk_t);                                            \
-                }                                                                           \
-                __m256d vj0 = _mm256_add_pd(vbest0, vok), vs0 = _mm256_add_pd(vv0[v], vdk); \
-                __m256d vu0 = _mm256_or_pd(_mm256_cmp_pd(vj0, vs0, _CMP_GT_OQ),             \
-                    _mm256_and_pd(_mm256_cmp_pd(vj0, vs0, _CMP_EQ_OQ),                      \
-                        _mm256_cmp_pd(vf0, vk_idx[v], _CMP_LT_OQ)));                        \
-                jm0 |= (unsigned)_mm256_movemask_pd(vu0) << (4 * v);                        \
-                vv0[v] = _mm256_add_pd(_mm256_blendv_pd(vs0, vj0, vu0), ve0[v]);            \
-                __m256d vj1 = _mm256_add_pd(vbest1, vok), vs1 = _mm256_add_pd(vv1[v], vdk); \
-                __m256d vu1 = _mm256_or_pd(_mm256_cmp_pd(vj1, vs1, _CMP_GT_OQ),             \
-                    _mm256_and_pd(_mm256_cmp_pd(vj1, vs1, _CMP_EQ_OQ),                      \
-                        _mm256_cmp_pd(vf1, vk_idx[v], _CMP_LT_OQ)));                        \
-                jm1 |= (unsigned)_mm256_movemask_pd(vu1) << (4 * v);                        \
-                vv1[v] = _mm256_add_pd(_mm256_blendv_pd(vs1, vj1, vu1), ve1[v]);            \
-            }                                                                               \
-            uint16_t rec0 = (uint16_t)((uint8_t)fp0) | ((uint16_t)jm0 << 8);                \
-            uint16_t rec1 = (uint16_t)((uint8_t)fp1) | ((uint16_t)jm1 << 8);                \
-            memcpy(prev0 + w * 2, &rec0, 2);                                                \
-            memcpy(prev1 + w * 2, &rec1, 2);                                                \
-            HAPLA_VP_FIND_MAX(NV, vv0, best0, first0, (w & 63) == 0 || best0 < -1e4 || best0 > 1e4); \
-            HAPLA_VP_FIND_MAX(NV, vv1, best1, first1, (w & 63) == 0 || best1 < -1e4 || best1 > 1e4); \
-        }                                                                                   \
-        uint8_t cur0 = (uint8_t)first0, cur1 = (uint8_t)first1;                             \
-        for (int64_t w = W - 1; w >= 0; w--) {                                              \
-            D0[w] = cur0; D1[w] = cur1;                                                     \
-            if (w > 0) {                                                                    \
-                uint16_t r0, r1;                                                            \
-                memcpy(&r0, prev0 + w * 2, 2); memcpy(&r1, prev1 + w * 2, 2);               \
-                if (((r0 >> 8) >> cur0) & 1U) cur0 = (uint8_t)(r0 & 0xFFU);                 \
-                if (((r1 >> 8) >> cur1) & 1U) cur1 = (uint8_t)(r1 & 0xFFU);                 \
-            }                                                                               \
-        }                                                                                   \
-        return 0;                                                                           \
-    }
-    HAPLA_DEFINE_VITERBI_PAIR_AVX2(1)
-    HAPLA_DEFINE_VITERBI_PAIR_AVX2(2)
-    #endif
-
     #if HAPLA_NEON
-    // K-vectorized branchless ARM64 NEON Viterbi with bitmask traceback (2 <= K <= 16)
     static inline unsigned hapla_neon_mask2(uint64x2_t m) {
         return (unsigned)((vgetq_lane_u64(m, 0) & 1ULL) | ((vgetq_lane_u64(m, 1) & 1ULL) << 1));
     }
-
-    #define HAPLA_DEFINE_VITERBI_NEON(NV)                                                   \
-    static int hapla_viterbi_neon_v##NV(                                                    \
-        int var_mode,                                                                       \
-        const double *HAPLA_RESTRICT E, const uint8_t *HAPLA_RESTRICT z,                    \
-        const double *HAPLA_RESTRICT table, const int64_t *HAPLA_RESTRICT c,                \
-        const uint8_t *HAPLA_RESTRICT use, int64_t beg,                                     \
-        const double *HAPLA_RESTRICT q, uint8_t *HAPLA_RESTRICT D_out,                      \
-        uint8_t *HAPLA_RESTRICT prev, int64_t W, int64_t K,                                 \
-        double alpha, const double *HAPLA_RESTRICT step_a,                                  \
-        const double *HAPLA_RESTRICT step_ls                                                \
-    ) {                                                                                     \
-        const int64_t K2 = (NV - 1) * 2;                                                    \
-        const int k_rem = (int)(K - K2);                                                    \
-        const int rec_bytes = (NV <= 4) ? 2 : 4;                                            \
-        double lq_p[2 * NV], omq_p[2 * NV], off_p[2 * NV], diag_p[2 * NV], e_p[2 * NV];     \
-        double neg_a0 = var_mode ? 0.0 : -alpha;                                            \
-        double ls0 = var_mode ? 0.0 : log(-expm1(neg_a0));                                  \
-        const double *e0 = NULL;                                                            \
-        if (E != NULL) {                                                                    \
-            e0 = E;                                                                         \
-        } else if (use[beg] && z[beg] != 255) {                                             \
-            if (z[beg] >= c[beg + 1] - c[beg]) return -1;                                   \
-            e0 = table + (c[beg] + z[beg]) * K;                                             \
-        }                                                                                   \
-        for (int64_t k = 0; k < 2 * NV; k++) {                                              \
-            if (k < K) {                                                                    \
-                double lqk = q[k] > 0.0 ? log(q[k]) : -INFINITY;                            \
-                lq_p[k] = lqk; omq_p[k] = 1.0 - q[k];                                       \
-                double ek = e0 != NULL ? e0[k] : 0.0;                                       \
-                if (ek != ek || ek == INFINITY) return -1;                                  \
-                e_p[k] = ek;                                                                \
-                if (!var_mode) {                                                            \
-                    double ok = q[k] > 0.0 ? ls0 + lqk : -INFINITY;                         \
-                    off_p[k] = ok;                                                          \
-                    diag_p[k] = hapla_log_add(neg_a0, ok);                                  \
-                } else {                                                                    \
-                    off_p[k] = -INFINITY; diag_p[k] = -INFINITY;                            \
-                }                                                                           \
-            } else {                                                                        \
-                lq_p[k] = -INFINITY; omq_p[k] = 0.0; e_p[k] = -INFINITY;                    \
-                off_p[k] = -INFINITY; diag_p[k] = -INFINITY;                                \
-            }                                                                               \
-        }                                                                                   \
-        float64x2_t vlq[NV], vomq[NV], vv[NV], voff[NV], vdiag[NV], vk_idx[NV];             \
-        for (int v = 0; v < NV; v++) {                                                      \
-            vlq[v] = vld1q_f64(lq_p + 2 * v);                                               \
-            vomq[v] = vld1q_f64(omq_p + 2 * v);                                             \
-            double idx_t[2] = {(double)(2 * v), (double)(2 * v + 1)};                       \
-            vk_idx[v] = vld1q_f64(idx_t);                                                   \
-            vv[v] = vaddq_f64(vld1q_f64(e_p + 2 * v), vlq[v]);                              \
-            voff[v] = vld1q_f64(off_p + 2 * v);                                             \
-            vdiag[v] = vld1q_f64(diag_p + 2 * v);                                           \
-        }                                                                                   \
-        double best;                                                                        \
-        int first;                                                                          \
-        {                                                                                   \
-            float64x2_t vm = vv[0];                                                         \
-            for (int v = 1; v < NV; v++) vm = vmaxq_f64(vm, vv[v]);                         \
-            best = vmaxvq_f64(vm);                                                          \
-            if (!(best > -INFINITY) || best == INFINITY) return -1;                         \
-            float64x2_t vb0 = vdupq_n_f64(best);                                            \
-            unsigned eq = 0;                                                                \
-            for (int v = 0; v < NV; v++)                                                    \
-                eq |= hapla_neon_mask2(vceqq_f64(vv[v], vb0)) << (2 * v);                   \
-            if (!eq) return -1;                                                             \
-            first = __builtin_ctz(eq);                                                      \
-            if (best < -1e4 || best > 1e4) {                                                \
-                for (int v = 0; v < NV; v++) vv[v] = vsubq_f64(vv[v], vb0);                 \
-                best = 0.0;                                                                 \
-            }                                                                               \
-        }                                                                                   \
-        const float64x2_t v_zero = vdupq_n_f64(0.0);                                        \
-        const float64x2_t v_pinf = vdupq_n_f64(INFINITY);                                   \
-        const double zt[2] = {0.0, -INFINITY};                                              \
-        const float64x2_t v_ztail = vld1q_f64(zt);                                          \
-        const float64x2_t v_c1 = vdupq_n_f64(1.0), v_c2 = vdupq_n_f64(0.5);                 \
-        const float64x2_t v_c3 = vdupq_n_f64(1.0 / 3.0), v_c4 = vdupq_n_f64(0.25);          \
-        const float64x2_t v_c5 = vdupq_n_f64(0.2), v_c6 = vdupq_n_f64(1.0 / 6.0);           \
-        const float64x2_t v_c7 = vdupq_n_f64(1.0 / 7.0), v_c8 = vdupq_n_f64(0.125);         \
-        const float64x2_t v_c9 = vdupq_n_f64(1.0 / 9.0);                                    \
-        for (int64_t w = 1; w < W; w++) {                                                   \
-            const double *ew = NULL;                                                        \
-            if (E != NULL) {                                                                \
-                ew = E + w * K;                                                             \
-            } else {                                                                        \
-                int64_t a = beg + w;                                                        \
-                if (w + 4 < W && use[a + 4]) {                                              \
-                    int64_t cp = c[a + 4];                                                  \
-                    if (z[a + 4] != 255 && (int64_t)z[a + 4] < c[a + 5] - cp)               \
-                        __builtin_prefetch(table + (cp + (int64_t)z[a + 4]) * K, 0, 3);     \
-                }                                                                           \
-                if (use[a] && z[a] != 255) {                                                \
-                    if (z[a] >= c[a + 1] - c[a]) return -1;                                 \
-                    ew = table + (c[a] + z[a]) * K;                                         \
-                }                                                                           \
-            }                                                                               \
-            float64x2_t ve[NV];                                                             \
-            if (ew != NULL) {                                                               \
-                uint64x2_t vbad = vdupq_n_u64(0);                                           \
-                for (int v = 0; v < NV - 1; v++) {                                          \
-                    ve[v] = vld1q_f64(ew + 2 * v);                                          \
-                    vbad = vorrq_u64(vbad, vreinterpretq_u64_u32(vmvnq_u32(                 \
-                        vreinterpretq_u32_u64(vcltq_f64(ve[v], v_pinf)))));                 \
-                }                                                                           \
-                if (k_rem == 2) {                                                           \
-                    ve[NV - 1] = vld1q_f64(ew + K2);                                        \
-                } else {                                                                    \
-                    ve[NV - 1] = vsetq_lane_f64(ew[K2], v_ztail, 0);                        \
-                }                                                                           \
-                vbad = vorrq_u64(vbad, vreinterpretq_u64_u32(vmvnq_u32(                     \
-                    vreinterpretq_u32_u64(vcltq_f64(ve[NV - 1], v_pinf)))));                \
-                if (vgetq_lane_u64(vbad, 0) | vgetq_lane_u64(vbad, 1)) return -1;           \
-            } else {                                                                        \
-                for (int v = 0; v < NV - 1; v++) ve[v] = v_zero;                            \
-                ve[NV - 1] = (k_rem == 2) ? v_zero : v_ztail;                               \
-            }                                                                               \
-            const float64x2_t vbest = vdupq_n_f64(best);                                    \
-            const int f_prev = first;                                                       \
-            const float64x2_t vfirst = vdupq_n_f64((double)f_prev);                         \
-            double aw = 0.0, lsw = 0.0, sw = 0.0;                                           \
-            if (var_mode) {                                                                 \
-                aw = step_a[w]; lsw = step_ls[w];                                           \
-                sw = aw <= 0.02 ? hapla_small_s(aw) : (aw <= 0.5 ? -expm1(-aw) : -1.0);     \
-            }                                                                               \
-            unsigned jmask = 0;                                                             \
-            float64x2_t vm = vdupq_n_f64(-INFINITY);                                        \
-            for (int v = 0; v < NV; v++) {                                                  \
-                float64x2_t vok, vdk;                                                       \
-                if (!var_mode) {                                                            \
-                    vok = voff[v]; vdk = vdiag[v];                                          \
-                } else if (aw <= 0.02) {                                                    \
-                    vok = vaddq_f64(vdupq_n_f64(lsw), vlq[v]);                              \
-                    float64x2_t vx = vmulq_f64(vdupq_n_f64(sw), vomq[v]);                   \
-                    float64x2_t vp = vfmaq_f64(v_c8, vx, v_c9);                             \
-                    vp = vfmaq_f64(v_c7, vx, vp);                                           \
-                    vp = vfmaq_f64(v_c6, vx, vp);                                           \
-                    vp = vfmaq_f64(v_c5, vx, vp);                                           \
-                    vp = vfmaq_f64(v_c4, vx, vp);                                           \
-                    vp = vfmaq_f64(v_c3, vx, vp);                                           \
-                    vp = vfmaq_f64(v_c2, vx, vp);                                           \
-                    vp = vfmaq_f64(v_c1, vx, vp);                                           \
-                    vdk = vnegq_f64(vmulq_f64(vx, vp));                                     \
-                } else {                                                                    \
-                    vok = vaddq_f64(vdupq_n_f64(lsw), vlq[v]);                              \
-                    double dk_t[2];                                                         \
-                    for (int r = 0; r < 2; r++) {                                           \
-                        int64_t k = 2 * v + r;                                              \
-                        if (k < K) {                                                        \
-                            double ok_k = lq_p[k] > -INFINITY ? lsw + lq_p[k] : -INFINITY;  \
-                            dk_t[r] = sw >= 0.0 ? log1p(-sw * omq_p[k])                     \
-                                : hapla_log_add(-aw, ok_k);                                 \
-                        } else dk_t[r] = -INFINITY;                                         \
-                    }                                                                       \
-                    vdk = vld1q_f64(dk_t);                                                  \
-                }                                                                           \
-                float64x2_t vjump = vaddq_f64(vbest, vok);                                  \
-                float64x2_t vstay = vaddq_f64(vv[v], vdk);                                  \
-                uint64x2_t vuse = vorrq_u64(vcgtq_f64(vjump, vstay),                        \
-                    vandq_u64(vceqq_f64(vjump, vstay), vcltq_f64(vfirst, vk_idx[v])));      \
-                jmask |= hapla_neon_mask2(vuse) << (2 * v);                                 \
-                float64x2_t vuk = vaddq_f64(vbslq_f64(vuse, vjump, vstay), ve[v]);          \
-                vv[v] = vuk;                                                                \
-                vm = vmaxq_f64(vm, vuk);                                                    \
-            }                                                                               \
-            uint8_t *pw = prev + w * rec_bytes;                                             \
-            if (rec_bytes == 2) {                                                           \
-                uint16_t rec = (uint16_t)((uint8_t)f_prev) | ((uint16_t)jmask << 8);        \
-                memcpy(pw, &rec, 2);                                                        \
-            } else {                                                                        \
-                uint32_t rec = (uint32_t)((uint8_t)f_prev) | ((uint32_t)jmask << 16);       \
-                memcpy(pw, &rec, 4);                                                        \
-            }                                                                               \
-            best = vmaxvq_f64(vm);                                                          \
-            if (!(best > -INFINITY) || best == INFINITY) return -1;                         \
-            float64x2_t vb = vdupq_n_f64(best);                                             \
-            unsigned eq = 0;                                                                \
-            for (int v = 0; v < NV; v++)                                                    \
-                eq |= hapla_neon_mask2(vceqq_f64(vv[v], vb)) << (2 * v);                    \
-            if (!eq) return -1;                                                             \
-            first = __builtin_ctz(eq);                                                      \
-            if ((w & 63) == 0 || best < -1e4 || best > 1e4) {                               \
-                for (int v = 0; v < NV; v++) vv[v] = vsubq_f64(vv[v], vb);                  \
-                best = 0.0;                                                                 \
-            }                                                                               \
-        }                                                                                   \
-        uint8_t cur = (uint8_t)first;                                                       \
-        for (int64_t w = W - 1; w >= 0; w--) {                                              \
-            D_out[w] = cur;                                                                 \
-            if (w > 0) {                                                                    \
-                const uint8_t *pw = prev + w * rec_bytes;                                   \
-                if (rec_bytes == 2) {                                                       \
-                    uint16_t rec; memcpy(&rec, pw, 2);                                      \
-                    if (((rec >> 8) >> cur) & 1U) cur = (uint8_t)(rec & 0xFFU);             \
-                } else {                                                                    \
-                    uint32_t rec; memcpy(&rec, pw, 4);                                      \
-                    if (((rec >> 16) >> cur) & 1U) cur = (uint8_t)(rec & 0xFFU);            \
-                }                                                                           \
-            }                                                                               \
-        }                                                                                   \
-        return 0;                                                                           \
-    }
-    HAPLA_DEFINE_VITERBI_NEON(1)
-    HAPLA_DEFINE_VITERBI_NEON(2)
-    HAPLA_DEFINE_VITERBI_NEON(3)
-    HAPLA_DEFINE_VITERBI_NEON(4)
-    HAPLA_DEFINE_VITERBI_NEON(5)
-    HAPLA_DEFINE_VITERBI_NEON(6)
-    HAPLA_DEFINE_VITERBI_NEON(7)
-    HAPLA_DEFINE_VITERBI_NEON(8)
-
-    // Diploid-paired ARM64 NEON variable-step Viterbi (2 <= K <= 8)
-    #define HAPLA_VPN_FIND_MAX(NV, VV, BEST, FIRST, NORM_COND) do {                         \
-        float64x2_t _vm = (VV)[0];                                                          \
-        for (int _v = 1; _v < (NV); _v++) _vm = vmaxq_f64(_vm, (VV)[_v]);                   \
-        (BEST) = vmaxvq_f64(_vm);                                                           \
-        if (!((BEST) > -INFINITY) || (BEST) == INFINITY) return -1;                         \
-        float64x2_t _vb = vdupq_n_f64(BEST);                                                \
-        unsigned _eq = 0;                                                                   \
-        for (int _v = 0; _v < (NV); _v++)                                                   \
-            _eq |= hapla_neon_mask2(vceqq_f64((VV)[_v], _vb)) << (2 * _v);                  \
-        if (!_eq) return -1;                                                                \
-        (FIRST) = __builtin_ctz(_eq);                                                       \
-        if (NORM_COND) {                                                                    \
-            for (int _v = 0; _v < (NV); _v++) (VV)[_v] = vsubq_f64((VV)[_v], _vb);          \
-            (BEST) = 0.0;                                                                   \
-        }                                                                                   \
-    } while (0)
-
-    #define HAPLA_VPN_LOAD_E(NV, EW, VE) do {                                               \
-        if ((EW) != NULL) {                                                                 \
-            uint64x2_t _vb = vdupq_n_u64(0);                                                \
-            for (int _v = 0; _v < (NV) - 1; _v++) {                                         \
-                (VE)[_v] = vld1q_f64((EW) + 2 * _v);                                        \
-                _vb = vorrq_u64(_vb, vreinterpretq_u64_u32(vmvnq_u32(                       \
-                    vreinterpretq_u32_u64(vcltq_f64((VE)[_v], v_pinf)))));                  \
-            }                                                                               \
-            (VE)[(NV) - 1] = (k_rem == 2) ? vld1q_f64((EW) + K2)                            \
-                : vsetq_lane_f64((EW)[K2], v_ztail, 0);                                     \
-            _vb = vorrq_u64(_vb, vreinterpretq_u64_u32(vmvnq_u32(                           \
-                vreinterpretq_u32_u64(vcltq_f64((VE)[(NV) - 1], v_pinf)))));                \
-            if (vgetq_lane_u64(_vb, 0) | vgetq_lane_u64(_vb, 1)) return -1;                 \
-        } else {                                                                            \
-            for (int _v = 0; _v < (NV) - 1; _v++) (VE)[_v] = v_zero;                        \
-            (VE)[(NV) - 1] = (k_rem == 2) ? v_zero : v_ztail;                               \
-        }                                                                                   \
-    } while (0)
-
-    #define HAPLA_DEFINE_VITERBI_PAIR_NEON(NV)                                              \
-    static int hapla_viterbi_pair_neon_v##NV(                                               \
-        const uint8_t *HAPLA_RESTRICT z0, const uint8_t *HAPLA_RESTRICT z1,                 \
-        const double *HAPLA_RESTRICT table, const int64_t *HAPLA_RESTRICT c,                \
-        const uint8_t *HAPLA_RESTRICT use, int64_t beg,                                     \
-        const double *HAPLA_RESTRICT q,                                                     \
-        uint8_t *HAPLA_RESTRICT D0, uint8_t *HAPLA_RESTRICT D1,                             \
-        uint8_t *HAPLA_RESTRICT prev0, uint8_t *HAPLA_RESTRICT prev1,                       \
-        int64_t W, int64_t K,                                                               \
-        const double *HAPLA_RESTRICT step_a, const double *HAPLA_RESTRICT step_ls           \
-    ) {                                                                                     \
-        const int64_t K2 = (NV - 1) * 2;                                                    \
-        const int k_rem = (int)(K - K2);                                                    \
-        double lq_p[2 * NV], omq_p[2 * NV], e0_p[2 * NV], e1_p[2 * NV];                     \
-        const double *ew0 = NULL, *ew1 = NULL;                                              \
-        if (use[beg]) {                                                                     \
-            int64_t kw = c[beg + 1] - c[beg];                                               \
-            if (z0[beg] != 255) {                                                           \
-                if (z0[beg] >= kw) return -1;                                               \
-                ew0 = table + (c[beg] + z0[beg]) * K;                                       \
-            }                                                                               \
-            if (z1[beg] != 255) {                                                           \
-                if (z1[beg] >= kw) return -1;                                               \
-                ew1 = table + (c[beg] + z1[beg]) * K;                                       \
-            }                                                                               \
-        }                                                                                   \
-        for (int64_t k = 0; k < 2 * NV; k++) {                                              \
-            if (k < K) {                                                                    \
-                lq_p[k] = q[k] > 0.0 ? log(q[k]) : -INFINITY;                               \
-                omq_p[k] = 1.0 - q[k];                                                      \
-                double x0 = ew0 != NULL ? ew0[k] : 0.0;                                     \
-                double x1 = ew1 != NULL ? ew1[k] : 0.0;                                     \
-                if (x0 != x0 || x0 == INFINITY || x1 != x1 || x1 == INFINITY) return -1;    \
-                e0_p[k] = x0; e1_p[k] = x1;                                                 \
-            } else {                                                                        \
-                lq_p[k] = -INFINITY; omq_p[k] = 0.0; e0_p[k] = -INFINITY; e1_p[k] = -INFINITY; \
-            }                                                                               \
-        }                                                                                   \
-        float64x2_t vlq[NV], vomq[NV], vv0[NV], vv1[NV], vk_idx[NV];                        \
-        for (int v = 0; v < NV; v++) {                                                      \
-            vlq[v] = vld1q_f64(lq_p + 2 * v);                                               \
-            vomq[v] = vld1q_f64(omq_p + 2 * v);                                             \
-            double idx_t[2] = {(double)(2 * v), (double)(2 * v + 1)};                       \
-            vk_idx[v] = vld1q_f64(idx_t);                                                   \
-            vv0[v] = vaddq_f64(vld1q_f64(e0_p + 2 * v), vlq[v]);                            \
-            vv1[v] = vaddq_f64(vld1q_f64(e1_p + 2 * v), vlq[v]);                            \
-        }                                                                                   \
-        double best0, best1;                                                                \
-        int first0, first1;                                                                 \
-        HAPLA_VPN_FIND_MAX(NV, vv0, best0, first0, best0 < -1e4 || best0 > 1e4);            \
-        HAPLA_VPN_FIND_MAX(NV, vv1, best1, first1, best1 < -1e4 || best1 > 1e4);            \
-        const float64x2_t v_zero = vdupq_n_f64(0.0);                                        \
-        const float64x2_t v_pinf = vdupq_n_f64(INFINITY);                                   \
-        const double zt[2] = {0.0, -INFINITY};                                              \
-        const float64x2_t v_ztail = vld1q_f64(zt);                                          \
-        const float64x2_t v_c1 = vdupq_n_f64(1.0), v_c2 = vdupq_n_f64(0.5);                 \
-        const float64x2_t v_c3 = vdupq_n_f64(1.0 / 3.0), v_c4 = vdupq_n_f64(0.25);          \
-        const float64x2_t v_c5 = vdupq_n_f64(0.2), v_c6 = vdupq_n_f64(1.0 / 6.0);           \
-        const float64x2_t v_c7 = vdupq_n_f64(1.0 / 7.0), v_c8 = vdupq_n_f64(0.125);         \
-        const float64x2_t v_c9 = vdupq_n_f64(1.0 / 9.0);                                    \
-        for (int64_t w = 1; w < W; w++) {                                                   \
-            int64_t a = beg + w;                                                            \
-            if (w + 4 < W && use[a + 4]) {                                                  \
-                int64_t cp = c[a + 4], kwp = c[a + 5] - cp;                                 \
-                if (z0[a + 4] != 255 && (int64_t)z0[a + 4] < kwp)                           \
-                    __builtin_prefetch(table + (cp + z0[a + 4]) * K, 0, 3);                 \
-                if (z1[a + 4] != 255 && (int64_t)z1[a + 4] < kwp)                           \
-                    __builtin_prefetch(table + (cp + z1[a + 4]) * K, 0, 3);                 \
-            }                                                                               \
-            ew0 = NULL; ew1 = NULL;                                                         \
-            if (use[a]) {                                                                   \
-                int64_t kw = c[a + 1] - c[a];                                               \
-                if (z0[a] != 255) {                                                         \
-                    if (z0[a] >= kw) return -1;                                             \
-                    ew0 = table + (c[a] + z0[a]) * K;                                       \
-                }                                                                           \
-                if (z1[a] != 255) {                                                         \
-                    if (z1[a] >= kw) return -1;                                             \
-                    ew1 = table + (c[a] + z1[a]) * K;                                       \
-                }                                                                           \
-            }                                                                               \
-            float64x2_t ve0[NV], ve1[NV];                                                   \
-            HAPLA_VPN_LOAD_E(NV, ew0, ve0);                                                 \
-            HAPLA_VPN_LOAD_E(NV, ew1, ve1);                                                 \
-            double aw = step_a[w], lsw = step_ls[w];                                        \
-            double sw = aw <= 0.02 ? hapla_small_s(aw) : (aw <= 0.5 ? -expm1(-aw) : -1.0);  \
-            const float64x2_t vbest0 = vdupq_n_f64(best0), vbest1 = vdupq_n_f64(best1);     \
-            const int fp0 = first0, fp1 = first1;                                           \
-            const float64x2_t vf0 = vdupq_n_f64((double)fp0);                               \
-            const float64x2_t vf1 = vdupq_n_f64((double)fp1);                               \
-            unsigned jm0 = 0, jm1 = 0;                                                      \
-            for (int v = 0; v < NV; v++) {                                                  \
-                float64x2_t vok = vaddq_f64(vdupq_n_f64(lsw), vlq[v]), vdk;                 \
-                if (aw <= 0.02) {                                                           \
-                    float64x2_t vx = vmulq_f64(vdupq_n_f64(sw), vomq[v]);                   \
-                    float64x2_t vp = vfmaq_f64(v_c8, vx, v_c9);                             \
-                    vp = vfmaq_f64(v_c7, vx, vp);                                           \
-                    vp = vfmaq_f64(v_c6, vx, vp);                                           \
-                    vp = vfmaq_f64(v_c5, vx, vp);                                           \
-                    vp = vfmaq_f64(v_c4, vx, vp);                                           \
-                    vp = vfmaq_f64(v_c3, vx, vp);                                           \
-                    vp = vfmaq_f64(v_c2, vx, vp);                                           \
-                    vp = vfmaq_f64(v_c1, vx, vp);                                           \
-                    vdk = vnegq_f64(vmulq_f64(vx, vp));                                     \
-                } else {                                                                    \
-                    double dk_t[2];                                                         \
-                    for (int r = 0; r < 2; r++) {                                           \
-                        int64_t k = 2 * v + r;                                              \
-                        if (k < K) {                                                        \
-                            double ok_k = lq_p[k] > -INFINITY ? lsw + lq_p[k] : -INFINITY;  \
-                            dk_t[r] = sw >= 0.0 ? log1p(-sw * omq_p[k])                     \
-                                : hapla_log_add(-aw, ok_k);                                 \
-                        } else dk_t[r] = -INFINITY;                                         \
-                    }                                                                       \
-                    vdk = vld1q_f64(dk_t);                                                  \
-                }                                                                           \
-                float64x2_t vj0 = vaddq_f64(vbest0, vok), vs0 = vaddq_f64(vv0[v], vdk);     \
-                uint64x2_t vu0 = vorrq_u64(vcgtq_f64(vj0, vs0),                             \
-                    vandq_u64(vceqq_f64(vj0, vs0), vcltq_f64(vf0, vk_idx[v])));             \
-                jm0 |= hapla_neon_mask2(vu0) << (2 * v);                                    \
-                vv0[v] = vaddq_f64(vbslq_f64(vu0, vj0, vs0), ve0[v]);                       \
-                float64x2_t vj1 = vaddq_f64(vbest1, vok), vs1 = vaddq_f64(vv1[v], vdk);     \
-                uint64x2_t vu1 = vorrq_u64(vcgtq_f64(vj1, vs1),                             \
-                    vandq_u64(vceqq_f64(vj1, vs1), vcltq_f64(vf1, vk_idx[v])));             \
-                jm1 |= hapla_neon_mask2(vu1) << (2 * v);                                    \
-                vv1[v] = vaddq_f64(vbslq_f64(vu1, vj1, vs1), ve1[v]);                       \
-            }                                                                               \
-            uint16_t rec0 = (uint16_t)((uint8_t)fp0) | ((uint16_t)jm0 << 8);                \
-            uint16_t rec1 = (uint16_t)((uint8_t)fp1) | ((uint16_t)jm1 << 8);                \
-            memcpy(prev0 + w * 2, &rec0, 2);                                                \
-            memcpy(prev1 + w * 2, &rec1, 2);                                                \
-            HAPLA_VPN_FIND_MAX(NV, vv0, best0, first0, (w & 63) == 0 || best0 < -1e4 || best0 > 1e4); \
-            HAPLA_VPN_FIND_MAX(NV, vv1, best1, first1, (w & 63) == 0 || best1 < -1e4 || best1 > 1e4); \
-        }                                                                                   \
-        uint8_t cur0 = (uint8_t)first0, cur1 = (uint8_t)first1;                             \
-        for (int64_t w = W - 1; w >= 0; w--) {                                              \
-            D0[w] = cur0; D1[w] = cur1;                                                     \
-            if (w > 0) {                                                                    \
-                uint16_t r0, r1;                                                            \
-                memcpy(&r0, prev0 + w * 2, 2); memcpy(&r1, prev1 + w * 2, 2);               \
-                if (((r0 >> 8) >> cur0) & 1U) cur0 = (uint8_t)(r0 & 0xFFU);                 \
-                if (((r1 >> 8) >> cur1) & 1U) cur1 = (uint8_t)(r1 & 0xFFU);                 \
-            }                                                                               \
-        }                                                                                   \
-        return 0;                                                                           \
-    }
-    HAPLA_DEFINE_VITERBI_PAIR_NEON(1)
-    HAPLA_DEFINE_VITERBI_PAIR_NEON(2)
-    HAPLA_DEFINE_VITERBI_PAIR_NEON(3)
-    HAPLA_DEFINE_VITERBI_PAIR_NEON(4)
     #endif
-
-    static inline int hapla_viterbi_pair_dispatch(
-        const uint8_t *HAPLA_RESTRICT z0, const uint8_t *HAPLA_RESTRICT z1,
-        const double *HAPLA_RESTRICT table, const int64_t *HAPLA_RESTRICT c,
-        const uint8_t *HAPLA_RESTRICT use, int64_t beg,
-        const double *HAPLA_RESTRICT q,
-        uint8_t *HAPLA_RESTRICT D0, uint8_t *HAPLA_RESTRICT D1,
-        uint8_t *HAPLA_RESTRICT prev0, uint8_t *HAPLA_RESTRICT prev1,
-        int64_t W, int64_t K,
-        const double *HAPLA_RESTRICT step_a, const double *HAPLA_RESTRICT step_ls
-    ) {
-        #if HAPLA_AVX2_FMA
-        if (K >= 2 && K <= 8 && hapla_has_avx2_fma()) {
-            if (K <= 4) return hapla_viterbi_pair_avx2_v1(
-                z0, z1, table, c, use, beg, q, D0, D1, prev0, prev1, W, K, step_a, step_ls);
-            return hapla_viterbi_pair_avx2_v2(
-                z0, z1, table, c, use, beg, q, D0, D1, prev0, prev1, W, K, step_a, step_ls);
-        }
-        #elif HAPLA_NEON
-        if (K >= 2 && K <= 8) {
-            int nv = (int)((K + 1) >> 1);
-            if (nv == 1) return hapla_viterbi_pair_neon_v1(
-                z0, z1, table, c, use, beg, q, D0, D1, prev0, prev1, W, K, step_a, step_ls);
-            if (nv == 2) return hapla_viterbi_pair_neon_v2(
-                z0, z1, table, c, use, beg, q, D0, D1, prev0, prev1, W, K, step_a, step_ls);
-            if (nv == 3) return hapla_viterbi_pair_neon_v3(
-                z0, z1, table, c, use, beg, q, D0, D1, prev0, prev1, W, K, step_a, step_ls);
-            return hapla_viterbi_pair_neon_v4(
-                z0, z1, table, c, use, beg, q, D0, D1, prev0, prev1, W, K, step_a, step_ls);
-        }
-        #endif
-        return -2;
-    }
-
-    static inline int hapla_viterbi_dispatch(
-        const double *HAPLA_RESTRICT E, const uint8_t *HAPLA_RESTRICT z,
-        const double *HAPLA_RESTRICT table, const int64_t *HAPLA_RESTRICT c,
-        const uint8_t *HAPLA_RESTRICT use, int64_t beg,
-        const double *HAPLA_RESTRICT q, uint8_t *HAPLA_RESTRICT D_out,
-        uint8_t *HAPLA_RESTRICT prev, int64_t W, int64_t K,
-        double alpha, const double *HAPLA_RESTRICT step_a,
-        const double *HAPLA_RESTRICT step_ls
-    ) {
-        if (K == 1) {
-            for (int64_t w = 0; w < W; w++) {
-                double ek = 0.0;
-                if (E != NULL) {
-                    ek = E[w];
-                } else {
-                    int64_t a = beg + w;
-                    if (use[a] && z[a] != 255) {
-                        if (z[a] >= c[a + 1] - c[a]) return -1;
-                        ek = table[c[a] + z[a]];
-                    }
-                }
-                if (ek != ek || ek == INFINITY || ek == -INFINITY) return -1;
-                D_out[w] = 0;
-            }
-            return 0;
-        }
-        int var_mode = (step_a != NULL);
-        #if HAPLA_AVX2_FMA
-        if (K >= 2 && K <= 16 && hapla_has_avx2_fma()) {
-            int nv = (int)((K + 3) >> 2);
-            if (nv == 1) return hapla_viterbi_avx2_v1(
-                var_mode, E, z, table, c, use, beg, q, D_out, prev, W, K, alpha, step_a, step_ls);
-            if (nv == 2) return hapla_viterbi_avx2_v2(
-                var_mode, E, z, table, c, use, beg, q, D_out, prev, W, K, alpha, step_a, step_ls);
-            if (nv == 3) return hapla_viterbi_avx2_v3(
-                var_mode, E, z, table, c, use, beg, q, D_out, prev, W, K, alpha, step_a, step_ls);
-            return hapla_viterbi_avx2_v4(
-                var_mode, E, z, table, c, use, beg, q, D_out, prev, W, K, alpha, step_a, step_ls);
-        }
-        #elif HAPLA_NEON
-        if (K >= 2 && K <= 16) {
-            int nv = (int)((K + 1) >> 1);
-            switch (nv) {
-                case 1: return hapla_viterbi_neon_v1(
-                    var_mode, E, z, table, c, use, beg, q, D_out, prev, W, K, alpha, step_a, step_ls);
-                case 2: return hapla_viterbi_neon_v2(
-                    var_mode, E, z, table, c, use, beg, q, D_out, prev, W, K, alpha, step_a, step_ls);
-                case 3: return hapla_viterbi_neon_v3(
-                    var_mode, E, z, table, c, use, beg, q, D_out, prev, W, K, alpha, step_a, step_ls);
-                case 4: return hapla_viterbi_neon_v4(
-                    var_mode, E, z, table, c, use, beg, q, D_out, prev, W, K, alpha, step_a, step_ls);
-                case 5: return hapla_viterbi_neon_v5(
-                    var_mode, E, z, table, c, use, beg, q, D_out, prev, W, K, alpha, step_a, step_ls);
-                case 6: return hapla_viterbi_neon_v6(
-                    var_mode, E, z, table, c, use, beg, q, D_out, prev, W, K, alpha, step_a, step_ls);
-                case 7: return hapla_viterbi_neon_v7(
-                    var_mode, E, z, table, c, use, beg, q, D_out, prev, W, K, alpha, step_a, step_ls);
-                default: return hapla_viterbi_neon_v8(
-                    var_mode, E, z, table, c, use, beg, q, D_out, prev, W, K, alpha, step_a, step_ls);
-            }
-        }
-        #endif
-        return hapla_viterbi_base(
-            var_mode, E, z, table, c, use, beg, q, D_out, prev, W, K, alpha, step_a, step_ls);
-    }
 
     // Lazy-rescaled paired diploid forward pass (single time, two haplotypes sharing q, any K >= 2)
     static int hapla_map_fwd_pair_base(
@@ -1896,19 +863,10 @@ cdef extern from *:
             const double *HAPLA_RESTRICT ev = se + w * step_stride;                         \
             const double *HAPLA_RESTRICT sv = ss + w * step_stride;                         \
             __m256d ve[NB], vs[NB];                                                         \
-            if ((NB) == 1 && B < 4) {                                                       \
-                double e_pad[4], s_pad[4];                                                  \
-                for (int j = 0; j < B; j++) { e_pad[j] = ev[j]; s_pad[j] = sv[j]; }         \
-                for (int j = B; j < 4; j++) { e_pad[j] = ev[0]; s_pad[j] = sv[0]; }         \
-                ve[0] = _mm256_loadu_pd(e_pad);                                             \
-                vs[0] = _mm256_mul_pd(_mm256_loadu_pd(s_pad), vsum[0]);                     \
-                vsum[0] = _mm256_setzero_pd();                                              \
-            } else {                                                                        \
-                for (int v = 0; v < (NB); v++) {                                            \
-                    ve[v] = _mm256_loadu_pd(ev + v * 4);                                    \
-                    vs[v] = _mm256_mul_pd(_mm256_loadu_pd(sv + v * 4), vsum[v]);            \
-                    vsum[v] = _mm256_setzero_pd();                                          \
-                }                                                                           \
+            for (int v = 0; v < (NB); v++) {                                                \
+                ve[v] = _mm256_loadu_pd(ev + v * 4);                                        \
+                vs[v] = _mm256_mul_pd(_mm256_loadu_pd(sv + v * 4), vsum[v]);                \
+                vsum[v] = _mm256_setzero_pd();                                              \
             }                                                                               \
             if (pw != NULL) {                                                               \
                 if (HAPLA_UNLIKELY(sv[0] == 0.0)) {                                         \
@@ -2191,20 +1149,10 @@ cdef extern from *:
             const double *HAPLA_RESTRICT ev = se + w * step_stride;                         \
             const double *HAPLA_RESTRICT sv = ss + w * step_stride;                         \
             float64x2_t ve[NB], vs[NB];                                                     \
-            if ((NB) == 2 && B == 3) {                                                      \
-                double e_pad[4] = {ev[0], ev[1], ev[2], ev[0]};                             \
-                double s_pad[4] = {sv[0], sv[1], sv[2], sv[0]};                             \
-                for (int v = 0; v < 2; v++) {                                               \
-                    ve[v] = vld1q_f64(e_pad + v * 2);                                       \
-                    vs[v] = vmulq_f64(vld1q_f64(s_pad + v * 2), vsum[v]);                   \
-                    vsum[v] = vdupq_n_f64(0.0);                                             \
-                }                                                                           \
-            } else {                                                                        \
-                for (int v = 0; v < (NB); v++) {                                            \
-                    ve[v] = vld1q_f64(ev + v * 2);                                          \
-                    vs[v] = vmulq_f64(vld1q_f64(sv + v * 2), vsum[v]);                      \
-                    vsum[v] = vdupq_n_f64(0.0);                                             \
-                }                                                                           \
+            for (int v = 0; v < (NB); v++) {                                                \
+                ve[v] = vld1q_f64(ev + v * 2);                                              \
+                vs[v] = vmulq_f64(vld1q_f64(sv + v * 2), vsum[v]);                          \
+                vsum[v] = vdupq_n_f64(0.0);                                                 \
             }                                                                               \
             if (pw != NULL) {                                                               \
                 if (HAPLA_UNLIKELY(sv[0] == 0.0)) {                                         \
@@ -2281,6 +1229,994 @@ cdef extern from *:
     HAPLA_DEFINE_MAP_BATCH_NEON(8)
     #endif
 
+    // Diploid-paired multi-time forward pass sharing step tables and q across both haplotypes
+    #if HAPLA_AVX512
+    #define HAPLA_DEFINE_MAP_BATCH_PAIR_AVX512(NB, MAXK)                                    \
+    HAPLA_NOINLINE HAPLA_TARGET_AVX512                                                      \
+    static int hapla_map_fwd_batch_pair_avx512_v##NB(                                       \
+        int B,                                                                              \
+        const uint8_t *HAPLA_RESTRICT z0, const uint8_t *HAPLA_RESTRICT z1,                 \
+        const double *HAPLA_RESTRICT p, const int64_t *HAPLA_RESTRICT c,                    \
+        const uint8_t *HAPLA_RESTRICT use, const double *HAPLA_RESTRICT q,                  \
+        const double *HAPLA_RESTRICT se, const double *HAPLA_RESTRICT ss,                   \
+        int64_t step_stride, int64_t W, int64_t K,                                          \
+        double *HAPLA_RESTRICT ll0_out, double *HAPLA_RESTRICT ll1_out                      \
+    ) {                                                                                     \
+        const int BM = (NB) * 8;                                                            \
+        double ql[MAXK], f0[MAXK][(NB) * 8], f1[MAXK][(NB) * 8];                            \
+        double ll0[(NB) * 8], ll1[(NB) * 8];                                                \
+        for (int64_t k = 0; k < K; k++) ql[k] = q[k];                                       \
+        for (int j = 0; j < BM; j++) { ll0[j] = 0.0; ll1[j] = 0.0; }                        \
+        const double *p0 = NULL, *p1 = NULL;                                                \
+        if (use[0]) {                                                                       \
+            int64_t c0 = c[0], kw = c[1] - c0;                                              \
+            if (kw > 255) kw = 255;                                                         \
+            uint8_t a0 = z0[0], a1 = z1[0];                                                 \
+            if ((int64_t)a0 < kw) p0 = p + (c0 + (int64_t)a0) * K;                          \
+            else if (a0 != 255) return -1;                                                  \
+            if ((int64_t)a1 < kw) p1 = p + (c0 + (int64_t)a1) * K;                          \
+            else if (a1 != 255) return -1;                                                  \
+        }                                                                                   \
+        double s0 = 0.0, s1 = 0.0;                                                          \
+        for (int64_t k = 0; k < K; k++) {                                                   \
+            double fk0 = ql[k] * (p0 != NULL ? p0[k] : 1.0);                                \
+            double fk1 = ql[k] * (p1 != NULL ? p1[k] : 1.0);                                \
+            s0 += fk0; s1 += fk1;                                                           \
+            __m512d vf0 = _mm512_set1_pd(fk0), vf1 = _mm512_set1_pd(fk1);                   \
+            for (int v = 0; v < (NB); v++) {                                                \
+                _mm512_storeu_pd(f0[k] + v * 8, vf0); _mm512_storeu_pd(f1[k] + v * 8, vf1); \
+            }                                                                               \
+        }                                                                                   \
+        if (!(s0 >= 1e-140) || !(s1 >= 1e-140)) return -1;                                  \
+        __m512d vsum0[NB], vsum1[NB];                                                       \
+        if (!(s0 >= 1e-50)) {                                                               \
+            double inv = 1.0 / s0, l0 = log(s0);                                            \
+            for (int j = 0; j < BM; j++) ll0[j] = l0;                                       \
+            for (int v = 0; v < (NB); v++) vsum0[v] = _mm512_set1_pd(1.0);                  \
+            __m512d vi = _mm512_set1_pd(inv);                                               \
+            for (int64_t k = 0; k < K; k++)                                                 \
+                for (int v = 0; v < (NB); v++)                                              \
+                    _mm512_storeu_pd(f0[k] + v * 8,                                         \
+                        _mm512_mul_pd(_mm512_loadu_pd(f0[k] + v * 8), vi));                 \
+        } else {                                                                            \
+            for (int v = 0; v < (NB); v++) vsum0[v] = _mm512_set1_pd(s0);                   \
+        }                                                                                   \
+        if (!(s1 >= 1e-50)) {                                                               \
+            double inv = 1.0 / s1, l1 = log(s1);                                            \
+            for (int j = 0; j < BM; j++) ll1[j] = l1;                                       \
+            for (int v = 0; v < (NB); v++) vsum1[v] = _mm512_set1_pd(1.0);                  \
+            __m512d vi = _mm512_set1_pd(inv);                                               \
+            for (int64_t k = 0; k < K; k++)                                                 \
+                for (int v = 0; v < (NB); v++)                                              \
+                    _mm512_storeu_pd(f1[k] + v * 8,                                         \
+                        _mm512_mul_pd(_mm512_loadu_pd(f1[k] + v * 8), vi));                 \
+        } else {                                                                            \
+            for (int v = 0; v < (NB); v++) vsum1[v] = _mm512_set1_pd(s1);                   \
+        }                                                                                   \
+        const __m512d v_th = _mm512_set1_pd(1e-50);                                         \
+        for (int64_t w = 1; w < W; w++) {                                                   \
+            p0 = NULL; p1 = NULL;                                                           \
+            if (use[w]) {                                                                   \
+                int64_t cw = c[w], kw = c[w + 1] - cw;                                      \
+                if (kw > 255) kw = 255;                                                     \
+                uint8_t a0 = z0[w], a1 = z1[w];                                             \
+                if ((int64_t)a0 < kw) p0 = p + (cw + (int64_t)a0) * K;                      \
+                else if (a0 != 255) return -1;                                              \
+                if ((int64_t)a1 < kw) p1 = p + (cw + (int64_t)a1) * K;                      \
+                else if (a1 != 255) return -1;                                              \
+            }                                                                               \
+            if (w + 4 < W && use[w + 4]) {                                                  \
+                int64_t cp = c[w + 4], kwp = c[w + 5] - cp;                                 \
+                uint8_t z0p = z0[w + 4], z1p = z1[w + 4];                                   \
+                if (z0p != 255 && (int64_t)z0p < kwp)                                       \
+                    _mm_prefetch((const char *)(p + (cp + (int64_t)z0p) * K), _MM_HINT_T0); \
+                if (z1p != 255 && (int64_t)z1p < kwp)                                       \
+                    _mm_prefetch((const char *)(p + (cp + (int64_t)z1p) * K), _MM_HINT_T0); \
+            }                                                                               \
+            const double *HAPLA_RESTRICT ev = se + w * step_stride;                         \
+            const double *HAPLA_RESTRICT sv = ss + w * step_stride;                         \
+            __m512d ve[NB], vs0[NB], vs1[NB];                                               \
+            for (int v = 0; v < (NB); v++) {                                                \
+                ve[v] = _mm512_loadu_pd(ev + v * 8);                                        \
+                __m512d vsv = _mm512_loadu_pd(sv + v * 8);                                  \
+                vs0[v] = _mm512_mul_pd(vsv, vsum0[v]);                                      \
+                vs1[v] = _mm512_mul_pd(vsv, vsum1[v]);                                      \
+                vsum0[v] = _mm512_setzero_pd();                                             \
+                vsum1[v] = _mm512_setzero_pd();                                             \
+            }                                                                               \
+            if (HAPLA_UNLIKELY(sv[0] == 0.0)) {                                             \
+                for (int64_t k = 0; k < K; k++) {                                           \
+                    double pk0 = p0 != NULL ? p0[k] : 1.0, pk1 = p1 != NULL ? p1[k] : 1.0;  \
+                    for (int j = 0; j < BM; j++) {                                          \
+                        double u0 = f0[k][j], n0 = pk0 * u0;                                \
+                        double u1 = f1[k][j], n1 = pk1 * u1;                                \
+                        if ((u0 > 0.0 && pk0 > 0.0 && n0 < 1e-200)                          \
+                            || (u1 > 0.0 && pk1 > 0.0 && n1 < 1e-200)) return -1;           \
+                        f0[k][j] = n0; f1[k][j] = n1;                                       \
+                    }                                                                       \
+                    for (int v = 0; v < (NB); v++) {                                        \
+                        vsum0[v] = _mm512_add_pd(vsum0[v], _mm512_loadu_pd(f0[k] + v * 8)); \
+                        vsum1[v] = _mm512_add_pd(vsum1[v], _mm512_loadu_pd(f1[k] + v * 8)); \
+                    }                                                                       \
+                }                                                                           \
+            } else if (p0 != NULL && p1 != NULL) {                                          \
+                for (int64_t k = 0; k < K; k++) {                                           \
+                    __m512d vp0 = _mm512_set1_pd(p0[k]), vp1 = _mm512_set1_pd(p1[k]);       \
+                    __m512d vq = _mm512_set1_pd(ql[k]);                                     \
+                    for (int v = 0; v < (NB); v++) {                                        \
+                        __m512d vf0 = _mm512_mul_pd(vp0, _mm512_fmadd_pd(vs0[v], vq,        \
+                            _mm512_mul_pd(ve[v], _mm512_loadu_pd(f0[k] + v * 8))));         \
+                        __m512d vf1 = _mm512_mul_pd(vp1, _mm512_fmadd_pd(vs1[v], vq,        \
+                            _mm512_mul_pd(ve[v], _mm512_loadu_pd(f1[k] + v * 8))));         \
+                        _mm512_storeu_pd(f0[k] + v * 8, vf0);                               \
+                        _mm512_storeu_pd(f1[k] + v * 8, vf1);                               \
+                        vsum0[v] = _mm512_add_pd(vsum0[v], vf0);                            \
+                        vsum1[v] = _mm512_add_pd(vsum1[v], vf1);                            \
+                    }                                                                       \
+                }                                                                           \
+            } else {                                                                        \
+                for (int64_t k = 0; k < K; k++) {                                           \
+                    __m512d vq = _mm512_set1_pd(ql[k]);                                     \
+                    __m512d vp0 = _mm512_set1_pd(p0 != NULL ? p0[k] : 1.0);                 \
+                    __m512d vp1 = _mm512_set1_pd(p1 != NULL ? p1[k] : 1.0);                 \
+                    for (int v = 0; v < (NB); v++) {                                        \
+                        __m512d vf0 = _mm512_mul_pd(vp0, _mm512_fmadd_pd(vs0[v], vq,        \
+                            _mm512_mul_pd(ve[v], _mm512_loadu_pd(f0[k] + v * 8))));         \
+                        __m512d vf1 = _mm512_mul_pd(vp1, _mm512_fmadd_pd(vs1[v], vq,        \
+                            _mm512_mul_pd(ve[v], _mm512_loadu_pd(f1[k] + v * 8))));         \
+                        _mm512_storeu_pd(f0[k] + v * 8, vf0);                               \
+                        _mm512_storeu_pd(f1[k] + v * 8, vf1);                               \
+                        vsum0[v] = _mm512_add_pd(vsum0[v], vf0);                            \
+                        vsum1[v] = _mm512_add_pd(vsum1[v], vf1);                            \
+                    }                                                                       \
+                }                                                                           \
+            }                                                                               \
+            __mmask8 b0 = 0, b1 = 0;                                                        \
+            for (int v = 0; v < (NB); v++) {                                                \
+                b0 |= _mm512_cmp_pd_mask(vsum0[v], v_th, _CMP_NGE_UQ);                      \
+                b1 |= _mm512_cmp_pd_mask(vsum1[v], v_th, _CMP_NGE_UQ);                      \
+            }                                                                               \
+            if (b0 | b1) {                                                                  \
+                if (b0) {                                                                   \
+                    double st[(NB) * 8], it[(NB) * 8];                                      \
+                    for (int v = 0; v < (NB); v++) _mm512_storeu_pd(st + v * 8, vsum0[v]);  \
+                    for (int j = 0; j < BM; j++) {                                          \
+                        if (!(st[j] >= 1e-140)) return -1;                                  \
+                        it[j] = 1.0 / st[j]; ll0[j] += log(st[j]);                          \
+                    }                                                                       \
+                    __m512d vi[NB];                                                         \
+                    for (int v = 0; v < (NB); v++) {                                        \
+                        vi[v] = _mm512_loadu_pd(it + v * 8); vsum0[v] = _mm512_set1_pd(1.0);\
+                    }                                                                       \
+                    for (int64_t k = 0; k < K; k++)                                         \
+                        for (int v = 0; v < (NB); v++)                                      \
+                            _mm512_storeu_pd(f0[k] + v * 8,                                 \
+                                _mm512_mul_pd(_mm512_loadu_pd(f0[k] + v * 8), vi[v]));      \
+                }                                                                           \
+                if (b1) {                                                                   \
+                    double st[(NB) * 8], it[(NB) * 8];                                      \
+                    for (int v = 0; v < (NB); v++) _mm512_storeu_pd(st + v * 8, vsum1[v]);  \
+                    for (int j = 0; j < BM; j++) {                                          \
+                        if (!(st[j] >= 1e-140)) return -1;                                  \
+                        it[j] = 1.0 / st[j]; ll1[j] += log(st[j]);                          \
+                    }                                                                       \
+                    __m512d vi[NB];                                                         \
+                    for (int v = 0; v < (NB); v++) {                                        \
+                        vi[v] = _mm512_loadu_pd(it + v * 8); vsum1[v] = _mm512_set1_pd(1.0);\
+                    }                                                                       \
+                    for (int64_t k = 0; k < K; k++)                                         \
+                        for (int v = 0; v < (NB); v++)                                      \
+                            _mm512_storeu_pd(f1[k] + v * 8,                                 \
+                                _mm512_mul_pd(_mm512_loadu_pd(f1[k] + v * 8), vi[v]));      \
+                }                                                                           \
+            }                                                                               \
+        }                                                                                   \
+        double e0[(NB) * 8], e1[(NB) * 8];                                                  \
+        for (int v = 0; v < (NB); v++) {                                                    \
+            _mm512_storeu_pd(e0 + v * 8, vsum0[v]); _mm512_storeu_pd(e1 + v * 8, vsum1[v]); \
+        }                                                                                   \
+        for (int j = 0; j < B; j++) {                                                       \
+            ll0_out[j] = ll0[j] + log(e0[j]);                                               \
+            ll1_out[j] = ll1[j] + log(e1[j]);                                               \
+        }                                                                                   \
+        return 0;                                                                           \
+    }
+    HAPLA_DEFINE_MAP_BATCH_PAIR_AVX512(1, 64)
+    HAPLA_DEFINE_MAP_BATCH_PAIR_AVX512(2, 32)
+    #endif
+
+    #if HAPLA_AVX2_FMA
+    #define HAPLA_DEFINE_MAP_BATCH_PAIR_AVX2(NB, MAXK)                                      \
+    HAPLA_NOINLINE HAPLA_TARGET_AVX2_FMA                                                    \
+    static int hapla_map_fwd_batch_pair_avx2_v##NB(                                         \
+        int B,                                                                              \
+        const uint8_t *HAPLA_RESTRICT z0, const uint8_t *HAPLA_RESTRICT z1,                 \
+        const double *HAPLA_RESTRICT p, const int64_t *HAPLA_RESTRICT c,                    \
+        const uint8_t *HAPLA_RESTRICT use, const double *HAPLA_RESTRICT q,                  \
+        const double *HAPLA_RESTRICT se, const double *HAPLA_RESTRICT ss,                   \
+        int64_t step_stride, int64_t W, int64_t K,                                          \
+        double *HAPLA_RESTRICT ll0_out, double *HAPLA_RESTRICT ll1_out                      \
+    ) {                                                                                     \
+        const int BM = (NB) * 4;                                                            \
+        double ql[MAXK], f0[MAXK][(NB) * 4], f1[MAXK][(NB) * 4];                            \
+        double ll0[(NB) * 4], ll1[(NB) * 4];                                                \
+        for (int64_t k = 0; k < K; k++) ql[k] = q[k];                                       \
+        for (int j = 0; j < BM; j++) { ll0[j] = 0.0; ll1[j] = 0.0; }                        \
+        const double *p0 = NULL, *p1 = NULL;                                                \
+        if (use[0]) {                                                                       \
+            int64_t c0 = c[0], kw = c[1] - c0;                                              \
+            if (kw > 255) kw = 255;                                                         \
+            uint8_t a0 = z0[0], a1 = z1[0];                                                 \
+            if ((int64_t)a0 < kw) p0 = p + (c0 + (int64_t)a0) * K;                          \
+            else if (a0 != 255) return -1;                                                  \
+            if ((int64_t)a1 < kw) p1 = p + (c0 + (int64_t)a1) * K;                          \
+            else if (a1 != 255) return -1;                                                  \
+        }                                                                                   \
+        double s0 = 0.0, s1 = 0.0;                                                          \
+        for (int64_t k = 0; k < K; k++) {                                                   \
+            double fk0 = ql[k] * (p0 != NULL ? p0[k] : 1.0);                                \
+            double fk1 = ql[k] * (p1 != NULL ? p1[k] : 1.0);                                \
+            s0 += fk0; s1 += fk1;                                                           \
+            __m256d vf0 = _mm256_set1_pd(fk0), vf1 = _mm256_set1_pd(fk1);                   \
+            for (int v = 0; v < (NB); v++) {                                                \
+                _mm256_storeu_pd(f0[k] + v * 4, vf0); _mm256_storeu_pd(f1[k] + v * 4, vf1); \
+            }                                                                               \
+        }                                                                                   \
+        if (!(s0 >= 1e-140) || !(s1 >= 1e-140)) return -1;                                  \
+        __m256d vsum0[NB], vsum1[NB];                                                       \
+        if (!(s0 >= 1e-50)) {                                                               \
+            double inv = 1.0 / s0, l0 = log(s0);                                            \
+            for (int j = 0; j < BM; j++) ll0[j] = l0;                                       \
+            for (int v = 0; v < (NB); v++) vsum0[v] = _mm256_set1_pd(1.0);                  \
+            __m256d vi = _mm256_set1_pd(inv);                                               \
+            for (int64_t k = 0; k < K; k++)                                                 \
+                for (int v = 0; v < (NB); v++)                                              \
+                    _mm256_storeu_pd(f0[k] + v * 4,                                         \
+                        _mm256_mul_pd(_mm256_loadu_pd(f0[k] + v * 4), vi));                 \
+        } else {                                                                            \
+            for (int v = 0; v < (NB); v++) vsum0[v] = _mm256_set1_pd(s0);                   \
+        }                                                                                   \
+        if (!(s1 >= 1e-50)) {                                                               \
+            double inv = 1.0 / s1, l1 = log(s1);                                            \
+            for (int j = 0; j < BM; j++) ll1[j] = l1;                                       \
+            for (int v = 0; v < (NB); v++) vsum1[v] = _mm256_set1_pd(1.0);                  \
+            __m256d vi = _mm256_set1_pd(inv);                                               \
+            for (int64_t k = 0; k < K; k++)                                                 \
+                for (int v = 0; v < (NB); v++)                                              \
+                    _mm256_storeu_pd(f1[k] + v * 4,                                         \
+                        _mm256_mul_pd(_mm256_loadu_pd(f1[k] + v * 4), vi));                 \
+        } else {                                                                            \
+            for (int v = 0; v < (NB); v++) vsum1[v] = _mm256_set1_pd(s1);                   \
+        }                                                                                   \
+        const __m256d v_th = _mm256_set1_pd(1e-50);                                         \
+        for (int64_t w = 1; w < W; w++) {                                                   \
+            p0 = NULL; p1 = NULL;                                                           \
+            if (use[w]) {                                                                   \
+                int64_t cw = c[w], kw = c[w + 1] - cw;                                      \
+                if (kw > 255) kw = 255;                                                     \
+                uint8_t a0 = z0[w], a1 = z1[w];                                             \
+                if ((int64_t)a0 < kw) p0 = p + (cw + (int64_t)a0) * K;                      \
+                else if (a0 != 255) return -1;                                              \
+                if ((int64_t)a1 < kw) p1 = p + (cw + (int64_t)a1) * K;                      \
+                else if (a1 != 255) return -1;                                              \
+            }                                                                               \
+            if (w + 4 < W && use[w + 4]) {                                                  \
+                int64_t cp = c[w + 4], kwp = c[w + 5] - cp;                                 \
+                uint8_t z0p = z0[w + 4], z1p = z1[w + 4];                                   \
+                if (z0p != 255 && (int64_t)z0p < kwp)                                       \
+                    _mm_prefetch((const char *)(p + (cp + (int64_t)z0p) * K), _MM_HINT_T0); \
+                if (z1p != 255 && (int64_t)z1p < kwp)                                       \
+                    _mm_prefetch((const char *)(p + (cp + (int64_t)z1p) * K), _MM_HINT_T0); \
+            }                                                                               \
+            const double *HAPLA_RESTRICT ev = se + w * step_stride;                         \
+            const double *HAPLA_RESTRICT sv = ss + w * step_stride;                         \
+            __m256d ve[NB], vs0[NB], vs1[NB];                                               \
+            for (int v = 0; v < (NB); v++) {                                                \
+                ve[v] = _mm256_loadu_pd(ev + v * 4);                                        \
+                __m256d vsv = _mm256_loadu_pd(sv + v * 4);                                  \
+                vs0[v] = _mm256_mul_pd(vsv, vsum0[v]);                                      \
+                vs1[v] = _mm256_mul_pd(vsv, vsum1[v]);                                      \
+                vsum0[v] = _mm256_setzero_pd();                                             \
+                vsum1[v] = _mm256_setzero_pd();                                             \
+            }                                                                               \
+            if (HAPLA_UNLIKELY(sv[0] == 0.0)) {                                             \
+                for (int64_t k = 0; k < K; k++) {                                           \
+                    double pk0 = p0 != NULL ? p0[k] : 1.0, pk1 = p1 != NULL ? p1[k] : 1.0;  \
+                    for (int j = 0; j < BM; j++) {                                          \
+                        double u0 = f0[k][j], n0 = pk0 * u0;                                \
+                        double u1 = f1[k][j], n1 = pk1 * u1;                                \
+                        if ((u0 > 0.0 && pk0 > 0.0 && n0 < 1e-200)                          \
+                            || (u1 > 0.0 && pk1 > 0.0 && n1 < 1e-200)) return -1;           \
+                        f0[k][j] = n0; f1[k][j] = n1;                                       \
+                    }                                                                       \
+                    for (int v = 0; v < (NB); v++) {                                        \
+                        vsum0[v] = _mm256_add_pd(vsum0[v], _mm256_loadu_pd(f0[k] + v * 4)); \
+                        vsum1[v] = _mm256_add_pd(vsum1[v], _mm256_loadu_pd(f1[k] + v * 4)); \
+                    }                                                                       \
+                }                                                                           \
+            } else if (p0 != NULL && p1 != NULL) {                                          \
+                for (int64_t k = 0; k < K; k++) {                                           \
+                    __m256d vp0 = _mm256_set1_pd(p0[k]), vp1 = _mm256_set1_pd(p1[k]);       \
+                    __m256d vq = _mm256_set1_pd(ql[k]);                                     \
+                    for (int v = 0; v < (NB); v++) {                                        \
+                        __m256d vf0 = _mm256_mul_pd(vp0, _mm256_fmadd_pd(vs0[v], vq,        \
+                            _mm256_mul_pd(ve[v], _mm256_loadu_pd(f0[k] + v * 4))));         \
+                        __m256d vf1 = _mm256_mul_pd(vp1, _mm256_fmadd_pd(vs1[v], vq,        \
+                            _mm256_mul_pd(ve[v], _mm256_loadu_pd(f1[k] + v * 4))));         \
+                        _mm256_storeu_pd(f0[k] + v * 4, vf0);                               \
+                        _mm256_storeu_pd(f1[k] + v * 4, vf1);                               \
+                        vsum0[v] = _mm256_add_pd(vsum0[v], vf0);                            \
+                        vsum1[v] = _mm256_add_pd(vsum1[v], vf1);                            \
+                    }                                                                       \
+                }                                                                           \
+            } else {                                                                        \
+                for (int64_t k = 0; k < K; k++) {                                           \
+                    __m256d vq = _mm256_set1_pd(ql[k]);                                     \
+                    __m256d vp0 = _mm256_set1_pd(p0 != NULL ? p0[k] : 1.0);                 \
+                    __m256d vp1 = _mm256_set1_pd(p1 != NULL ? p1[k] : 1.0);                 \
+                    for (int v = 0; v < (NB); v++) {                                        \
+                        __m256d vf0 = _mm256_mul_pd(vp0, _mm256_fmadd_pd(vs0[v], vq,        \
+                            _mm256_mul_pd(ve[v], _mm256_loadu_pd(f0[k] + v * 4))));         \
+                        __m256d vf1 = _mm256_mul_pd(vp1, _mm256_fmadd_pd(vs1[v], vq,        \
+                            _mm256_mul_pd(ve[v], _mm256_loadu_pd(f1[k] + v * 4))));         \
+                        _mm256_storeu_pd(f0[k] + v * 4, vf0);                               \
+                        _mm256_storeu_pd(f1[k] + v * 4, vf1);                               \
+                        vsum0[v] = _mm256_add_pd(vsum0[v], vf0);                            \
+                        vsum1[v] = _mm256_add_pd(vsum1[v], vf1);                            \
+                    }                                                                       \
+                }                                                                           \
+            }                                                                               \
+            __m256d b0 = _mm256_cmp_pd(vsum0[0], v_th, _CMP_NGE_UQ);                        \
+            __m256d b1 = _mm256_cmp_pd(vsum1[0], v_th, _CMP_NGE_UQ);                        \
+            for (int v = 1; v < (NB); v++) {                                                \
+                b0 = _mm256_or_pd(b0, _mm256_cmp_pd(vsum0[v], v_th, _CMP_NGE_UQ));          \
+                b1 = _mm256_or_pd(b1, _mm256_cmp_pd(vsum1[v], v_th, _CMP_NGE_UQ));          \
+            }                                                                               \
+            if (_mm256_movemask_pd(_mm256_or_pd(b0, b1))) {                                 \
+                if (_mm256_movemask_pd(b0)) {                                               \
+                    double st[(NB) * 4], it[(NB) * 4];                                      \
+                    for (int v = 0; v < (NB); v++) _mm256_storeu_pd(st + v * 4, vsum0[v]);  \
+                    for (int j = 0; j < BM; j++) {                                          \
+                        if (!(st[j] >= 1e-140)) return -1;                                  \
+                        it[j] = 1.0 / st[j]; ll0[j] += log(st[j]);                          \
+                    }                                                                       \
+                    __m256d vi[NB];                                                         \
+                    for (int v = 0; v < (NB); v++) {                                        \
+                        vi[v] = _mm256_loadu_pd(it + v * 4); vsum0[v] = _mm256_set1_pd(1.0);\
+                    }                                                                       \
+                    for (int64_t k = 0; k < K; k++)                                         \
+                        for (int v = 0; v < (NB); v++)                                      \
+                            _mm256_storeu_pd(f0[k] + v * 4,                                 \
+                                _mm256_mul_pd(_mm256_loadu_pd(f0[k] + v * 4), vi[v]));      \
+                }                                                                           \
+                if (_mm256_movemask_pd(b1)) {                                               \
+                    double st[(NB) * 4], it[(NB) * 4];                                      \
+                    for (int v = 0; v < (NB); v++) _mm256_storeu_pd(st + v * 4, vsum1[v]);  \
+                    for (int j = 0; j < BM; j++) {                                          \
+                        if (!(st[j] >= 1e-140)) return -1;                                  \
+                        it[j] = 1.0 / st[j]; ll1[j] += log(st[j]);                          \
+                    }                                                                       \
+                    __m256d vi[NB];                                                         \
+                    for (int v = 0; v < (NB); v++) {                                        \
+                        vi[v] = _mm256_loadu_pd(it + v * 4); vsum1[v] = _mm256_set1_pd(1.0);\
+                    }                                                                       \
+                    for (int64_t k = 0; k < K; k++)                                         \
+                        for (int v = 0; v < (NB); v++)                                      \
+                            _mm256_storeu_pd(f1[k] + v * 4,                                 \
+                                _mm256_mul_pd(_mm256_loadu_pd(f1[k] + v * 4), vi[v]));      \
+                }                                                                           \
+            }                                                                               \
+        }                                                                                   \
+        double e0[(NB) * 4], e1[(NB) * 4];                                                  \
+        for (int v = 0; v < (NB); v++) {                                                    \
+            _mm256_storeu_pd(e0 + v * 4, vsum0[v]); _mm256_storeu_pd(e1 + v * 4, vsum1[v]); \
+        }                                                                                   \
+        for (int j = 0; j < B; j++) {                                                       \
+            ll0_out[j] = ll0[j] + log(e0[j]);                                               \
+            ll1_out[j] = ll1[j] + log(e1[j]);                                               \
+        }                                                                                   \
+        return 0;                                                                           \
+    }
+    HAPLA_DEFINE_MAP_BATCH_PAIR_AVX2(1, 256)
+    HAPLA_DEFINE_MAP_BATCH_PAIR_AVX2(2, 64)
+
+    // Two-half AVX2 paired pass for B in 9..16 (K <= 32) keeping live YMM count under 16
+    HAPLA_NOINLINE HAPLA_TARGET_AVX2_FMA
+    static int hapla_map_fwd_batch_pair_avx2_v4(
+        int B,
+        const uint8_t *HAPLA_RESTRICT z0, const uint8_t *HAPLA_RESTRICT z1,
+        const double *HAPLA_RESTRICT p, const int64_t *HAPLA_RESTRICT c,
+        const uint8_t *HAPLA_RESTRICT use, const double *HAPLA_RESTRICT q,
+        const double *HAPLA_RESTRICT se, const double *HAPLA_RESTRICT ss,
+        int64_t step_stride, int64_t W, int64_t K,
+        double *HAPLA_RESTRICT ll0_out, double *HAPLA_RESTRICT ll1_out
+    ) {
+        double ql[32], f0[32][16], f1[32][16], s0_cur[16], s1_cur[16];
+        double ll0[16], ll1[16];
+        for (int64_t k = 0; k < K; k++) ql[k] = q[k];
+        for (int j = 0; j < 16; j++) { ll0[j] = 0.0; ll1[j] = 0.0; }
+        const double *p0 = NULL, *p1 = NULL;
+        if (use[0]) {
+            int64_t c0 = c[0], kw = c[1] - c0;
+            if (kw > 255) kw = 255;
+            uint8_t a0 = z0[0], a1 = z1[0];
+            if ((int64_t)a0 < kw) p0 = p + (c0 + (int64_t)a0) * K;
+            else if (a0 != 255) return -1;
+            if ((int64_t)a1 < kw) p1 = p + (c0 + (int64_t)a1) * K;
+            else if (a1 != 255) return -1;
+        }
+        double s0 = 0.0, s1 = 0.0;
+        for (int64_t k = 0; k < K; k++) {
+            double fk0 = ql[k] * (p0 != NULL ? p0[k] : 1.0);
+            double fk1 = ql[k] * (p1 != NULL ? p1[k] : 1.0);
+            s0 += fk0; s1 += fk1;
+            __m256d vf0 = _mm256_set1_pd(fk0), vf1 = _mm256_set1_pd(fk1);
+            for (int v = 0; v < 4; v++) {
+                _mm256_storeu_pd(f0[k] + v * 4, vf0); _mm256_storeu_pd(f1[k] + v * 4, vf1);
+            }
+        }
+        if (!(s0 >= 1e-140) || !(s1 >= 1e-140)) return -1;
+        if (!(s0 >= 1e-50)) {
+            double inv = 1.0 / s0, l0 = log(s0);
+            for (int j = 0; j < 16; j++) { ll0[j] = l0; s0_cur[j] = 1.0; }
+            __m256d vi = _mm256_set1_pd(inv);
+            for (int64_t k = 0; k < K; k++)
+                for (int v = 0; v < 4; v++)
+                    _mm256_storeu_pd(f0[k] + v * 4,
+                        _mm256_mul_pd(_mm256_loadu_pd(f0[k] + v * 4), vi));
+        } else {
+            for (int j = 0; j < 16; j++) s0_cur[j] = s0;
+        }
+        if (!(s1 >= 1e-50)) {
+            double inv = 1.0 / s1, l1 = log(s1);
+            for (int j = 0; j < 16; j++) { ll1[j] = l1; s1_cur[j] = 1.0; }
+            __m256d vi = _mm256_set1_pd(inv);
+            for (int64_t k = 0; k < K; k++)
+                for (int v = 0; v < 4; v++)
+                    _mm256_storeu_pd(f1[k] + v * 4,
+                        _mm256_mul_pd(_mm256_loadu_pd(f1[k] + v * 4), vi));
+        } else {
+            for (int j = 0; j < 16; j++) s1_cur[j] = s1;
+        }
+        const __m256d v_th = _mm256_set1_pd(1e-50);
+        for (int64_t w = 1; w < W; w++) {
+            p0 = NULL; p1 = NULL;
+            if (use[w]) {
+                int64_t cw = c[w], kw = c[w + 1] - cw;
+                if (kw > 255) kw = 255;
+                uint8_t a0 = z0[w], a1 = z1[w];
+                if ((int64_t)a0 < kw) p0 = p + (cw + (int64_t)a0) * K;
+                else if (a0 != 255) return -1;
+                if ((int64_t)a1 < kw) p1 = p + (cw + (int64_t)a1) * K;
+                else if (a1 != 255) return -1;
+            }
+            if (w + 4 < W && use[w + 4]) {
+                int64_t cp = c[w + 4], kwp = c[w + 5] - cp;
+                uint8_t z0p = z0[w + 4], z1p = z1[w + 4];
+                if (z0p != 255 && (int64_t)z0p < kwp)
+                    _mm_prefetch((const char *)(p + (cp + (int64_t)z0p) * K), _MM_HINT_T0);
+                if (z1p != 255 && (int64_t)z1p < kwp)
+                    _mm_prefetch((const char *)(p + (cp + (int64_t)z1p) * K), _MM_HINT_T0);
+            }
+            const double *HAPLA_RESTRICT ev = se + w * step_stride;
+            const double *HAPLA_RESTRICT sv = ss + w * step_stride;
+            __m256d b0 = _mm256_setzero_pd(), b1 = _mm256_setzero_pd();
+            if (HAPLA_UNLIKELY(sv[0] == 0.0)) {
+                __m256d vs0[4], vs1[4];
+                for (int v = 0; v < 4; v++) {
+                    vs0[v] = _mm256_setzero_pd(); vs1[v] = _mm256_setzero_pd();
+                }
+                for (int64_t k = 0; k < K; k++) {
+                    double pk0 = p0 != NULL ? p0[k] : 1.0, pk1 = p1 != NULL ? p1[k] : 1.0;
+                    for (int j = 0; j < 16; j++) {
+                        double u0 = f0[k][j], n0 = pk0 * u0;
+                        double u1 = f1[k][j], n1 = pk1 * u1;
+                        if ((u0 > 0.0 && pk0 > 0.0 && n0 < 1e-200)
+                            || (u1 > 0.0 && pk1 > 0.0 && n1 < 1e-200)) return -1;
+                        f0[k][j] = n0; f1[k][j] = n1;
+                    }
+                    for (int v = 0; v < 4; v++) {
+                        vs0[v] = _mm256_add_pd(vs0[v], _mm256_loadu_pd(f0[k] + v * 4));
+                        vs1[v] = _mm256_add_pd(vs1[v], _mm256_loadu_pd(f1[k] + v * 4));
+                    }
+                }
+                for (int v = 0; v < 4; v++) {
+                    _mm256_storeu_pd(s0_cur + v * 4, vs0[v]);
+                    _mm256_storeu_pd(s1_cur + v * 4, vs1[v]);
+                    b0 = _mm256_or_pd(b0, _mm256_cmp_pd(vs0[v], v_th, _CMP_NGE_UQ));
+                    b1 = _mm256_or_pd(b1, _mm256_cmp_pd(vs1[v], v_th, _CMP_NGE_UQ));
+                }
+            } else {
+                for (int half = 0; half < 2; half++) {
+                    int off = half * 8;
+                    __m256d ve0 = _mm256_loadu_pd(ev + off);
+                    __m256d ve1 = _mm256_loadu_pd(ev + off + 4);
+                    __m256d vsv0 = _mm256_loadu_pd(sv + off);
+                    __m256d vsv1 = _mm256_loadu_pd(sv + off + 4);
+                    __m256d vs0_0 = _mm256_mul_pd(vsv0, _mm256_loadu_pd(s0_cur + off));
+                    __m256d vs0_1 = _mm256_mul_pd(vsv1, _mm256_loadu_pd(s0_cur + off + 4));
+                    __m256d vs1_0 = _mm256_mul_pd(vsv0, _mm256_loadu_pd(s1_cur + off));
+                    __m256d vs1_1 = _mm256_mul_pd(vsv1, _mm256_loadu_pd(s1_cur + off + 4));
+                    __m256d a0_0 = _mm256_setzero_pd(), a0_1 = _mm256_setzero_pd();
+                    __m256d a1_0 = _mm256_setzero_pd(), a1_1 = _mm256_setzero_pd();
+                    if (p0 != NULL && p1 != NULL) {
+                        for (int64_t k = 0; k < K; k++) {
+                            __m256d vq = _mm256_set1_pd(ql[k]);
+                            __m256d vp0 = _mm256_set1_pd(p0[k]);
+                            __m256d vp1 = _mm256_set1_pd(p1[k]);
+                            __m256d t0 = _mm256_mul_pd(vp0, _mm256_fmadd_pd(vs0_0, vq,
+                                _mm256_mul_pd(ve0, _mm256_loadu_pd(f0[k] + off))));
+                            __m256d t1 = _mm256_mul_pd(vp0, _mm256_fmadd_pd(vs0_1, vq,
+                                _mm256_mul_pd(ve1, _mm256_loadu_pd(f0[k] + off + 4))));
+                            _mm256_storeu_pd(f0[k] + off, t0);
+                            _mm256_storeu_pd(f0[k] + off + 4, t1);
+                            a0_0 = _mm256_add_pd(a0_0, t0); a0_1 = _mm256_add_pd(a0_1, t1);
+                            t0 = _mm256_mul_pd(vp1, _mm256_fmadd_pd(vs1_0, vq,
+                                _mm256_mul_pd(ve0, _mm256_loadu_pd(f1[k] + off))));
+                            t1 = _mm256_mul_pd(vp1, _mm256_fmadd_pd(vs1_1, vq,
+                                _mm256_mul_pd(ve1, _mm256_loadu_pd(f1[k] + off + 4))));
+                            _mm256_storeu_pd(f1[k] + off, t0);
+                            _mm256_storeu_pd(f1[k] + off + 4, t1);
+                            a1_0 = _mm256_add_pd(a1_0, t0); a1_1 = _mm256_add_pd(a1_1, t1);
+                        }
+                    } else {
+                        for (int64_t k = 0; k < K; k++) {
+                            __m256d vq = _mm256_set1_pd(ql[k]);
+                            __m256d vp0 = _mm256_set1_pd(p0 != NULL ? p0[k] : 1.0);
+                            __m256d vp1 = _mm256_set1_pd(p1 != NULL ? p1[k] : 1.0);
+                            __m256d t0 = _mm256_mul_pd(vp0, _mm256_fmadd_pd(vs0_0, vq,
+                                _mm256_mul_pd(ve0, _mm256_loadu_pd(f0[k] + off))));
+                            __m256d t1 = _mm256_mul_pd(vp0, _mm256_fmadd_pd(vs0_1, vq,
+                                _mm256_mul_pd(ve1, _mm256_loadu_pd(f0[k] + off + 4))));
+                            _mm256_storeu_pd(f0[k] + off, t0);
+                            _mm256_storeu_pd(f0[k] + off + 4, t1);
+                            a0_0 = _mm256_add_pd(a0_0, t0); a0_1 = _mm256_add_pd(a0_1, t1);
+                            t0 = _mm256_mul_pd(vp1, _mm256_fmadd_pd(vs1_0, vq,
+                                _mm256_mul_pd(ve0, _mm256_loadu_pd(f1[k] + off))));
+                            t1 = _mm256_mul_pd(vp1, _mm256_fmadd_pd(vs1_1, vq,
+                                _mm256_mul_pd(ve1, _mm256_loadu_pd(f1[k] + off + 4))));
+                            _mm256_storeu_pd(f1[k] + off, t0);
+                            _mm256_storeu_pd(f1[k] + off + 4, t1);
+                            a1_0 = _mm256_add_pd(a1_0, t0); a1_1 = _mm256_add_pd(a1_1, t1);
+                        }
+                    }
+                    _mm256_storeu_pd(s0_cur + off, a0_0);
+                    _mm256_storeu_pd(s0_cur + off + 4, a0_1);
+                    _mm256_storeu_pd(s1_cur + off, a1_0);
+                    _mm256_storeu_pd(s1_cur + off + 4, a1_1);
+                    b0 = _mm256_or_pd(b0, _mm256_or_pd(
+                        _mm256_cmp_pd(a0_0, v_th, _CMP_NGE_UQ),
+                        _mm256_cmp_pd(a0_1, v_th, _CMP_NGE_UQ)));
+                    b1 = _mm256_or_pd(b1, _mm256_or_pd(
+                        _mm256_cmp_pd(a1_0, v_th, _CMP_NGE_UQ),
+                        _mm256_cmp_pd(a1_1, v_th, _CMP_NGE_UQ)));
+                }
+            }
+            if (_mm256_movemask_pd(_mm256_or_pd(b0, b1))) {
+                if (_mm256_movemask_pd(b0)) {
+                    double it[16];
+                    for (int j = 0; j < 16; j++) {
+                        if (!(s0_cur[j] >= 1e-140)) return -1;
+                        it[j] = 1.0 / s0_cur[j]; ll0[j] += log(s0_cur[j]); s0_cur[j] = 1.0;
+                    }
+                    __m256d vi[4];
+                    for (int v = 0; v < 4; v++) vi[v] = _mm256_loadu_pd(it + v * 4);
+                    for (int64_t k = 0; k < K; k++)
+                        for (int v = 0; v < 4; v++)
+                            _mm256_storeu_pd(f0[k] + v * 4,
+                                _mm256_mul_pd(_mm256_loadu_pd(f0[k] + v * 4), vi[v]));
+                }
+                if (_mm256_movemask_pd(b1)) {
+                    double it[16];
+                    for (int j = 0; j < 16; j++) {
+                        if (!(s1_cur[j] >= 1e-140)) return -1;
+                        it[j] = 1.0 / s1_cur[j]; ll1[j] += log(s1_cur[j]); s1_cur[j] = 1.0;
+                    }
+                    __m256d vi[4];
+                    for (int v = 0; v < 4; v++) vi[v] = _mm256_loadu_pd(it + v * 4);
+                    for (int64_t k = 0; k < K; k++)
+                        for (int v = 0; v < 4; v++)
+                            _mm256_storeu_pd(f1[k] + v * 4,
+                                _mm256_mul_pd(_mm256_loadu_pd(f1[k] + v * 4), vi[v]));
+                }
+            }
+        }
+        for (int j = 0; j < B; j++) {
+            ll0_out[j] = ll0[j] + log(s0_cur[j]);
+            ll1_out[j] = ll1[j] + log(s1_cur[j]);
+        }
+        return 0;
+    }
+    #elif HAPLA_NEON
+    #define HAPLA_DEFINE_MAP_BATCH_PAIR_NEON(NB, MAXK)                                      \
+    HAPLA_NOINLINE                                                                          \
+    static int hapla_map_fwd_batch_pair_neon_v##NB(                                         \
+        int B,                                                                              \
+        const uint8_t *HAPLA_RESTRICT z0, const uint8_t *HAPLA_RESTRICT z1,                 \
+        const double *HAPLA_RESTRICT p, const int64_t *HAPLA_RESTRICT c,                    \
+        const uint8_t *HAPLA_RESTRICT use, const double *HAPLA_RESTRICT q,                  \
+        const double *HAPLA_RESTRICT se, const double *HAPLA_RESTRICT ss,                   \
+        int64_t step_stride, int64_t W, int64_t K,                                          \
+        double *HAPLA_RESTRICT ll0_out, double *HAPLA_RESTRICT ll1_out                      \
+    ) {                                                                                     \
+        const int BM = (NB) * 2;                                                            \
+        double ql[MAXK], f0[MAXK][(NB) * 2], f1[MAXK][(NB) * 2];                            \
+        double ll0[(NB) * 2], ll1[(NB) * 2];                                                \
+        for (int64_t k = 0; k < K; k++) ql[k] = q[k];                                       \
+        for (int j = 0; j < BM; j++) { ll0[j] = 0.0; ll1[j] = 0.0; }                        \
+        const double *p0 = NULL, *p1 = NULL;                                                \
+        if (use[0]) {                                                                       \
+            int64_t c0 = c[0], kw = c[1] - c0;                                              \
+            if (kw > 255) kw = 255;                                                         \
+            uint8_t a0 = z0[0], a1 = z1[0];                                                 \
+            if ((int64_t)a0 < kw) p0 = p + (c0 + (int64_t)a0) * K;                          \
+            else if (a0 != 255) return -1;                                                  \
+            if ((int64_t)a1 < kw) p1 = p + (c0 + (int64_t)a1) * K;                          \
+            else if (a1 != 255) return -1;                                                  \
+        }                                                                                   \
+        double s0 = 0.0, s1 = 0.0;                                                          \
+        for (int64_t k = 0; k < K; k++) {                                                   \
+            double fk0 = ql[k] * (p0 != NULL ? p0[k] : 1.0);                                \
+            double fk1 = ql[k] * (p1 != NULL ? p1[k] : 1.0);                                \
+            s0 += fk0; s1 += fk1;                                                           \
+            float64x2_t vf0 = vdupq_n_f64(fk0), vf1 = vdupq_n_f64(fk1);                     \
+            for (int v = 0; v < (NB); v++) {                                                \
+                vst1q_f64(f0[k] + v * 2, vf0); vst1q_f64(f1[k] + v * 2, vf1);               \
+            }                                                                               \
+        }                                                                                   \
+        if (!(s0 >= 1e-140) || !(s1 >= 1e-140)) return -1;                                  \
+        float64x2_t vsum0[NB], vsum1[NB];                                                   \
+        if (!(s0 >= 1e-50)) {                                                               \
+            double inv = 1.0 / s0, l0 = log(s0);                                            \
+            for (int j = 0; j < BM; j++) ll0[j] = l0;                                       \
+            for (int v = 0; v < (NB); v++) vsum0[v] = vdupq_n_f64(1.0);                     \
+            float64x2_t vi = vdupq_n_f64(inv);                                              \
+            for (int64_t k = 0; k < K; k++)                                                 \
+                for (int v = 0; v < (NB); v++)                                              \
+                    vst1q_f64(f0[k] + v * 2, vmulq_f64(vld1q_f64(f0[k] + v * 2), vi));      \
+        } else {                                                                            \
+            for (int v = 0; v < (NB); v++) vsum0[v] = vdupq_n_f64(s0);                      \
+        }                                                                                   \
+        if (!(s1 >= 1e-50)) {                                                               \
+            double inv = 1.0 / s1, l1 = log(s1);                                            \
+            for (int j = 0; j < BM; j++) ll1[j] = l1;                                       \
+            for (int v = 0; v < (NB); v++) vsum1[v] = vdupq_n_f64(1.0);                     \
+            float64x2_t vi = vdupq_n_f64(inv);                                              \
+            for (int64_t k = 0; k < K; k++)                                                 \
+                for (int v = 0; v < (NB); v++)                                              \
+                    vst1q_f64(f1[k] + v * 2, vmulq_f64(vld1q_f64(f1[k] + v * 2), vi));      \
+        } else {                                                                            \
+            for (int v = 0; v < (NB); v++) vsum1[v] = vdupq_n_f64(s1);                      \
+        }                                                                                   \
+        const float64x2_t v_th = vdupq_n_f64(1e-50);                                        \
+        for (int64_t w = 1; w < W; w++) {                                                   \
+            p0 = NULL; p1 = NULL;                                                           \
+            if (use[w]) {                                                                   \
+                int64_t cw = c[w], kw = c[w + 1] - cw;                                      \
+                if (kw > 255) kw = 255;                                                     \
+                uint8_t a0 = z0[w], a1 = z1[w];                                             \
+                if ((int64_t)a0 < kw) p0 = p + (cw + (int64_t)a0) * K;                      \
+                else if (a0 != 255) return -1;                                              \
+                if ((int64_t)a1 < kw) p1 = p + (cw + (int64_t)a1) * K;                      \
+                else if (a1 != 255) return -1;                                              \
+            }                                                                               \
+            if (w + 4 < W && use[w + 4]) {                                                  \
+                int64_t cp = c[w + 4], kwp = c[w + 5] - cp;                                 \
+                uint8_t z0p = z0[w + 4], z1p = z1[w + 4];                                   \
+                if (z0p != 255 && (int64_t)z0p < kwp)                                       \
+                    __builtin_prefetch(p + (cp + (int64_t)z0p) * K, 0, 3);                  \
+                if (z1p != 255 && (int64_t)z1p < kwp)                                       \
+                    __builtin_prefetch(p + (cp + (int64_t)z1p) * K, 0, 3);                  \
+            }                                                                               \
+            const double *HAPLA_RESTRICT ev = se + w * step_stride;                         \
+            const double *HAPLA_RESTRICT sv = ss + w * step_stride;                         \
+            float64x2_t ve[NB], vs0[NB], vs1[NB];                                           \
+            for (int v = 0; v < (NB); v++) {                                                \
+                ve[v] = vld1q_f64(ev + v * 2);                                              \
+                float64x2_t vsv = vld1q_f64(sv + v * 2);                                    \
+                vs0[v] = vmulq_f64(vsv, vsum0[v]);                                          \
+                vs1[v] = vmulq_f64(vsv, vsum1[v]);                                          \
+                vsum0[v] = vdupq_n_f64(0.0);                                                \
+                vsum1[v] = vdupq_n_f64(0.0);                                                \
+            }                                                                               \
+            if (HAPLA_UNLIKELY(sv[0] == 0.0)) {                                             \
+                for (int64_t k = 0; k < K; k++) {                                           \
+                    double pk0 = p0 != NULL ? p0[k] : 1.0, pk1 = p1 != NULL ? p1[k] : 1.0;  \
+                    for (int j = 0; j < BM; j++) {                                          \
+                        double u0 = f0[k][j], n0 = pk0 * u0;                                \
+                        double u1 = f1[k][j], n1 = pk1 * u1;                                \
+                        if ((u0 > 0.0 && pk0 > 0.0 && n0 < 1e-200)                          \
+                            || (u1 > 0.0 && pk1 > 0.0 && n1 < 1e-200)) return -1;           \
+                        f0[k][j] = n0; f1[k][j] = n1;                                       \
+                    }                                                                       \
+                    for (int v = 0; v < (NB); v++) {                                        \
+                        vsum0[v] = vaddq_f64(vsum0[v], vld1q_f64(f0[k] + v * 2));           \
+                        vsum1[v] = vaddq_f64(vsum1[v], vld1q_f64(f1[k] + v * 2));           \
+                    }                                                                       \
+                }                                                                           \
+            } else if (p0 != NULL && p1 != NULL) {                                          \
+                for (int64_t k = 0; k < K; k++) {                                           \
+                    float64x2_t vp0 = vdupq_n_f64(p0[k]), vp1 = vdupq_n_f64(p1[k]);         \
+                    float64x2_t vq = vdupq_n_f64(ql[k]);                                    \
+                    for (int v = 0; v < (NB); v++) {                                        \
+                        float64x2_t vf0 = vmulq_f64(vp0, vfmaq_f64(                         \
+                            vmulq_f64(ve[v], vld1q_f64(f0[k] + v * 2)), vs0[v], vq));       \
+                        float64x2_t vf1 = vmulq_f64(vp1, vfmaq_f64(                         \
+                            vmulq_f64(ve[v], vld1q_f64(f1[k] + v * 2)), vs1[v], vq));       \
+                        vst1q_f64(f0[k] + v * 2, vf0); vst1q_f64(f1[k] + v * 2, vf1);       \
+                        vsum0[v] = vaddq_f64(vsum0[v], vf0);                                \
+                        vsum1[v] = vaddq_f64(vsum1[v], vf1);                                \
+                    }                                                                       \
+                }                                                                           \
+            } else {                                                                        \
+                for (int64_t k = 0; k < K; k++) {                                           \
+                    float64x2_t vq = vdupq_n_f64(ql[k]);                                    \
+                    float64x2_t vp0 = vdupq_n_f64(p0 != NULL ? p0[k] : 1.0);                \
+                    float64x2_t vp1 = vdupq_n_f64(p1 != NULL ? p1[k] : 1.0);                \
+                    for (int v = 0; v < (NB); v++) {                                        \
+                        float64x2_t vf0 = vmulq_f64(vp0, vfmaq_f64(                         \
+                            vmulq_f64(ve[v], vld1q_f64(f0[k] + v * 2)), vs0[v], vq));       \
+                        float64x2_t vf1 = vmulq_f64(vp1, vfmaq_f64(                         \
+                            vmulq_f64(ve[v], vld1q_f64(f1[k] + v * 2)), vs1[v], vq));       \
+                        vst1q_f64(f0[k] + v * 2, vf0); vst1q_f64(f1[k] + v * 2, vf1);       \
+                        vsum0[v] = vaddq_f64(vsum0[v], vf0);                                \
+                        vsum1[v] = vaddq_f64(vsum1[v], vf1);                                \
+                    }                                                                       \
+                }                                                                           \
+            }                                                                               \
+            uint64x2_t b0 = vreinterpretq_u64_u32(vmvnq_u32(                                \
+                vreinterpretq_u32_u64(vcgeq_f64(vsum0[0], v_th))));                         \
+            uint64x2_t b1 = vreinterpretq_u64_u32(vmvnq_u32(                                \
+                vreinterpretq_u32_u64(vcgeq_f64(vsum1[0], v_th))));                         \
+            for (int v = 1; v < (NB); v++) {                                                \
+                b0 = vorrq_u64(b0, vreinterpretq_u64_u32(vmvnq_u32(                         \
+                    vreinterpretq_u32_u64(vcgeq_f64(vsum0[v], v_th)))));                    \
+                b1 = vorrq_u64(b1, vreinterpretq_u64_u32(vmvnq_u32(                         \
+                    vreinterpretq_u32_u64(vcgeq_f64(vsum1[v], v_th)))));                    \
+            }                                                                               \
+            if (vmaxvq_u32(vreinterpretq_u32_u64(vorrq_u64(b0, b1)))) {                     \
+                if (vmaxvq_u32(vreinterpretq_u32_u64(b0))) {                                \
+                    double st[(NB) * 2], it[(NB) * 2];                                      \
+                    for (int v = 0; v < (NB); v++) vst1q_f64(st + v * 2, vsum0[v]);         \
+                    for (int j = 0; j < BM; j++) {                                          \
+                        if (!(st[j] >= 1e-140)) return -1;                                  \
+                        it[j] = 1.0 / st[j]; ll0[j] += log(st[j]);                          \
+                    }                                                                       \
+                    float64x2_t vi[NB];                                                     \
+                    for (int v = 0; v < (NB); v++) {                                        \
+                        vi[v] = vld1q_f64(it + v * 2); vsum0[v] = vdupq_n_f64(1.0);         \
+                    }                                                                       \
+                    for (int64_t k = 0; k < K; k++)                                         \
+                        for (int v = 0; v < (NB); v++)                                      \
+                            vst1q_f64(f0[k] + v * 2,                                        \
+                                vmulq_f64(vld1q_f64(f0[k] + v * 2), vi[v]));                \
+                }                                                                           \
+                if (vmaxvq_u32(vreinterpretq_u32_u64(b1))) {                                \
+                    double st[(NB) * 2], it[(NB) * 2];                                      \
+                    for (int v = 0; v < (NB); v++) vst1q_f64(st + v * 2, vsum1[v]);         \
+                    for (int j = 0; j < BM; j++) {                                          \
+                        if (!(st[j] >= 1e-140)) return -1;                                  \
+                        it[j] = 1.0 / st[j]; ll1[j] += log(st[j]);                          \
+                    }                                                                       \
+                    float64x2_t vi[NB];                                                     \
+                    for (int v = 0; v < (NB); v++) {                                        \
+                        vi[v] = vld1q_f64(it + v * 2); vsum1[v] = vdupq_n_f64(1.0);         \
+                    }                                                                       \
+                    for (int64_t k = 0; k < K; k++)                                         \
+                        for (int v = 0; v < (NB); v++)                                      \
+                            vst1q_f64(f1[k] + v * 2,                                        \
+                                vmulq_f64(vld1q_f64(f1[k] + v * 2), vi[v]));                \
+                }                                                                           \
+            }                                                                               \
+        }                                                                                   \
+        double e0[(NB) * 2], e1[(NB) * 2];                                                  \
+        for (int v = 0; v < (NB); v++) {                                                    \
+            vst1q_f64(e0 + v * 2, vsum0[v]); vst1q_f64(e1 + v * 2, vsum1[v]);               \
+        }                                                                                   \
+        for (int j = 0; j < B; j++) {                                                       \
+            ll0_out[j] = ll0[j] + log(e0[j]);                                               \
+            ll1_out[j] = ll1[j] + log(e1[j]);                                               \
+        }                                                                                   \
+        return 0;                                                                           \
+    }
+    HAPLA_DEFINE_MAP_BATCH_PAIR_NEON(1, 256)
+    HAPLA_DEFINE_MAP_BATCH_PAIR_NEON(2, 256)
+    HAPLA_DEFINE_MAP_BATCH_PAIR_NEON(4, 64)
+
+    // Two-half NEON paired pass for B in 9..16 (K <= 32) keeping live vector count under 32
+    HAPLA_NOINLINE
+    static int hapla_map_fwd_batch_pair_neon_v8(
+        int B,
+        const uint8_t *HAPLA_RESTRICT z0, const uint8_t *HAPLA_RESTRICT z1,
+        const double *HAPLA_RESTRICT p, const int64_t *HAPLA_RESTRICT c,
+        const uint8_t *HAPLA_RESTRICT use, const double *HAPLA_RESTRICT q,
+        const double *HAPLA_RESTRICT se, const double *HAPLA_RESTRICT ss,
+        int64_t step_stride, int64_t W, int64_t K,
+        double *HAPLA_RESTRICT ll0_out, double *HAPLA_RESTRICT ll1_out
+    ) {
+        double ql[32], f0[32][16], f1[32][16], s0_cur[16], s1_cur[16];
+        double ll0[16], ll1[16];
+        for (int64_t k = 0; k < K; k++) ql[k] = q[k];
+        for (int j = 0; j < 16; j++) { ll0[j] = 0.0; ll1[j] = 0.0; }
+        const double *p0 = NULL, *p1 = NULL;
+        if (use[0]) {
+            int64_t c0 = c[0], kw = c[1] - c0;
+            if (kw > 255) kw = 255;
+            uint8_t a0 = z0[0], a1 = z1[0];
+            if ((int64_t)a0 < kw) p0 = p + (c0 + (int64_t)a0) * K;
+            else if (a0 != 255) return -1;
+            if ((int64_t)a1 < kw) p1 = p + (c0 + (int64_t)a1) * K;
+            else if (a1 != 255) return -1;
+        }
+        double s0 = 0.0, s1 = 0.0;
+        for (int64_t k = 0; k < K; k++) {
+            double fk0 = ql[k] * (p0 != NULL ? p0[k] : 1.0);
+            double fk1 = ql[k] * (p1 != NULL ? p1[k] : 1.0);
+            s0 += fk0; s1 += fk1;
+            float64x2_t vf0 = vdupq_n_f64(fk0), vf1 = vdupq_n_f64(fk1);
+            for (int v = 0; v < 8; v++) {
+                vst1q_f64(f0[k] + v * 2, vf0); vst1q_f64(f1[k] + v * 2, vf1);
+            }
+        }
+        if (!(s0 >= 1e-140) || !(s1 >= 1e-140)) return -1;
+        if (!(s0 >= 1e-50)) {
+            double inv = 1.0 / s0, l0 = log(s0);
+            for (int j = 0; j < 16; j++) { ll0[j] = l0; s0_cur[j] = 1.0; }
+            float64x2_t vi = vdupq_n_f64(inv);
+            for (int64_t k = 0; k < K; k++)
+                for (int v = 0; v < 8; v++)
+                    vst1q_f64(f0[k] + v * 2, vmulq_f64(vld1q_f64(f0[k] + v * 2), vi));
+        } else {
+            for (int j = 0; j < 16; j++) s0_cur[j] = s0;
+        }
+        if (!(s1 >= 1e-50)) {
+            double inv = 1.0 / s1, l1 = log(s1);
+            for (int j = 0; j < 16; j++) { ll1[j] = l1; s1_cur[j] = 1.0; }
+            float64x2_t vi = vdupq_n_f64(inv);
+            for (int64_t k = 0; k < K; k++)
+                for (int v = 0; v < 8; v++)
+                    vst1q_f64(f1[k] + v * 2, vmulq_f64(vld1q_f64(f1[k] + v * 2), vi));
+        } else {
+            for (int j = 0; j < 16; j++) s1_cur[j] = s1;
+        }
+        const float64x2_t v_th = vdupq_n_f64(1e-50);
+        for (int64_t w = 1; w < W; w++) {
+            p0 = NULL; p1 = NULL;
+            if (use[w]) {
+                int64_t cw = c[w], kw = c[w + 1] - cw;
+                if (kw > 255) kw = 255;
+                uint8_t a0 = z0[w], a1 = z1[w];
+                if ((int64_t)a0 < kw) p0 = p + (cw + (int64_t)a0) * K;
+                else if (a0 != 255) return -1;
+                if ((int64_t)a1 < kw) p1 = p + (cw + (int64_t)a1) * K;
+                else if (a1 != 255) return -1;
+            }
+            if (w + 4 < W && use[w + 4]) {
+                int64_t cp = c[w + 4], kwp = c[w + 5] - cp;
+                uint8_t z0p = z0[w + 4], z1p = z1[w + 4];
+                if (z0p != 255 && (int64_t)z0p < kwp)
+                    __builtin_prefetch(p + (cp + (int64_t)z0p) * K, 0, 3);
+                if (z1p != 255 && (int64_t)z1p < kwp)
+                    __builtin_prefetch(p + (cp + (int64_t)z1p) * K, 0, 3);
+            }
+            const double *HAPLA_RESTRICT ev = se + w * step_stride;
+            const double *HAPLA_RESTRICT sv = ss + w * step_stride;
+            uint64x2_t b0 = vdupq_n_u64(0), b1 = vdupq_n_u64(0);
+            if (HAPLA_UNLIKELY(sv[0] == 0.0)) {
+                float64x2_t vs0[8], vs1[8];
+                for (int v = 0; v < 8; v++) {
+                    vs0[v] = vdupq_n_f64(0.0); vs1[v] = vdupq_n_f64(0.0);
+                }
+                for (int64_t k = 0; k < K; k++) {
+                    double pk0 = p0 != NULL ? p0[k] : 1.0, pk1 = p1 != NULL ? p1[k] : 1.0;
+                    for (int j = 0; j < 16; j++) {
+                        double u0 = f0[k][j], n0 = pk0 * u0;
+                        double u1 = f1[k][j], n1 = pk1 * u1;
+                        if ((u0 > 0.0 && pk0 > 0.0 && n0 < 1e-200)
+                            || (u1 > 0.0 && pk1 > 0.0 && n1 < 1e-200)) return -1;
+                        f0[k][j] = n0; f1[k][j] = n1;
+                    }
+                    for (int v = 0; v < 8; v++) {
+                        vs0[v] = vaddq_f64(vs0[v], vld1q_f64(f0[k] + v * 2));
+                        vs1[v] = vaddq_f64(vs1[v], vld1q_f64(f1[k] + v * 2));
+                    }
+                }
+                for (int v = 0; v < 8; v++) {
+                    vst1q_f64(s0_cur + v * 2, vs0[v]);
+                    vst1q_f64(s1_cur + v * 2, vs1[v]);
+                    b0 = vorrq_u64(b0, vreinterpretq_u64_u32(vmvnq_u32(
+                        vreinterpretq_u32_u64(vcgeq_f64(vs0[v], v_th)))));
+                    b1 = vorrq_u64(b1, vreinterpretq_u64_u32(vmvnq_u32(
+                        vreinterpretq_u32_u64(vcgeq_f64(vs1[v], v_th)))));
+                }
+            } else {
+                for (int half = 0; half < 2; half++) {
+                    int off = half * 8;
+                    float64x2_t ve[4], vs0[4], vs1[4], a0[4], a1[4];
+                    for (int v = 0; v < 4; v++) {
+                        ve[v] = vld1q_f64(ev + off + v * 2);
+                        float64x2_t vsv = vld1q_f64(sv + off + v * 2);
+                        vs0[v] = vmulq_f64(vsv, vld1q_f64(s0_cur + off + v * 2));
+                        vs1[v] = vmulq_f64(vsv, vld1q_f64(s1_cur + off + v * 2));
+                        a0[v] = vdupq_n_f64(0.0); a1[v] = vdupq_n_f64(0.0);
+                    }
+                    if (p0 != NULL && p1 != NULL) {
+                        for (int64_t k = 0; k < K; k++) {
+                            float64x2_t vp0 = vdupq_n_f64(p0[k]), vp1 = vdupq_n_f64(p1[k]);
+                            float64x2_t vq = vdupq_n_f64(ql[k]);
+                            for (int v = 0; v < 4; v++) {
+                                float64x2_t vf0 = vmulq_f64(vp0, vfmaq_f64(
+                                    vmulq_f64(ve[v], vld1q_f64(f0[k] + off + v * 2)), vs0[v], vq));
+                                float64x2_t vf1 = vmulq_f64(vp1, vfmaq_f64(
+                                    vmulq_f64(ve[v], vld1q_f64(f1[k] + off + v * 2)), vs1[v], vq));
+                                vst1q_f64(f0[k] + off + v * 2, vf0);
+                                vst1q_f64(f1[k] + off + v * 2, vf1);
+                                a0[v] = vaddq_f64(a0[v], vf0);
+                                a1[v] = vaddq_f64(a1[v], vf1);
+                            }
+                        }
+                    } else {
+                        for (int64_t k = 0; k < K; k++) {
+                            float64x2_t vq = vdupq_n_f64(ql[k]);
+                            float64x2_t vp0 = vdupq_n_f64(p0 != NULL ? p0[k] : 1.0);
+                            float64x2_t vp1 = vdupq_n_f64(p1 != NULL ? p1[k] : 1.0);
+                            for (int v = 0; v < 4; v++) {
+                                float64x2_t vf0 = vmulq_f64(vp0, vfmaq_f64(
+                                    vmulq_f64(ve[v], vld1q_f64(f0[k] + off + v * 2)), vs0[v], vq));
+                                float64x2_t vf1 = vmulq_f64(vp1, vfmaq_f64(
+                                    vmulq_f64(ve[v], vld1q_f64(f1[k] + off + v * 2)), vs1[v], vq));
+                                vst1q_f64(f0[k] + off + v * 2, vf0);
+                                vst1q_f64(f1[k] + off + v * 2, vf1);
+                                a0[v] = vaddq_f64(a0[v], vf0);
+                                a1[v] = vaddq_f64(a1[v], vf1);
+                            }
+                        }
+                    }
+                    for (int v = 0; v < 4; v++) {
+                        vst1q_f64(s0_cur + off + v * 2, a0[v]);
+                        vst1q_f64(s1_cur + off + v * 2, a1[v]);
+                        b0 = vorrq_u64(b0, vreinterpretq_u64_u32(vmvnq_u32(
+                            vreinterpretq_u32_u64(vcgeq_f64(a0[v], v_th)))));
+                        b1 = vorrq_u64(b1, vreinterpretq_u64_u32(vmvnq_u32(
+                            vreinterpretq_u32_u64(vcgeq_f64(a1[v], v_th)))));
+                    }
+                }
+            }
+            if (vmaxvq_u32(vreinterpretq_u32_u64(vorrq_u64(b0, b1)))) {
+                if (vmaxvq_u32(vreinterpretq_u32_u64(b0))) {
+                    double it[16];
+                    for (int j = 0; j < 16; j++) {
+                        if (!(s0_cur[j] >= 1e-140)) return -1;
+                        it[j] = 1.0 / s0_cur[j]; ll0[j] += log(s0_cur[j]); s0_cur[j] = 1.0;
+                    }
+                    float64x2_t vi[8];
+                    for (int v = 0; v < 8; v++) vi[v] = vld1q_f64(it + v * 2);
+                    for (int64_t k = 0; k < K; k++)
+                        for (int v = 0; v < 8; v++)
+                            vst1q_f64(f0[k] + v * 2, vmulq_f64(vld1q_f64(f0[k] + v * 2), vi[v]));
+                }
+                if (vmaxvq_u32(vreinterpretq_u32_u64(b1))) {
+                    double it[16];
+                    for (int j = 0; j < 16; j++) {
+                        if (!(s1_cur[j] >= 1e-140)) return -1;
+                        it[j] = 1.0 / s1_cur[j]; ll1[j] += log(s1_cur[j]); s1_cur[j] = 1.0;
+                    }
+                    float64x2_t vi[8];
+                    for (int v = 0; v < 8; v++) vi[v] = vld1q_f64(it + v * 2);
+                    for (int64_t k = 0; k < K; k++)
+                        for (int v = 0; v < 8; v++)
+                            vst1q_f64(f1[k] + v * 2, vmulq_f64(vld1q_f64(f1[k] + v * 2), vi[v]));
+                }
+            }
+        }
+        for (int j = 0; j < B; j++) {
+            ll0_out[j] = ll0[j] + log(s0_cur[j]);
+            ll1_out[j] = ll1[j] + log(s1_cur[j]);
+        }
+        return 0;
+    }
+    #endif
+
     static inline int hapla_map_fwd_batch_dispatch(
         int B,
         const uint8_t *HAPLA_RESTRICT z, const double *HAPLA_RESTRICT p,
@@ -2291,34 +2227,95 @@ cdef extern from *:
     ) {
         #if HAPLA_AVX512
         if (hapla_has_avx512()) {
-            if (B == 16) return hapla_map_fwd_batch_avx512_v2(
-                16, z, p, c, use, q, se, ss, step_stride, W, K, ll_out);
-            if (B == 8) return hapla_map_fwd_batch_avx512_v1(
-                8, z, p, c, use, q, se, ss, step_stride, W, K, ll_out);
+            if (B >= 9) return hapla_map_fwd_batch_avx512_v2(
+                B, z, p, c, use, q, se, ss, step_stride, W, K, ll_out);
+            if (B >= 5) return hapla_map_fwd_batch_avx512_v1(
+                B, z, p, c, use, q, se, ss, step_stride, W, K, ll_out);
         }
         #endif
         #if HAPLA_AVX2_FMA
         if (B >= 2 && hapla_has_avx2_fma()) {
-            if (B == 16) return hapla_map_fwd_batch_avx2_v4(
-                16, z, p, c, use, q, se, ss, step_stride, W, K, ll_out);
-            if (B == 8) return hapla_map_fwd_batch_avx2_v2(
-                8, z, p, c, use, q, se, ss, step_stride, W, K, ll_out);
-            if (B <= 4) return hapla_map_fwd_batch_avx2_v1(
+            if (B >= 9) return hapla_map_fwd_batch_avx2_v4(
+                B, z, p, c, use, q, se, ss, step_stride, W, K, ll_out);
+            if (B >= 5) return hapla_map_fwd_batch_avx2_v2(
+                B, z, p, c, use, q, se, ss, step_stride, W, K, ll_out);
+            return hapla_map_fwd_batch_avx2_v1(
                 B, z, p, c, use, q, se, ss, step_stride, W, K, ll_out);
         }
         #elif HAPLA_NEON
         if (B >= 2) {
-            if (B == 16) return hapla_map_fwd_batch_neon_v8(
-                16, z, p, c, use, q, se, ss, step_stride, W, K, ll_out);
-            if (B == 8) return hapla_map_fwd_batch_neon_v4(
-                8, z, p, c, use, q, se, ss, step_stride, W, K, ll_out);
-            if (B >= 3 && B <= 4) return hapla_map_fwd_batch_neon_v2(
+            if (B >= 9) return hapla_map_fwd_batch_neon_v8(
                 B, z, p, c, use, q, se, ss, step_stride, W, K, ll_out);
-            if (B == 2) return hapla_map_fwd_batch_neon_v1(
+            if (B >= 5) return hapla_map_fwd_batch_neon_v4(
+                B, z, p, c, use, q, se, ss, step_stride, W, K, ll_out);
+            if (B >= 3) return hapla_map_fwd_batch_neon_v2(
+                B, z, p, c, use, q, se, ss, step_stride, W, K, ll_out);
+            return hapla_map_fwd_batch_neon_v1(
                 2, z, p, c, use, q, se, ss, step_stride, W, K, ll_out);
         }
         #endif
         return hapla_map_fwd_batch_base(B, z, p, c, use, q, se, ss, step_stride, W, K, ll_out);
+    }
+
+    static inline int hapla_map_fwd_batch_pair_dispatch(
+        int B,
+        const uint8_t *HAPLA_RESTRICT z0, const uint8_t *HAPLA_RESTRICT z1,
+        const double *HAPLA_RESTRICT p, const int64_t *HAPLA_RESTRICT c,
+        const uint8_t *HAPLA_RESTRICT use, const double *HAPLA_RESTRICT q,
+        const double *HAPLA_RESTRICT se, const double *HAPLA_RESTRICT ss,
+        int64_t step_stride, int64_t W, int64_t K,
+        double *HAPLA_RESTRICT ll0_out, double *HAPLA_RESTRICT ll1_out
+    ) {
+        #if HAPLA_AVX512
+        if (hapla_has_avx512()) {
+            if (B >= 9 && B <= 16 && K <= 32) {
+                return hapla_map_fwd_batch_pair_avx512_v2(
+                    B, z0, z1, p, c, use, q, se, ss, step_stride, W, K, ll0_out, ll1_out);
+            }
+            if (B >= 5 && B <= 8 && K <= 64) {
+                return hapla_map_fwd_batch_pair_avx512_v1(
+                    B, z0, z1, p, c, use, q, se, ss, step_stride, W, K, ll0_out, ll1_out);
+            }
+        }
+        #endif
+        #if HAPLA_AVX2_FMA
+        if (hapla_has_avx2_fma()) {
+            if (B >= 9 && B <= 16 && K <= 32) {
+                return hapla_map_fwd_batch_pair_avx2_v4(
+                    B, z0, z1, p, c, use, q, se, ss, step_stride, W, K, ll0_out, ll1_out);
+            }
+            if (B >= 5 && B <= 8 && K <= 64) {
+                return hapla_map_fwd_batch_pair_avx2_v2(
+                    B, z0, z1, p, c, use, q, se, ss, step_stride, W, K, ll0_out, ll1_out);
+            }
+            if (B >= 2 && B <= 4) {
+                return hapla_map_fwd_batch_pair_avx2_v1(
+                    B, z0, z1, p, c, use, q, se, ss, step_stride, W, K, ll0_out, ll1_out);
+            }
+        }
+        #elif HAPLA_NEON
+        if (B >= 9 && B <= 16 && K <= 32) {
+            return hapla_map_fwd_batch_pair_neon_v8(
+                B, z0, z1, p, c, use, q, se, ss, step_stride, W, K, ll0_out, ll1_out);
+        }
+        if (B >= 5 && B <= 8 && K <= 64) {
+            return hapla_map_fwd_batch_pair_neon_v4(
+                B, z0, z1, p, c, use, q, se, ss, step_stride, W, K, ll0_out, ll1_out);
+        }
+        if (B >= 3 && B <= 4) {
+            return hapla_map_fwd_batch_pair_neon_v2(
+                B, z0, z1, p, c, use, q, se, ss, step_stride, W, K, ll0_out, ll1_out);
+        }
+        if (B == 2) {
+            return hapla_map_fwd_batch_pair_neon_v1(
+                2, z0, z1, p, c, use, q, se, ss, step_stride, W, K, ll0_out, ll1_out);
+        }
+        #endif
+        if (hapla_map_fwd_batch_dispatch(
+            B, z0, p, c, use, q, se, ss, step_stride, W, K, ll0_out) < 0)
+            return -1;
+        return hapla_map_fwd_batch_dispatch(
+            B, z1, p, c, use, q, se, ss, step_stride, W, K, ll1_out);
     }
 
     // Division-free formatting for uint8 paths and float64 posteriors (portable + SSE2 / NEON)
@@ -2483,17 +2480,24 @@ cdef extern from *:
         return n;
     }
 
-    static inline int hapla_fmt_f64_val(double x, uint8_t *buf, size_t *pos) {
+    HAPLA_NOINLINE
+    static int hapla_fmt_f64_slow(double x, uint8_t *buf, size_t *pos) {
         size_t n = *pos;
+        int digits = snprintf((char *)(buf + n), 32, "%.8g", x);
+        if (digits < 0 || digits >= 32) return 1;
+        *pos = n + (size_t)digits;
+        return 0;
+    }
+
+    HAPLA_ALWAYS_INLINE
+    static inline size_t hapla_fmt_f64_val(double x, uint8_t *buf, size_t n) {
         if (x >= 0.999999996 && x <= 1.0) {
             buf[n++] = 49;
-            *pos = n;
-            return 0;
+            return n;
         }
         if (x == 0.0 && !signbit(x)) {
             buf[n++] = 48;
-            *pos = n;
-            return 0;
+            return n;
         }
         if (isfinite(x) && x >= 0.001 && x <= 1.0) {
             uint64_t scale;
@@ -2513,59 +2517,68 @@ cdef extern from *:
             if (fabs(scaled - ((double)rounded - 0.5)) >= 1e-7) {
                 if (rounded == scale) {
                     buf[n++] = 49;
-                } else {
-                    buf[n] = 48;
-                    buf[n + 1] = 46;
-                    size_t p = n + 2 + (size_t)ndec;
-                    size_t end = p;
-                    uint64_t v = rounded;
-                    if (ndec == 8) {
-                        for (int pair = 0; pair < 3; pair++) {
-                            uint64_t q1 = v / 100;
-                            uint64_t r1 = v - q1 * 100;
-                            v = q1;
-                            p -= 2;
-                            buf[p] = (uint8_t)HAPLA_DIGITS2[2 * r1];
-                            buf[p + 1] = (uint8_t)HAPLA_DIGITS2[2 * r1 + 1];
-                        }
-                        p -= 2;
-                        buf[p] = (uint8_t)HAPLA_DIGITS2[2 * v];
-                        buf[p + 1] = (uint8_t)HAPLA_DIGITS2[2 * v + 1];
-                    } else if (ndec == 9) {
-                        for (int pair = 0; pair < 4; pair++) {
-                            uint64_t q1 = v / 100;
-                            uint64_t r1 = v - q1 * 100;
-                            v = q1;
-                            p -= 2;
-                            buf[p] = (uint8_t)HAPLA_DIGITS2[2 * r1];
-                            buf[p + 1] = (uint8_t)HAPLA_DIGITS2[2 * r1 + 1];
-                        }
-                        buf[n + 2] = (uint8_t)(48 + v);
-                    } else {
-                        for (int pair = 0; pair < 4; pair++) {
-                            uint64_t q1 = v / 100;
-                            uint64_t r1 = v - q1 * 100;
-                            v = q1;
-                            p -= 2;
-                            buf[p] = (uint8_t)HAPLA_DIGITS2[2 * r1];
-                            buf[p + 1] = (uint8_t)HAPLA_DIGITS2[2 * r1 + 1];
-                        }
-                        p -= 2;
-                        buf[p] = (uint8_t)HAPLA_DIGITS2[2 * v];
-                        buf[p + 1] = (uint8_t)HAPLA_DIGITS2[2 * v + 1];
-                    }
-                    while (buf[end - 1] == 48) end--;
-                    if (buf[end - 1] == 46) end--;
-                    n = end;
+                    return n;
                 }
-                *pos = n;
-                return 0;
+                buf[n] = 48;
+                buf[n + 1] = 46;
+                size_t end = n + 2 + (size_t)ndec;
+                if (ndec == 8) {
+                    uint32_t v32 = (uint32_t)rounded;
+                    uint32_t hi = v32 / 10000U;
+                    uint32_t lo = v32 - hi * 10000U;
+                    uint32_t h0 = hi / 100U, h1 = hi - h0 * 100U;
+                    uint32_t l0 = lo / 100U, l1 = lo - l0 * 100U;
+                    buf[n + 2] = (uint8_t)HAPLA_DIGITS2[2 * h0];
+                    buf[n + 3] = (uint8_t)HAPLA_DIGITS2[2 * h0 + 1];
+                    buf[n + 4] = (uint8_t)HAPLA_DIGITS2[2 * h1];
+                    buf[n + 5] = (uint8_t)HAPLA_DIGITS2[2 * h1 + 1];
+                    buf[n + 6] = (uint8_t)HAPLA_DIGITS2[2 * l0];
+                    buf[n + 7] = (uint8_t)HAPLA_DIGITS2[2 * l0 + 1];
+                    buf[n + 8] = (uint8_t)HAPLA_DIGITS2[2 * l1];
+                    buf[n + 9] = (uint8_t)HAPLA_DIGITS2[2 * l1 + 1];
+                } else if (ndec == 9) {
+                    uint32_t v32 = (uint32_t)rounded;
+                    uint32_t hi = v32 / 10000U;
+                    uint32_t lo = v32 - hi * 10000U;
+                    uint32_t d0 = hi / 10000U;
+                    uint32_t rem = hi - d0 * 10000U;
+                    uint32_t h1 = rem / 100U, h2 = rem - h1 * 100U;
+                    uint32_t l0 = lo / 100U, l1 = lo - l0 * 100U;
+                    buf[n + 2] = (uint8_t)(48 + d0);
+                    buf[n + 3] = (uint8_t)HAPLA_DIGITS2[2 * h1];
+                    buf[n + 4] = (uint8_t)HAPLA_DIGITS2[2 * h1 + 1];
+                    buf[n + 5] = (uint8_t)HAPLA_DIGITS2[2 * h2];
+                    buf[n + 6] = (uint8_t)HAPLA_DIGITS2[2 * h2 + 1];
+                    buf[n + 7] = (uint8_t)HAPLA_DIGITS2[2 * l0];
+                    buf[n + 8] = (uint8_t)HAPLA_DIGITS2[2 * l0 + 1];
+                    buf[n + 9] = (uint8_t)HAPLA_DIGITS2[2 * l1];
+                    buf[n + 10] = (uint8_t)HAPLA_DIGITS2[2 * l1 + 1];
+                } else {
+                    uint32_t v_all = (uint32_t)rounded;
+                    uint32_t top = v_all / 100000000U;
+                    uint32_t v32 = v_all - top * 100000000U;
+                    uint32_t hi = v32 / 10000U;
+                    uint32_t lo = v32 - hi * 10000U;
+                    uint32_t h0 = hi / 100U, h1 = hi - h0 * 100U;
+                    uint32_t l0 = lo / 100U, l1 = lo - l0 * 100U;
+                    buf[n + 2] = (uint8_t)HAPLA_DIGITS2[2 * top];
+                    buf[n + 3] = (uint8_t)HAPLA_DIGITS2[2 * top + 1];
+                    buf[n + 4] = (uint8_t)HAPLA_DIGITS2[2 * h0];
+                    buf[n + 5] = (uint8_t)HAPLA_DIGITS2[2 * h0 + 1];
+                    buf[n + 6] = (uint8_t)HAPLA_DIGITS2[2 * h1];
+                    buf[n + 7] = (uint8_t)HAPLA_DIGITS2[2 * h1 + 1];
+                    buf[n + 8] = (uint8_t)HAPLA_DIGITS2[2 * l0];
+                    buf[n + 9] = (uint8_t)HAPLA_DIGITS2[2 * l0 + 1];
+                    buf[n + 10] = (uint8_t)HAPLA_DIGITS2[2 * l1];
+                    buf[n + 11] = (uint8_t)HAPLA_DIGITS2[2 * l1 + 1];
+                }
+                while (buf[end - 1] == 48) end--;
+                if (buf[end - 1] == 46) end--;
+                return end;
             }
         }
-        int digits = snprintf((char *)(buf + n), 32, "%.8g", x);
-        if (digits < 0 || digits >= 32) return 1;
-        *pos = n + (size_t)digits;
-        return 0;
+        if (HAPLA_UNLIKELY(hapla_fmt_f64_slow(x, buf, &n) != 0)) return (size_t)-1;
+        return n;
     }
 
     static inline int hapla_fmt_f64_rows(
@@ -2576,7 +2589,8 @@ cdef extern from *:
         for (int64_t r = r0; r < r1; r++) {
             const double *row = P + r * W;
             for (int64_t w = 0; w < W; w++) {
-                if (hapla_fmt_f64_val(row[w], buf, &n) != 0) return 1;
+                n = hapla_fmt_f64_val(row[w], buf, n);
+                if (HAPLA_UNLIKELY(n == (size_t)-1)) return 1;
                 buf[n++] = (w + 1 == W) ? 10 : 32;
             }
         }
@@ -2606,7 +2620,8 @@ cdef extern from *:
     ) {
         size_t n = 0;
         for (int64_t w = w0; w < w1; w++) {
-            if (hapla_fmt_f64_val(row[w], buf, &n) != 0) return 1;
+            n = hapla_fmt_f64_val(row[w], buf, n);
+            if (HAPLA_UNLIKELY(n == (size_t)-1)) return 1;
             buf[n++] = (w + 1 == W) ? 10 : 32;
         }
         *out_len = n;
@@ -2614,6 +2629,13 @@ cdef extern from *:
     }
 
     // Lazy-rescaled single-rate forward/backward (portable scalar + AVX2+FMA)
+    // Guard coldspot (s == 0) backward updates against silent underflow on live states
+    #define HAPLA_CHK_BWD_S0_ARR(B, V, P, K, E_SC) do {                                     \
+        for (int64_t _k = 0; _k < (K); _k++)                                                \
+            if ((B)[_k] > 0.0 && (P)[_k] > 0.0                                              \
+                && ((V)[_k] < 1e-200 || (E_SC) * (V)[_k] < 1e-200)) return -1;              \
+    } while (0)
+
     static int hapla_fb_lazy_base(
         int var_mode,
         const double *HAPLA_RESTRICT S, double shift_sum,
@@ -2745,11 +2767,19 @@ cdef extern from *:
                 double e_sc = e * ri, st_sc = (s * total) * ri;
                 for (int64_t k = 0; k < K; k++) {
                     double bk = e_sc * v[k] + st_sc;
-                    if (var_mode && !(bk <= 1e140)) return -1;
+                    if (var_mode && (!(bk <= 1e140)
+                        || (s == 0.0 && b[k] > 0.0 && sw[k] > 0.0 && (v[k] < 1e-200 || bk < 1e-200))))
+                        return -1;
                     b[k] = bk;
                 }
                 next_resc--;
                 next_rw = next_resc >= 0 ? resc_w[next_resc] : -1;
+            } else if (HAPLA_UNLIKELY(var_mode && s == 0.0)) {
+                for (int64_t k = 0; k < K; k++) {
+                    double bk = e * v[k];
+                    if (b[k] > 0.0 && sw[k] > 0.0 && bk < 1e-200) return -1;
+                    b[k] = bk;
+                }
             } else {
                 double st = s * total;
                 for (int64_t k = 0; k < K; k++) b[k] = e * v[k] + st;
@@ -2814,7 +2844,31 @@ cdef extern from *:
     }
 
     #if HAPLA_AVX2_FMA
-    // Checkpointed K-vectorized AVX2+FMA single-rate lazy forward/backward (2 <= K <= 16)
+    #define HAPLA_CHK_BWD_S0_AVX2(VB, VV, P, NV, K, E_SC) do {                              \
+        double _ob[(NV) * 4], _vc[(NV) * 4];                                                \
+        for (int _j = 0; _j < (NV); _j++) {                                                 \
+            _mm256_storeu_pd(_ob + _j * 4, (VB)[_j]);                                       \
+            _mm256_storeu_pd(_vc + _j * 4, (VV)[_j]);                                       \
+        }                                                                                   \
+        for (int64_t _k = 0; _k < (K); _k++)                                                \
+            if (_ob[_k] > 0.0 && (P)[_k] > 0.0                                              \
+                && (_vc[_k] < 1e-200 || (E_SC) * _vc[_k] < 1e-200)) return -1;              \
+    } while (0)
+
+    #define HAPLA_SAVE_OB_AVX2(OB, VB, NV) do {                                             \
+        for (int _j = 0; _j < (NV); _j++) _mm256_storeu_pd((OB) + _j * 4, (VB)[_j]);        \
+    } while (0)
+
+    #define HAPLA_CHK_BWD_S0_INP_AVX2(OB, VV, P, NV, K, E_SC) do {                          \
+        double _vc[(NV) * 4];                                                               \
+        for (int _j = 0; _j < (NV); _j++) _mm256_storeu_pd(_vc + _j * 4, (VV)[_j]);         \
+        for (int64_t _k = 0; _k < (K); _k++)                                                \
+            if ((OB)[_k] > 0.0 && (P)[_k] > 0.0                                             \
+                && (_vc[_k] < 1e-200 || (E_SC) * _vc[_k] < 1e-200)) return -1;              \
+    } while (0)
+
+    // Forward rows are packed. The next row overwrites unused SIMD lanes.
+    // K-vectorized AVX2+FMA single-rate lazy forward/backward (2 <= K <= 16)
     #define HAPLA_LAZY_LOAD_SW(SW_PTR, K4_V, KREM_V, NV_V, TMASK_V, DST_V) do {             \
         for (int _v = 0; _v < (NV_V) - 1; _v++)                                             \
             (DST_V)[_v] = _mm256_loadu_pd((SW_PTR) + 4 * _v);                               \
@@ -2844,7 +2898,6 @@ cdef extern from *:
         const int64_t K4 = (NV - 1) * 4;                                                    \
         const int k_rem = (int)(K - K4);                                                    \
         const __m256i v_tmask = hapla_tail_mask256(k_rem);                                  \
-        const int64_t W_CHK = 512;                                                          \
         double q_p[4 * NV];                                                                 \
         for (int64_t k = 0; k < 4 * NV; k++) q_p[k] = k < K ? q[k] : 0.0;                   \
         __m256d vq[NV], vf[NV], vsw[NV];                                                    \
@@ -2865,20 +2918,10 @@ cdef extern from *:
             for (int v = 0; v < NV; v++) vf[v] = _mm256_mul_pd(vf[v], vi);                  \
         }                                                                                   \
         const int score_only = (G_out == NULL && D_out == NULL);                            \
-        const int use_ckpt = (!score_only && W > W_CHK);                                    \
-        const int64_t n_chk = use_ckpt ? ((W + W_CHK - 1) / W_CHK) : 1;                     \
-        double *HAPLA_RESTRICT F_loc = F;                                                   \
-        double *HAPLA_RESTRICT F_ck = use_ckpt ? (F + W_CHK * K_pad) : NULL;                \
-        double *HAPLA_RESTRICT S_ck = use_ckpt ? (F_ck + n_chk * K_pad) : NULL;             \
         int64_t n_resc = 0;                                                                 \
         if (!score_only) {                                                                  \
-            if (use_ckpt) {                                                                 \
-                for (int v = 0; v < NV; v++) _mm256_storeu_pd(F_ck + 4 * v, vf[v]);         \
-                S_ck[0] = sum_f;                                                            \
-            } else {                                                                        \
-                for (int v = 0; v < NV; v++) _mm256_storeu_pd(F_loc + 4 * v, vf[v]);        \
-                if (count != NULL) c_post[0] = sum_f;                                       \
-            }                                                                               \
+            for (int v = 0; v < NV; v++) _mm256_storeu_pd(F + 4 * v, vf[v]);                \
+            if (count != NULL) c_post[0] = sum_f;                                           \
         }                                                                                   \
         for (int64_t w = 1; w < W; w++) {                                                   \
             const double *HAPLA_RESTRICT sw = S + w * K;                                    \
@@ -2915,7 +2958,7 @@ cdef extern from *:
             if (!(sum_f >= 1e-50)) {                                                        \
                 if (!(sum_f >= 1e-140)) return -1;                                          \
                 double inv = 1.0 / sum_f;                                                   \
-                if (!score_only && !use_ckpt) {                                             \
+                if (!score_only) {                                                          \
                     resc_inv[n_resc] = inv;                                                 \
                     resc_w[n_resc++] = w;                                                   \
                 }                                                                           \
@@ -2925,18 +2968,9 @@ cdef extern from *:
                 for (int v = 0; v < NV; v++) vf[v] = _mm256_mul_pd(vf[v], vi);              \
             }                                                                               \
             if (!score_only) {                                                              \
-                if (use_ckpt) {                                                             \
-                    if (((w + 1) & (W_CHK - 1)) == 0 && w + 1 < W) {                        \
-                        int64_t ck = (w + 1) >> 9;                                          \
-                        double *fck = F_ck + ck * K_pad;                                    \
-                        for (int v = 0; v < NV; v++) _mm256_storeu_pd(fck + 4 * v, vf[v]);  \
-                        S_ck[ck] = sum_f;                                                   \
-                    }                                                                       \
-                } else {                                                                    \
-                    double *fw = F_loc + w * K_pad;                                         \
-                    for (int v = 0; v < NV; v++) _mm256_storeu_pd(fw + 4 * v, vf[v]);       \
-                    if (count != NULL) c_post[w] = sum_f;                                   \
-                }                                                                           \
+                double *fw = F + w * K;                                                     \
+                for (int v = 0; v < NV; v++) _mm256_storeu_pd(fw + 4 * v, vf[v]);           \
+                if (count != NULL) c_post[w] = sum_f;                                       \
             }                                                                               \
         }                                                                                   \
         *ll_out = shift_sum + (ll + log(sum_f));                                            \
@@ -2947,112 +2981,71 @@ cdef extern from *:
         const __m256d v_lim = _mm256_set1_pd(1e140);                                        \
         __m256d vie = _mm256_set1_pd(1.0 / sum_f);                                          \
         for (int v = 0; v < NV; v++) { vb[v] = vie; vca[v] = v_zero; }                      \
-        double cp_prev = 0.0, row_val[4 * NV];                                              \
-        for (int64_t chk = n_chk - 1; chk >= 0; chk--) {                                    \
-            int64_t c0 = chk * W_CHK;                                                       \
-            int64_t c1 = (c0 + W_CHK < W) ? (c0 + W_CHK) : W;                               \
-            if (use_ckpt) {                                                                 \
-                n_resc = 0;                                                                 \
-                const double *fck = F_ck + chk * K_pad;                                     \
-                for (int v = 0; v < NV; v++) vf[v] = _mm256_loadu_pd(fck + 4 * v);          \
-                sum_f = S_ck[chk];                                                          \
-                cp_prev = sum_f;                                                            \
-                int64_t w_start = c0;                                                       \
-                if (chk == 0) {                                                             \
-                    for (int v = 0; v < NV; v++) _mm256_storeu_pd(F_loc + 4 * v, vf[v]);    \
-                    if (count != NULL) c_post[0] = sum_f;                                   \
-                    w_start = 1;                                                            \
-                }                                                                           \
-                for (int64_t w = w_start; w < c1; w++) {                                    \
-                    const double *HAPLA_RESTRICT sw = S + w * K;                            \
-                    double e = var_mode ? step_e[w] : e_const;                              \
-                    double s = var_mode ? step_s[w] : s_const;                              \
-                    HAPLA_LAZY_LOAD_SW(sw, K4, k_rem, NV, v_tmask, vsw);                    \
-                    __m256d ve = _mm256_set1_pd(e);                                         \
-                    __m256d vs = _mm256_set1_pd(s * sum_f);                                 \
-                    __m256d vac = _mm256_setzero_pd();                                      \
-                    for (int v = 0; v < NV; v++) {                                          \
-                        __m256d fk = _mm256_mul_pd(vsw[v],                                  \
-                            _mm256_fmadd_pd(ve, vf[v], _mm256_mul_pd(vs, vq[v])));          \
-                        vf[v] = fk;                                                         \
-                        vac = _mm256_add_pd(vac, fk);                                       \
-                    }                                                                       \
-                    sum_f = hapla_hsum256_pd(vac);                                          \
-                    if (!(sum_f >= 1e-50)) {                                                \
-                        double inv = 1.0 / sum_f;                                           \
-                        resc_inv[n_resc] = inv;                                             \
-                        resc_w[n_resc++] = w;                                               \
-                        sum_f = 1.0;                                                        \
-                        __m256d vi = _mm256_set1_pd(inv);                                   \
-                        for (int v = 0; v < NV; v++) vf[v] = _mm256_mul_pd(vf[v], vi);      \
-                    }                                                                       \
-                    int64_t lw = w - c0;                                                    \
-                    double *fw = F_loc + lw * K_pad;                                        \
-                    for (int v = 0; v < NV; v++) _mm256_storeu_pd(fw + 4 * v, vf[v]);       \
-                    if (count != NULL) c_post[lw] = sum_f;                                  \
-                }                                                                           \
+        double row_val[4 * NV];                                                             \
+        int64_t next_resc = n_resc - 1;                                                     \
+        int64_t next_rw = next_resc >= 0 ? resc_w[next_resc] : -1;                          \
+        for (int64_t w = W - 1; w >= 1; w--) {                                              \
+            const double *HAPLA_RESTRICT fw = F + w * K;                                    \
+            const double *HAPLA_RESTRICT sw = S + w * K;                                    \
+            HAPLA_LAZY_LOAD_SW(sw, K4, k_rem, NV, v_tmask, vsw);                            \
+            double e = var_mode ? step_e[w] : e_const;                                      \
+            double s = var_mode ? step_s[w] : s_const;                                      \
+            const int is_rw = (w == next_rw);                                               \
+            const double ri = is_rw ? resc_inv[next_resc] : 1.0;                            \
+            __m256d vv[NV], vtot = v_zero;                                                  \
+            for (int v = 0; v < NV; v++) {                                                  \
+                _mm256_storeu_pd(row_val + 4 * v,                                           \
+                    _mm256_mul_pd(_mm256_loadu_pd(fw + 4 * v), vb[v]));                     \
+                vv[v] = _mm256_mul_pd(vsw[v], vb[v]);                                       \
+                vtot = _mm256_fmadd_pd(vq[v], vv[v], vtot);                                 \
             }                                                                               \
-            int64_t next_resc = n_resc - 1;                                                 \
-            int64_t next_rw = next_resc >= 0 ? resc_w[next_resc] : -1;                      \
-            int64_t w_lo = (c0 > 0) ? c0 : 1;                                               \
-            for (int64_t w = c1 - 1; w >= w_lo; w--) {                                      \
-                const int64_t lw = w - c0;                                                  \
-                const double *HAPLA_RESTRICT fw = F_loc + lw * K_pad;                       \
-                const double *HAPLA_RESTRICT sw = S + w * K;                                \
-                HAPLA_LAZY_LOAD_SW(sw, K4, k_rem, NV, v_tmask, vsw);                        \
-                double e = var_mode ? step_e[w] : e_const;                                  \
-                double s = var_mode ? step_s[w] : s_const;                                  \
-                const int is_rw = (w == next_rw);                                           \
-                const double ri = is_rw ? resc_inv[next_resc] : 1.0;                        \
-                __m256d vv[NV], vtot = v_zero;                                              \
+            double tot = hapla_hsum256_pd(vtot);                                            \
+            if (count != NULL) {                                                            \
+                double cp = c_post[w - 1];                                                  \
+                double wsc = is_rw ? ((s * cp) * ri) : (s * cp);                            \
+                __m256d vwsc = _mm256_set1_pd(wsc);                                         \
+                for (int v = 0; v < NV; v++)                                                \
+                    vca[v] = _mm256_fmadd_pd(                                               \
+                        _mm256_mul_pd(vwsc, vq[v]), vv[v], vca[v]);                         \
+            }                                                                               \
+            if (is_rw) {                                                                    \
+                if (var_mode && !isfinite(tot)) return -1;                                  \
+                if (HAPLA_UNLIKELY(var_mode && s == 0.0))                                   \
+                    HAPLA_CHK_BWD_S0_AVX2(vb, vv, sw, NV, K, e * ri);                       \
+                __m256d ve_s = _mm256_set1_pd(e * ri);                                      \
+                __m256d vst_s = _mm256_set1_pd((s * tot) * ri);                             \
                 for (int v = 0; v < NV; v++) {                                              \
-                    _mm256_storeu_pd(row_val + 4 * v,                                       \
-                        _mm256_mul_pd(_mm256_loadu_pd(fw + 4 * v), vb[v]));                 \
-                    vv[v] = _mm256_mul_pd(vsw[v], vb[v]);                                   \
-                    vtot = _mm256_fmadd_pd(vq[v], vv[v], vtot);                             \
+                    __m256d bnew = _mm256_fmadd_pd(ve_s, vv[v], vst_s);                     \
+                    if (var_mode && _mm256_movemask_pd(                                     \
+                        _mm256_cmp_pd(bnew, v_lim, _CMP_NLE_UQ))) return -1;                \
+                    vb[v] = bnew;                                                           \
                 }                                                                           \
-                double tot = hapla_hsum256_pd(vtot);                                        \
-                if (count != NULL) {                                                        \
-                    double cp = (lw == 0) ? cp_prev : c_post[lw - 1];                       \
-                    double wsc = is_rw ? ((s * cp) * ri) : (s * cp);                        \
-                    __m256d vwsc = _mm256_set1_pd(wsc);                                     \
-                    for (int v = 0; v < NV; v++)                                            \
-                        vca[v] = _mm256_fmadd_pd(                                           \
-                            _mm256_mul_pd(vwsc, vq[v]), vv[v], vca[v]);                     \
-                }                                                                           \
-                if (is_rw) {                                                                \
-                    if (var_mode && !isfinite(tot)) return -1;                              \
-                    __m256d ve_s = _mm256_set1_pd(e * ri);                                  \
-                    __m256d vst_s = _mm256_set1_pd((s * tot) * ri);                         \
-                    for (int v = 0; v < NV; v++) {                                          \
-                        __m256d bnew = _mm256_fmadd_pd(ve_s, vv[v], vst_s);                 \
-                        if (var_mode && _mm256_movemask_pd(                                 \
-                            _mm256_cmp_pd(bnew, v_lim, _CMP_NLE_UQ))) return -1;            \
-                        vb[v] = bnew;                                                       \
-                    }                                                                       \
-                    next_resc--;                                                            \
-                    next_rw = next_resc >= 0 ? resc_w[next_resc] : -1;                      \
-                } else {                                                                    \
-                    __m256d ve_s = _mm256_set1_pd(e);                                       \
-                    __m256d vst_s = _mm256_set1_pd(s * tot);                                \
-                    for (int v = 0; v < NV; v++)                                            \
-                        vb[v] = _mm256_fmadd_pd(ve_s, vv[v], vst_s);                        \
-                }                                                                           \
-                if (D_out != NULL) {                                                        \
-                    double best = row_val[0]; int64_t dst = 0;                              \
-                    for (int64_t k = 1; k < K; k++)                                         \
-                        if (row_val[k] > best) { best = row_val[k]; dst = k; }              \
-                    D_out[w] = act != NULL ? act[dst] : (uint8_t)dst;                       \
-                    if (P_out != NULL) P_out[w] = best;                                     \
-                } else {                                                                    \
-                    memcpy(G_out + w * K, row_val, (size_t)K * sizeof(double));             \
-                }                                                                           \
+                next_resc--;                                                                \
+                next_rw = next_resc >= 0 ? resc_w[next_resc] : -1;                          \
+            } else if (HAPLA_UNLIKELY(var_mode && s == 0.0)) {                              \
+                HAPLA_CHK_BWD_S0_AVX2(vb, vv, sw, NV, K, e);                                \
+                __m256d ve_s = _mm256_set1_pd(e);                                           \
+                for (int v = 0; v < NV; v++) vb[v] = _mm256_mul_pd(ve_s, vv[v]);            \
+            } else {                                                                        \
+                __m256d ve_s = _mm256_set1_pd(e);                                           \
+                __m256d vst_s = _mm256_set1_pd(s * tot);                                    \
+                for (int v = 0; v < NV; v++)                                                \
+                    vb[v] = _mm256_fmadd_pd(ve_s, vv[v], vst_s);                            \
+            }                                                                               \
+            if (D_out != NULL) {                                                            \
+                double best = row_val[0]; int64_t dst = 0;                                  \
+                for (int64_t k = 1; k < K; k++)                                             \
+                    if (row_val[k] > best) { best = row_val[k]; dst = k; }                  \
+                D_out[w] = act != NULL ? act[dst] : (uint8_t)dst;                           \
+                if (P_out != NULL) P_out[w] = best;                                         \
+            } else {                                                                        \
+                memcpy(G_out + w * K, row_val, (size_t)K * sizeof(double));                 \
             }                                                                               \
         }                                                                                   \
         double c_val[4 * NV];                                                               \
         for (int v = 0; v < NV; v++) {                                                      \
             _mm256_storeu_pd(row_val + 4 * v,                                               \
-                _mm256_mul_pd(_mm256_loadu_pd(F_loc + 4 * v), vb[v]));                      \
+                _mm256_mul_pd(_mm256_loadu_pd(F + 4 * v), vb[v]));                          \
             if (count != NULL) _mm256_storeu_pd(c_val + 4 * v, vca[v]);                     \
         }                                                                                   \
         if (count != NULL) {                                                                \
@@ -3076,7 +3069,31 @@ cdef extern from *:
     #endif
 
     #if HAPLA_NEON
-    // Checkpointed K-vectorized ARM64 NEON lazy forward/backward (2 <= K <= 16)
+    #define HAPLA_CHK_BWD_S0_NEON(VB, VV, P, NV, K, E_SC) do {                              \
+        double _ob[(NV) * 2], _vc[(NV) * 2];                                                \
+        for (int _j = 0; _j < (NV); _j++) {                                                 \
+            vst1q_f64(_ob + _j * 2, (VB)[_j]);                                              \
+            vst1q_f64(_vc + _j * 2, (VV)[_j]);                                              \
+        }                                                                                   \
+        for (int64_t _k = 0; _k < (K); _k++)                                                \
+            if (_ob[_k] > 0.0 && (P)[_k] > 0.0                                              \
+                && (_vc[_k] < 1e-200 || (E_SC) * _vc[_k] < 1e-200)) return -1;              \
+    } while (0)
+
+    #define HAPLA_SAVE_OB_NEON(OB, VB, NV) do {                                             \
+        for (int _j = 0; _j < (NV); _j++) vst1q_f64((OB) + _j * 2, (VB)[_j]);               \
+    } while (0)
+
+    #define HAPLA_CHK_BWD_S0_INP_NEON(OB, VV, P, NV, K, E_SC) do {                          \
+        double _vc[(NV) * 2];                                                               \
+        for (int _j = 0; _j < (NV); _j++) vst1q_f64(_vc + _j * 2, (VV)[_j]);                \
+        for (int64_t _k = 0; _k < (K); _k++)                                                \
+            if ((OB)[_k] > 0.0 && (P)[_k] > 0.0                                             \
+                && (_vc[_k] < 1e-200 || (E_SC) * _vc[_k] < 1e-200)) return -1;              \
+    } while (0)
+
+    // Packed forward rows as in AVX2 above
+    // K-vectorized ARM64 NEON lazy forward/backward (2 <= K <= 16)
     #define HAPLA_LAZY_LOAD_SW_NEON(SW_PTR, K2_V, KREM_V, NV_V, DST_V) do {                 \
         for (int _v = 0; _v < (NV_V) - 1; _v++)                                             \
             (DST_V)[_v] = vld1q_f64((SW_PTR) + 2 * _v);                                     \
@@ -3101,7 +3118,6 @@ cdef extern from *:
         const int64_t K_pad = 2 * NV;                                                       \
         const int64_t K2 = (NV - 1) * 2;                                                    \
         const int k_rem = (int)(K - K2);                                                    \
-        const int64_t W_CHK = 512;                                                          \
         double q_p[2 * NV];                                                                 \
         for (int64_t k = 0; k < 2 * NV; k++) q_p[k] = k < K ? q[k] : 0.0;                   \
         float64x2_t vq[NV], vf[NV], vsw[NV];                                                \
@@ -3120,20 +3136,10 @@ cdef extern from *:
             for (int v = 0; v < NV; v++) vf[v] = vmulq_f64(vf[v], vi);                      \
         }                                                                                   \
         const int score_only = (G_out == NULL && D_out == NULL);                            \
-        const int use_ckpt = (!score_only && W > W_CHK);                                    \
-        const int64_t n_chk = use_ckpt ? ((W + W_CHK - 1) / W_CHK) : 1;                     \
-        double *HAPLA_RESTRICT F_loc = F;                                                   \
-        double *HAPLA_RESTRICT F_ck = use_ckpt ? (F + W_CHK * K_pad) : NULL;                \
-        double *HAPLA_RESTRICT S_ck = use_ckpt ? (F_ck + n_chk * K_pad) : NULL;             \
         int64_t n_resc = 0;                                                                 \
         if (!score_only) {                                                                  \
-            if (use_ckpt) {                                                                 \
-                for (int v = 0; v < NV; v++) vst1q_f64(F_ck + 2 * v, vf[v]);                \
-                S_ck[0] = sum_f;                                                            \
-            } else {                                                                        \
-                for (int v = 0; v < NV; v++) vst1q_f64(F_loc + 2 * v, vf[v]);               \
-                if (count != NULL) c_post[0] = sum_f;                                       \
-            }                                                                               \
+            for (int v = 0; v < NV; v++) vst1q_f64(F + 2 * v, vf[v]);                       \
+            if (count != NULL) c_post[0] = sum_f;                                           \
         }                                                                                   \
         for (int64_t w = 1; w < W; w++) {                                                   \
             const double *HAPLA_RESTRICT sw = S + w * K;                                    \
@@ -3168,7 +3174,7 @@ cdef extern from *:
             if (!(sum_f >= 1e-50)) {                                                        \
                 if (!(sum_f >= 1e-140)) return -1;                                          \
                 double inv = 1.0 / sum_f;                                                   \
-                if (!score_only && !use_ckpt) {                                             \
+                if (!score_only) {                                                          \
                     resc_inv[n_resc] = inv; resc_w[n_resc++] = w;                           \
                 }                                                                           \
                 ll += log(sum_f); sum_f = 1.0;                                              \
@@ -3176,18 +3182,9 @@ cdef extern from *:
                 for (int v = 0; v < NV; v++) vf[v] = vmulq_f64(vf[v], vi);                  \
             }                                                                               \
             if (!score_only) {                                                              \
-                if (use_ckpt) {                                                             \
-                    if (((w + 1) & (W_CHK - 1)) == 0 && w + 1 < W) {                        \
-                        int64_t ck = (w + 1) >> 9;                                          \
-                        double *fck = F_ck + ck * K_pad;                                    \
-                        for (int v = 0; v < NV; v++) vst1q_f64(fck + 2 * v, vf[v]);         \
-                        S_ck[ck] = sum_f;                                                   \
-                    }                                                                       \
-                } else {                                                                    \
-                    double *fw = F_loc + w * K_pad;                                         \
-                    for (int v = 0; v < NV; v++) vst1q_f64(fw + 2 * v, vf[v]);              \
-                    if (count != NULL) c_post[w] = sum_f;                                   \
-                }                                                                           \
+                double *fw = F + w * K;                                                     \
+                for (int v = 0; v < NV; v++) vst1q_f64(fw + 2 * v, vf[v]);                  \
+                if (count != NULL) c_post[w] = sum_f;                                       \
             }                                                                               \
         }                                                                                   \
         *ll_out = shift_sum + (ll + log(sum_f));                                            \
@@ -3197,104 +3194,68 @@ cdef extern from *:
         const float64x2_t v_lim = vdupq_n_f64(1e140);                                       \
         float64x2_t vie = vdupq_n_f64(1.0 / sum_f);                                         \
         for (int v = 0; v < NV; v++) { vb[v] = vie; vca[v] = v_zero; }                      \
-        double cp_prev = 0.0, row_val[2 * NV];                                              \
-        for (int64_t chk = n_chk - 1; chk >= 0; chk--) {                                    \
-            int64_t c0 = chk * W_CHK;                                                       \
-            int64_t c1 = (c0 + W_CHK < W) ? (c0 + W_CHK) : W;                               \
-            if (use_ckpt) {                                                                 \
-                n_resc = 0;                                                                 \
-                const double *fck = F_ck + chk * K_pad;                                     \
-                for (int v = 0; v < NV; v++) vf[v] = vld1q_f64(fck + 2 * v);                \
-                sum_f = S_ck[chk]; cp_prev = sum_f;                                         \
-                int64_t w_start = c0;                                                       \
-                if (chk == 0) {                                                             \
-                    for (int v = 0; v < NV; v++) vst1q_f64(F_loc + 2 * v, vf[v]);           \
-                    if (count != NULL) c_post[0] = sum_f;                                   \
-                    w_start = 1;                                                            \
-                }                                                                           \
-                for (int64_t w = w_start; w < c1; w++) {                                    \
-                    const double *HAPLA_RESTRICT sw = S + w * K;                            \
-                    double e = var_mode ? step_e[w] : e_const;                              \
-                    double s = var_mode ? step_s[w] : s_const;                              \
-                    HAPLA_LAZY_LOAD_SW_NEON(sw, K2, k_rem, NV, vsw);                        \
-                    float64x2_t ve = vdupq_n_f64(e), vs = vdupq_n_f64(s * sum_f);           \
-                    float64x2_t vac = vdupq_n_f64(0.0);                                     \
-                    for (int v = 0; v < NV; v++) {                                          \
-                        float64x2_t fk = vmulq_f64(vsw[v],                                  \
-                            vfmaq_f64(vmulq_f64(ve, vf[v]), vs, vq[v]));                    \
-                        vf[v] = fk; vac = vaddq_f64(vac, fk);                               \
-                    }                                                                       \
-                    sum_f = vaddvq_f64(vac);                                                \
-                    if (!(sum_f >= 1e-50)) {                                                \
-                        double inv = 1.0 / sum_f;                                           \
-                        resc_inv[n_resc] = inv; resc_w[n_resc++] = w; sum_f = 1.0;          \
-                        float64x2_t vi = vdupq_n_f64(inv);                                  \
-                        for (int v = 0; v < NV; v++) vf[v] = vmulq_f64(vf[v], vi);          \
-                    }                                                                       \
-                    int64_t lw = w - c0;                                                    \
-                    double *fw = F_loc + lw * K_pad;                                        \
-                    for (int v = 0; v < NV; v++) vst1q_f64(fw + 2 * v, vf[v]);              \
-                    if (count != NULL) c_post[lw] = sum_f;                                  \
-                }                                                                           \
+        double row_val[2 * NV];                                                             \
+        int64_t next_resc = n_resc - 1;                                                     \
+        int64_t next_rw = next_resc >= 0 ? resc_w[next_resc] : -1;                          \
+        for (int64_t w = W - 1; w >= 1; w--) {                                              \
+            const double *HAPLA_RESTRICT fw = F + w * K;                                    \
+            const double *HAPLA_RESTRICT sw = S + w * K;                                    \
+            HAPLA_LAZY_LOAD_SW_NEON(sw, K2, k_rem, NV, vsw);                                \
+            double e = var_mode ? step_e[w] : e_const;                                      \
+            double s = var_mode ? step_s[w] : s_const;                                      \
+            const int is_rw = (w == next_rw);                                               \
+            const double ri = is_rw ? resc_inv[next_resc] : 1.0;                            \
+            float64x2_t vv[NV], vtot = v_zero;                                              \
+            for (int v = 0; v < NV; v++) {                                                  \
+                vst1q_f64(row_val + 2 * v, vmulq_f64(vld1q_f64(fw + 2 * v), vb[v]));        \
+                vv[v] = vmulq_f64(vsw[v], vb[v]);                                           \
+                vtot = vfmaq_f64(vtot, vq[v], vv[v]);                                       \
             }                                                                               \
-            int64_t next_resc = n_resc - 1;                                                 \
-            int64_t next_rw = next_resc >= 0 ? resc_w[next_resc] : -1;                      \
-            int64_t w_lo = (c0 > 0) ? c0 : 1;                                               \
-            for (int64_t w = c1 - 1; w >= w_lo; w--) {                                      \
-                const int64_t lw = w - c0;                                                  \
-                const double *HAPLA_RESTRICT fw = F_loc + lw * K_pad;                       \
-                const double *HAPLA_RESTRICT sw = S + w * K;                                \
-                HAPLA_LAZY_LOAD_SW_NEON(sw, K2, k_rem, NV, vsw);                            \
-                double e = var_mode ? step_e[w] : e_const;                                  \
-                double s = var_mode ? step_s[w] : s_const;                                  \
-                const int is_rw = (w == next_rw);                                           \
-                const double ri = is_rw ? resc_inv[next_resc] : 1.0;                        \
-                float64x2_t vv[NV], vtot = v_zero;                                          \
+            double tot = vaddvq_f64(vtot);                                                  \
+            if (count != NULL) {                                                            \
+                double cp = c_post[w - 1];                                                  \
+                float64x2_t vwsc = vdupq_n_f64(is_rw ? ((s * cp) * ri) : (s * cp));         \
+                for (int v = 0; v < NV; v++)                                                \
+                    vca[v] = vfmaq_f64(vca[v], vmulq_f64(vwsc, vq[v]), vv[v]);              \
+            }                                                                               \
+            if (is_rw) {                                                                    \
+                if (var_mode && !isfinite(tot)) return -1;                                  \
+                if (HAPLA_UNLIKELY(var_mode && s == 0.0))                                   \
+                    HAPLA_CHK_BWD_S0_NEON(vb, vv, sw, NV, K, e * ri);                       \
+                float64x2_t ve_s = vdupq_n_f64(e * ri);                                     \
+                float64x2_t vst_s = vdupq_n_f64((s * tot) * ri);                            \
                 for (int v = 0; v < NV; v++) {                                              \
-                    vst1q_f64(row_val + 2 * v, vmulq_f64(vld1q_f64(fw + 2 * v), vb[v]));    \
-                    vv[v] = vmulq_f64(vsw[v], vb[v]);                                       \
-                    vtot = vfmaq_f64(vtot, vq[v], vv[v]);                                   \
-                }                                                                           \
-                double tot = vaddvq_f64(vtot);                                              \
-                if (count != NULL) {                                                        \
-                    double cp = (lw == 0) ? cp_prev : c_post[lw - 1];                       \
-                    float64x2_t vwsc = vdupq_n_f64(is_rw ? ((s * cp) * ri) : (s * cp));     \
-                    for (int v = 0; v < NV; v++)                                            \
-                        vca[v] = vfmaq_f64(vca[v], vmulq_f64(vwsc, vq[v]), vv[v]);          \
-                }                                                                           \
-                if (is_rw) {                                                                \
-                    if (var_mode && !isfinite(tot)) return -1;                              \
-                    float64x2_t ve_s = vdupq_n_f64(e * ri);                                 \
-                    float64x2_t vst_s = vdupq_n_f64((s * tot) * ri);                        \
-                    for (int v = 0; v < NV; v++) {                                          \
-                        float64x2_t bnew = vfmaq_f64(vst_s, ve_s, vv[v]);                   \
-                        if (var_mode) {                                                     \
-                            uint64x2_t ob = vreinterpretq_u64_u32(vmvnq_u32(                \
-                                vreinterpretq_u32_u64(vcleq_f64(bnew, v_lim))));            \
-                            if (vgetq_lane_u64(ob, 0) | vgetq_lane_u64(ob, 1)) return -1;   \
-                        }                                                                   \
-                        vb[v] = bnew;                                                       \
+                    float64x2_t bnew = vfmaq_f64(vst_s, ve_s, vv[v]);                       \
+                    if (var_mode) {                                                         \
+                        uint64x2_t ob = vreinterpretq_u64_u32(vmvnq_u32(                    \
+                            vreinterpretq_u32_u64(vcleq_f64(bnew, v_lim))));                \
+                        if (vgetq_lane_u64(ob, 0) | vgetq_lane_u64(ob, 1)) return -1;       \
                     }                                                                       \
-                    next_resc--;                                                            \
-                    next_rw = next_resc >= 0 ? resc_w[next_resc] : -1;                      \
-                } else {                                                                    \
-                    float64x2_t ve_s = vdupq_n_f64(e), vst_s = vdupq_n_f64(s * tot);        \
-                    for (int v = 0; v < NV; v++) vb[v] = vfmaq_f64(vst_s, ve_s, vv[v]);     \
+                    vb[v] = bnew;                                                           \
                 }                                                                           \
-                if (D_out != NULL) {                                                        \
-                    double best = row_val[0]; int64_t dst = 0;                              \
-                    for (int64_t k = 1; k < K; k++)                                         \
-                        if (row_val[k] > best) { best = row_val[k]; dst = k; }              \
-                    D_out[w] = act != NULL ? act[dst] : (uint8_t)dst;                       \
-                    if (P_out != NULL) P_out[w] = best;                                     \
-                } else {                                                                    \
-                    memcpy(G_out + w * K, row_val, (size_t)K * sizeof(double));             \
-                }                                                                           \
+                next_resc--;                                                                \
+                next_rw = next_resc >= 0 ? resc_w[next_resc] : -1;                          \
+            } else if (HAPLA_UNLIKELY(var_mode && s == 0.0)) {                              \
+                HAPLA_CHK_BWD_S0_NEON(vb, vv, sw, NV, K, e);                                \
+                float64x2_t ve_s = vdupq_n_f64(e);                                          \
+                for (int v = 0; v < NV; v++) vb[v] = vmulq_f64(ve_s, vv[v]);                \
+            } else {                                                                        \
+                float64x2_t ve_s = vdupq_n_f64(e), vst_s = vdupq_n_f64(s * tot);            \
+                for (int v = 0; v < NV; v++) vb[v] = vfmaq_f64(vst_s, ve_s, vv[v]);         \
+            }                                                                               \
+            if (D_out != NULL) {                                                            \
+                double best = row_val[0]; int64_t dst = 0;                                  \
+                for (int64_t k = 1; k < K; k++)                                             \
+                    if (row_val[k] > best) { best = row_val[k]; dst = k; }                  \
+                D_out[w] = act != NULL ? act[dst] : (uint8_t)dst;                           \
+                if (P_out != NULL) P_out[w] = best;                                         \
+            } else {                                                                        \
+                memcpy(G_out + w * K, row_val, (size_t)K * sizeof(double));                 \
             }                                                                               \
         }                                                                                   \
         double c_val[2 * NV];                                                               \
         for (int v = 0; v < NV; v++) {                                                      \
-            vst1q_f64(row_val + 2 * v, vmulq_f64(vld1q_f64(F_loc + 2 * v), vb[v]));         \
+            vst1q_f64(row_val + 2 * v, vmulq_f64(vld1q_f64(F + 2 * v), vb[v]));             \
             if (count != NULL) vst1q_f64(c_val + 2 * v, vca[v]);                            \
         }                                                                                   \
         if (count != NULL) {                                                                \
@@ -3415,6 +3376,7 @@ cdef extern from *:
     } while (0)
 
     // Portable scalar pair forward (score-only when F_ckpt0 == NULL, else saves checkpoints)
+    HAPLA_NOINLINE
     static int hapla_fb_pair_fwd_base(
         int var_mode,
         const uint8_t *HAPLA_RESTRICT z0, const uint8_t *HAPLA_RESTRICT z1,
@@ -3531,6 +3493,7 @@ cdef extern from *:
     }
 
     // Portable scalar chunk backward for refine (D0 == NULL) or decode (D0 != NULL)
+    HAPLA_NOINLINE
     static int hapla_fb_pair_bwd_chunk_base(
         int var_mode,
         const uint8_t *HAPLA_RESTRICT z0, const uint8_t *HAPLA_RESTRICT z1,
@@ -3629,6 +3592,8 @@ cdef extern from *:
                 if (lw > 0 && is1) nxt1 = r1 >= 0 ? rw1_loc[r1] : -1;
                 if (is0) {
                     if (var_mode && !isfinite(tot0)) return -1;
+                    if (HAPLA_UNLIKELY(var_mode && s == 0.0))
+                        HAPLA_CHK_BWD_S0_ARR(b0, v0, p0, K, e * inv0);
                     double e_sc = e * inv0, st_sc = (s * tot0) * inv0;
                     for (int64_t k = 0; k < K; k++) {
                         double bk = e_sc * v0[k] + st_sc;
@@ -3649,6 +3614,8 @@ cdef extern from *:
                 }
                 if (is1) {
                     if (var_mode && !isfinite(tot1)) return -1;
+                    if (HAPLA_UNLIKELY(var_mode && s == 0.0))
+                        HAPLA_CHK_BWD_S0_ARR(b1, v1, p1, K, e * inv1);
                     double e_sc = e * inv1, st_sc = (s * tot1) * inv1;
                     for (int64_t k = 0; k < K; k++) {
                         double bk = e_sc * v1[k] + st_sc;
@@ -3708,6 +3675,8 @@ cdef extern from *:
             }
             if (is0) {
                 if (var_mode && !isfinite(tot0)) return -1;
+                if (HAPLA_UNLIKELY(var_mode && s == 0.0))
+                    HAPLA_CHK_BWD_S0_ARR(b0, v0, p0, K, e * inv0);
                 double e_sc = e * inv0, st_sc = (s * tot0) * inv0;
                 for (int64_t k = 0; k < K; k++) {
                     double bk = e_sc * v0[k] + st_sc;
@@ -3728,6 +3697,8 @@ cdef extern from *:
             }
             if (is1) {
                 if (var_mode && !isfinite(tot1)) return -1;
+                if (HAPLA_UNLIKELY(var_mode && s == 0.0))
+                    HAPLA_CHK_BWD_S0_ARR(b1, v1, p1, K, e * inv1);
                 double e_sc = e * inv1, st_sc = (s * tot1) * inv1;
                 for (int64_t k = 0; k < K; k++) {
                     double bk = e_sc * v1[k] + st_sc;
@@ -3761,7 +3732,7 @@ cdef extern from *:
     #if HAPLA_AVX2_FMA
     // AVX2+FMA register-blocked diploid-pair forward for NV=1 (K<=4), NV=2 (K<=8), NV=3 (K<=12)
     #define HAPLA_DEFINE_PAIR_FWD_AVX2(NV)                                                  \
-    HAPLA_TARGET_AVX2_FMA                                                                   \
+    HAPLA_NOINLINE HAPLA_TARGET_AVX2_FMA                                                    \
     static int hapla_fb_pair_fwd_avx2_v##NV(                                                \
         int var_mode,                                                                       \
         const uint8_t *HAPLA_RESTRICT z0, const uint8_t *HAPLA_RESTRICT z1,                 \
@@ -3918,7 +3889,7 @@ cdef extern from *:
     HAPLA_DEFINE_PAIR_FWD_AVX2(3)
 
     // General AVX2+FMA diploid-pair forward for K > 12
-    HAPLA_TARGET_AVX2_FMA
+    HAPLA_NOINLINE HAPLA_TARGET_AVX2_FMA
     static int hapla_fb_pair_fwd_avx2_gen(
         int var_mode,
         const uint8_t *HAPLA_RESTRICT z0, const uint8_t *HAPLA_RESTRICT z1,
@@ -4060,7 +4031,7 @@ cdef extern from *:
 
     // AVX2+FMA register-blocked chunk backward (recompute local F + backward) for NV=1,2,3
     #define HAPLA_DEFINE_PAIR_BWD_AVX2(NV)                                                  \
-    HAPLA_TARGET_AVX2_FMA                                                                   \
+    HAPLA_NOINLINE HAPLA_TARGET_AVX2_FMA                                                    \
     static int hapla_fb_pair_bwd_chunk_avx2_v##NV(                                          \
         int var_mode,                                                                       \
         const uint8_t *HAPLA_RESTRICT z0, const uint8_t *HAPLA_RESTRICT z1,                 \
@@ -4122,42 +4093,15 @@ cdef extern from *:
                     _mm_prefetch((const char *)(scaled + (_cp + (int64_t)_z1p) * stride),   \
                         _MM_HINT_T0);                                                       \
             }                                                                               \
-            if (HAPLA_UNLIKELY(s == 0.0)) {                                                 \
-                if (p0[K_pad + 1] > 200.0 || p1[K_pad + 1] > 200.0) return -1;              \
-                if (w == 1 || ss[(w - 1) * step] > 0.0) {                                   \
-                    const double *pp0, *pp1;                                                \
-                    HAPLA_PAIR_RESOLVE(beg + w - 1, pp0, pp1);                              \
-                    if (pp0[K_pad + 1] > 200.0 || pp1[K_pad + 1] > 200.0) return -1;        \
-                }                                                                           \
-                double _f0[(NV) * 4], _f1[(NV) * 4];                                        \
-                for (int j = 0; j < (NV); j++) {                                            \
-                    _mm256_storeu_pd(_f0 + j * 4, vf0[j]);                                  \
-                    _mm256_storeu_pd(_f1 + j * 4, vf1[j]);                                  \
-                }                                                                           \
-                for (int64_t k = 0; k < K; k++) {                                           \
-                    double u0 = e * _f0[k], v0 = p0[k] * u0;                                \
-                    double u1 = e * _f1[k], v1 = p1[k] * u1;                                \
-                    if ((u0 > 0.0 && p0[k] > 0.0 && v0 < 1e-200)                            \
-                        || (u1 > 0.0 && p1[k] > 0.0 && v1 < 1e-200)) return -1;             \
-                    _f0[k] = v0; _f1[k] = v1;                                               \
-                }                                                                           \
-                for (int j = 0; j < (NV); j++) {                                            \
-                    vf0[j] = _mm256_loadu_pd(_f0 + j * 4);                                  \
-                    vf1[j] = _mm256_loadu_pd(_f1 + j * 4);                                  \
-                    acc0 = _mm256_add_pd(acc0, vf0[j]);                                     \
-                    acc1 = _mm256_add_pd(acc1, vf1[j]);                                     \
-                }                                                                           \
-            } else {                                                                        \
-                for (int j = 0; j < (NV); j++) {                                            \
-                    __m256d vp0 = _mm256_loadu_pd(p0 + j * 4);                              \
-                    __m256d vp1 = _mm256_loadu_pd(p1 + j * 4);                              \
-                    vf0[j] = _mm256_mul_pd(vp0, _mm256_fmadd_pd(vs0, vq[j],                 \
-                        _mm256_mul_pd(ve, vf0[j])));                                        \
-                    vf1[j] = _mm256_mul_pd(vp1, _mm256_fmadd_pd(vs1, vq[j],                 \
-                        _mm256_mul_pd(ve, vf1[j])));                                        \
-                    acc0 = _mm256_add_pd(acc0, vf0[j]);                                     \
-                    acc1 = _mm256_add_pd(acc1, vf1[j]);                                     \
-                }                                                                           \
+            for (int j = 0; j < (NV); j++) {                                                \
+                __m256d vp0 = _mm256_loadu_pd(p0 + j * 4);                                  \
+                __m256d vp1 = _mm256_loadu_pd(p1 + j * 4);                                  \
+                vf0[j] = _mm256_mul_pd(vp0, _mm256_fmadd_pd(vs0, vq[j],                     \
+                    _mm256_mul_pd(ve, vf0[j])));                                            \
+                vf1[j] = _mm256_mul_pd(vp1, _mm256_fmadd_pd(vs1, vq[j],                     \
+                    _mm256_mul_pd(ve, vf1[j])));                                            \
+                acc0 = _mm256_add_pd(acc0, vf0[j]);                                         \
+                acc1 = _mm256_add_pd(acc1, vf1[j]);                                         \
             }                                                                               \
             s0 = hapla_hsum256_pd(acc0); s1 = hapla_hsum256_pd(acc1);                       \
             if (!(s0 >= 1e-50)) {                                                           \
@@ -4181,8 +4125,9 @@ cdef extern from *:
             }                                                                               \
             cp0_loc[lw] = s0; cp1_loc[lw] = s1;                                             \
         }                                                                                   \
-        __m256d vb0[NV], vb1[NV], vv0[NV], vv1[NV];                                         \
+        __m256d vb0[NV], vb1[NV];                                                           \
         for (int j = 0; j < (NV); j++) {                                                    \
+            vq[j] = _mm256_loadu_pd(qb + j * 4);                                            \
             vb0[j] = _mm256_loadu_pd(b0_st + j * 4);                                        \
             vb1[j] = _mm256_loadu_pd(b1_st + j * 4);                                        \
         }                                                                                   \
@@ -4197,6 +4142,11 @@ cdef extern from *:
                 p0 = p0_loc[lw]; p1 = p1_loc[lw];                                           \
                 const double *fw0 = F0_loc + lw * K_pad, *fw1 = F1_loc + lw * K_pad;        \
                 double e = se[w * step], s = ss[w * step];                                  \
+                double ob0[(NV) * 4], ob1[(NV) * 4];                                        \
+                if (HAPLA_UNLIKELY(var_mode && s == 0.0)) {                                 \
+                    HAPLA_SAVE_OB_AVX2(ob0, vb0, NV);                                       \
+                    HAPLA_SAVE_OB_AVX2(ob1, vb1, NV);                                       \
+                }                                                                           \
                 __m256d t0 = _mm256_setzero_pd(), t1 = _mm256_setzero_pd();                 \
                 __m256d vg0[NV], vg1[NV];                                                   \
                 for (int j = 0; j < (NV); j++) {                                            \
@@ -4204,10 +4154,10 @@ cdef extern from *:
                     __m256d vp1 = _mm256_loadu_pd(p1 + j * 4);                              \
                     vg0[j] = _mm256_mul_pd(_mm256_loadu_pd(fw0 + j * 4), vb0[j]);           \
                     vg1[j] = _mm256_mul_pd(_mm256_loadu_pd(fw1 + j * 4), vb1[j]);           \
-                    vv0[j] = _mm256_mul_pd(vp0, vb0[j]);                                    \
-                    vv1[j] = _mm256_mul_pd(vp1, vb1[j]);                                    \
-                    t0 = _mm256_fmadd_pd(vq[j], vv0[j], t0);                                \
-                    t1 = _mm256_fmadd_pd(vq[j], vv1[j], t1);                                \
+                    vb0[j] = _mm256_mul_pd(vp0, vb0[j]);                                    \
+                    vb1[j] = _mm256_mul_pd(vp1, vb1[j]);                                    \
+                    t0 = _mm256_fmadd_pd(vq[j], vb0[j], t0);                                \
+                    t1 = _mm256_fmadd_pd(vq[j], vb1[j], t1);                                \
                 }                                                                           \
                 __m256d vm0 = vg0[0], vm1 = vg1[0];                                         \
                 for (int j = 1; j < (NV); j++) {                                            \
@@ -4245,57 +4195,57 @@ cdef extern from *:
                 if (lw > 0 && is1) nxt1 = r1 >= 0 ? rw1_loc[r1] : -1;                       \
                 if (is0) {                                                                  \
                     if (var_mode && !isfinite(tot0)) return -1;                             \
+                    if (HAPLA_UNLIKELY(var_mode && s == 0.0))                               \
+                        HAPLA_CHK_BWD_S0_INP_AVX2(ob0, vb0, p0, NV, K, e * inv0);           \
                     __m256d ve_sc = _mm256_set1_pd(e * inv0);                               \
                     __m256d vst = _mm256_set1_pd((s * tot0) * inv0);                        \
                     for (int j = 0; j < (NV); j++)                                          \
-                        vb0[j] = _mm256_fmadd_pd(ve_sc, vv0[j], vst);                       \
+                        vb0[j] = _mm256_fmadd_pd(ve_sc, vb0[j], vst);                       \
                     if (var_mode) {                                                         \
                         double chk[(NV) * 4];                                               \
                         for (int j = 0; j < (NV); j++) _mm256_storeu_pd(chk + j * 4, vb0[j]); \
                         for (int64_t k = 0; k < K; k++) if (!(chk[k] <= 1e140)) return -1;  \
                     }                                                                       \
+                } else if (HAPLA_UNLIKELY(var_mode && s == 0.0)) {                          \
+                    double nb[(NV) * 4];                                                    \
+                    __m256d ve = _mm256_set1_pd(e);                                         \
+                    for (int j = 0; j < (NV); j++) {                                        \
+                        vb0[j] = _mm256_mul_pd(ve, vb0[j]);                                 \
+                        _mm256_storeu_pd(nb + j * 4, vb0[j]);                               \
+                    }                                                                       \
+                    for (int64_t k = 0; k < K; k++)                                         \
+                        if (ob0[k] > 0.0 && p0[k] > 0.0 && nb[k] < 1e-200) return -1;       \
                 } else {                                                                    \
                     __m256d ve = _mm256_set1_pd(e), vst = _mm256_set1_pd(s * tot0);         \
-                    if (HAPLA_UNLIKELY(var_mode && s == 0.0)) {                             \
-                        double ob[(NV) * 4], nb[(NV) * 4];                                  \
-                        for (int j = 0; j < (NV); j++) {                                    \
-                            _mm256_storeu_pd(ob + j * 4, vb0[j]);                           \
-                            vb0[j] = _mm256_mul_pd(ve, vv0[j]);                             \
-                            _mm256_storeu_pd(nb + j * 4, vb0[j]);                           \
-                        }                                                                   \
-                        for (int64_t k = 0; k < K; k++)                                     \
-                            if (ob[k] > 0.0 && p0[k] > 0.0 && nb[k] < 1e-200) return -1;    \
-                    } else {                                                                \
-                        for (int j = 0; j < (NV); j++)                                      \
-                            vb0[j] = _mm256_fmadd_pd(ve, vv0[j], vst);                      \
-                    }                                                                       \
+                    for (int j = 0; j < (NV); j++)                                          \
+                        vb0[j] = _mm256_fmadd_pd(ve, vb0[j], vst);                          \
                 }                                                                           \
                 if (is1) {                                                                  \
                     if (var_mode && !isfinite(tot1)) return -1;                             \
+                    if (HAPLA_UNLIKELY(var_mode && s == 0.0))                               \
+                        HAPLA_CHK_BWD_S0_INP_AVX2(ob1, vb1, p1, NV, K, e * inv1);           \
                     __m256d ve_sc = _mm256_set1_pd(e * inv1);                               \
                     __m256d vst = _mm256_set1_pd((s * tot1) * inv1);                        \
                     for (int j = 0; j < (NV); j++)                                          \
-                        vb1[j] = _mm256_fmadd_pd(ve_sc, vv1[j], vst);                       \
+                        vb1[j] = _mm256_fmadd_pd(ve_sc, vb1[j], vst);                       \
                     if (var_mode) {                                                         \
                         double chk[(NV) * 4];                                               \
                         for (int j = 0; j < (NV); j++) _mm256_storeu_pd(chk + j * 4, vb1[j]); \
                         for (int64_t k = 0; k < K; k++) if (!(chk[k] <= 1e140)) return -1;  \
                     }                                                                       \
+                } else if (HAPLA_UNLIKELY(var_mode && s == 0.0)) {                          \
+                    double nb[(NV) * 4];                                                    \
+                    __m256d ve = _mm256_set1_pd(e);                                         \
+                    for (int j = 0; j < (NV); j++) {                                        \
+                        vb1[j] = _mm256_mul_pd(ve, vb1[j]);                                 \
+                        _mm256_storeu_pd(nb + j * 4, vb1[j]);                               \
+                    }                                                                       \
+                    for (int64_t k = 0; k < K; k++)                                         \
+                        if (ob1[k] > 0.0 && p1[k] > 0.0 && nb[k] < 1e-200) return -1;       \
                 } else {                                                                    \
                     __m256d ve = _mm256_set1_pd(e), vst = _mm256_set1_pd(s * tot1);         \
-                    if (HAPLA_UNLIKELY(var_mode && s == 0.0)) {                             \
-                        double ob[(NV) * 4], nb[(NV) * 4];                                  \
-                        for (int j = 0; j < (NV); j++) {                                    \
-                            _mm256_storeu_pd(ob + j * 4, vb1[j]);                           \
-                            vb1[j] = _mm256_mul_pd(ve, vv1[j]);                             \
-                            _mm256_storeu_pd(nb + j * 4, vb1[j]);                           \
-                        }                                                                   \
-                        for (int64_t k = 0; k < K; k++)                                     \
-                            if (ob[k] > 0.0 && p1[k] > 0.0 && nb[k] < 1e-200) return -1;    \
-                    } else {                                                                \
-                        for (int j = 0; j < (NV); j++)                                      \
-                            vb1[j] = _mm256_fmadd_pd(ve, vv1[j], vst);                      \
-                    }                                                                       \
+                    for (int j = 0; j < (NV); j++)                                          \
+                        vb1[j] = _mm256_fmadd_pd(ve, vb1[j], vst);                          \
                 }                                                                           \
             }                                                                               \
             if (c0 == 0) {                                                                  \
@@ -4333,6 +4283,11 @@ cdef extern from *:
             const double *fw0 = F0_loc + lw * K_pad, *fw1 = F1_loc + lw * K_pad;            \
             double *go0 = G0 + lw * K_pad, *go1 = G1 + lw * K_pad;                          \
             double e = se[w * step], s = ss[w * step];                                      \
+            double ob0[(NV) * 4], ob1[(NV) * 4];                                            \
+            if (HAPLA_UNLIKELY(var_mode && s == 0.0)) {                                     \
+                HAPLA_SAVE_OB_AVX2(ob0, vb0, NV);                                           \
+                HAPLA_SAVE_OB_AVX2(ob1, vb1, NV);                                           \
+            }                                                                               \
             int is0 = (lw > 0) ? (lw == nxt0) : (ri_c0_0 != 0.0);                           \
             double inv0 = (lw > 0) ? (is0 ? ri0_loc[r0--] : 1.0) : (is0 ? ri_c0_0 : 1.0);   \
             if (lw > 0 && is0) nxt0 = r0 >= 0 ? rw0_loc[r0] : -1;                           \
@@ -4351,10 +4306,10 @@ cdef extern from *:
                     _mm256_mul_pd(_mm256_loadu_pd(fw0 + j * 4), vb0[j]));                   \
                 _mm256_storeu_pd(go1 + j * 4,                                               \
                     _mm256_mul_pd(_mm256_loadu_pd(fw1 + j * 4), vb1[j]));                   \
-                vv0[j] = _mm256_mul_pd(vp0, vb0[j]);                                        \
-                vv1[j] = _mm256_mul_pd(vp1, vb1[j]);                                        \
-                __m256d qv0 = _mm256_mul_pd(vq[j], vv0[j]);                                 \
-                __m256d qv1 = _mm256_mul_pd(vq[j], vv1[j]);                                 \
+                vb0[j] = _mm256_mul_pd(vp0, vb0[j]);                                        \
+                vb1[j] = _mm256_mul_pd(vp1, vb1[j]);                                        \
+                __m256d qv0 = _mm256_mul_pd(vq[j], vb0[j]);                                 \
+                __m256d qv1 = _mm256_mul_pd(vq[j], vb1[j]);                                 \
                 t0 = _mm256_add_pd(t0, qv0);                                                \
                 t1 = _mm256_add_pd(t1, qv1);                                                \
                 vca0[j] = _mm256_fmadd_pd(vw0, qv0, vca0[j]);                               \
@@ -4363,57 +4318,57 @@ cdef extern from *:
             double tot0 = hapla_hsum256_pd(t0), tot1 = hapla_hsum256_pd(t1);                \
             if (is0) {                                                                      \
                 if (var_mode && !isfinite(tot0)) return -1;                                 \
+                if (HAPLA_UNLIKELY(var_mode && s == 0.0))                                   \
+                    HAPLA_CHK_BWD_S0_INP_AVX2(ob0, vb0, p0, NV, K, e * inv0);               \
                 __m256d ve_sc = _mm256_set1_pd(e * inv0);                                   \
                 __m256d vst = _mm256_set1_pd((s * tot0) * inv0);                            \
                 for (int j = 0; j < (NV); j++)                                              \
-                    vb0[j] = _mm256_fmadd_pd(ve_sc, vv0[j], vst);                           \
+                    vb0[j] = _mm256_fmadd_pd(ve_sc, vb0[j], vst);                           \
                 if (var_mode) {                                                             \
                     double chk[(NV) * 4];                                                   \
                     for (int j = 0; j < (NV); j++) _mm256_storeu_pd(chk + j * 4, vb0[j]);   \
                     for (int64_t k = 0; k < K; k++) if (!(chk[k] <= 1e140)) return -1;      \
                 }                                                                           \
+            } else if (HAPLA_UNLIKELY(var_mode && s == 0.0)) {                              \
+                double nb[(NV) * 4];                                                        \
+                __m256d ve = _mm256_set1_pd(e);                                             \
+                for (int j = 0; j < (NV); j++) {                                            \
+                    vb0[j] = _mm256_mul_pd(ve, vb0[j]);                                     \
+                    _mm256_storeu_pd(nb + j * 4, vb0[j]);                                   \
+                }                                                                           \
+                for (int64_t k = 0; k < K; k++)                                             \
+                    if (ob0[k] > 0.0 && p0[k] > 0.0 && nb[k] < 1e-200) return -1;           \
             } else {                                                                        \
                 __m256d ve = _mm256_set1_pd(e), vst = _mm256_set1_pd(s * tot0);             \
-                if (HAPLA_UNLIKELY(var_mode && s == 0.0)) {                                 \
-                    double ob[(NV) * 4], nb[(NV) * 4];                                      \
-                    for (int j = 0; j < (NV); j++) {                                        \
-                        _mm256_storeu_pd(ob + j * 4, vb0[j]);                               \
-                        vb0[j] = _mm256_mul_pd(ve, vv0[j]);                                 \
-                        _mm256_storeu_pd(nb + j * 4, vb0[j]);                               \
-                    }                                                                       \
-                    for (int64_t k = 0; k < K; k++)                                         \
-                        if (ob[k] > 0.0 && p0[k] > 0.0 && nb[k] < 1e-200) return -1;        \
-                } else {                                                                    \
-                    for (int j = 0; j < (NV); j++)                                          \
-                        vb0[j] = _mm256_fmadd_pd(ve, vv0[j], vst);                          \
-                }                                                                           \
+                for (int j = 0; j < (NV); j++)                                              \
+                    vb0[j] = _mm256_fmadd_pd(ve, vb0[j], vst);                              \
             }                                                                               \
             if (is1) {                                                                      \
                 if (var_mode && !isfinite(tot1)) return -1;                                 \
+                if (HAPLA_UNLIKELY(var_mode && s == 0.0))                                   \
+                    HAPLA_CHK_BWD_S0_INP_AVX2(ob1, vb1, p1, NV, K, e * inv1);               \
                 __m256d ve_sc = _mm256_set1_pd(e * inv1);                                   \
                 __m256d vst = _mm256_set1_pd((s * tot1) * inv1);                            \
                 for (int j = 0; j < (NV); j++)                                              \
-                    vb1[j] = _mm256_fmadd_pd(ve_sc, vv1[j], vst);                           \
+                    vb1[j] = _mm256_fmadd_pd(ve_sc, vb1[j], vst);                           \
                 if (var_mode) {                                                             \
                     double chk[(NV) * 4];                                                   \
                     for (int j = 0; j < (NV); j++) _mm256_storeu_pd(chk + j * 4, vb1[j]);   \
                     for (int64_t k = 0; k < K; k++) if (!(chk[k] <= 1e140)) return -1;      \
                 }                                                                           \
+            } else if (HAPLA_UNLIKELY(var_mode && s == 0.0)) {                              \
+                double nb[(NV) * 4];                                                        \
+                __m256d ve = _mm256_set1_pd(e);                                             \
+                for (int j = 0; j < (NV); j++) {                                            \
+                    vb1[j] = _mm256_mul_pd(ve, vb1[j]);                                     \
+                    _mm256_storeu_pd(nb + j * 4, vb1[j]);                                   \
+                }                                                                           \
+                for (int64_t k = 0; k < K; k++)                                             \
+                    if (ob1[k] > 0.0 && p1[k] > 0.0 && nb[k] < 1e-200) return -1;           \
             } else {                                                                        \
                 __m256d ve = _mm256_set1_pd(e), vst = _mm256_set1_pd(s * tot1);             \
-                if (HAPLA_UNLIKELY(var_mode && s == 0.0)) {                                 \
-                    double ob[(NV) * 4], nb[(NV) * 4];                                      \
-                    for (int j = 0; j < (NV); j++) {                                        \
-                        _mm256_storeu_pd(ob + j * 4, vb1[j]);                               \
-                        vb1[j] = _mm256_mul_pd(ve, vv1[j]);                                 \
-                        _mm256_storeu_pd(nb + j * 4, vb1[j]);                               \
-                    }                                                                       \
-                    for (int64_t k = 0; k < K; k++)                                         \
-                        if (ob[k] > 0.0 && p1[k] > 0.0 && nb[k] < 1e-200) return -1;        \
-                } else {                                                                    \
-                    for (int j = 0; j < (NV); j++)                                          \
-                        vb1[j] = _mm256_fmadd_pd(ve, vv1[j], vst);                          \
-                }                                                                           \
+                for (int j = 0; j < (NV); j++)                                              \
+                    vb1[j] = _mm256_fmadd_pd(ve, vb1[j], vst);                              \
             }                                                                               \
         }                                                                                   \
         if (c0 == 0) {                                                                      \
@@ -4448,7 +4403,7 @@ cdef extern from *:
     HAPLA_DEFINE_PAIR_BWD_AVX2(3)
 
     // General AVX2+FMA chunk backward for K > 12
-    HAPLA_TARGET_AVX2_FMA
+    HAPLA_NOINLINE HAPLA_TARGET_AVX2_FMA
     static int hapla_fb_pair_bwd_chunk_avx2_gen(
         int var_mode,
         const uint8_t *HAPLA_RESTRICT z0, const uint8_t *HAPLA_RESTRICT z1,
@@ -4575,6 +4530,8 @@ cdef extern from *:
                 if (lw > 0 && is1) nxt1 = r1 >= 0 ? rw1_loc[r1] : -1;
                 if (is0) {
                     if (var_mode && !isfinite(tot0)) return -1;
+                    if (HAPLA_UNLIKELY(var_mode && s == 0.0))
+                        HAPLA_CHK_BWD_S0_ARR(b0, v0, p0, K, e * inv0);
                     __m256d ve_sc = _mm256_set1_pd(e * inv0);
                     __m256d vst = _mm256_set1_pd((s * tot0) * inv0);
                     for (int64_t k = 0; k < K_pad; k += 4)
@@ -4595,6 +4552,8 @@ cdef extern from *:
                 }
                 if (is1) {
                     if (var_mode && !isfinite(tot1)) return -1;
+                    if (HAPLA_UNLIKELY(var_mode && s == 0.0))
+                        HAPLA_CHK_BWD_S0_ARR(b1, v1, p1, K, e * inv1);
                     __m256d ve_sc = _mm256_set1_pd(e * inv1);
                     __m256d vst = _mm256_set1_pd((s * tot1) * inv1);
                     for (int64_t k = 0; k < K_pad; k += 4)
@@ -4660,6 +4619,8 @@ cdef extern from *:
             double tot0 = hapla_hsum256_pd(t0), tot1 = hapla_hsum256_pd(t1);
             if (is0) {
                 if (var_mode && !isfinite(tot0)) return -1;
+                if (HAPLA_UNLIKELY(var_mode && s == 0.0))
+                    HAPLA_CHK_BWD_S0_ARR(b0, v0, p0, K, e * inv0);
                 __m256d ve_sc = _mm256_set1_pd(e * inv0);
                 __m256d vst = _mm256_set1_pd((s * tot0) * inv0);
                 for (int64_t k = 0; k < K_pad; k += 4)
@@ -4680,6 +4641,8 @@ cdef extern from *:
             }
             if (is1) {
                 if (var_mode && !isfinite(tot1)) return -1;
+                if (HAPLA_UNLIKELY(var_mode && s == 0.0))
+                    HAPLA_CHK_BWD_S0_ARR(b1, v1, p1, K, e * inv1);
                 __m256d ve_sc = _mm256_set1_pd(e * inv1);
                 __m256d vst = _mm256_set1_pd((s * tot1) * inv1);
                 for (int64_t k = 0; k < K_pad; k += 4)
@@ -4712,9 +4675,21 @@ cdef extern from *:
     #endif
 
     #if HAPLA_AVX512
+    #define HAPLA_SAVE_OB_AVX512(OB, VB, NV) do {                                           \
+        for (int _j = 0; _j < (NV); _j++) _mm512_storeu_pd((OB) + _j * 8, (VB)[_j]);        \
+    } while (0)
+
+    #define HAPLA_CHK_BWD_S0_INP_AVX512(OB, VV, P, NV, K, E_SC) do {                        \
+        double _vc[(NV) * 8];                                                               \
+        for (int _j = 0; _j < (NV); _j++) _mm512_storeu_pd(_vc + _j * 8, (VV)[_j]);         \
+        for (int64_t _k = 0; _k < (K); _k++)                                                \
+            if ((OB)[_k] > 0.0 && (P)[_k] > 0.0                                             \
+                && (_vc[_k] < 1e-200 || (E_SC) * _vc[_k] < 1e-200)) return -1;              \
+    } while (0)
+
     // AVX-512 register-blocked diploid-pair forward for NV=1 (K_pad=8) and NV=2 (K_pad=16)
     #define HAPLA_DEFINE_PAIR_FWD_AVX512(NV)                                                \
-    HAPLA_TARGET_AVX512                                                                     \
+    HAPLA_NOINLINE HAPLA_TARGET_AVX512                                                      \
     static int hapla_fb_pair_fwd_avx512_v##NV(                                              \
         int var_mode,                                                                       \
         const uint8_t *HAPLA_RESTRICT z0, const uint8_t *HAPLA_RESTRICT z1,                 \
@@ -4866,7 +4841,7 @@ cdef extern from *:
 
     // AVX-512 register-blocked chunk backward for NV=1 (K_pad=8) and NV=2 (K_pad=16)
     #define HAPLA_DEFINE_PAIR_BWD_AVX512(NV)                                                \
-    HAPLA_TARGET_AVX512                                                                     \
+    HAPLA_NOINLINE HAPLA_TARGET_AVX512                                                      \
     static int hapla_fb_pair_bwd_chunk_avx512_v##NV(                                        \
         int var_mode,                                                                       \
         const uint8_t *HAPLA_RESTRICT z0, const uint8_t *HAPLA_RESTRICT z1,                 \
@@ -4958,8 +4933,9 @@ cdef extern from *:
             }                                                                               \
             cp0_loc[lw] = s0; cp1_loc[lw] = s1;                                             \
         }                                                                                   \
-        __m512d vb0[NV], vb1[NV], vv0[NV], vv1[NV];                                         \
+        __m512d vb0[NV], vb1[NV];                                                           \
         for (int j = 0; j < (NV); j++) {                                                    \
+            vq[j] = _mm512_loadu_pd(qb + j * 8);                                            \
             vb0[j] = _mm512_loadu_pd(b0_st + j * 8);                                        \
             vb1[j] = _mm512_loadu_pd(b1_st + j * 8);                                        \
         }                                                                                   \
@@ -4974,15 +4950,20 @@ cdef extern from *:
                 p0 = p0_loc[lw]; p1 = p1_loc[lw];                                           \
                 const double *fw0 = F0_loc + lw * K_pad, *fw1 = F1_loc + lw * K_pad;        \
                 double e = se[w * step], s = ss[w * step];                                  \
+                double ob0[(NV) * 8], ob1[(NV) * 8];                                        \
+                if (HAPLA_UNLIKELY(var_mode && s == 0.0)) {                                 \
+                    HAPLA_SAVE_OB_AVX512(ob0, vb0, NV);                                     \
+                    HAPLA_SAVE_OB_AVX512(ob1, vb1, NV);                                     \
+                }                                                                           \
                 __m512d t0 = _mm512_setzero_pd(), t1 = _mm512_setzero_pd();                 \
                 __m512d vg0[NV], vg1[NV];                                                   \
                 for (int j = 0; j < (NV); j++) {                                            \
                     vg0[j] = _mm512_mul_pd(_mm512_loadu_pd(fw0 + j * 8), vb0[j]);           \
                     vg1[j] = _mm512_mul_pd(_mm512_loadu_pd(fw1 + j * 8), vb1[j]);           \
-                    vv0[j] = _mm512_mul_pd(_mm512_loadu_pd(p0 + j * 8), vb0[j]);            \
-                    vv1[j] = _mm512_mul_pd(_mm512_loadu_pd(p1 + j * 8), vb1[j]);            \
-                    t0 = _mm512_fmadd_pd(vq[j], vv0[j], t0);                                \
-                    t1 = _mm512_fmadd_pd(vq[j], vv1[j], t1);                                \
+                    vb0[j] = _mm512_mul_pd(_mm512_loadu_pd(p0 + j * 8), vb0[j]);            \
+                    vb1[j] = _mm512_mul_pd(_mm512_loadu_pd(p1 + j * 8), vb1[j]);            \
+                    t0 = _mm512_fmadd_pd(vq[j], vb0[j], t0);                                \
+                    t1 = _mm512_fmadd_pd(vq[j], vb1[j], t1);                                \
                 }                                                                           \
                 __m512d vm0 = vg0[0], vm1 = vg1[0];                                         \
                 for (int j = 1; j < (NV); j++) {                                            \
@@ -5010,57 +4991,57 @@ cdef extern from *:
                 if (lw > 0 && is1) nxt1 = r1 >= 0 ? rw1_loc[r1] : -1;                       \
                 if (is0) {                                                                  \
                     if (var_mode && !isfinite(tot0)) return -1;                             \
+                    if (HAPLA_UNLIKELY(var_mode && s == 0.0))                               \
+                        HAPLA_CHK_BWD_S0_INP_AVX512(ob0, vb0, p0, NV, K, e * inv0);         \
                     __m512d ve_sc = _mm512_set1_pd(e * inv0);                               \
                     __m512d vst = _mm512_set1_pd((s * tot0) * inv0);                        \
                     for (int j = 0; j < (NV); j++)                                          \
-                        vb0[j] = _mm512_fmadd_pd(ve_sc, vv0[j], vst);                       \
+                        vb0[j] = _mm512_fmadd_pd(ve_sc, vb0[j], vst);                       \
                     if (var_mode) {                                                         \
                         double chk[(NV) * 8];                                               \
                         for (int j = 0; j < (NV); j++) _mm512_storeu_pd(chk + j * 8, vb0[j]); \
                         for (int64_t k = 0; k < K; k++) if (!(chk[k] <= 1e140)) return -1;  \
                     }                                                                       \
+                } else if (HAPLA_UNLIKELY(var_mode && s == 0.0)) {                          \
+                    double nb[(NV) * 8];                                                    \
+                    __m512d ve = _mm512_set1_pd(e);                                         \
+                    for (int j = 0; j < (NV); j++) {                                        \
+                        vb0[j] = _mm512_mul_pd(ve, vb0[j]);                                 \
+                        _mm512_storeu_pd(nb + j * 8, vb0[j]);                               \
+                    }                                                                       \
+                    for (int64_t k = 0; k < K; k++)                                         \
+                        if (ob0[k] > 0.0 && p0[k] > 0.0 && nb[k] < 1e-200) return -1;       \
                 } else {                                                                    \
                     __m512d ve = _mm512_set1_pd(e), vst = _mm512_set1_pd(s * tot0);         \
-                    if (HAPLA_UNLIKELY(var_mode && s == 0.0)) {                             \
-                        double ob[(NV) * 8], nb[(NV) * 8];                                  \
-                        for (int j = 0; j < (NV); j++) {                                    \
-                            _mm512_storeu_pd(ob + j * 8, vb0[j]);                           \
-                            vb0[j] = _mm512_mul_pd(ve, vv0[j]);                             \
-                            _mm512_storeu_pd(nb + j * 8, vb0[j]);                           \
-                        }                                                                   \
-                        for (int64_t k = 0; k < K; k++)                                     \
-                            if (ob[k] > 0.0 && p0[k] > 0.0 && nb[k] < 1e-200) return -1;    \
-                    } else {                                                                \
-                        for (int j = 0; j < (NV); j++)                                      \
-                            vb0[j] = _mm512_fmadd_pd(ve, vv0[j], vst);                      \
-                    }                                                                       \
+                    for (int j = 0; j < (NV); j++)                                          \
+                        vb0[j] = _mm512_fmadd_pd(ve, vb0[j], vst);                          \
                 }                                                                           \
                 if (is1) {                                                                  \
                     if (var_mode && !isfinite(tot1)) return -1;                             \
+                    if (HAPLA_UNLIKELY(var_mode && s == 0.0))                               \
+                        HAPLA_CHK_BWD_S0_INP_AVX512(ob1, vb1, p1, NV, K, e * inv1);         \
                     __m512d ve_sc = _mm512_set1_pd(e * inv1);                               \
                     __m512d vst = _mm512_set1_pd((s * tot1) * inv1);                        \
                     for (int j = 0; j < (NV); j++)                                          \
-                        vb1[j] = _mm512_fmadd_pd(ve_sc, vv1[j], vst);                       \
+                        vb1[j] = _mm512_fmadd_pd(ve_sc, vb1[j], vst);                       \
                     if (var_mode) {                                                         \
                         double chk[(NV) * 8];                                               \
                         for (int j = 0; j < (NV); j++) _mm512_storeu_pd(chk + j * 8, vb1[j]); \
                         for (int64_t k = 0; k < K; k++) if (!(chk[k] <= 1e140)) return -1;  \
                     }                                                                       \
+                } else if (HAPLA_UNLIKELY(var_mode && s == 0.0)) {                          \
+                    double nb[(NV) * 8];                                                    \
+                    __m512d ve = _mm512_set1_pd(e);                                         \
+                    for (int j = 0; j < (NV); j++) {                                        \
+                        vb1[j] = _mm512_mul_pd(ve, vb1[j]);                                 \
+                        _mm512_storeu_pd(nb + j * 8, vb1[j]);                               \
+                    }                                                                       \
+                    for (int64_t k = 0; k < K; k++)                                         \
+                        if (ob1[k] > 0.0 && p1[k] > 0.0 && nb[k] < 1e-200) return -1;       \
                 } else {                                                                    \
                     __m512d ve = _mm512_set1_pd(e), vst = _mm512_set1_pd(s * tot1);         \
-                    if (HAPLA_UNLIKELY(var_mode && s == 0.0)) {                             \
-                        double ob[(NV) * 8], nb[(NV) * 8];                                  \
-                        for (int j = 0; j < (NV); j++) {                                    \
-                            _mm512_storeu_pd(ob + j * 8, vb1[j]);                           \
-                            vb1[j] = _mm512_mul_pd(ve, vv1[j]);                             \
-                            _mm512_storeu_pd(nb + j * 8, vb1[j]);                           \
-                        }                                                                   \
-                        for (int64_t k = 0; k < K; k++)                                     \
-                            if (ob[k] > 0.0 && p1[k] > 0.0 && nb[k] < 1e-200) return -1;    \
-                    } else {                                                                \
-                        for (int j = 0; j < (NV); j++)                                      \
-                            vb1[j] = _mm512_fmadd_pd(ve, vv1[j], vst);                      \
-                    }                                                                       \
+                    for (int j = 0; j < (NV); j++)                                          \
+                        vb1[j] = _mm512_fmadd_pd(ve, vb1[j], vst);                          \
                 }                                                                           \
             }                                                                               \
             if (c0 == 0) {                                                                  \
@@ -5098,6 +5079,11 @@ cdef extern from *:
             const double *fw0 = F0_loc + lw * K_pad, *fw1 = F1_loc + lw * K_pad;            \
             double *go0 = G0 + lw * K_pad, *go1 = G1 + lw * K_pad;                          \
             double e = se[w * step], s = ss[w * step];                                      \
+            double ob0[(NV) * 8], ob1[(NV) * 8];                                            \
+            if (HAPLA_UNLIKELY(var_mode && s == 0.0)) {                                     \
+                HAPLA_SAVE_OB_AVX512(ob0, vb0, NV);                                         \
+                HAPLA_SAVE_OB_AVX512(ob1, vb1, NV);                                         \
+            }                                                                               \
             int is0 = (lw > 0) ? (lw == nxt0) : (ri_c0_0 != 0.0);                           \
             double inv0 = (lw > 0) ? (is0 ? ri0_loc[r0--] : 1.0) : (is0 ? ri_c0_0 : 1.0);   \
             if (lw > 0 && is0) nxt0 = r0 >= 0 ? rw0_loc[r0] : -1;                           \
@@ -5114,10 +5100,10 @@ cdef extern from *:
                     _mm512_mul_pd(_mm512_loadu_pd(fw0 + j * 8), vb0[j]));                   \
                 _mm512_storeu_pd(go1 + j * 8,                                               \
                     _mm512_mul_pd(_mm512_loadu_pd(fw1 + j * 8), vb1[j]));                   \
-                vv0[j] = _mm512_mul_pd(_mm512_loadu_pd(p0 + j * 8), vb0[j]);                \
-                vv1[j] = _mm512_mul_pd(_mm512_loadu_pd(p1 + j * 8), vb1[j]);                \
-                __m512d qv0 = _mm512_mul_pd(vq[j], vv0[j]);                                 \
-                __m512d qv1 = _mm512_mul_pd(vq[j], vv1[j]);                                 \
+                vb0[j] = _mm512_mul_pd(_mm512_loadu_pd(p0 + j * 8), vb0[j]);                \
+                vb1[j] = _mm512_mul_pd(_mm512_loadu_pd(p1 + j * 8), vb1[j]);                \
+                __m512d qv0 = _mm512_mul_pd(vq[j], vb0[j]);                                 \
+                __m512d qv1 = _mm512_mul_pd(vq[j], vb1[j]);                                 \
                 t0 = _mm512_add_pd(t0, qv0);                                                \
                 t1 = _mm512_add_pd(t1, qv1);                                                \
                 vca0[j] = _mm512_fmadd_pd(vw0, qv0, vca0[j]);                               \
@@ -5126,57 +5112,57 @@ cdef extern from *:
             double tot0 = hapla_hsum512_pd(t0), tot1 = hapla_hsum512_pd(t1);                \
             if (is0) {                                                                      \
                 if (var_mode && !isfinite(tot0)) return -1;                                 \
+                if (HAPLA_UNLIKELY(var_mode && s == 0.0))                                   \
+                    HAPLA_CHK_BWD_S0_INP_AVX512(ob0, vb0, p0, NV, K, e * inv0);             \
                 __m512d ve_sc = _mm512_set1_pd(e * inv0);                                   \
                 __m512d vst = _mm512_set1_pd((s * tot0) * inv0);                            \
                 for (int j = 0; j < (NV); j++)                                              \
-                    vb0[j] = _mm512_fmadd_pd(ve_sc, vv0[j], vst);                           \
+                    vb0[j] = _mm512_fmadd_pd(ve_sc, vb0[j], vst);                           \
                 if (var_mode) {                                                             \
                     double chk[(NV) * 8];                                                   \
                     for (int j = 0; j < (NV); j++) _mm512_storeu_pd(chk + j * 8, vb0[j]);   \
                     for (int64_t k = 0; k < K; k++) if (!(chk[k] <= 1e140)) return -1;      \
                 }                                                                           \
+            } else if (HAPLA_UNLIKELY(var_mode && s == 0.0)) {                              \
+                double nb[(NV) * 8];                                                        \
+                __m512d ve = _mm512_set1_pd(e);                                             \
+                for (int j = 0; j < (NV); j++) {                                            \
+                    vb0[j] = _mm512_mul_pd(ve, vb0[j]);                                     \
+                    _mm512_storeu_pd(nb + j * 8, vb0[j]);                                   \
+                }                                                                           \
+                for (int64_t k = 0; k < K; k++)                                             \
+                    if (ob0[k] > 0.0 && p0[k] > 0.0 && nb[k] < 1e-200) return -1;           \
             } else {                                                                        \
                 __m512d ve = _mm512_set1_pd(e), vst = _mm512_set1_pd(s * tot0);             \
-                if (HAPLA_UNLIKELY(var_mode && s == 0.0)) {                                 \
-                    double ob[(NV) * 8], nb[(NV) * 8];                                      \
-                    for (int j = 0; j < (NV); j++) {                                        \
-                        _mm512_storeu_pd(ob + j * 8, vb0[j]);                               \
-                        vb0[j] = _mm512_mul_pd(ve, vv0[j]);                                 \
-                        _mm512_storeu_pd(nb + j * 8, vb0[j]);                               \
-                    }                                                                       \
-                    for (int64_t k = 0; k < K; k++)                                         \
-                        if (ob[k] > 0.0 && p0[k] > 0.0 && nb[k] < 1e-200) return -1;        \
-                } else {                                                                    \
-                    for (int j = 0; j < (NV); j++)                                          \
-                        vb0[j] = _mm512_fmadd_pd(ve, vv0[j], vst);                          \
-                }                                                                           \
+                for (int j = 0; j < (NV); j++)                                              \
+                    vb0[j] = _mm512_fmadd_pd(ve, vb0[j], vst);                              \
             }                                                                               \
             if (is1) {                                                                      \
                 if (var_mode && !isfinite(tot1)) return -1;                                 \
+                if (HAPLA_UNLIKELY(var_mode && s == 0.0))                                   \
+                    HAPLA_CHK_BWD_S0_INP_AVX512(ob1, vb1, p1, NV, K, e * inv1);             \
                 __m512d ve_sc = _mm512_set1_pd(e * inv1);                                   \
                 __m512d vst = _mm512_set1_pd((s * tot1) * inv1);                            \
                 for (int j = 0; j < (NV); j++)                                              \
-                    vb1[j] = _mm512_fmadd_pd(ve_sc, vv1[j], vst);                           \
+                    vb1[j] = _mm512_fmadd_pd(ve_sc, vb1[j], vst);                           \
                 if (var_mode) {                                                             \
                     double chk[(NV) * 8];                                                   \
                     for (int j = 0; j < (NV); j++) _mm512_storeu_pd(chk + j * 8, vb1[j]);   \
                     for (int64_t k = 0; k < K; k++) if (!(chk[k] <= 1e140)) return -1;      \
                 }                                                                           \
+            } else if (HAPLA_UNLIKELY(var_mode && s == 0.0)) {                              \
+                double nb[(NV) * 8];                                                        \
+                __m512d ve = _mm512_set1_pd(e);                                             \
+                for (int j = 0; j < (NV); j++) {                                            \
+                    vb1[j] = _mm512_mul_pd(ve, vb1[j]);                                     \
+                    _mm512_storeu_pd(nb + j * 8, vb1[j]);                                   \
+                }                                                                           \
+                for (int64_t k = 0; k < K; k++)                                             \
+                    if (ob1[k] > 0.0 && p1[k] > 0.0 && nb[k] < 1e-200) return -1;           \
             } else {                                                                        \
                 __m512d ve = _mm512_set1_pd(e), vst = _mm512_set1_pd(s * tot1);             \
-                if (HAPLA_UNLIKELY(var_mode && s == 0.0)) {                                 \
-                    double ob[(NV) * 8], nb[(NV) * 8];                                      \
-                    for (int j = 0; j < (NV); j++) {                                        \
-                        _mm512_storeu_pd(ob + j * 8, vb1[j]);                               \
-                        vb1[j] = _mm512_mul_pd(ve, vv1[j]);                                 \
-                        _mm512_storeu_pd(nb + j * 8, vb1[j]);                               \
-                    }                                                                       \
-                    for (int64_t k = 0; k < K; k++)                                         \
-                        if (ob[k] > 0.0 && p1[k] > 0.0 && nb[k] < 1e-200) return -1;        \
-                } else {                                                                    \
-                    for (int j = 0; j < (NV); j++)                                          \
-                        vb1[j] = _mm512_fmadd_pd(ve, vv1[j], vst);                          \
-                }                                                                           \
+                for (int j = 0; j < (NV); j++)                                              \
+                    vb1[j] = _mm512_fmadd_pd(ve, vb1[j], vst);                              \
             }                                                                               \
         }                                                                                   \
         if (c0 == 0) {                                                                      \
@@ -5208,14 +5194,15 @@ cdef extern from *:
     #endif
 
     #if HAPLA_NEON
-    // ARM64 NEON register-blocked diploid-pair forward for NV=2 (K<=4) and NV=4 (K<=8)
+    // ARM64 NEON register-blocked diploid-pair forward for NV=1..6 (K<=12)
     #define HAPLA_DEFINE_PAIR_FWD_NEON(NV)                                                  \
+    HAPLA_NOINLINE                                                                          \
     static int hapla_fb_pair_fwd_neon_v##NV(                                                \
         int var_mode,                                                                       \
         const uint8_t *HAPLA_RESTRICT z0, const uint8_t *HAPLA_RESTRICT z1,                 \
         const double *HAPLA_RESTRICT scaled, const int64_t *HAPLA_RESTRICT c,               \
         const uint8_t *HAPLA_RESTRICT use, int64_t beg,                                     \
-        const double *HAPLA_RESTRICT q, int64_t W, int64_t K,                               \
+        const double *HAPLA_RESTRICT q, int64_t W, int64_t K, int64_t K_pad,                \
         const double *HAPLA_RESTRICT se, const double *HAPLA_RESTRICT ss,                   \
         double *HAPLA_RESTRICT F_ckpt0, double *HAPLA_RESTRICT F_ckpt1,                     \
         double *HAPLA_RESTRICT S_ckpt0, double *HAPLA_RESTRICT S_ckpt1,                     \
@@ -5224,11 +5211,11 @@ cdef extern from *:
         double *HAPLA_RESTRICT B0_out, double *HAPLA_RESTRICT B1_out,                       \
         double *HAPLA_RESTRICT ll0_out, double *HAPLA_RESTRICT ll1_out                      \
     ) {                                                                                     \
-        const int64_t K_pad = (NV) * 2, stride = K_pad + 2;                                 \
-        double qb[(NV) * 2], ones[(NV) * 2 + 2];                                            \
+        const int64_t stride = K_pad + 2;                                                   \
+        double qb[(NV) * 2], ones[16];                                                      \
         for (int64_t k = 0; k < K; k++) { qb[k] = q[k]; ones[k] = 1.0; }                    \
-        for (int64_t k = K; k < K_pad; k++) { qb[k] = 0.0; ones[k] = 0.0; }                 \
-        ones[K_pad] = 0.0; ones[K_pad + 1] = 0.0;                                           \
+        for (int64_t k = K; k < (NV) * 2; k++) qb[k] = 0.0;                                 \
+        for (int64_t k = K; k < K_pad + 2; k++) ones[k] = 0.0;                              \
         float64x2_t vq[NV], vf0[NV], vf1[NV];                                               \
         for (int j = 0; j < (NV); j++) vq[j] = vld1q_f64(qb + j * 2);                       \
         const double *p0, *p1;                                                              \
@@ -5258,6 +5245,9 @@ cdef extern from *:
             for (int j = 0; j < (NV); j++) {                                                \
                 vst1q_f64(F_ckpt0 + j * 2, vf0[j]);                                         \
                 vst1q_f64(F_ckpt1 + j * 2, vf1[j]);                                         \
+            }                                                                               \
+            for (int64_t k = (NV) * 2; k < K_pad; k++) {                                    \
+                F_ckpt0[k] = 0.0; F_ckpt1[k] = 0.0;                                         \
             }                                                                               \
             S_ckpt0[0] = s0; S_ckpt1[0] = s1;                                               \
             CP_prev0[0] = 0.0; CP_prev1[0] = 0.0;                                           \
@@ -5336,6 +5326,7 @@ cdef extern from *:
                     vst1q_f64(fc0 + j * 2, vf0[j]);                                         \
                     vst1q_f64(fc1 + j * 2, vf1[j]);                                         \
                 }                                                                           \
+                for (int64_t k = (NV) * 2; k < K_pad; k++) { fc0[k] = 0.0; fc1[k] = 0.0; }  \
                 S_ckpt0[blk] = s0; S_ckpt1[blk] = s1;                                       \
                 CP_prev0[blk] = prev_s0; CP_prev1[blk] = prev_s1;                           \
                 RI_ckpt0[blk] = ri0_w; RI_ckpt1[blk] = ri1_w;                               \
@@ -5355,10 +5346,14 @@ cdef extern from *:
         return 0;                                                                           \
     }
 
+    HAPLA_DEFINE_PAIR_FWD_NEON(1)
     HAPLA_DEFINE_PAIR_FWD_NEON(2)
+    HAPLA_DEFINE_PAIR_FWD_NEON(3)
     HAPLA_DEFINE_PAIR_FWD_NEON(4)
+    HAPLA_DEFINE_PAIR_FWD_NEON(5)
     HAPLA_DEFINE_PAIR_FWD_NEON(6)
 
+    HAPLA_NOINLINE
     static int hapla_fb_pair_fwd_neon_gen(
         int var_mode,
         const uint8_t *HAPLA_RESTRICT z0, const uint8_t *HAPLA_RESTRICT z1,
@@ -5496,15 +5491,16 @@ cdef extern from *:
         return 0;
     }
 
-    // ARM64 NEON register-blocked chunk backward for NV=2 (K<=4) and NV=4 (K<=8)
+    // ARM64 NEON register-blocked chunk backward for NV=1..6 (K<=12)
     #define HAPLA_DEFINE_PAIR_BWD_NEON(NV)                                                  \
+    HAPLA_NOINLINE                                                                          \
     static int hapla_fb_pair_bwd_chunk_neon_v##NV(                                          \
         int var_mode,                                                                       \
         const uint8_t *HAPLA_RESTRICT z0, const uint8_t *HAPLA_RESTRICT z1,                 \
         const double *HAPLA_RESTRICT scaled, const int64_t *HAPLA_RESTRICT c,               \
         const uint8_t *HAPLA_RESTRICT use, int64_t beg,                                     \
         const double *HAPLA_RESTRICT q,                                                     \
-        int64_t c0, int64_t c1, int64_t K,                                                  \
+        int64_t c0, int64_t c1, int64_t K, int64_t K_pad,                                   \
         const double *HAPLA_RESTRICT se, const double *HAPLA_RESTRICT ss,                   \
         const double *HAPLA_RESTRICT fc0, const double *HAPLA_RESTRICT fc1,                 \
         double sc0, double sc1, double cp_prev0, double cp_prev1,                           \
@@ -5517,16 +5513,16 @@ cdef extern from *:
         uint8_t *HAPLA_RESTRICT D0, uint8_t *HAPLA_RESTRICT D1,                             \
         double *HAPLA_RESTRICT P0, double *HAPLA_RESTRICT P1                                \
     ) {                                                                                     \
-        const int64_t K_pad = (NV) * 2, stride = K_pad + 2;                                 \
+        const int64_t stride = K_pad + 2;                                                   \
         int64_t L = c1 - c0, step = var_mode ? 1 : 0;                                       \
-        double qb[(NV) * 2], ones[(NV) * 2 + 2];                                            \
+        double qb[(NV) * 2], ones[16];                                                      \
         double cp0_loc[HAPLA_PAIR_CHUNK], cp1_loc[HAPLA_PAIR_CHUNK];                        \
         int32_t rw0_loc[HAPLA_PAIR_CHUNK], rw1_loc[HAPLA_PAIR_CHUNK];                       \
         double ri0_loc[HAPLA_PAIR_CHUNK], ri1_loc[HAPLA_PAIR_CHUNK];                        \
         const double *p0_loc[HAPLA_PAIR_CHUNK], *p1_loc[HAPLA_PAIR_CHUNK];                  \
         for (int64_t k = 0; k < K; k++) { qb[k] = q[k]; ones[k] = 1.0; }                    \
-        for (int64_t k = K; k < K_pad; k++) { qb[k] = 0.0; ones[k] = 0.0; }                 \
-        ones[K_pad] = 0.0; ones[K_pad + 1] = 0.0;                                           \
+        for (int64_t k = K; k < (NV) * 2; k++) qb[k] = 0.0;                                 \
+        for (int64_t k = K; k < K_pad + 2; k++) ones[k] = 0.0;                              \
         float64x2_t vq[NV], vf0[NV], vf1[NV];                                               \
         for (int j = 0; j < (NV); j++) {                                                    \
             vq[j] = vld1q_f64(qb + j * 2);                                                  \
@@ -5587,8 +5583,9 @@ cdef extern from *:
             }                                                                               \
             cp0_loc[lw] = s0; cp1_loc[lw] = s1;                                             \
         }                                                                                   \
-        float64x2_t vb0[NV], vb1[NV], vv0[NV], vv1[NV];                                     \
+        float64x2_t vb0[NV], vb1[NV];                                                       \
         for (int j = 0; j < (NV); j++) {                                                    \
+            vq[j] = vld1q_f64(qb + j * 2);                                                  \
             vb0[j] = vld1q_f64(b0_st + j * 2);                                              \
             vb1[j] = vld1q_f64(b1_st + j * 2);                                              \
         }                                                                                   \
@@ -5603,15 +5600,20 @@ cdef extern from *:
                 p0 = p0_loc[lw]; p1 = p1_loc[lw];                                           \
                 const double *fw0 = F0_loc + lw * K_pad, *fw1 = F1_loc + lw * K_pad;        \
                 double e = se[w * step], s = ss[w * step];                                  \
+                double ob0[(NV) * 2], ob1[(NV) * 2];                                        \
+                if (HAPLA_UNLIKELY(var_mode && s == 0.0)) {                                 \
+                    HAPLA_SAVE_OB_NEON(ob0, vb0, NV);                                       \
+                    HAPLA_SAVE_OB_NEON(ob1, vb1, NV);                                       \
+                }                                                                           \
                 float64x2_t t0 = vdupq_n_f64(0.0), t1 = vdupq_n_f64(0.0);                   \
                 float64x2_t vg0[NV], vg1[NV];                                               \
                 for (int j = 0; j < (NV); j++) {                                            \
                     vg0[j] = vmulq_f64(vld1q_f64(fw0 + j * 2), vb0[j]);                     \
                     vg1[j] = vmulq_f64(vld1q_f64(fw1 + j * 2), vb1[j]);                     \
-                    vv0[j] = vmulq_f64(vld1q_f64(p0 + j * 2), vb0[j]);                      \
-                    vv1[j] = vmulq_f64(vld1q_f64(p1 + j * 2), vb1[j]);                      \
-                    t0 = vfmaq_f64(t0, vq[j], vv0[j]);                                      \
-                    t1 = vfmaq_f64(t1, vq[j], vv1[j]);                                      \
+                    vb0[j] = vmulq_f64(vld1q_f64(p0 + j * 2), vb0[j]);                      \
+                    vb1[j] = vmulq_f64(vld1q_f64(p1 + j * 2), vb1[j]);                      \
+                    t0 = vfmaq_f64(t0, vq[j], vb0[j]);                                      \
+                    t1 = vfmaq_f64(t1, vq[j], vb1[j]);                                      \
                 }                                                                           \
                 float64x2_t vm0 = vg0[0], vm1 = vg1[0];                                     \
                 for (int j = 1; j < (NV); j++) {                                            \
@@ -5638,53 +5640,53 @@ cdef extern from *:
                 if (lw > 0 && is1) nxt1 = r1 >= 0 ? rw1_loc[r1] : -1;                       \
                 if (is0) {                                                                  \
                     if (var_mode && !isfinite(tot0)) return -1;                             \
+                    if (HAPLA_UNLIKELY(var_mode && s == 0.0))                               \
+                        HAPLA_CHK_BWD_S0_INP_NEON(ob0, vb0, p0, NV, K, e * inv0);           \
                     float64x2_t ve_sc = vdupq_n_f64(e * inv0);                              \
                     float64x2_t vst = vdupq_n_f64((s * tot0) * inv0);                       \
-                    for (int j = 0; j < (NV); j++) vb0[j] = vfmaq_f64(vst, ve_sc, vv0[j]);  \
+                    for (int j = 0; j < (NV); j++) vb0[j] = vfmaq_f64(vst, ve_sc, vb0[j]);  \
                     if (var_mode) {                                                         \
                         double chk[(NV) * 2];                                               \
                         for (int j = 0; j < (NV); j++) vst1q_f64(chk + j * 2, vb0[j]);      \
                         for (int64_t k = 0; k < K; k++) if (!(chk[k] <= 1e140)) return -1;  \
                     }                                                                       \
+                } else if (HAPLA_UNLIKELY(var_mode && s == 0.0)) {                          \
+                    double nb[(NV) * 2];                                                    \
+                    float64x2_t ve = vdupq_n_f64(e);                                        \
+                    for (int j = 0; j < (NV); j++) {                                        \
+                        vb0[j] = vmulq_f64(ve, vb0[j]);                                     \
+                        vst1q_f64(nb + j * 2, vb0[j]);                                      \
+                    }                                                                       \
+                    for (int64_t k = 0; k < K; k++)                                         \
+                        if (ob0[k] > 0.0 && p0[k] > 0.0 && nb[k] < 1e-200) return -1;       \
                 } else {                                                                    \
                     float64x2_t ve = vdupq_n_f64(e), vst = vdupq_n_f64(s * tot0);           \
-                    if (HAPLA_UNLIKELY(var_mode && s == 0.0)) {                             \
-                        double ob[(NV) * 2], nb[(NV) * 2];                                  \
-                        for (int j = 0; j < (NV); j++) {                                    \
-                            vst1q_f64(ob + j * 2, vb0[j]);                                  \
-                            vb0[j] = vmulq_f64(ve, vv0[j]);                                 \
-                            vst1q_f64(nb + j * 2, vb0[j]);                                  \
-                        }                                                                   \
-                        for (int64_t k = 0; k < K; k++)                                     \
-                            if (ob[k] > 0.0 && p0[k] > 0.0 && nb[k] < 1e-200) return -1;    \
-                    } else {                                                                \
-                        for (int j = 0; j < (NV); j++) vb0[j] = vfmaq_f64(vst, ve, vv0[j]); \
-                    }                                                                       \
+                    for (int j = 0; j < (NV); j++) vb0[j] = vfmaq_f64(vst, ve, vb0[j]);     \
                 }                                                                           \
                 if (is1) {                                                                  \
                     if (var_mode && !isfinite(tot1)) return -1;                             \
+                    if (HAPLA_UNLIKELY(var_mode && s == 0.0))                               \
+                        HAPLA_CHK_BWD_S0_INP_NEON(ob1, vb1, p1, NV, K, e * inv1);           \
                     float64x2_t ve_sc = vdupq_n_f64(e * inv1);                              \
                     float64x2_t vst = vdupq_n_f64((s * tot1) * inv1);                       \
-                    for (int j = 0; j < (NV); j++) vb1[j] = vfmaq_f64(vst, ve_sc, vv1[j]);  \
+                    for (int j = 0; j < (NV); j++) vb1[j] = vfmaq_f64(vst, ve_sc, vb1[j]);  \
                     if (var_mode) {                                                         \
                         double chk[(NV) * 2];                                               \
                         for (int j = 0; j < (NV); j++) vst1q_f64(chk + j * 2, vb1[j]);      \
                         for (int64_t k = 0; k < K; k++) if (!(chk[k] <= 1e140)) return -1;  \
                     }                                                                       \
+                } else if (HAPLA_UNLIKELY(var_mode && s == 0.0)) {                          \
+                    double nb[(NV) * 2];                                                    \
+                    float64x2_t ve = vdupq_n_f64(e);                                        \
+                    for (int j = 0; j < (NV); j++) {                                        \
+                        vb1[j] = vmulq_f64(ve, vb1[j]);                                     \
+                        vst1q_f64(nb + j * 2, vb1[j]);                                      \
+                    }                                                                       \
+                    for (int64_t k = 0; k < K; k++)                                         \
+                        if (ob1[k] > 0.0 && p1[k] > 0.0 && nb[k] < 1e-200) return -1;       \
                 } else {                                                                    \
                     float64x2_t ve = vdupq_n_f64(e), vst = vdupq_n_f64(s * tot1);           \
-                    if (HAPLA_UNLIKELY(var_mode && s == 0.0)) {                             \
-                        double ob[(NV) * 2], nb[(NV) * 2];                                  \
-                        for (int j = 0; j < (NV); j++) {                                    \
-                            vst1q_f64(ob + j * 2, vb1[j]);                                  \
-                            vb1[j] = vmulq_f64(ve, vv1[j]);                                 \
-                            vst1q_f64(nb + j * 2, vb1[j]);                                  \
-                        }                                                                   \
-                        for (int64_t k = 0; k < K; k++)                                     \
-                            if (ob[k] > 0.0 && p1[k] > 0.0 && nb[k] < 1e-200) return -1;    \
-                    } else {                                                                \
-                        for (int j = 0; j < (NV); j++) vb1[j] = vfmaq_f64(vst, ve, vv1[j]); \
-                    }                                                                       \
+                    for (int j = 0; j < (NV); j++) vb1[j] = vfmaq_f64(vst, ve, vb1[j]);     \
                 }                                                                           \
             }                                                                               \
             if (c0 == 0) {                                                                  \
@@ -5720,6 +5722,11 @@ cdef extern from *:
             const double *fw0 = F0_loc + lw * K_pad, *fw1 = F1_loc + lw * K_pad;            \
             double *go0 = G0 + lw * K_pad, *go1 = G1 + lw * K_pad;                          \
             double e = se[w * step], s = ss[w * step];                                      \
+            double ob0[(NV) * 2], ob1[(NV) * 2];                                            \
+            if (HAPLA_UNLIKELY(var_mode && s == 0.0)) {                                     \
+                HAPLA_SAVE_OB_NEON(ob0, vb0, NV);                                           \
+                HAPLA_SAVE_OB_NEON(ob1, vb1, NV);                                           \
+            }                                                                               \
             int is0 = (lw > 0) ? (lw == nxt0) : (ri_c0_0 != 0.0);                           \
             double inv0 = (lw > 0) ? (is0 ? ri0_loc[r0--] : 1.0) : (is0 ? ri_c0_0 : 1.0);   \
             if (lw > 0 && is0) nxt0 = r0 >= 0 ? rw0_loc[r0] : -1;                           \
@@ -5734,10 +5741,10 @@ cdef extern from *:
             for (int j = 0; j < (NV); j++) {                                                \
                 vst1q_f64(go0 + j * 2, vmulq_f64(vld1q_f64(fw0 + j * 2), vb0[j]));          \
                 vst1q_f64(go1 + j * 2, vmulq_f64(vld1q_f64(fw1 + j * 2), vb1[j]));          \
-                vv0[j] = vmulq_f64(vld1q_f64(p0 + j * 2), vb0[j]);                          \
-                vv1[j] = vmulq_f64(vld1q_f64(p1 + j * 2), vb1[j]);                          \
-                float64x2_t qv0 = vmulq_f64(vq[j], vv0[j]);                                 \
-                float64x2_t qv1 = vmulq_f64(vq[j], vv1[j]);                                 \
+                vb0[j] = vmulq_f64(vld1q_f64(p0 + j * 2), vb0[j]);                          \
+                vb1[j] = vmulq_f64(vld1q_f64(p1 + j * 2), vb1[j]);                          \
+                float64x2_t qv0 = vmulq_f64(vq[j], vb0[j]);                                 \
+                float64x2_t qv1 = vmulq_f64(vq[j], vb1[j]);                                 \
                 t0 = vaddq_f64(t0, qv0);                                                    \
                 t1 = vaddq_f64(t1, qv1);                                                    \
                 vca0[j] = vfmaq_f64(vca0[j], vw0, qv0);                                     \
@@ -5746,53 +5753,53 @@ cdef extern from *:
             double tot0 = vaddvq_f64(t0), tot1 = vaddvq_f64(t1);                            \
             if (is0) {                                                                      \
                 if (var_mode && !isfinite(tot0)) return -1;                                 \
+                if (HAPLA_UNLIKELY(var_mode && s == 0.0))                                   \
+                    HAPLA_CHK_BWD_S0_INP_NEON(ob0, vb0, p0, NV, K, e * inv0);               \
                 float64x2_t ve_sc = vdupq_n_f64(e * inv0);                                  \
                 float64x2_t vst = vdupq_n_f64((s * tot0) * inv0);                           \
-                for (int j = 0; j < (NV); j++) vb0[j] = vfmaq_f64(vst, ve_sc, vv0[j]);      \
+                for (int j = 0; j < (NV); j++) vb0[j] = vfmaq_f64(vst, ve_sc, vb0[j]);      \
                 if (var_mode) {                                                             \
                     double chk[(NV) * 2];                                                   \
                     for (int j = 0; j < (NV); j++) vst1q_f64(chk + j * 2, vb0[j]);          \
                     for (int64_t k = 0; k < K; k++) if (!(chk[k] <= 1e140)) return -1;      \
                 }                                                                           \
+            } else if (HAPLA_UNLIKELY(var_mode && s == 0.0)) {                              \
+                double nb[(NV) * 2];                                                        \
+                float64x2_t ve = vdupq_n_f64(e);                                            \
+                for (int j = 0; j < (NV); j++) {                                            \
+                    vb0[j] = vmulq_f64(ve, vb0[j]);                                         \
+                    vst1q_f64(nb + j * 2, vb0[j]);                                          \
+                }                                                                           \
+                for (int64_t k = 0; k < K; k++)                                             \
+                    if (ob0[k] > 0.0 && p0[k] > 0.0 && nb[k] < 1e-200) return -1;           \
             } else {                                                                        \
                 float64x2_t ve = vdupq_n_f64(e), vst = vdupq_n_f64(s * tot0);               \
-                if (HAPLA_UNLIKELY(var_mode && s == 0.0)) {                                 \
-                    double ob[(NV) * 2], nb[(NV) * 2];                                      \
-                    for (int j = 0; j < (NV); j++) {                                        \
-                        vst1q_f64(ob + j * 2, vb0[j]);                                      \
-                        vb0[j] = vmulq_f64(ve, vv0[j]);                                     \
-                        vst1q_f64(nb + j * 2, vb0[j]);                                      \
-                    }                                                                       \
-                    for (int64_t k = 0; k < K; k++)                                         \
-                        if (ob[k] > 0.0 && p0[k] > 0.0 && nb[k] < 1e-200) return -1;        \
-                } else {                                                                    \
-                    for (int j = 0; j < (NV); j++) vb0[j] = vfmaq_f64(vst, ve, vv0[j]);     \
-                }                                                                           \
+                for (int j = 0; j < (NV); j++) vb0[j] = vfmaq_f64(vst, ve, vb0[j]);         \
             }                                                                               \
             if (is1) {                                                                      \
                 if (var_mode && !isfinite(tot1)) return -1;                                 \
+                if (HAPLA_UNLIKELY(var_mode && s == 0.0))                                   \
+                    HAPLA_CHK_BWD_S0_INP_NEON(ob1, vb1, p1, NV, K, e * inv1);               \
                 float64x2_t ve_sc = vdupq_n_f64(e * inv1);                                  \
                 float64x2_t vst = vdupq_n_f64((s * tot1) * inv1);                           \
-                for (int j = 0; j < (NV); j++) vb1[j] = vfmaq_f64(vst, ve_sc, vv1[j]);      \
+                for (int j = 0; j < (NV); j++) vb1[j] = vfmaq_f64(vst, ve_sc, vb1[j]);      \
                 if (var_mode) {                                                             \
                     double chk[(NV) * 2];                                                   \
                     for (int j = 0; j < (NV); j++) vst1q_f64(chk + j * 2, vb1[j]);          \
                     for (int64_t k = 0; k < K; k++) if (!(chk[k] <= 1e140)) return -1;      \
                 }                                                                           \
+            } else if (HAPLA_UNLIKELY(var_mode && s == 0.0)) {                              \
+                double nb[(NV) * 2];                                                        \
+                float64x2_t ve = vdupq_n_f64(e);                                            \
+                for (int j = 0; j < (NV); j++) {                                            \
+                    vb1[j] = vmulq_f64(ve, vb1[j]);                                         \
+                    vst1q_f64(nb + j * 2, vb1[j]);                                          \
+                }                                                                           \
+                for (int64_t k = 0; k < K; k++)                                             \
+                    if (ob1[k] > 0.0 && p1[k] > 0.0 && nb[k] < 1e-200) return -1;           \
             } else {                                                                        \
                 float64x2_t ve = vdupq_n_f64(e), vst = vdupq_n_f64(s * tot1);               \
-                if (HAPLA_UNLIKELY(var_mode && s == 0.0)) {                                 \
-                    double ob[(NV) * 2], nb[(NV) * 2];                                      \
-                    for (int j = 0; j < (NV); j++) {                                        \
-                        vst1q_f64(ob + j * 2, vb1[j]);                                      \
-                        vb1[j] = vmulq_f64(ve, vv1[j]);                                     \
-                        vst1q_f64(nb + j * 2, vb1[j]);                                      \
-                    }                                                                       \
-                    for (int64_t k = 0; k < K; k++)                                         \
-                        if (ob[k] > 0.0 && p1[k] > 0.0 && nb[k] < 1e-200) return -1;        \
-                } else {                                                                    \
-                    for (int j = 0; j < (NV); j++) vb1[j] = vfmaq_f64(vst, ve, vv1[j]);     \
-                }                                                                           \
+                for (int j = 0; j < (NV); j++) vb1[j] = vfmaq_f64(vst, ve, vb1[j]);         \
             }                                                                               \
         }                                                                                   \
         if (c0 == 0) {                                                                      \
@@ -5817,9 +5824,14 @@ cdef extern from *:
         return 0;                                                                           \
     }
 
+    HAPLA_DEFINE_PAIR_BWD_NEON(1)
     HAPLA_DEFINE_PAIR_BWD_NEON(2)
+    HAPLA_DEFINE_PAIR_BWD_NEON(3)
     HAPLA_DEFINE_PAIR_BWD_NEON(4)
+    HAPLA_DEFINE_PAIR_BWD_NEON(5)
+    HAPLA_DEFINE_PAIR_BWD_NEON(6)
 
+    HAPLA_NOINLINE
     static int hapla_fb_pair_bwd_chunk_neon_gen(
         int var_mode,
         const uint8_t *HAPLA_RESTRICT z0, const uint8_t *HAPLA_RESTRICT z1,
@@ -5943,6 +5955,8 @@ cdef extern from *:
                 if (lw > 0 && is1) nxt1 = r1 >= 0 ? rw1_loc[r1] : -1;
                 if (is0) {
                     if (var_mode && !isfinite(tot0)) return -1;
+                    if (HAPLA_UNLIKELY(var_mode && s == 0.0))
+                        HAPLA_CHK_BWD_S0_ARR(b0, v0, p0, K, e * inv0);
                     float64x2_t ve_sc = vdupq_n_f64(e * inv0);
                     float64x2_t vst = vdupq_n_f64((s * tot0) * inv0);
                     for (int64_t k = 0; k < K_pad; k += 2)
@@ -5963,6 +5977,8 @@ cdef extern from *:
                 }
                 if (is1) {
                     if (var_mode && !isfinite(tot1)) return -1;
+                    if (HAPLA_UNLIKELY(var_mode && s == 0.0))
+                        HAPLA_CHK_BWD_S0_ARR(b1, v1, p1, K, e * inv1);
                     float64x2_t ve_sc = vdupq_n_f64(e * inv1);
                     float64x2_t vst = vdupq_n_f64((s * tot1) * inv1);
                     for (int64_t k = 0; k < K_pad; k += 2)
@@ -6027,6 +6043,8 @@ cdef extern from *:
             double tot0 = vaddvq_f64(t0), tot1 = vaddvq_f64(t1);
             if (is0) {
                 if (var_mode && !isfinite(tot0)) return -1;
+                if (HAPLA_UNLIKELY(var_mode && s == 0.0))
+                    HAPLA_CHK_BWD_S0_ARR(b0, v0, p0, K, e * inv0);
                 float64x2_t ve_sc = vdupq_n_f64(e * inv0);
                 float64x2_t vst = vdupq_n_f64((s * tot0) * inv0);
                 for (int64_t k = 0; k < K_pad; k += 2)
@@ -6047,6 +6065,8 @@ cdef extern from *:
             }
             if (is1) {
                 if (var_mode && !isfinite(tot1)) return -1;
+                if (HAPLA_UNLIKELY(var_mode && s == 0.0))
+                    HAPLA_CHK_BWD_S0_ARR(b1, v1, p1, K, e * inv1);
                 float64x2_t ve_sc = vdupq_n_f64(e * inv1);
                 float64x2_t vst = vdupq_n_f64((s * tot1) * inv1);
                 for (int64_t k = 0; k < K_pad; k += 2)
@@ -6124,18 +6144,33 @@ cdef extern from *:
                 RI_ckpt0, RI_ckpt1, B0_out, B1_out, ll0_out, ll1_out);
         }
         #elif HAPLA_NEON
-        if (K_pad == 4) return hapla_fb_pair_fwd_neon_v2(
-            var_mode, z0, z1, scaled, c, use, beg, q, W, K, se, ss,
-            F_ckpt0, F_ckpt1, S_ckpt0, S_ckpt1, CP_prev0, CP_prev1,
-            RI_ckpt0, RI_ckpt1, B0_out, B1_out, ll0_out, ll1_out);
-        if (K_pad == 8) return hapla_fb_pair_fwd_neon_v4(
-            var_mode, z0, z1, scaled, c, use, beg, q, W, K, se, ss,
-            F_ckpt0, F_ckpt1, S_ckpt0, S_ckpt1, CP_prev0, CP_prev1,
-            RI_ckpt0, RI_ckpt1, B0_out, B1_out, ll0_out, ll1_out);
-        if (K_pad == 12) return hapla_fb_pair_fwd_neon_v6(
-            var_mode, z0, z1, scaled, c, use, beg, q, W, K, se, ss,
-            F_ckpt0, F_ckpt1, S_ckpt0, S_ckpt1, CP_prev0, CP_prev1,
-            RI_ckpt0, RI_ckpt1, B0_out, B1_out, ll0_out, ll1_out);
+        if (K >= 2 && K <= 12) {
+            int64_t nv = (K + 1) >> 1;
+            if (nv == 1) return hapla_fb_pair_fwd_neon_v1(
+                var_mode, z0, z1, scaled, c, use, beg, q, W, K, K_pad, se, ss,
+                F_ckpt0, F_ckpt1, S_ckpt0, S_ckpt1, CP_prev0, CP_prev1,
+                RI_ckpt0, RI_ckpt1, B0_out, B1_out, ll0_out, ll1_out);
+            if (nv == 2) return hapla_fb_pair_fwd_neon_v2(
+                var_mode, z0, z1, scaled, c, use, beg, q, W, K, K_pad, se, ss,
+                F_ckpt0, F_ckpt1, S_ckpt0, S_ckpt1, CP_prev0, CP_prev1,
+                RI_ckpt0, RI_ckpt1, B0_out, B1_out, ll0_out, ll1_out);
+            if (nv == 3) return hapla_fb_pair_fwd_neon_v3(
+                var_mode, z0, z1, scaled, c, use, beg, q, W, K, K_pad, se, ss,
+                F_ckpt0, F_ckpt1, S_ckpt0, S_ckpt1, CP_prev0, CP_prev1,
+                RI_ckpt0, RI_ckpt1, B0_out, B1_out, ll0_out, ll1_out);
+            if (nv == 4) return hapla_fb_pair_fwd_neon_v4(
+                var_mode, z0, z1, scaled, c, use, beg, q, W, K, K_pad, se, ss,
+                F_ckpt0, F_ckpt1, S_ckpt0, S_ckpt1, CP_prev0, CP_prev1,
+                RI_ckpt0, RI_ckpt1, B0_out, B1_out, ll0_out, ll1_out);
+            if (nv == 5) return hapla_fb_pair_fwd_neon_v5(
+                var_mode, z0, z1, scaled, c, use, beg, q, W, K, K_pad, se, ss,
+                F_ckpt0, F_ckpt1, S_ckpt0, S_ckpt1, CP_prev0, CP_prev1,
+                RI_ckpt0, RI_ckpt1, B0_out, B1_out, ll0_out, ll1_out);
+            return hapla_fb_pair_fwd_neon_v6(
+                var_mode, z0, z1, scaled, c, use, beg, q, W, K, K_pad, se, ss,
+                F_ckpt0, F_ckpt1, S_ckpt0, S_ckpt1, CP_prev0, CP_prev1,
+                RI_ckpt0, RI_ckpt1, B0_out, B1_out, ll0_out, ll1_out);
+        }
         return hapla_fb_pair_fwd_neon_gen(
             var_mode, z0, z1, scaled, c, use, beg, q, W, K, K_pad, se, ss,
             F_ckpt0, F_ckpt1, S_ckpt0, S_ckpt1, CP_prev0, CP_prev1,
@@ -6198,14 +6233,33 @@ cdef extern from *:
                 b0, b1, ca0, ca1, F0_loc, F1_loc, G0, G1, c0_out, c1_out, D0, D1, P0, P1);
         }
         #elif HAPLA_NEON
-        if (K_pad == 4) return hapla_fb_pair_bwd_chunk_neon_v2(
-            var_mode, z0, z1, scaled, c, use, beg, q, c0, c1, K, se, ss,
-            fc0, fc1, sc0, sc1, cp_prev0, cp_prev1, ri_c0_0, ri_c0_1,
-            b0, b1, ca0, ca1, F0_loc, F1_loc, G0, G1, c0_out, c1_out, D0, D1, P0, P1);
-        if (K_pad == 8) return hapla_fb_pair_bwd_chunk_neon_v4(
-            var_mode, z0, z1, scaled, c, use, beg, q, c0, c1, K, se, ss,
-            fc0, fc1, sc0, sc1, cp_prev0, cp_prev1, ri_c0_0, ri_c0_1,
-            b0, b1, ca0, ca1, F0_loc, F1_loc, G0, G1, c0_out, c1_out, D0, D1, P0, P1);
+        if (K >= 2 && K <= 12) {
+            int64_t nv = (K + 1) >> 1;
+            if (nv == 1) return hapla_fb_pair_bwd_chunk_neon_v1(
+                var_mode, z0, z1, scaled, c, use, beg, q, c0, c1, K, K_pad, se, ss,
+                fc0, fc1, sc0, sc1, cp_prev0, cp_prev1, ri_c0_0, ri_c0_1,
+                b0, b1, ca0, ca1, F0_loc, F1_loc, G0, G1, c0_out, c1_out, D0, D1, P0, P1);
+            if (nv == 2) return hapla_fb_pair_bwd_chunk_neon_v2(
+                var_mode, z0, z1, scaled, c, use, beg, q, c0, c1, K, K_pad, se, ss,
+                fc0, fc1, sc0, sc1, cp_prev0, cp_prev1, ri_c0_0, ri_c0_1,
+                b0, b1, ca0, ca1, F0_loc, F1_loc, G0, G1, c0_out, c1_out, D0, D1, P0, P1);
+            if (nv == 3) return hapla_fb_pair_bwd_chunk_neon_v3(
+                var_mode, z0, z1, scaled, c, use, beg, q, c0, c1, K, K_pad, se, ss,
+                fc0, fc1, sc0, sc1, cp_prev0, cp_prev1, ri_c0_0, ri_c0_1,
+                b0, b1, ca0, ca1, F0_loc, F1_loc, G0, G1, c0_out, c1_out, D0, D1, P0, P1);
+            if (nv == 4) return hapla_fb_pair_bwd_chunk_neon_v4(
+                var_mode, z0, z1, scaled, c, use, beg, q, c0, c1, K, K_pad, se, ss,
+                fc0, fc1, sc0, sc1, cp_prev0, cp_prev1, ri_c0_0, ri_c0_1,
+                b0, b1, ca0, ca1, F0_loc, F1_loc, G0, G1, c0_out, c1_out, D0, D1, P0, P1);
+            if (nv == 5) return hapla_fb_pair_bwd_chunk_neon_v5(
+                var_mode, z0, z1, scaled, c, use, beg, q, c0, c1, K, K_pad, se, ss,
+                fc0, fc1, sc0, sc1, cp_prev0, cp_prev1, ri_c0_0, ri_c0_1,
+                b0, b1, ca0, ca1, F0_loc, F1_loc, G0, G1, c0_out, c1_out, D0, D1, P0, P1);
+            return hapla_fb_pair_bwd_chunk_neon_v6(
+                var_mode, z0, z1, scaled, c, use, beg, q, c0, c1, K, K_pad, se, ss,
+                fc0, fc1, sc0, sc1, cp_prev0, cp_prev1, ri_c0_0, ri_c0_1,
+                b0, b1, ca0, ca1, F0_loc, F1_loc, G0, G1, c0_out, c1_out, D0, D1, P0, P1);
+        }
         return hapla_fb_pair_bwd_chunk_neon_gen(
             var_mode, z0, z1, scaled, c, use, beg, q, c0, c1, K, K_pad, se, ss,
             fc0, fc1, sc0, sc1, cp_prev0, cp_prev1, ri_c0_0, ri_c0_1,
@@ -6254,12 +6308,2670 @@ cdef extern from *:
                 NULL, NULL, NULL, NULL, D0, D1, P0, P1
             ) < 0) return -1;
         }
-        *ll0_out += ll0;
-        *ll1_out += ll1;
+        if (ll0_out != NULL) *ll0_out += ll0;
+        if (ll1_out != NULL) *ll1_out += ll1;
         return 0;
     }
 
-    // Sequential-haplotype scatter from G_chunk/G_tile into countP over [w0, w1)
+    // Complete checkpointed diploid-pair posterior pass writing W x G_stride buffers
+    static inline int hapla_fb_pair_posteriors(
+        int var_mode,
+        const uint8_t *HAPLA_RESTRICT z0, const uint8_t *HAPLA_RESTRICT z1,
+        const double *HAPLA_RESTRICT scaled, const int64_t *HAPLA_RESTRICT c,
+        const uint8_t *HAPLA_RESTRICT use, int64_t beg,
+        const double *HAPLA_RESTRICT q, int64_t W, int64_t K, int64_t K_pad,
+        const double *HAPLA_RESTRICT se, const double *HAPLA_RESTRICT ss,
+        double *HAPLA_RESTRICT F_ckpt0, double *HAPLA_RESTRICT F_ckpt1,
+        double *HAPLA_RESTRICT S_ckpt0, double *HAPLA_RESTRICT S_ckpt1,
+        double *HAPLA_RESTRICT CP_prev0, double *HAPLA_RESTRICT CP_prev1,
+        double *HAPLA_RESTRICT RI_ckpt0, double *HAPLA_RESTRICT RI_ckpt1,
+        double *HAPLA_RESTRICT F0_loc, double *HAPLA_RESTRICT F1_loc,
+        double *HAPLA_RESTRICT G0_loc, double *HAPLA_RESTRICT G1_loc,
+        double *HAPLA_RESTRICT G0_out, double *HAPLA_RESTRICT G1_out, int64_t G_stride,
+        double *HAPLA_RESTRICT ll0_out, double *HAPLA_RESTRICT ll1_out
+    ) {
+        double b0[260], b1[260], ca0[260], ca1[260], c0_d[260], c1_d[260];
+        double ll0 = 0.0, ll1 = 0.0;
+        if (hapla_fb_pair_fwd(
+            var_mode, z0, z1, scaled, c, use, beg, q, W, K, K_pad, se, ss,
+            F_ckpt0, F_ckpt1, S_ckpt0, S_ckpt1, CP_prev0, CP_prev1,
+            RI_ckpt0, RI_ckpt1, b0, b1, &ll0, &ll1
+        ) < 0) return -1;
+        memset(ca0, 0, (size_t)K_pad * sizeof(double));
+        memset(ca1, 0, (size_t)K_pad * sizeof(double));
+        memset(c0_d, 0, (size_t)K * sizeof(double));
+        memset(c1_d, 0, (size_t)K * sizeof(double));
+        int64_t n_chk = (W + HAPLA_PAIR_CHUNK - 1) / HAPLA_PAIR_CHUNK;
+        for (int64_t blk = n_chk - 1; blk >= 0; blk--) {
+            int64_t c0 = blk * HAPLA_PAIR_CHUNK;
+            int64_t c1 = c0 + HAPLA_PAIR_CHUNK;
+            if (c1 > W) c1 = W;
+            double *g0_dst = (G_stride == K_pad) ? (G0_out + c0 * G_stride) : G0_loc;
+            double *g1_dst = (G_stride == K_pad) ? (G1_out + c0 * G_stride) : G1_loc;
+            if (hapla_fb_pair_bwd_chunk(
+                var_mode, z0, z1, scaled, c, use, beg, q, c0, c1, K, K_pad, se, ss,
+                F_ckpt0 + blk * K_pad, F_ckpt1 + blk * K_pad,
+                S_ckpt0[blk], S_ckpt1[blk], CP_prev0[blk], CP_prev1[blk],
+                RI_ckpt0[blk], RI_ckpt1[blk],
+                b0, b1, ca0, ca1, F0_loc, F1_loc,
+                g0_dst, g1_dst, c0_d, c1_d, NULL, NULL, NULL, NULL
+            ) < 0) return -1;
+            if (G_stride != K_pad) {
+                int64_t L = c1 - c0;
+                for (int64_t lw = 0; lw < L; lw++) {
+                    memcpy(G0_out + (c0 + lw) * G_stride, G0_loc + lw * K_pad, (size_t)K * sizeof(double));
+                    memcpy(G1_out + (c0 + lw) * G_stride, G1_loc + lw * K_pad, (size_t)K * sizeof(double));
+                }
+            }
+        }
+        if (ll0_out != NULL) *ll0_out += ll0;
+        if (ll1_out != NULL) *ll1_out += ll1;
+        return 0;
+    }
+
+    static inline int hapla_pair_eligible(const double *q, int64_t K, double lamin) {
+        double qm = 1.0;
+        for (int64_t k = 0; k < K; k++) {
+            if (q[k] <= 0.0) return 0;
+            if (q[k] < qm) qm = q[k];
+        }
+        return (log(qm) + lamin) >= -160.0;
+    }
+
+    // Two-pass full-F diploid-pair forward-backward (MAP decode, posteriors, or refine)
+    // Writes ll0_out/ll1_out and cq_out only after both forward and backward succeed
+    HAPLA_NOINLINE
+    static int hapla_fb_pair_full_base(
+        int var_mode,
+        const uint8_t *HAPLA_RESTRICT z0, const uint8_t *HAPLA_RESTRICT z1,
+        const double *HAPLA_RESTRICT scaled, const int64_t *HAPLA_RESTRICT c,
+        const uint8_t *HAPLA_RESTRICT use, int64_t beg,
+        const double *HAPLA_RESTRICT q, int64_t W, int64_t K, int64_t K_pad,
+        const double *HAPLA_RESTRICT se, const double *HAPLA_RESTRICT ss,
+        double *HAPLA_RESTRICT F0_full, double *HAPLA_RESTRICT F1_full,
+        double *HAPLA_RESTRICT cp0_full, double *HAPLA_RESTRICT cp1_full,
+        int32_t *HAPLA_RESTRICT rw0_full, int32_t *HAPLA_RESTRICT rw1_full,
+        double *HAPLA_RESTRICT ri0_full, double *HAPLA_RESTRICT ri1_full,
+        double *HAPLA_RESTRICT G0, double *HAPLA_RESTRICT G1,
+        double *HAPLA_RESTRICT cq_out,
+        uint8_t *HAPLA_RESTRICT D0, uint8_t *HAPLA_RESTRICT D1,
+        double *HAPLA_RESTRICT P0, double *HAPLA_RESTRICT P1,
+        double *HAPLA_RESTRICT ll0_out, double *HAPLA_RESTRICT ll1_out
+    ) {
+        double ql[256], f0[256], f1[256], b0[256], b1[256], v0[256], v1[256], ones[260];
+        int64_t stride = K_pad + 2, step = var_mode ? 1 : 0;
+        for (int64_t k = 0; k < K; k++) { ql[k] = q[k]; ones[k] = 1.0; }
+        for (int64_t k = K; k < K_pad; k++) { ql[k] = 0.0; ones[k] = 0.0; }
+        ones[K_pad] = 0.0; ones[K_pad + 1] = 0.0;
+        const double *p0, *p1;
+        HAPLA_PAIR_RESOLVE(beg, p0, p1);
+        double sh0 = p0[K_pad], sh1 = p1[K_pad];
+        double s0 = 0.0, s1 = 0.0;
+        for (int64_t k = 0; k < K; k++) {
+            double qk = ql[k];
+            double t0 = p0[k] * qk; f0[k] = t0; s0 += t0;
+            double t1 = p1[k] * qk; f1[k] = t1; s1 += t1;
+        }
+        if (!(s0 >= 1e-140) || !(s1 >= 1e-140)) return -1;
+        double ll0 = 0.0, ll1 = 0.0;
+        if (!(s0 >= 1e-50)) {
+            double inv = 1.0 / s0; ll0 = log(s0); s0 = 1.0;
+            for (int64_t k = 0; k < K; k++) f0[k] *= inv;
+        }
+        if (!(s1 >= 1e-50)) {
+            double inv = 1.0 / s1; ll1 = log(s1); s1 = 1.0;
+            for (int64_t k = 0; k < K; k++) f1[k] *= inv;
+        }
+        for (int64_t k = 0; k < K; k++) { F0_full[k] = f0[k]; F1_full[k] = f1[k]; }
+        if (cp0_full != NULL) { cp0_full[0] = s0; cp1_full[0] = s1; }
+        int32_t nr0 = 0, nr1 = 0;
+        for (int64_t w = 1; w < W; w++) {
+            HAPLA_PAIR_RESOLVE(beg + w, p0, p1);
+            sh0 += p0[K_pad]; sh1 += p1[K_pad];
+            double e = se[w * step], s = ss[w * step];
+            double ss0 = s * s0, ss1 = s * s1, ns0 = 0.0, ns1 = 0.0;
+            if (HAPLA_UNLIKELY(s == 0.0)) {
+                if (p0[K_pad + 1] > 200.0 || p1[K_pad + 1] > 200.0) return -1;
+                if (w == 1 || ss[(w - 1) * step] > 0.0) {
+                    const double *pp0, *pp1;
+                    HAPLA_PAIR_RESOLVE(beg + w - 1, pp0, pp1);
+                    if (pp0[K_pad + 1] > 200.0 || pp1[K_pad + 1] > 200.0) return -1;
+                }
+                for (int64_t k = 0; k < K; k++) {
+                    double u0 = e * f0[k], t0 = p0[k] * u0;
+                    double u1 = e * f1[k], t1 = p1[k] * u1;
+                    if ((u0 > 0.0 && p0[k] > 0.0 && t0 < 1e-200)
+                        || (u1 > 0.0 && p1[k] > 0.0 && t1 < 1e-200)) return -1;
+                    f0[k] = t0; ns0 += t0; f1[k] = t1; ns1 += t1;
+                }
+            } else {
+                for (int64_t k = 0; k < K; k++) {
+                    double qk = ql[k];
+                    double t0 = p0[k] * (e * f0[k] + ss0 * qk);
+                    double t1 = p1[k] * (e * f1[k] + ss1 * qk);
+                    f0[k] = t0; ns0 += t0; f1[k] = t1; ns1 += t1;
+                }
+            }
+            s0 = ns0; s1 = ns1;
+            if (!(s0 >= 1e-50)) {
+                if (!(s0 >= 1e-140)) return -1;
+                double inv = 1.0 / s0; ll0 += log(s0); s0 = 1.0;
+                ri0_full[nr0] = inv; rw0_full[nr0++] = (int32_t)w;
+                for (int64_t k = 0; k < K; k++) f0[k] *= inv;
+            }
+            if (!(s1 >= 1e-50)) {
+                if (!(s1 >= 1e-140)) return -1;
+                double inv = 1.0 / s1; ll1 += log(s1); s1 = 1.0;
+                ri1_full[nr1] = inv; rw1_full[nr1++] = (int32_t)w;
+                for (int64_t k = 0; k < K; k++) f1[k] *= inv;
+            }
+            double *fw0 = F0_full + w * K_pad, *fw1 = F1_full + w * K_pad;
+            for (int64_t k = 0; k < K; k++) { fw0[k] = f0[k]; fw1[k] = f1[k]; }
+            if (cp0_full != NULL) { cp0_full[w] = s0; cp1_full[w] = s1; }
+        }
+        double r0 = sh0 + (ll0 + log(s0)), r1 = sh1 + (ll1 + log(s1));
+        if (!isfinite(r0) || !isfinite(r1)) return -1;
+        double ie0 = 1.0 / s0, ie1 = 1.0 / s1;
+        for (int64_t k = 0; k < K; k++) { b0[k] = ie0; b1[k] = ie1; }
+        int32_t ri0 = nr0 - 1, ri1 = nr1 - 1;
+        int32_t nxt0 = ri0 >= 0 ? rw0_full[ri0] : -1;
+        int32_t nxt1 = ri1 >= 0 ? rw1_full[ri1] : -1;
+        if (D0 != NULL) {
+            for (int64_t w = W - 1; w >= 1; w--) {
+                HAPLA_PAIR_RESOLVE(beg + w, p0, p1);
+                const double *fw0 = F0_full + w * K_pad, *fw1 = F1_full + w * K_pad;
+                double e = se[w * step], s = ss[w * step];
+                double best0 = fw0[0] * b0[0], best1 = fw1[0] * b1[0];
+                int64_t dst0 = 0, dst1 = 0;
+                double tot0 = 0.0, tot1 = 0.0;
+                for (int64_t k = 0; k < K; k++) {
+                    double qk = ql[k];
+                    double g0 = fw0[k] * b0[k];
+                    if (k > 0 && g0 > best0) { best0 = g0; dst0 = k; }
+                    double vk0 = p0[k] * b0[k]; v0[k] = vk0; tot0 += qk * vk0;
+                    double g1 = fw1[k] * b1[k];
+                    if (k > 0 && g1 > best1) { best1 = g1; dst1 = k; }
+                    double vk1 = p1[k] * b1[k]; v1[k] = vk1; tot1 += qk * vk1;
+                }
+                D0[w] = (uint8_t)dst0; D1[w] = (uint8_t)dst1;
+                if (P0 != NULL) { P0[w] = best0; P1[w] = best1; }
+                int is0 = (w == nxt0), is1 = (w == nxt1);
+                double inv0 = is0 ? ri0_full[ri0--] : 1.0;
+                if (is0) nxt0 = ri0 >= 0 ? rw0_full[ri0] : -1;
+                double inv1 = is1 ? ri1_full[ri1--] : 1.0;
+                if (is1) nxt1 = ri1 >= 0 ? rw1_full[ri1] : -1;
+                if (is0) {
+                    if (var_mode && !isfinite(tot0)) return -1;
+                    if (HAPLA_UNLIKELY(var_mode && s == 0.0))
+                        HAPLA_CHK_BWD_S0_ARR(b0, v0, p0, K, e * inv0);
+                    double e_sc = e * inv0, st_sc = (s * tot0) * inv0;
+                    for (int64_t k = 0; k < K; k++) {
+                        double bk = e_sc * v0[k] + st_sc;
+                        if (var_mode && !(bk <= 1e140)) return -1;
+                        b0[k] = bk;
+                    }
+                } else if (HAPLA_UNLIKELY(var_mode && s == 0.0)) {
+                    for (int64_t k = 0; k < K; k++) {
+                        double bk = e * v0[k];
+                        if (b0[k] > 0.0 && p0[k] > 0.0 && bk < 1e-200) return -1;
+                        b0[k] = bk;
+                    }
+                } else {
+                    double st = s * tot0;
+                    for (int64_t k = 0; k < K; k++) b0[k] = e * v0[k] + st;
+                }
+                if (is1) {
+                    if (var_mode && !isfinite(tot1)) return -1;
+                    if (HAPLA_UNLIKELY(var_mode && s == 0.0))
+                        HAPLA_CHK_BWD_S0_ARR(b1, v1, p1, K, e * inv1);
+                    double e_sc = e * inv1, st_sc = (s * tot1) * inv1;
+                    for (int64_t k = 0; k < K; k++) {
+                        double bk = e_sc * v1[k] + st_sc;
+                        if (var_mode && !(bk <= 1e140)) return -1;
+                        b1[k] = bk;
+                    }
+                } else if (HAPLA_UNLIKELY(var_mode && s == 0.0)) {
+                    for (int64_t k = 0; k < K; k++) {
+                        double bk = e * v1[k];
+                        if (b1[k] > 0.0 && p1[k] > 0.0 && bk < 1e-200) return -1;
+                        b1[k] = bk;
+                    }
+                } else {
+                    double st = s * tot1;
+                    for (int64_t k = 0; k < K; k++) b1[k] = e * v1[k] + st;
+                }
+            }
+            double best0 = F0_full[0] * b0[0], best1 = F1_full[0] * b1[0];
+            int64_t dst0 = 0, dst1 = 0;
+            for (int64_t k = 1; k < K; k++) {
+                double g0 = F0_full[k] * b0[k]; if (g0 > best0) { best0 = g0; dst0 = k; }
+                double g1 = F1_full[k] * b1[k]; if (g1 > best1) { best1 = g1; dst1 = k; }
+            }
+            D0[0] = (uint8_t)dst0; D1[0] = (uint8_t)dst1;
+            if (P0 != NULL) { P0[0] = best0; P1[0] = best1; }
+        } else if (cq_out == NULL) {
+            for (int64_t w = W - 1; w >= 1; w--) {
+                HAPLA_PAIR_RESOLVE(beg + w, p0, p1);
+                const double *fw0 = F0_full + w * K_pad, *fw1 = F1_full + w * K_pad;
+                double *go0 = G0 + w * K, *go1 = G1 + w * K;
+                double e = se[w * step], s = ss[w * step];
+                double tot0 = 0.0, tot1 = 0.0;
+                for (int64_t k = 0; k < K; k++) {
+                    double qk = ql[k];
+                    go0[k] = fw0[k] * b0[k];
+                    double vk0 = p0[k] * b0[k]; v0[k] = vk0; tot0 += qk * vk0;
+                    go1[k] = fw1[k] * b1[k];
+                    double vk1 = p1[k] * b1[k]; v1[k] = vk1; tot1 += qk * vk1;
+                }
+                int is0 = (w == nxt0), is1 = (w == nxt1);
+                double inv0 = is0 ? ri0_full[ri0--] : 1.0;
+                if (is0) nxt0 = ri0 >= 0 ? rw0_full[ri0] : -1;
+                double inv1 = is1 ? ri1_full[ri1--] : 1.0;
+                if (is1) nxt1 = ri1 >= 0 ? rw1_full[ri1] : -1;
+                if (is0) {
+                    if (var_mode && !isfinite(tot0)) return -1;
+                    if (HAPLA_UNLIKELY(var_mode && s == 0.0))
+                        HAPLA_CHK_BWD_S0_ARR(b0, v0, p0, K, e * inv0);
+                    double e_sc = e * inv0, st_sc = (s * tot0) * inv0;
+                    for (int64_t k = 0; k < K; k++) {
+                        double bk = e_sc * v0[k] + st_sc;
+                        if (var_mode && !(bk <= 1e140)) return -1;
+                        b0[k] = bk;
+                    }
+                } else if (HAPLA_UNLIKELY(var_mode && s == 0.0)) {
+                    for (int64_t k = 0; k < K; k++) {
+                        double bk = e * v0[k];
+                        if (b0[k] > 0.0 && p0[k] > 0.0 && bk < 1e-200) return -1;
+                        b0[k] = bk;
+                    }
+                } else {
+                    double st = s * tot0;
+                    for (int64_t k = 0; k < K; k++) b0[k] = e * v0[k] + st;
+                }
+                if (is1) {
+                    if (var_mode && !isfinite(tot1)) return -1;
+                    if (HAPLA_UNLIKELY(var_mode && s == 0.0))
+                        HAPLA_CHK_BWD_S0_ARR(b1, v1, p1, K, e * inv1);
+                    double e_sc = e * inv1, st_sc = (s * tot1) * inv1;
+                    for (int64_t k = 0; k < K; k++) {
+                        double bk = e_sc * v1[k] + st_sc;
+                        if (var_mode && !(bk <= 1e140)) return -1;
+                        b1[k] = bk;
+                    }
+                } else if (HAPLA_UNLIKELY(var_mode && s == 0.0)) {
+                    for (int64_t k = 0; k < K; k++) {
+                        double bk = e * v1[k];
+                        if (b1[k] > 0.0 && p1[k] > 0.0 && bk < 1e-200) return -1;
+                        b1[k] = bk;
+                    }
+                } else {
+                    double st = s * tot1;
+                    for (int64_t k = 0; k < K; k++) b1[k] = e * v1[k] + st;
+                }
+            }
+            for (int64_t k = 0; k < K; k++) {
+                G0[k] = F0_full[k] * b0[k]; G1[k] = F1_full[k] * b1[k];
+            }
+        } else {
+            double ca0[256], ca1[256];
+            for (int64_t k = 0; k < K; k++) { ca0[k] = 0.0; ca1[k] = 0.0; }
+            for (int64_t w = W - 1; w >= 1; w--) {
+                HAPLA_PAIR_RESOLVE(beg + w, p0, p1);
+                const double *fw0 = F0_full + w * K_pad, *fw1 = F1_full + w * K_pad;
+                double *go0 = G0 + w * K, *go1 = G1 + w * K;
+                double e = se[w * step], s = ss[w * step];
+                int is0 = (w == nxt0), is1 = (w == nxt1);
+                double inv0 = is0 ? ri0_full[ri0--] : 1.0;
+                if (is0) nxt0 = ri0 >= 0 ? rw0_full[ri0] : -1;
+                double inv1 = is1 ? ri1_full[ri1--] : 1.0;
+                if (is1) nxt1 = ri1 >= 0 ? rw1_full[ri1] : -1;
+                double wsc0 = is0 ? ((s * cp0_full[w - 1]) * inv0) : (s * cp0_full[w - 1]);
+                double wsc1 = is1 ? ((s * cp1_full[w - 1]) * inv1) : (s * cp1_full[w - 1]);
+                double tot0 = 0.0, tot1 = 0.0;
+                for (int64_t k = 0; k < K; k++) {
+                    double qk = ql[k];
+                    go0[k] = fw0[k] * b0[k];
+                    double vk0 = p0[k] * b0[k]; v0[k] = vk0;
+                    double qvk0 = qk * vk0; tot0 += qvk0; ca0[k] += wsc0 * qvk0;
+                    go1[k] = fw1[k] * b1[k];
+                    double vk1 = p1[k] * b1[k]; v1[k] = vk1;
+                    double qvk1 = qk * vk1; tot1 += qvk1; ca1[k] += wsc1 * qvk1;
+                }
+                if (is0) {
+                    if (var_mode && !isfinite(tot0)) return -1;
+                    if (HAPLA_UNLIKELY(var_mode && s == 0.0))
+                        HAPLA_CHK_BWD_S0_ARR(b0, v0, p0, K, e * inv0);
+                    double e_sc = e * inv0, st_sc = (s * tot0) * inv0;
+                    for (int64_t k = 0; k < K; k++) {
+                        double bk = e_sc * v0[k] + st_sc;
+                        if (var_mode && !(bk <= 1e140)) return -1;
+                        b0[k] = bk;
+                    }
+                } else if (HAPLA_UNLIKELY(var_mode && s == 0.0)) {
+                    for (int64_t k = 0; k < K; k++) {
+                        double bk = e * v0[k];
+                        if (b0[k] > 0.0 && p0[k] > 0.0 && bk < 1e-200) return -1;
+                        b0[k] = bk;
+                    }
+                } else {
+                    double st = s * tot0;
+                    for (int64_t k = 0; k < K; k++) b0[k] = e * v0[k] + st;
+                }
+                if (is1) {
+                    if (var_mode && !isfinite(tot1)) return -1;
+                    if (HAPLA_UNLIKELY(var_mode && s == 0.0))
+                        HAPLA_CHK_BWD_S0_ARR(b1, v1, p1, K, e * inv1);
+                    double e_sc = e * inv1, st_sc = (s * tot1) * inv1;
+                    for (int64_t k = 0; k < K; k++) {
+                        double bk = e_sc * v1[k] + st_sc;
+                        if (var_mode && !(bk <= 1e140)) return -1;
+                        b1[k] = bk;
+                    }
+                } else if (HAPLA_UNLIKELY(var_mode && s == 0.0)) {
+                    for (int64_t k = 0; k < K; k++) {
+                        double bk = e * v1[k];
+                        if (b1[k] > 0.0 && p1[k] > 0.0 && bk < 1e-200) return -1;
+                        b1[k] = bk;
+                    }
+                } else {
+                    double st = s * tot1;
+                    for (int64_t k = 0; k < K; k++) b1[k] = e * v1[k] + st;
+                }
+            }
+            for (int64_t k = 0; k < K; k++) {
+                double g0 = F0_full[k] * b0[k], g1 = F1_full[k] * b1[k];
+                G0[k] = g0; G1[k] = g1;
+                cq_out[k] += (ca0[k] + g0) + (ca1[k] + g1);
+            }
+        }
+        if (ll0_out != NULL) *ll0_out += r0;
+        if (ll1_out != NULL) *ll1_out += r1;
+        return 0;
+    }
+
+    #if HAPLA_AVX2_FMA
+    #define HAPLA_STORE_K_AVX2(DST, VG, NV, K, VMASK) do {                                  \
+        for (int _j = 0; _j < (NV) - 1; _j++) _mm256_storeu_pd((DST) + _j * 4, (VG)[_j]);   \
+        if ((K) == (NV) * 4) _mm256_storeu_pd((DST) + ((NV) - 1) * 4, (VG)[(NV) - 1]);      \
+        else _mm256_maskstore_pd((DST) + ((NV) - 1) * 4, (VMASK), (VG)[(NV) - 1]);          \
+    } while (0)
+
+    #define HAPLA_DEFINE_PAIR_FULL_AVX2(NV)                                                 \
+    HAPLA_NOINLINE HAPLA_TARGET_AVX2_FMA                                                    \
+    static int hapla_fb_pair_full_avx2_v##NV(                                               \
+        int var_mode,                                                                       \
+        const uint8_t *HAPLA_RESTRICT z0, const uint8_t *HAPLA_RESTRICT z1,                 \
+        const double *HAPLA_RESTRICT scaled, const int64_t *HAPLA_RESTRICT c,               \
+        const uint8_t *HAPLA_RESTRICT use, int64_t beg,                                     \
+        const double *HAPLA_RESTRICT q, int64_t W, int64_t K,                               \
+        const double *HAPLA_RESTRICT se, const double *HAPLA_RESTRICT ss,                   \
+        double *HAPLA_RESTRICT F0_full, double *HAPLA_RESTRICT F1_full,                     \
+        double *HAPLA_RESTRICT cp0_full, double *HAPLA_RESTRICT cp1_full,                   \
+        int32_t *HAPLA_RESTRICT rw0_full, int32_t *HAPLA_RESTRICT rw1_full,                 \
+        double *HAPLA_RESTRICT ri0_full, double *HAPLA_RESTRICT ri1_full,                   \
+        double *HAPLA_RESTRICT G0, double *HAPLA_RESTRICT G1,                               \
+        double *HAPLA_RESTRICT cq_out,                                                      \
+        uint8_t *HAPLA_RESTRICT D0, uint8_t *HAPLA_RESTRICT D1,                             \
+        double *HAPLA_RESTRICT P0, double *HAPLA_RESTRICT P1,                               \
+        double *HAPLA_RESTRICT ll0_out, double *HAPLA_RESTRICT ll1_out                      \
+    ) {                                                                                     \
+        const int64_t K_pad = (NV) * 4, stride = K_pad + 2, step = var_mode ? 1 : 0;        \
+        double qb[(NV) * 4], ones[(NV) * 4 + 2];                                            \
+        for (int64_t k = 0; k < K; k++) { qb[k] = q[k]; ones[k] = 1.0; }                    \
+        for (int64_t k = K; k < K_pad; k++) { qb[k] = 0.0; ones[k] = 0.0; }                 \
+        ones[K_pad] = 0.0; ones[K_pad + 1] = 0.0;                                           \
+        __m256d vq[NV], vf0[NV], vf1[NV];                                                   \
+        for (int j = 0; j < (NV); j++) vq[j] = _mm256_loadu_pd(qb + j * 4);                 \
+        const double *p0, *p1;                                                              \
+        HAPLA_PAIR_RESOLVE(beg, p0, p1);                                                    \
+        double sh0 = p0[K_pad], sh1 = p1[K_pad];                                            \
+        __m256d acc0 = _mm256_setzero_pd(), acc1 = _mm256_setzero_pd();                     \
+        for (int j = 0; j < (NV); j++) {                                                    \
+            vf0[j] = _mm256_mul_pd(_mm256_loadu_pd(p0 + j * 4), vq[j]);                     \
+            vf1[j] = _mm256_mul_pd(_mm256_loadu_pd(p1 + j * 4), vq[j]);                     \
+            acc0 = _mm256_add_pd(acc0, vf0[j]); acc1 = _mm256_add_pd(acc1, vf1[j]);         \
+        }                                                                                   \
+        double s0 = hapla_hsum256_pd(acc0), s1 = hapla_hsum256_pd(acc1);                    \
+        if (!(s0 >= 1e-140) || !(s1 >= 1e-140)) return -1;                                  \
+        double ll0 = 0.0, ll1 = 0.0;                                                        \
+        if (!(s0 >= 1e-50)) {                                                               \
+            double inv = 1.0 / s0; ll0 = log(s0); s0 = 1.0;                                 \
+            __m256d vi = _mm256_set1_pd(inv);                                               \
+            for (int j = 0; j < (NV); j++) vf0[j] = _mm256_mul_pd(vf0[j], vi);              \
+        }                                                                                   \
+        if (!(s1 >= 1e-50)) {                                                               \
+            double inv = 1.0 / s1; ll1 = log(s1); s1 = 1.0;                                 \
+            __m256d vi = _mm256_set1_pd(inv);                                               \
+            for (int j = 0; j < (NV); j++) vf1[j] = _mm256_mul_pd(vf1[j], vi);              \
+        }                                                                                   \
+        for (int j = 0; j < (NV); j++) {                                                    \
+            _mm256_storeu_pd(F0_full + j * 4, vf0[j]);                                      \
+            _mm256_storeu_pd(F1_full + j * 4, vf1[j]);                                      \
+        }                                                                                   \
+        if (cp0_full != NULL) { cp0_full[0] = s0; cp1_full[0] = s1; }                       \
+        int32_t nr0 = 0, nr1 = 0;                                                           \
+        for (int64_t w = 1; w < W; w++) {                                                   \
+            HAPLA_PAIR_RESOLVE(beg + w, p0, p1);                                            \
+            sh0 += p0[K_pad]; sh1 += p1[K_pad];                                             \
+            double e = se[w * step], s = ss[w * step];                                      \
+            __m256d ve = _mm256_set1_pd(e);                                                 \
+            __m256d vs0 = _mm256_set1_pd(s * s0), vs1 = _mm256_set1_pd(s * s1);             \
+            acc0 = _mm256_setzero_pd(); acc1 = _mm256_setzero_pd();                         \
+            if (w + 4 < W && use[beg + w + 4]) {                                            \
+                int64_t _ap = beg + w + 4, _cp = c[_ap], _kwp = c[_ap + 1] - _cp;           \
+                uint8_t _z0p = z0[_ap], _z1p = z1[_ap];                                     \
+                if (_z0p != 255 && (int64_t)_z0p < _kwp)                                    \
+                    _mm_prefetch((const char *)(scaled + (_cp + (int64_t)_z0p) * stride),   \
+                        _MM_HINT_T0);                                                       \
+                if (_z1p != 255 && (int64_t)_z1p < _kwp)                                    \
+                    _mm_prefetch((const char *)(scaled + (_cp + (int64_t)_z1p) * stride),   \
+                        _MM_HINT_T0);                                                       \
+            }                                                                               \
+            if (HAPLA_UNLIKELY(s == 0.0)) {                                                 \
+                if (p0[K_pad + 1] > 200.0 || p1[K_pad + 1] > 200.0) return -1;              \
+                if (w == 1 || ss[(w - 1) * step] > 0.0) {                                   \
+                    const double *pp0, *pp1;                                                \
+                    HAPLA_PAIR_RESOLVE(beg + w - 1, pp0, pp1);                              \
+                    if (pp0[K_pad + 1] > 200.0 || pp1[K_pad + 1] > 200.0) return -1;        \
+                }                                                                           \
+                double _f0[(NV) * 4], _f1[(NV) * 4];                                        \
+                for (int j = 0; j < (NV); j++) {                                            \
+                    _mm256_storeu_pd(_f0 + j * 4, vf0[j]);                                  \
+                    _mm256_storeu_pd(_f1 + j * 4, vf1[j]);                                  \
+                }                                                                           \
+                for (int64_t k = 0; k < K; k++) {                                           \
+                    double u0 = e * _f0[k], v0 = p0[k] * u0;                                \
+                    double u1 = e * _f1[k], v1 = p1[k] * u1;                                \
+                    if ((u0 > 0.0 && p0[k] > 0.0 && v0 < 1e-200)                            \
+                        || (u1 > 0.0 && p1[k] > 0.0 && v1 < 1e-200)) return -1;             \
+                    _f0[k] = v0; _f1[k] = v1;                                               \
+                }                                                                           \
+                for (int j = 0; j < (NV); j++) {                                            \
+                    vf0[j] = _mm256_loadu_pd(_f0 + j * 4);                                  \
+                    vf1[j] = _mm256_loadu_pd(_f1 + j * 4);                                  \
+                    acc0 = _mm256_add_pd(acc0, vf0[j]); acc1 = _mm256_add_pd(acc1, vf1[j]); \
+                }                                                                           \
+            } else {                                                                        \
+                for (int j = 0; j < (NV); j++) {                                            \
+                    vf0[j] = _mm256_mul_pd(_mm256_loadu_pd(p0 + j * 4),                     \
+                        _mm256_fmadd_pd(vs0, vq[j], _mm256_mul_pd(ve, vf0[j])));            \
+                    vf1[j] = _mm256_mul_pd(_mm256_loadu_pd(p1 + j * 4),                     \
+                        _mm256_fmadd_pd(vs1, vq[j], _mm256_mul_pd(ve, vf1[j])));            \
+                    acc0 = _mm256_add_pd(acc0, vf0[j]); acc1 = _mm256_add_pd(acc1, vf1[j]); \
+                }                                                                           \
+            }                                                                               \
+            s0 = hapla_hsum256_pd(acc0); s1 = hapla_hsum256_pd(acc1);                       \
+            if (!(s0 >= 1e-50)) {                                                           \
+                if (!(s0 >= 1e-140)) return -1;                                             \
+                double inv = 1.0 / s0; ll0 += log(s0); s0 = 1.0;                            \
+                ri0_full[nr0] = inv; rw0_full[nr0++] = (int32_t)w;                          \
+                __m256d vi = _mm256_set1_pd(inv);                                           \
+                for (int j = 0; j < (NV); j++) vf0[j] = _mm256_mul_pd(vf0[j], vi);          \
+            }                                                                               \
+            if (!(s1 >= 1e-50)) {                                                           \
+                if (!(s1 >= 1e-140)) return -1;                                             \
+                double inv = 1.0 / s1; ll1 += log(s1); s1 = 1.0;                            \
+                ri1_full[nr1] = inv; rw1_full[nr1++] = (int32_t)w;                          \
+                __m256d vi = _mm256_set1_pd(inv);                                           \
+                for (int j = 0; j < (NV); j++) vf1[j] = _mm256_mul_pd(vf1[j], vi);          \
+            }                                                                               \
+            double *fw0 = F0_full + w * K_pad, *fw1 = F1_full + w * K_pad;                  \
+            for (int j = 0; j < (NV); j++) {                                                \
+                _mm256_storeu_pd(fw0 + j * 4, vf0[j]);                                      \
+                _mm256_storeu_pd(fw1 + j * 4, vf1[j]);                                      \
+            }                                                                               \
+            if (cp0_full != NULL) { cp0_full[w] = s0; cp1_full[w] = s1; }                   \
+        }                                                                                   \
+        double r0 = sh0 + (ll0 + log(s0)), r1 = sh1 + (ll1 + log(s1));                      \
+        if (!isfinite(r0) || !isfinite(r1)) return -1;                                      \
+        double b0_init[(NV) * 4], b1_init[(NV) * 4];                                        \
+        double ie0 = 1.0 / s0, ie1 = 1.0 / s1;                                              \
+        for (int64_t k = 0; k < K; k++) { b0_init[k] = ie0; b1_init[k] = ie1; }             \
+        for (int64_t k = K; k < K_pad; k++) { b0_init[k] = 0.0; b1_init[k] = 0.0; }         \
+        __m256d vb0[NV], vb1[NV];                                                           \
+        for (int j = 0; j < (NV); j++) {                                                    \
+            vq[j] = _mm256_loadu_pd(qb + j * 4);                                            \
+            vb0[j] = _mm256_loadu_pd(b0_init + j * 4);                                      \
+            vb1[j] = _mm256_loadu_pd(b1_init + j * 4);                                      \
+        }                                                                                   \
+        int32_t ri0 = nr0 - 1, ri1 = nr1 - 1;                                               \
+        int32_t nxt0 = ri0 >= 0 ? rw0_full[ri0] : -1;                                       \
+        int32_t nxt1 = ri1 >= 0 ? rw1_full[ri1] : -1;                                       \
+        if (D0 != NULL) {                                                                   \
+            const unsigned kmask = (1U << K) - 1U;                                          \
+            for (int64_t w = W - 1; w >= 1; w--) {                                          \
+                HAPLA_PAIR_RESOLVE(beg + w, p0, p1);                                        \
+                if (w >= 5 && use[beg + w - 4]) {                                           \
+                    int64_t _ap = beg + w - 4, _cp = c[_ap], _kwp = c[_ap + 1] - _cp;       \
+                    uint8_t _z0p = z0[_ap], _z1p = z1[_ap];                                 \
+                    if (_z0p != 255 && (int64_t)_z0p < _kwp)                                \
+                        _mm_prefetch((const char *)(scaled + (_cp + (int64_t)_z0p) * stride),\
+                            _MM_HINT_T0);                                                   \
+                    if (_z1p != 255 && (int64_t)_z1p < _kwp)                                \
+                        _mm_prefetch((const char *)(scaled + (_cp + (int64_t)_z1p) * stride),\
+                            _MM_HINT_T0);                                                   \
+                }                                                                           \
+                const double *fw0 = F0_full + w * K_pad, *fw1 = F1_full + w * K_pad;        \
+                double e = se[w * step], s = ss[w * step];                                  \
+                double ob0[(NV) * 4], ob1[(NV) * 4];                                        \
+                if (HAPLA_UNLIKELY(var_mode && s == 0.0)) {                                 \
+                    HAPLA_SAVE_OB_AVX2(ob0, vb0, NV);                                       \
+                    HAPLA_SAVE_OB_AVX2(ob1, vb1, NV);                                       \
+                }                                                                           \
+                __m256d t0 = _mm256_setzero_pd(), t1 = _mm256_setzero_pd();                 \
+                __m256d vg0[NV], vg1[NV];                                                   \
+                for (int j = 0; j < (NV); j++) {                                            \
+                    vg0[j] = _mm256_mul_pd(_mm256_loadu_pd(fw0 + j * 4), vb0[j]);           \
+                    vg1[j] = _mm256_mul_pd(_mm256_loadu_pd(fw1 + j * 4), vb1[j]);           \
+                    vb0[j] = _mm256_mul_pd(_mm256_loadu_pd(p0 + j * 4), vb0[j]);            \
+                    vb1[j] = _mm256_mul_pd(_mm256_loadu_pd(p1 + j * 4), vb1[j]);            \
+                    t0 = _mm256_fmadd_pd(vq[j], vb0[j], t0);                                \
+                    t1 = _mm256_fmadd_pd(vq[j], vb1[j], t1);                                \
+                }                                                                           \
+                __m256d vm0 = vg0[0], vm1 = vg1[0];                                         \
+                for (int j = 1; j < (NV); j++) {                                            \
+                    vm0 = _mm256_max_pd(vm0, vg0[j]); vm1 = _mm256_max_pd(vm1, vg1[j]);     \
+                }                                                                           \
+                __m128d m0 = _mm_max_pd(_mm256_castpd256_pd128(vm0), _mm256_extractf128_pd(vm0, 1)); \
+                m0 = _mm_max_sd(m0, _mm_unpackhi_pd(m0, m0));                               \
+                double best0 = _mm_cvtsd_f64(m0);                                           \
+                __m128d m1 = _mm_max_pd(_mm256_castpd256_pd128(vm1), _mm256_extractf128_pd(vm1, 1)); \
+                m1 = _mm_max_sd(m1, _mm_unpackhi_pd(m1, m1));                               \
+                double best1 = _mm_cvtsd_f64(m1);                                           \
+                __m256d vbm0 = _mm256_set1_pd(best0), vbm1 = _mm256_set1_pd(best1);         \
+                unsigned eq0 = 0, eq1 = 0;                                                  \
+                for (int j = 0; j < (NV); j++) {                                            \
+                    eq0 |= (unsigned)_mm256_movemask_pd(_mm256_cmp_pd(vg0[j], vbm0, _CMP_EQ_OQ)) << (j * 4); \
+                    eq1 |= (unsigned)_mm256_movemask_pd(_mm256_cmp_pd(vg1[j], vbm1, _CMP_EQ_OQ)) << (j * 4); \
+                }                                                                           \
+                eq0 &= kmask; eq1 &= kmask;                                                 \
+                D0[w] = (uint8_t)(eq0 ? __builtin_ctz(eq0) : 0);                            \
+                D1[w] = (uint8_t)(eq1 ? __builtin_ctz(eq1) : 0);                            \
+                if (P0 != NULL) { P0[w] = best0; P1[w] = best1; }                           \
+                double tot0 = hapla_hsum256_pd(t0), tot1 = hapla_hsum256_pd(t1);            \
+                int is0 = (w == nxt0), is1 = (w == nxt1);                                   \
+                double inv0 = is0 ? ri0_full[ri0--] : 1.0;                                  \
+                if (is0) nxt0 = ri0 >= 0 ? rw0_full[ri0] : -1;                              \
+                double inv1 = is1 ? ri1_full[ri1--] : 1.0;                                  \
+                if (is1) nxt1 = ri1 >= 0 ? rw1_full[ri1] : -1;                              \
+                if (is0) {                                                                  \
+                    if (var_mode && !isfinite(tot0)) return -1;                             \
+                    if (HAPLA_UNLIKELY(var_mode && s == 0.0))                               \
+                        HAPLA_CHK_BWD_S0_INP_AVX2(ob0, vb0, p0, NV, K, e * inv0);           \
+                    __m256d ve_sc = _mm256_set1_pd(e * inv0);                               \
+                    __m256d vst = _mm256_set1_pd((s * tot0) * inv0);                        \
+                    for (int j = 0; j < (NV); j++)                                          \
+                        vb0[j] = _mm256_fmadd_pd(ve_sc, vb0[j], vst);                       \
+                    if (var_mode) {                                                         \
+                        double chk[(NV) * 4];                                               \
+                        for (int j = 0; j < (NV); j++) _mm256_storeu_pd(chk + j * 4, vb0[j]);\
+                        for (int64_t k = 0; k < K; k++) if (!(chk[k] <= 1e140)) return -1;  \
+                    }                                                                       \
+                } else if (HAPLA_UNLIKELY(var_mode && s == 0.0)) {                          \
+                    double nb[(NV) * 4];                                                    \
+                    __m256d ve = _mm256_set1_pd(e);                                         \
+                    for (int j = 0; j < (NV); j++) {                                        \
+                        vb0[j] = _mm256_mul_pd(ve, vb0[j]);                                 \
+                        _mm256_storeu_pd(nb + j * 4, vb0[j]);                               \
+                    }                                                                       \
+                    for (int64_t k = 0; k < K; k++)                                         \
+                        if (ob0[k] > 0.0 && p0[k] > 0.0 && nb[k] < 1e-200) return -1;       \
+                } else {                                                                    \
+                    __m256d ve = _mm256_set1_pd(e), vst = _mm256_set1_pd(s * tot0);         \
+                    for (int j = 0; j < (NV); j++)                                          \
+                        vb0[j] = _mm256_fmadd_pd(ve, vb0[j], vst);                          \
+                }                                                                           \
+                if (is1) {                                                                  \
+                    if (var_mode && !isfinite(tot1)) return -1;                             \
+                    if (HAPLA_UNLIKELY(var_mode && s == 0.0))                               \
+                        HAPLA_CHK_BWD_S0_INP_AVX2(ob1, vb1, p1, NV, K, e * inv1);           \
+                    __m256d ve_sc = _mm256_set1_pd(e * inv1);                               \
+                    __m256d vst = _mm256_set1_pd((s * tot1) * inv1);                        \
+                    for (int j = 0; j < (NV); j++)                                          \
+                        vb1[j] = _mm256_fmadd_pd(ve_sc, vb1[j], vst);                       \
+                    if (var_mode) {                                                         \
+                        double chk[(NV) * 4];                                               \
+                        for (int j = 0; j < (NV); j++) _mm256_storeu_pd(chk + j * 4, vb1[j]);\
+                        for (int64_t k = 0; k < K; k++) if (!(chk[k] <= 1e140)) return -1;  \
+                    }                                                                       \
+                } else if (HAPLA_UNLIKELY(var_mode && s == 0.0)) {                          \
+                    double nb[(NV) * 4];                                                    \
+                    __m256d ve = _mm256_set1_pd(e);                                         \
+                    for (int j = 0; j < (NV); j++) {                                        \
+                        vb1[j] = _mm256_mul_pd(ve, vb1[j]);                                 \
+                        _mm256_storeu_pd(nb + j * 4, vb1[j]);                               \
+                    }                                                                       \
+                    for (int64_t k = 0; k < K; k++)                                         \
+                        if (ob1[k] > 0.0 && p1[k] > 0.0 && nb[k] < 1e-200) return -1;       \
+                } else {                                                                    \
+                    __m256d ve = _mm256_set1_pd(e), vst = _mm256_set1_pd(s * tot1);         \
+                    for (int j = 0; j < (NV); j++)                                          \
+                        vb1[j] = _mm256_fmadd_pd(ve, vb1[j], vst);                          \
+                }                                                                           \
+            }                                                                               \
+            double g0_b[(NV) * 4], g1_b[(NV) * 4];                                          \
+            for (int j = 0; j < (NV); j++) {                                                \
+                _mm256_storeu_pd(g0_b + j * 4, _mm256_mul_pd(_mm256_loadu_pd(F0_full + j * 4), vb0[j])); \
+                _mm256_storeu_pd(g1_b + j * 4, _mm256_mul_pd(_mm256_loadu_pd(F1_full + j * 4), vb1[j])); \
+            }                                                                               \
+            double best0 = g0_b[0], best1 = g1_b[0];                                        \
+            int64_t dst0 = 0, dst1 = 0;                                                     \
+            for (int64_t k = 1; k < K; k++) {                                               \
+                if (g0_b[k] > best0) { best0 = g0_b[k]; dst0 = k; }                         \
+                if (g1_b[k] > best1) { best1 = g1_b[k]; dst1 = k; }                         \
+            }                                                                               \
+            D0[0] = (uint8_t)dst0; D1[0] = (uint8_t)dst1;                                   \
+            if (P0 != NULL) { P0[0] = best0; P1[0] = best1; }                               \
+        } else if (cq_out == NULL) {                                                        \
+            const __m256i vmask = hapla_tail_mask256((int)(K - ((NV) - 1) * 4));            \
+            for (int64_t w = W - 1; w >= 1; w--) {                                          \
+                HAPLA_PAIR_RESOLVE(beg + w, p0, p1);                                        \
+                if (w >= 5 && use[beg + w - 4]) {                                           \
+                    int64_t _ap = beg + w - 4, _cp = c[_ap], _kwp = c[_ap + 1] - _cp;       \
+                    uint8_t _z0p = z0[_ap], _z1p = z1[_ap];                                 \
+                    if (_z0p != 255 && (int64_t)_z0p < _kwp)                                \
+                        _mm_prefetch((const char *)(scaled + (_cp + (int64_t)_z0p) * stride),\
+                            _MM_HINT_T0);                                                   \
+                    if (_z1p != 255 && (int64_t)_z1p < _kwp)                                \
+                        _mm_prefetch((const char *)(scaled + (_cp + (int64_t)_z1p) * stride),\
+                            _MM_HINT_T0);                                                   \
+                }                                                                           \
+                const double *fw0 = F0_full + w * K_pad, *fw1 = F1_full + w * K_pad;        \
+                double *go0 = G0 + w * K, *go1 = G1 + w * K;                                \
+                double e = se[w * step], s = ss[w * step];                                  \
+                double ob0[(NV) * 4], ob1[(NV) * 4];                                        \
+                if (HAPLA_UNLIKELY(var_mode && s == 0.0)) {                                 \
+                    HAPLA_SAVE_OB_AVX2(ob0, vb0, NV);                                       \
+                    HAPLA_SAVE_OB_AVX2(ob1, vb1, NV);                                       \
+                }                                                                           \
+                __m256d t0 = _mm256_setzero_pd(), t1 = _mm256_setzero_pd();                 \
+                for (int j = 0; j < (NV); j++) {                                            \
+                    __m256d g0v = _mm256_mul_pd(_mm256_loadu_pd(fw0 + j * 4), vb0[j]);      \
+                    __m256d g1v = _mm256_mul_pd(_mm256_loadu_pd(fw1 + j * 4), vb1[j]);      \
+                    if (j < (NV) - 1 || K == (NV) * 4) {                                    \
+                        _mm256_storeu_pd(go0 + j * 4, g0v);                                 \
+                        _mm256_storeu_pd(go1 + j * 4, g1v);                                 \
+                    } else {                                                                \
+                        _mm256_maskstore_pd(go0 + j * 4, vmask, g0v);                       \
+                        _mm256_maskstore_pd(go1 + j * 4, vmask, g1v);                       \
+                    }                                                                       \
+                    vb0[j] = _mm256_mul_pd(_mm256_loadu_pd(p0 + j * 4), vb0[j]);            \
+                    vb1[j] = _mm256_mul_pd(_mm256_loadu_pd(p1 + j * 4), vb1[j]);            \
+                    t0 = _mm256_fmadd_pd(vq[j], vb0[j], t0);                                \
+                    t1 = _mm256_fmadd_pd(vq[j], vb1[j], t1);                                \
+                }                                                                           \
+                double tot0 = hapla_hsum256_pd(t0), tot1 = hapla_hsum256_pd(t1);            \
+                int is0 = (w == nxt0), is1 = (w == nxt1);                                   \
+                double inv0 = is0 ? ri0_full[ri0--] : 1.0;                                  \
+                if (is0) nxt0 = ri0 >= 0 ? rw0_full[ri0] : -1;                              \
+                double inv1 = is1 ? ri1_full[ri1--] : 1.0;                                  \
+                if (is1) nxt1 = ri1 >= 0 ? rw1_full[ri1] : -1;                              \
+                if (is0) {                                                                  \
+                    if (var_mode && !isfinite(tot0)) return -1;                             \
+                    if (HAPLA_UNLIKELY(var_mode && s == 0.0))                               \
+                        HAPLA_CHK_BWD_S0_INP_AVX2(ob0, vb0, p0, NV, K, e * inv0);           \
+                    __m256d ve_sc = _mm256_set1_pd(e * inv0);                               \
+                    __m256d vst = _mm256_set1_pd((s * tot0) * inv0);                        \
+                    for (int j = 0; j < (NV); j++)                                          \
+                        vb0[j] = _mm256_fmadd_pd(ve_sc, vb0[j], vst);                       \
+                    if (var_mode) {                                                         \
+                        double chk[(NV) * 4];                                               \
+                        for (int j = 0; j < (NV); j++) _mm256_storeu_pd(chk + j * 4, vb0[j]);\
+                        for (int64_t k = 0; k < K; k++) if (!(chk[k] <= 1e140)) return -1;  \
+                    }                                                                       \
+                } else if (HAPLA_UNLIKELY(var_mode && s == 0.0)) {                          \
+                    double nb[(NV) * 4];                                                    \
+                    __m256d ve = _mm256_set1_pd(e);                                         \
+                    for (int j = 0; j < (NV); j++) {                                        \
+                        vb0[j] = _mm256_mul_pd(ve, vb0[j]);                                 \
+                        _mm256_storeu_pd(nb + j * 4, vb0[j]);                               \
+                    }                                                                       \
+                    for (int64_t k = 0; k < K; k++)                                         \
+                        if (ob0[k] > 0.0 && p0[k] > 0.0 && nb[k] < 1e-200) return -1;       \
+                } else {                                                                    \
+                    __m256d ve = _mm256_set1_pd(e), vst = _mm256_set1_pd(s * tot0);         \
+                    for (int j = 0; j < (NV); j++)                                          \
+                        vb0[j] = _mm256_fmadd_pd(ve, vb0[j], vst);                          \
+                }                                                                           \
+                if (is1) {                                                                  \
+                    if (var_mode && !isfinite(tot1)) return -1;                             \
+                    if (HAPLA_UNLIKELY(var_mode && s == 0.0))                               \
+                        HAPLA_CHK_BWD_S0_INP_AVX2(ob1, vb1, p1, NV, K, e * inv1);           \
+                    __m256d ve_sc = _mm256_set1_pd(e * inv1);                               \
+                    __m256d vst = _mm256_set1_pd((s * tot1) * inv1);                        \
+                    for (int j = 0; j < (NV); j++)                                          \
+                        vb1[j] = _mm256_fmadd_pd(ve_sc, vb1[j], vst);                       \
+                    if (var_mode) {                                                         \
+                        double chk[(NV) * 4];                                               \
+                        for (int j = 0; j < (NV); j++) _mm256_storeu_pd(chk + j * 4, vb1[j]);\
+                        for (int64_t k = 0; k < K; k++) if (!(chk[k] <= 1e140)) return -1;  \
+                    }                                                                       \
+                } else if (HAPLA_UNLIKELY(var_mode && s == 0.0)) {                          \
+                    double nb[(NV) * 4];                                                    \
+                    __m256d ve = _mm256_set1_pd(e);                                         \
+                    for (int j = 0; j < (NV); j++) {                                        \
+                        vb1[j] = _mm256_mul_pd(ve, vb1[j]);                                 \
+                        _mm256_storeu_pd(nb + j * 4, vb1[j]);                               \
+                    }                                                                       \
+                    for (int64_t k = 0; k < K; k++)                                         \
+                        if (ob1[k] > 0.0 && p1[k] > 0.0 && nb[k] < 1e-200) return -1;       \
+                } else {                                                                    \
+                    __m256d ve = _mm256_set1_pd(e), vst = _mm256_set1_pd(s * tot1);         \
+                    for (int j = 0; j < (NV); j++)                                          \
+                        vb1[j] = _mm256_fmadd_pd(ve, vb1[j], vst);                          \
+                }                                                                           \
+            }                                                                               \
+            __m256d vg0[NV], vg1[NV];                                                       \
+            for (int j = 0; j < (NV); j++) {                                                \
+                vg0[j] = _mm256_mul_pd(_mm256_loadu_pd(F0_full + j * 4), vb0[j]);           \
+                vg1[j] = _mm256_mul_pd(_mm256_loadu_pd(F1_full + j * 4), vb1[j]);           \
+            }                                                                               \
+            HAPLA_STORE_K_AVX2(G0, vg0, NV, K, vmask);                                      \
+            HAPLA_STORE_K_AVX2(G1, vg1, NV, K, vmask);                                      \
+        } else {                                                                            \
+            const __m256i vmask = hapla_tail_mask256((int)(K - ((NV) - 1) * 4));            \
+            __m256d vca0[NV], vca1[NV];                                                     \
+            for (int j = 0; j < (NV); j++) {                                                \
+                vca0[j] = _mm256_setzero_pd(); vca1[j] = _mm256_setzero_pd();               \
+            }                                                                               \
+            for (int64_t w = W - 1; w >= 1; w--) {                                          \
+                HAPLA_PAIR_RESOLVE(beg + w, p0, p1);                                        \
+                if (w >= 5 && use[beg + w - 4]) {                                           \
+                    int64_t _ap = beg + w - 4, _cp = c[_ap], _kwp = c[_ap + 1] - _cp;       \
+                    uint8_t _z0p = z0[_ap], _z1p = z1[_ap];                                 \
+                    if (_z0p != 255 && (int64_t)_z0p < _kwp)                                \
+                        _mm_prefetch((const char *)(scaled + (_cp + (int64_t)_z0p) * stride),\
+                            _MM_HINT_T0);                                                   \
+                    if (_z1p != 255 && (int64_t)_z1p < _kwp)                                \
+                        _mm_prefetch((const char *)(scaled + (_cp + (int64_t)_z1p) * stride),\
+                            _MM_HINT_T0);                                                   \
+                }                                                                           \
+                const double *fw0 = F0_full + w * K_pad, *fw1 = F1_full + w * K_pad;        \
+                double *go0 = G0 + w * K, *go1 = G1 + w * K;                                \
+                double e = se[w * step], s = ss[w * step];                                  \
+                double ob0[(NV) * 4], ob1[(NV) * 4];                                        \
+                if (HAPLA_UNLIKELY(var_mode && s == 0.0)) {                                 \
+                    HAPLA_SAVE_OB_AVX2(ob0, vb0, NV);                                       \
+                    HAPLA_SAVE_OB_AVX2(ob1, vb1, NV);                                       \
+                }                                                                           \
+                int is0 = (w == nxt0), is1 = (w == nxt1);                                   \
+                double inv0 = is0 ? ri0_full[ri0--] : 1.0;                                  \
+                if (is0) nxt0 = ri0 >= 0 ? rw0_full[ri0] : -1;                              \
+                double inv1 = is1 ? ri1_full[ri1--] : 1.0;                                  \
+                if (is1) nxt1 = ri1 >= 0 ? rw1_full[ri1] : -1;                              \
+                double cp0p = cp0_full[w - 1], cp1p = cp1_full[w - 1];                      \
+                __m256d vw0 = _mm256_set1_pd(is0 ? ((s * cp0p) * inv0) : (s * cp0p));       \
+                __m256d vw1 = _mm256_set1_pd(is1 ? ((s * cp1p) * inv1) : (s * cp1p));       \
+                __m256d t0 = _mm256_setzero_pd(), t1 = _mm256_setzero_pd();                 \
+                for (int j = 0; j < (NV); j++) {                                            \
+                    __m256d g0v = _mm256_mul_pd(_mm256_loadu_pd(fw0 + j * 4), vb0[j]);      \
+                    __m256d g1v = _mm256_mul_pd(_mm256_loadu_pd(fw1 + j * 4), vb1[j]);      \
+                    if (j < (NV) - 1 || K == (NV) * 4) {                                    \
+                        _mm256_storeu_pd(go0 + j * 4, g0v);                                 \
+                        _mm256_storeu_pd(go1 + j * 4, g1v);                                 \
+                    } else {                                                                \
+                        _mm256_maskstore_pd(go0 + j * 4, vmask, g0v);                       \
+                        _mm256_maskstore_pd(go1 + j * 4, vmask, g1v);                       \
+                    }                                                                       \
+                    vb0[j] = _mm256_mul_pd(_mm256_loadu_pd(p0 + j * 4), vb0[j]);            \
+                    vb1[j] = _mm256_mul_pd(_mm256_loadu_pd(p1 + j * 4), vb1[j]);            \
+                    __m256d qv0 = _mm256_mul_pd(vq[j], vb0[j]);                             \
+                    __m256d qv1 = _mm256_mul_pd(vq[j], vb1[j]);                             \
+                    t0 = _mm256_add_pd(t0, qv0); t1 = _mm256_add_pd(t1, qv1);               \
+                    vca0[j] = _mm256_fmadd_pd(vw0, qv0, vca0[j]);                           \
+                    vca1[j] = _mm256_fmadd_pd(vw1, qv1, vca1[j]);                           \
+                }                                                                           \
+                double tot0 = hapla_hsum256_pd(t0), tot1 = hapla_hsum256_pd(t1);            \
+                if (is0) {                                                                  \
+                    if (var_mode && !isfinite(tot0)) return -1;                             \
+                    if (HAPLA_UNLIKELY(var_mode && s == 0.0))                               \
+                        HAPLA_CHK_BWD_S0_INP_AVX2(ob0, vb0, p0, NV, K, e * inv0);           \
+                    __m256d ve_sc = _mm256_set1_pd(e * inv0);                               \
+                    __m256d vst = _mm256_set1_pd((s * tot0) * inv0);                        \
+                    for (int j = 0; j < (NV); j++)                                          \
+                        vb0[j] = _mm256_fmadd_pd(ve_sc, vb0[j], vst);                       \
+                    if (var_mode) {                                                         \
+                        double chk[(NV) * 4];                                               \
+                        for (int j = 0; j < (NV); j++) _mm256_storeu_pd(chk + j * 4, vb0[j]);\
+                        for (int64_t k = 0; k < K; k++) if (!(chk[k] <= 1e140)) return -1;  \
+                    }                                                                       \
+                } else if (HAPLA_UNLIKELY(var_mode && s == 0.0)) {                          \
+                    double nb[(NV) * 4];                                                    \
+                    __m256d ve = _mm256_set1_pd(e);                                         \
+                    for (int j = 0; j < (NV); j++) {                                        \
+                        vb0[j] = _mm256_mul_pd(ve, vb0[j]);                                 \
+                        _mm256_storeu_pd(nb + j * 4, vb0[j]);                               \
+                    }                                                                       \
+                    for (int64_t k = 0; k < K; k++)                                         \
+                        if (ob0[k] > 0.0 && p0[k] > 0.0 && nb[k] < 1e-200) return -1;       \
+                } else {                                                                    \
+                    __m256d ve = _mm256_set1_pd(e), vst = _mm256_set1_pd(s * tot0);         \
+                    for (int j = 0; j < (NV); j++)                                          \
+                        vb0[j] = _mm256_fmadd_pd(ve, vb0[j], vst);                          \
+                }                                                                           \
+                if (is1) {                                                                  \
+                    if (var_mode && !isfinite(tot1)) return -1;                             \
+                    if (HAPLA_UNLIKELY(var_mode && s == 0.0))                               \
+                        HAPLA_CHK_BWD_S0_INP_AVX2(ob1, vb1, p1, NV, K, e * inv1);           \
+                    __m256d ve_sc = _mm256_set1_pd(e * inv1);                               \
+                    __m256d vst = _mm256_set1_pd((s * tot1) * inv1);                        \
+                    for (int j = 0; j < (NV); j++)                                          \
+                        vb1[j] = _mm256_fmadd_pd(ve_sc, vb1[j], vst);                       \
+                    if (var_mode) {                                                         \
+                        double chk[(NV) * 4];                                               \
+                        for (int j = 0; j < (NV); j++) _mm256_storeu_pd(chk + j * 4, vb1[j]);\
+                        for (int64_t k = 0; k < K; k++) if (!(chk[k] <= 1e140)) return -1;  \
+                    }                                                                       \
+                } else if (HAPLA_UNLIKELY(var_mode && s == 0.0)) {                          \
+                    double nb[(NV) * 4];                                                    \
+                    __m256d ve = _mm256_set1_pd(e);                                         \
+                    for (int j = 0; j < (NV); j++) {                                        \
+                        vb1[j] = _mm256_mul_pd(ve, vb1[j]);                                 \
+                        _mm256_storeu_pd(nb + j * 4, vb1[j]);                               \
+                    }                                                                       \
+                    for (int64_t k = 0; k < K; k++)                                         \
+                        if (ob1[k] > 0.0 && p1[k] > 0.0 && nb[k] < 1e-200) return -1;       \
+                } else {                                                                    \
+                    __m256d ve = _mm256_set1_pd(e), vst = _mm256_set1_pd(s * tot1);         \
+                    for (int j = 0; j < (NV); j++)                                          \
+                        vb1[j] = _mm256_fmadd_pd(ve, vb1[j], vst);                          \
+                }                                                                           \
+            }                                                                               \
+            double ca0_b[(NV) * 4], ca1_b[(NV) * 4], g0_b[(NV) * 4], g1_b[(NV) * 4];        \
+            for (int j = 0; j < (NV); j++) {                                                \
+                __m256d vg0 = _mm256_mul_pd(_mm256_loadu_pd(F0_full + j * 4), vb0[j]);      \
+                __m256d vg1 = _mm256_mul_pd(_mm256_loadu_pd(F1_full + j * 4), vb1[j]);      \
+                _mm256_storeu_pd(g0_b + j * 4, vg0); _mm256_storeu_pd(g1_b + j * 4, vg1);   \
+                _mm256_storeu_pd(ca0_b + j * 4, vca0[j]); _mm256_storeu_pd(ca1_b + j * 4, vca1[j]); \
+            }                                                                               \
+            for (int64_t k = 0; k < K; k++) {                                               \
+                G0[k] = g0_b[k]; G1[k] = g1_b[k];                                           \
+                cq_out[k] += (ca0_b[k] + g0_b[k]) + (ca1_b[k] + g1_b[k]);                   \
+            }                                                                               \
+        }                                                                                   \
+        if (ll0_out != NULL) *ll0_out += r0;                                                \
+        if (ll1_out != NULL) *ll1_out += r1;                                                \
+        return 0;                                                                           \
+    }
+    HAPLA_DEFINE_PAIR_FULL_AVX2(1)
+    HAPLA_DEFINE_PAIR_FULL_AVX2(2)
+    HAPLA_DEFINE_PAIR_FULL_AVX2(3)
+
+    // General AVX2+FMA two-pass full-F diploid-pair forward-backward for K > 12
+    HAPLA_NOINLINE HAPLA_TARGET_AVX2_FMA
+    static int hapla_fb_pair_full_avx2_gen(
+        int var_mode,
+        const uint8_t *HAPLA_RESTRICT z0, const uint8_t *HAPLA_RESTRICT z1,
+        const double *HAPLA_RESTRICT scaled, const int64_t *HAPLA_RESTRICT c,
+        const uint8_t *HAPLA_RESTRICT use, int64_t beg,
+        const double *HAPLA_RESTRICT q, int64_t W, int64_t K, int64_t K_pad,
+        const double *HAPLA_RESTRICT se, const double *HAPLA_RESTRICT ss,
+        double *HAPLA_RESTRICT F0_full, double *HAPLA_RESTRICT F1_full,
+        double *HAPLA_RESTRICT cp0_full, double *HAPLA_RESTRICT cp1_full,
+        int32_t *HAPLA_RESTRICT rw0_full, int32_t *HAPLA_RESTRICT rw1_full,
+        double *HAPLA_RESTRICT ri0_full, double *HAPLA_RESTRICT ri1_full,
+        double *HAPLA_RESTRICT G0, double *HAPLA_RESTRICT G1,
+        double *HAPLA_RESTRICT cq_out,
+        uint8_t *HAPLA_RESTRICT D0, uint8_t *HAPLA_RESTRICT D1,
+        double *HAPLA_RESTRICT P0, double *HAPLA_RESTRICT P1,
+        double *HAPLA_RESTRICT ll0_out, double *HAPLA_RESTRICT ll1_out
+    ) {
+        double qb[260], f0[260], f1[260], b0[260], b1[260], v0[260], v1[260], ones[260];
+        int64_t stride = K_pad + 2, step = var_mode ? 1 : 0;
+        for (int64_t k = 0; k < K; k++) { qb[k] = q[k]; ones[k] = 1.0; }
+        for (int64_t k = K; k < K_pad; k++) { qb[k] = 0.0; ones[k] = 0.0; }
+        ones[K_pad] = 0.0; ones[K_pad + 1] = 0.0;
+        const double *p0, *p1;
+        HAPLA_PAIR_RESOLVE(beg, p0, p1);
+        double sh0 = p0[K_pad], sh1 = p1[K_pad];
+        __m256d acc0 = _mm256_setzero_pd(), acc1 = _mm256_setzero_pd();
+        for (int64_t k = 0; k < K_pad; k += 4) {
+            __m256d vq = _mm256_loadu_pd(qb + k);
+            __m256d t0 = _mm256_mul_pd(_mm256_loadu_pd(p0 + k), vq);
+            __m256d t1 = _mm256_mul_pd(_mm256_loadu_pd(p1 + k), vq);
+            _mm256_storeu_pd(f0 + k, t0); _mm256_storeu_pd(f1 + k, t1);
+            acc0 = _mm256_add_pd(acc0, t0); acc1 = _mm256_add_pd(acc1, t1);
+        }
+        double s0 = hapla_hsum256_pd(acc0), s1 = hapla_hsum256_pd(acc1);
+        if (!(s0 >= 1e-140) || !(s1 >= 1e-140)) return -1;
+        double ll0 = 0.0, ll1 = 0.0;
+        if (!(s0 >= 1e-50)) {
+            double inv = 1.0 / s0; ll0 = log(s0); s0 = 1.0;
+            __m256d vi = _mm256_set1_pd(inv);
+            for (int64_t k = 0; k < K_pad; k += 4)
+                _mm256_storeu_pd(f0 + k, _mm256_mul_pd(_mm256_loadu_pd(f0 + k), vi));
+        }
+        if (!(s1 >= 1e-50)) {
+            double inv = 1.0 / s1; ll1 = log(s1); s1 = 1.0;
+            __m256d vi = _mm256_set1_pd(inv);
+            for (int64_t k = 0; k < K_pad; k += 4)
+                _mm256_storeu_pd(f1 + k, _mm256_mul_pd(_mm256_loadu_pd(f1 + k), vi));
+        }
+        memcpy(F0_full, f0, (size_t)K_pad * sizeof(double));
+        memcpy(F1_full, f1, (size_t)K_pad * sizeof(double));
+        if (cp0_full != NULL) { cp0_full[0] = s0; cp1_full[0] = s1; }
+        int32_t nr0 = 0, nr1 = 0;
+        for (int64_t w = 1; w < W; w++) {
+            HAPLA_PAIR_RESOLVE(beg + w, p0, p1);
+            sh0 += p0[K_pad]; sh1 += p1[K_pad];
+            double e = se[w * step], s = ss[w * step];
+            __m256d ve = _mm256_set1_pd(e);
+            __m256d vs0 = _mm256_set1_pd(s * s0), vs1 = _mm256_set1_pd(s * s1);
+            acc0 = _mm256_setzero_pd(); acc1 = _mm256_setzero_pd();
+            if (w + 4 < W && use[beg + w + 4]) {
+                int64_t _ap = beg + w + 4, _cp = c[_ap], _kwp = c[_ap + 1] - _cp;
+                uint8_t _z0p = z0[_ap], _z1p = z1[_ap];
+                if (_z0p != 255 && (int64_t)_z0p < _kwp)
+                    _mm_prefetch((const char *)(scaled + (_cp + (int64_t)_z0p) * stride), _MM_HINT_T0);
+                if (_z1p != 255 && (int64_t)_z1p < _kwp)
+                    _mm_prefetch((const char *)(scaled + (_cp + (int64_t)_z1p) * stride), _MM_HINT_T0);
+            }
+            if (HAPLA_UNLIKELY(s == 0.0)) {
+                if (p0[K_pad + 1] > 200.0 || p1[K_pad + 1] > 200.0) return -1;
+                if (w == 1 || ss[(w - 1) * step] > 0.0) {
+                    const double *pp0, *pp1;
+                    HAPLA_PAIR_RESOLVE(beg + w - 1, pp0, pp1);
+                    if (pp0[K_pad + 1] > 200.0 || pp1[K_pad + 1] > 200.0) return -1;
+                }
+                for (int64_t k = 0; k < K; k++) {
+                    double u0 = e * f0[k], t0 = p0[k] * u0;
+                    double u1 = e * f1[k], t1 = p1[k] * u1;
+                    if ((u0 > 0.0 && p0[k] > 0.0 && t0 < 1e-200)
+                        || (u1 > 0.0 && p1[k] > 0.0 && t1 < 1e-200)) return -1;
+                    f0[k] = t0; f1[k] = t1;
+                }
+                for (int64_t k = 0; k < K_pad; k += 4) {
+                    acc0 = _mm256_add_pd(acc0, _mm256_loadu_pd(f0 + k));
+                    acc1 = _mm256_add_pd(acc1, _mm256_loadu_pd(f1 + k));
+                }
+            } else {
+                for (int64_t k = 0; k < K_pad; k += 4) {
+                    __m256d vq = _mm256_loadu_pd(qb + k);
+                    __m256d t0 = _mm256_mul_pd(_mm256_loadu_pd(p0 + k),
+                        _mm256_fmadd_pd(vs0, vq, _mm256_mul_pd(ve, _mm256_loadu_pd(f0 + k))));
+                    __m256d t1 = _mm256_mul_pd(_mm256_loadu_pd(p1 + k),
+                        _mm256_fmadd_pd(vs1, vq, _mm256_mul_pd(ve, _mm256_loadu_pd(f1 + k))));
+                    _mm256_storeu_pd(f0 + k, t0); _mm256_storeu_pd(f1 + k, t1);
+                    acc0 = _mm256_add_pd(acc0, t0); acc1 = _mm256_add_pd(acc1, t1);
+                }
+            }
+            s0 = hapla_hsum256_pd(acc0); s1 = hapla_hsum256_pd(acc1);
+            if (!(s0 >= 1e-50)) {
+                if (!(s0 >= 1e-140)) return -1;
+                double inv = 1.0 / s0; ll0 += log(s0); s0 = 1.0;
+                ri0_full[nr0] = inv; rw0_full[nr0++] = (int32_t)w;
+                __m256d vi = _mm256_set1_pd(inv);
+                for (int64_t k = 0; k < K_pad; k += 4)
+                    _mm256_storeu_pd(f0 + k, _mm256_mul_pd(_mm256_loadu_pd(f0 + k), vi));
+            }
+            if (!(s1 >= 1e-50)) {
+                if (!(s1 >= 1e-140)) return -1;
+                double inv = 1.0 / s1; ll1 += log(s1); s1 = 1.0;
+                ri1_full[nr1] = inv; rw1_full[nr1++] = (int32_t)w;
+                __m256d vi = _mm256_set1_pd(inv);
+                for (int64_t k = 0; k < K_pad; k += 4)
+                    _mm256_storeu_pd(f1 + k, _mm256_mul_pd(_mm256_loadu_pd(f1 + k), vi));
+            }
+            memcpy(F0_full + w * K_pad, f0, (size_t)K_pad * sizeof(double));
+            memcpy(F1_full + w * K_pad, f1, (size_t)K_pad * sizeof(double));
+            if (cp0_full != NULL) { cp0_full[w] = s0; cp1_full[w] = s1; }
+        }
+        double r0 = sh0 + (ll0 + log(s0)), r1 = sh1 + (ll1 + log(s1));
+        if (!isfinite(r0) || !isfinite(r1)) return -1;
+        double ie0 = 1.0 / s0, ie1 = 1.0 / s1;
+        for (int64_t k = 0; k < K; k++) { b0[k] = ie0; b1[k] = ie1; }
+        for (int64_t k = K; k < K_pad; k++) { b0[k] = 0.0; b1[k] = 0.0; }
+        int32_t ri0 = nr0 - 1, ri1 = nr1 - 1;
+        int32_t nxt0 = ri0 >= 0 ? rw0_full[ri0] : -1;
+        int32_t nxt1 = ri1 >= 0 ? rw1_full[ri1] : -1;
+        if (D0 != NULL) {
+            double g0_b[260], g1_b[260];
+            for (int64_t w = W - 1; w >= 1; w--) {
+                HAPLA_PAIR_RESOLVE(beg + w, p0, p1);
+                const double *fw0 = F0_full + w * K_pad, *fw1 = F1_full + w * K_pad;
+                double e = se[w * step], s = ss[w * step];
+                __m256d t0 = _mm256_setzero_pd(), t1 = _mm256_setzero_pd();
+                for (int64_t k = 0; k < K_pad; k += 4) {
+                    __m256d vb0 = _mm256_loadu_pd(b0 + k), vb1 = _mm256_loadu_pd(b1 + k);
+                    _mm256_storeu_pd(g0_b + k, _mm256_mul_pd(_mm256_loadu_pd(fw0 + k), vb0));
+                    _mm256_storeu_pd(g1_b + k, _mm256_mul_pd(_mm256_loadu_pd(fw1 + k), vb1));
+                    __m256d vv0 = _mm256_mul_pd(_mm256_loadu_pd(p0 + k), vb0);
+                    __m256d vv1 = _mm256_mul_pd(_mm256_loadu_pd(p1 + k), vb1);
+                    _mm256_storeu_pd(v0 + k, vv0); _mm256_storeu_pd(v1 + k, vv1);
+                    __m256d vq = _mm256_loadu_pd(qb + k);
+                    t0 = _mm256_fmadd_pd(vq, vv0, t0); t1 = _mm256_fmadd_pd(vq, vv1, t1);
+                }
+                double best0 = g0_b[0], best1 = g1_b[0];
+                int64_t dst0 = 0, dst1 = 0;
+                for (int64_t k = 1; k < K; k++) {
+                    if (g0_b[k] > best0) { best0 = g0_b[k]; dst0 = k; }
+                    if (g1_b[k] > best1) { best1 = g1_b[k]; dst1 = k; }
+                }
+                D0[w] = (uint8_t)dst0; D1[w] = (uint8_t)dst1;
+                if (P0 != NULL) { P0[w] = best0; P1[w] = best1; }
+                double tot0 = hapla_hsum256_pd(t0), tot1 = hapla_hsum256_pd(t1);
+                int is0 = (w == nxt0), is1 = (w == nxt1);
+                double inv0 = is0 ? ri0_full[ri0--] : 1.0;
+                if (is0) nxt0 = ri0 >= 0 ? rw0_full[ri0] : -1;
+                double inv1 = is1 ? ri1_full[ri1--] : 1.0;
+                if (is1) nxt1 = ri1 >= 0 ? rw1_full[ri1] : -1;
+                if (is0) {
+                    if (var_mode && !isfinite(tot0)) return -1;
+                    if (HAPLA_UNLIKELY(var_mode && s == 0.0))
+                        HAPLA_CHK_BWD_S0_ARR(b0, v0, p0, K, e * inv0);
+                    __m256d ve_sc = _mm256_set1_pd(e * inv0), vst = _mm256_set1_pd((s * tot0) * inv0);
+                    for (int64_t k = 0; k < K_pad; k += 4)
+                        _mm256_storeu_pd(b0 + k, _mm256_fmadd_pd(ve_sc, _mm256_loadu_pd(v0 + k), vst));
+                    if (var_mode) for (int64_t k = 0; k < K; k++) if (!(b0[k] <= 1e140)) return -1;
+                } else if (HAPLA_UNLIKELY(var_mode && s == 0.0)) {
+                    for (int64_t k = 0; k < K; k++) {
+                        double bk = e * v0[k];
+                        if (b0[k] > 0.0 && p0[k] > 0.0 && bk < 1e-200) return -1;
+                        b0[k] = bk;
+                    }
+                } else {
+                    __m256d ve = _mm256_set1_pd(e), vst = _mm256_set1_pd(s * tot0);
+                    for (int64_t k = 0; k < K_pad; k += 4)
+                        _mm256_storeu_pd(b0 + k, _mm256_fmadd_pd(ve, _mm256_loadu_pd(v0 + k), vst));
+                }
+                if (is1) {
+                    if (var_mode && !isfinite(tot1)) return -1;
+                    if (HAPLA_UNLIKELY(var_mode && s == 0.0))
+                        HAPLA_CHK_BWD_S0_ARR(b1, v1, p1, K, e * inv1);
+                    __m256d ve_sc = _mm256_set1_pd(e * inv1), vst = _mm256_set1_pd((s * tot1) * inv1);
+                    for (int64_t k = 0; k < K_pad; k += 4)
+                        _mm256_storeu_pd(b1 + k, _mm256_fmadd_pd(ve_sc, _mm256_loadu_pd(v1 + k), vst));
+                    if (var_mode) for (int64_t k = 0; k < K; k++) if (!(b1[k] <= 1e140)) return -1;
+                } else if (HAPLA_UNLIKELY(var_mode && s == 0.0)) {
+                    for (int64_t k = 0; k < K; k++) {
+                        double bk = e * v1[k];
+                        if (b1[k] > 0.0 && p1[k] > 0.0 && bk < 1e-200) return -1;
+                        b1[k] = bk;
+                    }
+                } else {
+                    __m256d ve = _mm256_set1_pd(e), vst = _mm256_set1_pd(s * tot1);
+                    for (int64_t k = 0; k < K_pad; k += 4)
+                        _mm256_storeu_pd(b1 + k, _mm256_fmadd_pd(ve, _mm256_loadu_pd(v1 + k), vst));
+                }
+            }
+            double best0 = F0_full[0] * b0[0], best1 = F1_full[0] * b1[0];
+            int64_t dst0 = 0, dst1 = 0;
+            for (int64_t k = 1; k < K; k++) {
+                double g0 = F0_full[k] * b0[k]; if (g0 > best0) { best0 = g0; dst0 = k; }
+                double g1 = F1_full[k] * b1[k]; if (g1 > best1) { best1 = g1; dst1 = k; }
+            }
+            D0[0] = (uint8_t)dst0; D1[0] = (uint8_t)dst1;
+            if (P0 != NULL) { P0[0] = best0; P1[0] = best1; }
+        } else {
+            double ca0[260], ca1[260];
+            if (cq_out != NULL) {
+                memset(ca0, 0, (size_t)K_pad * sizeof(double));
+                memset(ca1, 0, (size_t)K_pad * sizeof(double));
+            }
+            const int64_t K4 = K & ~3;
+            for (int64_t w = W - 1; w >= 1; w--) {
+                HAPLA_PAIR_RESOLVE(beg + w, p0, p1);
+                const double *fw0 = F0_full + w * K_pad, *fw1 = F1_full + w * K_pad;
+                double *go0 = G0 + w * K, *go1 = G1 + w * K;
+                double e = se[w * step], s = ss[w * step];
+                int is0 = (w == nxt0), is1 = (w == nxt1);
+                double inv0 = is0 ? ri0_full[ri0--] : 1.0;
+                if (is0) nxt0 = ri0 >= 0 ? rw0_full[ri0] : -1;
+                double inv1 = is1 ? ri1_full[ri1--] : 1.0;
+                if (is1) nxt1 = ri1 >= 0 ? rw1_full[ri1] : -1;
+                __m256d t0 = _mm256_setzero_pd(), t1 = _mm256_setzero_pd();
+                if (cq_out == NULL) {
+                    for (int64_t k = 0; k < K4; k += 4) {
+                        __m256d vb0 = _mm256_loadu_pd(b0 + k), vb1 = _mm256_loadu_pd(b1 + k);
+                        _mm256_storeu_pd(go0 + k, _mm256_mul_pd(_mm256_loadu_pd(fw0 + k), vb0));
+                        _mm256_storeu_pd(go1 + k, _mm256_mul_pd(_mm256_loadu_pd(fw1 + k), vb1));
+                        __m256d vv0 = _mm256_mul_pd(_mm256_loadu_pd(p0 + k), vb0);
+                        __m256d vv1 = _mm256_mul_pd(_mm256_loadu_pd(p1 + k), vb1);
+                        _mm256_storeu_pd(v0 + k, vv0); _mm256_storeu_pd(v1 + k, vv1);
+                        __m256d vq = _mm256_loadu_pd(qb + k);
+                        t0 = _mm256_fmadd_pd(vq, vv0, t0); t1 = _mm256_fmadd_pd(vq, vv1, t1);
+                    }
+                    double tot0 = hapla_hsum256_pd(t0), tot1 = hapla_hsum256_pd(t1);
+                    for (int64_t k = K4; k < K; k++) {
+                        go0[k] = fw0[k] * b0[k]; go1[k] = fw1[k] * b1[k];
+                        double vk0 = p0[k] * b0[k], vk1 = p1[k] * b1[k];
+                        v0[k] = vk0; v1[k] = vk1;
+                        tot0 += qb[k] * vk0; tot1 += qb[k] * vk1;
+                    }
+                    for (int64_t k = K; k < K_pad; k++) { v0[k] = 0.0; v1[k] = 0.0; }
+                    if (is0) {
+                        if (var_mode && !isfinite(tot0)) return -1;
+                        if (HAPLA_UNLIKELY(var_mode && s == 0.0))
+                            HAPLA_CHK_BWD_S0_ARR(b0, v0, p0, K, e * inv0);
+                        __m256d ve_sc = _mm256_set1_pd(e * inv0), vst = _mm256_set1_pd((s * tot0) * inv0);
+                        for (int64_t k = 0; k < K_pad; k += 4)
+                            _mm256_storeu_pd(b0 + k, _mm256_fmadd_pd(ve_sc, _mm256_loadu_pd(v0 + k), vst));
+                        if (var_mode) for (int64_t k = 0; k < K; k++) if (!(b0[k] <= 1e140)) return -1;
+                    } else if (HAPLA_UNLIKELY(var_mode && s == 0.0)) {
+                        for (int64_t k = 0; k < K; k++) {
+                            double bk = e * v0[k];
+                            if (b0[k] > 0.0 && p0[k] > 0.0 && bk < 1e-200) return -1;
+                            b0[k] = bk;
+                        }
+                    } else {
+                        __m256d ve = _mm256_set1_pd(e), vst = _mm256_set1_pd(s * tot0);
+                        for (int64_t k = 0; k < K_pad; k += 4)
+                            _mm256_storeu_pd(b0 + k, _mm256_fmadd_pd(ve, _mm256_loadu_pd(v0 + k), vst));
+                    }
+                    if (is1) {
+                        if (var_mode && !isfinite(tot1)) return -1;
+                        if (HAPLA_UNLIKELY(var_mode && s == 0.0))
+                            HAPLA_CHK_BWD_S0_ARR(b1, v1, p1, K, e * inv1);
+                        __m256d ve_sc = _mm256_set1_pd(e * inv1), vst = _mm256_set1_pd((s * tot1) * inv1);
+                        for (int64_t k = 0; k < K_pad; k += 4)
+                            _mm256_storeu_pd(b1 + k, _mm256_fmadd_pd(ve_sc, _mm256_loadu_pd(v1 + k), vst));
+                        if (var_mode) for (int64_t k = 0; k < K; k++) if (!(b1[k] <= 1e140)) return -1;
+                    } else if (HAPLA_UNLIKELY(var_mode && s == 0.0)) {
+                        for (int64_t k = 0; k < K; k++) {
+                            double bk = e * v1[k];
+                            if (b1[k] > 0.0 && p1[k] > 0.0 && bk < 1e-200) return -1;
+                            b1[k] = bk;
+                        }
+                    } else {
+                        __m256d ve = _mm256_set1_pd(e), vst = _mm256_set1_pd(s * tot1);
+                        for (int64_t k = 0; k < K_pad; k += 4)
+                            _mm256_storeu_pd(b1 + k, _mm256_fmadd_pd(ve, _mm256_loadu_pd(v1 + k), vst));
+                    }
+                } else {
+                    double wsc0 = is0 ? ((s * cp0_full[w - 1]) * inv0) : (s * cp0_full[w - 1]);
+                    double wsc1 = is1 ? ((s * cp1_full[w - 1]) * inv1) : (s * cp1_full[w - 1]);
+                    __m256d vw0 = _mm256_set1_pd(wsc0), vw1 = _mm256_set1_pd(wsc1);
+                    for (int64_t k = 0; k < K4; k += 4) {
+                        __m256d vb0 = _mm256_loadu_pd(b0 + k), vb1 = _mm256_loadu_pd(b1 + k);
+                        _mm256_storeu_pd(go0 + k, _mm256_mul_pd(_mm256_loadu_pd(fw0 + k), vb0));
+                        _mm256_storeu_pd(go1 + k, _mm256_mul_pd(_mm256_loadu_pd(fw1 + k), vb1));
+                        __m256d vv0 = _mm256_mul_pd(_mm256_loadu_pd(p0 + k), vb0);
+                        __m256d vv1 = _mm256_mul_pd(_mm256_loadu_pd(p1 + k), vb1);
+                        _mm256_storeu_pd(v0 + k, vv0); _mm256_storeu_pd(v1 + k, vv1);
+                        __m256d vq = _mm256_loadu_pd(qb + k);
+                        __m256d qv0 = _mm256_mul_pd(vq, vv0), qv1 = _mm256_mul_pd(vq, vv1);
+                        t0 = _mm256_add_pd(t0, qv0); t1 = _mm256_add_pd(t1, qv1);
+                        _mm256_storeu_pd(ca0 + k, _mm256_fmadd_pd(vw0, qv0, _mm256_loadu_pd(ca0 + k)));
+                        _mm256_storeu_pd(ca1 + k, _mm256_fmadd_pd(vw1, qv1, _mm256_loadu_pd(ca1 + k)));
+                    }
+                    double tot0 = hapla_hsum256_pd(t0), tot1 = hapla_hsum256_pd(t1);
+                    for (int64_t k = K4; k < K; k++) {
+                        go0[k] = fw0[k] * b0[k]; go1[k] = fw1[k] * b1[k];
+                        double vk0 = p0[k] * b0[k], vk1 = p1[k] * b1[k];
+                        v0[k] = vk0; v1[k] = vk1;
+                        double qvk0 = qb[k] * vk0, qvk1 = qb[k] * vk1;
+                        tot0 += qvk0; tot1 += qvk1;
+                        ca0[k] += wsc0 * qvk0; ca1[k] += wsc1 * qvk1;
+                    }
+                    for (int64_t k = K; k < K_pad; k++) { v0[k] = 0.0; v1[k] = 0.0; }
+                    if (is0) {
+                        if (var_mode && !isfinite(tot0)) return -1;
+                        if (HAPLA_UNLIKELY(var_mode && s == 0.0))
+                            HAPLA_CHK_BWD_S0_ARR(b0, v0, p0, K, e * inv0);
+                        __m256d ve_sc = _mm256_set1_pd(e * inv0), vst = _mm256_set1_pd((s * tot0) * inv0);
+                        for (int64_t k = 0; k < K_pad; k += 4)
+                            _mm256_storeu_pd(b0 + k, _mm256_fmadd_pd(ve_sc, _mm256_loadu_pd(v0 + k), vst));
+                        if (var_mode) for (int64_t k = 0; k < K; k++) if (!(b0[k] <= 1e140)) return -1;
+                    } else if (HAPLA_UNLIKELY(var_mode && s == 0.0)) {
+                        for (int64_t k = 0; k < K; k++) {
+                            double bk = e * v0[k];
+                            if (b0[k] > 0.0 && p0[k] > 0.0 && bk < 1e-200) return -1;
+                            b0[k] = bk;
+                        }
+                    } else {
+                        __m256d ve = _mm256_set1_pd(e), vst = _mm256_set1_pd(s * tot0);
+                        for (int64_t k = 0; k < K_pad; k += 4)
+                            _mm256_storeu_pd(b0 + k, _mm256_fmadd_pd(ve, _mm256_loadu_pd(v0 + k), vst));
+                    }
+                    if (is1) {
+                        if (var_mode && !isfinite(tot1)) return -1;
+                        if (HAPLA_UNLIKELY(var_mode && s == 0.0))
+                            HAPLA_CHK_BWD_S0_ARR(b1, v1, p1, K, e * inv1);
+                        __m256d ve_sc = _mm256_set1_pd(e * inv1), vst = _mm256_set1_pd((s * tot1) * inv1);
+                        for (int64_t k = 0; k < K_pad; k += 4)
+                            _mm256_storeu_pd(b1 + k, _mm256_fmadd_pd(ve_sc, _mm256_loadu_pd(v1 + k), vst));
+                        if (var_mode) for (int64_t k = 0; k < K; k++) if (!(b1[k] <= 1e140)) return -1;
+                    } else if (HAPLA_UNLIKELY(var_mode && s == 0.0)) {
+                        for (int64_t k = 0; k < K; k++) {
+                            double bk = e * v1[k];
+                            if (b1[k] > 0.0 && p1[k] > 0.0 && bk < 1e-200) return -1;
+                            b1[k] = bk;
+                        }
+                    } else {
+                        __m256d ve = _mm256_set1_pd(e), vst = _mm256_set1_pd(s * tot1);
+                        for (int64_t k = 0; k < K_pad; k += 4)
+                            _mm256_storeu_pd(b1 + k, _mm256_fmadd_pd(ve, _mm256_loadu_pd(v1 + k), vst));
+                    }
+                }
+            }
+            for (int64_t k = 0; k < K; k++) {
+                double g0 = F0_full[k] * b0[k], g1 = F1_full[k] * b1[k];
+                G0[k] = g0; G1[k] = g1;
+                if (cq_out != NULL) cq_out[k] += (ca0[k] + g0) + (ca1[k] + g1);
+            }
+        }
+        if (ll0_out != NULL) *ll0_out += r0;
+        if (ll1_out != NULL) *ll1_out += r1;
+        return 0;
+    }
+    #endif
+
+    #if HAPLA_AVX512
+    #define HAPLA_STORE_K_AVX512(DST, VG, NV, TMASK) do {                                   \
+        for (int _j = 0; _j < (NV) - 1; _j++) _mm512_storeu_pd((DST) + _j * 8, (VG)[_j]);   \
+        _mm512_mask_storeu_pd((DST) + ((NV) - 1) * 8, (TMASK), (VG)[(NV) - 1]);             \
+    } while (0)
+
+    #define HAPLA_DEFINE_PAIR_FULL_AVX512(NV)                                               \
+    HAPLA_NOINLINE HAPLA_TARGET_AVX512                                                      \
+    static int hapla_fb_pair_full_avx512_v##NV(                                             \
+        int var_mode,                                                                       \
+        const uint8_t *HAPLA_RESTRICT z0, const uint8_t *HAPLA_RESTRICT z1,                 \
+        const double *HAPLA_RESTRICT scaled, const int64_t *HAPLA_RESTRICT c,               \
+        const uint8_t *HAPLA_RESTRICT use, int64_t beg,                                     \
+        const double *HAPLA_RESTRICT q, int64_t W, int64_t K,                               \
+        const double *HAPLA_RESTRICT se, const double *HAPLA_RESTRICT ss,                   \
+        double *HAPLA_RESTRICT F0_full, double *HAPLA_RESTRICT F1_full,                     \
+        double *HAPLA_RESTRICT cp0_full, double *HAPLA_RESTRICT cp1_full,                   \
+        int32_t *HAPLA_RESTRICT rw0_full, int32_t *HAPLA_RESTRICT rw1_full,                 \
+        double *HAPLA_RESTRICT ri0_full, double *HAPLA_RESTRICT ri1_full,                   \
+        double *HAPLA_RESTRICT G0, double *HAPLA_RESTRICT G1,                               \
+        double *HAPLA_RESTRICT cq_out,                                                      \
+        uint8_t *HAPLA_RESTRICT D0, uint8_t *HAPLA_RESTRICT D1,                             \
+        double *HAPLA_RESTRICT P0, double *HAPLA_RESTRICT P1,                               \
+        double *HAPLA_RESTRICT ll0_out, double *HAPLA_RESTRICT ll1_out                      \
+    ) {                                                                                     \
+        const int64_t K_pad = (NV) * 8, stride = K_pad + 2, step = var_mode ? 1 : 0;        \
+        double qb[(NV) * 8], ones[(NV) * 8 + 2];                                            \
+        for (int64_t k = 0; k < K; k++) { qb[k] = q[k]; ones[k] = 1.0; }                    \
+        for (int64_t k = K; k < K_pad; k++) { qb[k] = 0.0; ones[k] = 0.0; }                 \
+        ones[K_pad] = 0.0; ones[K_pad + 1] = 0.0;                                           \
+        __m512d vq[NV], vf0[NV], vf1[NV];                                                   \
+        for (int j = 0; j < (NV); j++) vq[j] = _mm512_loadu_pd(qb + j * 8);                 \
+        const double *p0, *p1;                                                              \
+        HAPLA_PAIR_RESOLVE(beg, p0, p1);                                                    \
+        double sh0 = p0[K_pad], sh1 = p1[K_pad];                                            \
+        __m512d acc0 = _mm512_setzero_pd(), acc1 = _mm512_setzero_pd();                     \
+        for (int j = 0; j < (NV); j++) {                                                    \
+            vf0[j] = _mm512_mul_pd(_mm512_loadu_pd(p0 + j * 8), vq[j]);                     \
+            vf1[j] = _mm512_mul_pd(_mm512_loadu_pd(p1 + j * 8), vq[j]);                     \
+            acc0 = _mm512_add_pd(acc0, vf0[j]); acc1 = _mm512_add_pd(acc1, vf1[j]);         \
+        }                                                                                   \
+        double s0 = hapla_hsum512_pd(acc0), s1 = hapla_hsum512_pd(acc1);                    \
+        if (!(s0 >= 1e-140) || !(s1 >= 1e-140)) return -1;                                  \
+        double ll0 = 0.0, ll1 = 0.0;                                                        \
+        if (!(s0 >= 1e-50)) {                                                               \
+            double inv = 1.0 / s0; ll0 = log(s0); s0 = 1.0;                                 \
+            __m512d vi = _mm512_set1_pd(inv);                                               \
+            for (int j = 0; j < (NV); j++) vf0[j] = _mm512_mul_pd(vf0[j], vi);              \
+        }                                                                                   \
+        if (!(s1 >= 1e-50)) {                                                               \
+            double inv = 1.0 / s1; ll1 = log(s1); s1 = 1.0;                                 \
+            __m512d vi = _mm512_set1_pd(inv);                                               \
+            for (int j = 0; j < (NV); j++) vf1[j] = _mm512_mul_pd(vf1[j], vi);              \
+        }                                                                                   \
+        for (int j = 0; j < (NV); j++) {                                                    \
+            _mm512_storeu_pd(F0_full + j * 8, vf0[j]);                                      \
+            _mm512_storeu_pd(F1_full + j * 8, vf1[j]);                                      \
+        }                                                                                   \
+        if (cp0_full != NULL) { cp0_full[0] = s0; cp1_full[0] = s1; }                       \
+        int32_t nr0 = 0, nr1 = 0;                                                           \
+        for (int64_t w = 1; w < W; w++) {                                                   \
+            HAPLA_PAIR_RESOLVE(beg + w, p0, p1);                                            \
+            sh0 += p0[K_pad]; sh1 += p1[K_pad];                                             \
+            double e = se[w * step], s = ss[w * step];                                      \
+            __m512d ve = _mm512_set1_pd(e);                                                 \
+            __m512d vs0 = _mm512_set1_pd(s * s0), vs1 = _mm512_set1_pd(s * s1);             \
+            acc0 = _mm512_setzero_pd(); acc1 = _mm512_setzero_pd();                         \
+            if (w + 4 < W && use[beg + w + 4]) {                                            \
+                int64_t _ap = beg + w + 4, _cp = c[_ap], _kwp = c[_ap + 1] - _cp;           \
+                uint8_t _z0p = z0[_ap], _z1p = z1[_ap];                                     \
+                if (_z0p != 255 && (int64_t)_z0p < _kwp)                                    \
+                    _mm_prefetch((const char *)(scaled + (_cp + (int64_t)_z0p) * stride),   \
+                        _MM_HINT_T0);                                                       \
+                if (_z1p != 255 && (int64_t)_z1p < _kwp)                                    \
+                    _mm_prefetch((const char *)(scaled + (_cp + (int64_t)_z1p) * stride),   \
+                        _MM_HINT_T0);                                                       \
+            }                                                                               \
+            if (HAPLA_UNLIKELY(s == 0.0)) {                                                 \
+                if (p0[K_pad + 1] > 200.0 || p1[K_pad + 1] > 200.0) return -1;              \
+                if (w == 1 || ss[(w - 1) * step] > 0.0) {                                   \
+                    const double *pp0, *pp1;                                                \
+                    HAPLA_PAIR_RESOLVE(beg + w - 1, pp0, pp1);                              \
+                    if (pp0[K_pad + 1] > 200.0 || pp1[K_pad + 1] > 200.0) return -1;        \
+                }                                                                           \
+                double _f0[(NV) * 8], _f1[(NV) * 8];                                        \
+                for (int j = 0; j < (NV); j++) {                                            \
+                    _mm512_storeu_pd(_f0 + j * 8, vf0[j]);                                  \
+                    _mm512_storeu_pd(_f1 + j * 8, vf1[j]);                                  \
+                }                                                                           \
+                for (int64_t k = 0; k < K; k++) {                                           \
+                    double u0 = e * _f0[k], v0 = p0[k] * u0;                                \
+                    double u1 = e * _f1[k], v1 = p1[k] * u1;                                \
+                    if ((u0 > 0.0 && p0[k] > 0.0 && v0 < 1e-200)                            \
+                        || (u1 > 0.0 && p1[k] > 0.0 && v1 < 1e-200)) return -1;             \
+                    _f0[k] = v0; _f1[k] = v1;                                               \
+                }                                                                           \
+                for (int j = 0; j < (NV); j++) {                                            \
+                    vf0[j] = _mm512_loadu_pd(_f0 + j * 8);                                  \
+                    vf1[j] = _mm512_loadu_pd(_f1 + j * 8);                                  \
+                    acc0 = _mm512_add_pd(acc0, vf0[j]); acc1 = _mm512_add_pd(acc1, vf1[j]); \
+                }                                                                           \
+            } else {                                                                        \
+                for (int j = 0; j < (NV); j++) {                                            \
+                    vf0[j] = _mm512_mul_pd(_mm512_loadu_pd(p0 + j * 8),                     \
+                        _mm512_fmadd_pd(vs0, vq[j], _mm512_mul_pd(ve, vf0[j])));            \
+                    vf1[j] = _mm512_mul_pd(_mm512_loadu_pd(p1 + j * 8),                     \
+                        _mm512_fmadd_pd(vs1, vq[j], _mm512_mul_pd(ve, vf1[j])));            \
+                    acc0 = _mm512_add_pd(acc0, vf0[j]); acc1 = _mm512_add_pd(acc1, vf1[j]); \
+                }                                                                           \
+            }                                                                               \
+            s0 = hapla_hsum512_pd(acc0); s1 = hapla_hsum512_pd(acc1);                       \
+            if (!(s0 >= 1e-50)) {                                                           \
+                if (!(s0 >= 1e-140)) return -1;                                             \
+                double inv = 1.0 / s0; ll0 += log(s0); s0 = 1.0;                            \
+                ri0_full[nr0] = inv; rw0_full[nr0++] = (int32_t)w;                          \
+                __m512d vi = _mm512_set1_pd(inv);                                           \
+                for (int j = 0; j < (NV); j++) vf0[j] = _mm512_mul_pd(vf0[j], vi);          \
+            }                                                                               \
+            if (!(s1 >= 1e-50)) {                                                           \
+                if (!(s1 >= 1e-140)) return -1;                                             \
+                double inv = 1.0 / s1; ll1 += log(s1); s1 = 1.0;                            \
+                ri1_full[nr1] = inv; rw1_full[nr1++] = (int32_t)w;                          \
+                __m512d vi = _mm512_set1_pd(inv);                                           \
+                for (int j = 0; j < (NV); j++) vf1[j] = _mm512_mul_pd(vf1[j], vi);          \
+            }                                                                               \
+            double *fw0 = F0_full + w * K_pad, *fw1 = F1_full + w * K_pad;                  \
+            for (int j = 0; j < (NV); j++) {                                                \
+                _mm512_storeu_pd(fw0 + j * 8, vf0[j]);                                      \
+                _mm512_storeu_pd(fw1 + j * 8, vf1[j]);                                      \
+            }                                                                               \
+            if (cp0_full != NULL) { cp0_full[w] = s0; cp1_full[w] = s1; }                   \
+        }                                                                                   \
+        double r0 = sh0 + (ll0 + log(s0)), r1 = sh1 + (ll1 + log(s1));                      \
+        if (!isfinite(r0) || !isfinite(r1)) return -1;                                      \
+        double b0_init[(NV) * 8], b1_init[(NV) * 8];                                        \
+        double ie0 = 1.0 / s0, ie1 = 1.0 / s1;                                              \
+        for (int64_t k = 0; k < K; k++) { b0_init[k] = ie0; b1_init[k] = ie1; }             \
+        for (int64_t k = K; k < K_pad; k++) { b0_init[k] = 0.0; b1_init[k] = 0.0; }         \
+        __m512d vb0[NV], vb1[NV];                                                           \
+        for (int j = 0; j < (NV); j++) {                                                    \
+            vq[j] = _mm512_loadu_pd(qb + j * 8);                                            \
+            vb0[j] = _mm512_loadu_pd(b0_init + j * 8);                                      \
+            vb1[j] = _mm512_loadu_pd(b1_init + j * 8);                                      \
+        }                                                                                   \
+        int32_t ri0 = nr0 - 1, ri1 = nr1 - 1;                                               \
+        int32_t nxt0 = ri0 >= 0 ? rw0_full[ri0] : -1;                                       \
+        int32_t nxt1 = ri1 >= 0 ? rw1_full[ri1] : -1;                                       \
+        if (D0 != NULL) {                                                                   \
+            const unsigned kmask = (1U << K) - 1U;                                          \
+            for (int64_t w = W - 1; w >= 1; w--) {                                          \
+                HAPLA_PAIR_RESOLVE(beg + w, p0, p1);                                        \
+                if (w >= 5 && use[beg + w - 4]) {                                           \
+                    int64_t _ap = beg + w - 4, _cp = c[_ap], _kwp = c[_ap + 1] - _cp;       \
+                    uint8_t _z0p = z0[_ap], _z1p = z1[_ap];                                 \
+                    if (_z0p != 255 && (int64_t)_z0p < _kwp)                                \
+                        _mm_prefetch((const char *)(scaled + (_cp + (int64_t)_z0p) * stride),\
+                            _MM_HINT_T0);                                                   \
+                    if (_z1p != 255 && (int64_t)_z1p < _kwp)                                \
+                        _mm_prefetch((const char *)(scaled + (_cp + (int64_t)_z1p) * stride),\
+                            _MM_HINT_T0);                                                   \
+                }                                                                           \
+                const double *fw0 = F0_full + w * K_pad, *fw1 = F1_full + w * K_pad;        \
+                double e = se[w * step], s = ss[w * step];                                  \
+                double ob0[(NV) * 8], ob1[(NV) * 8];                                        \
+                if (HAPLA_UNLIKELY(var_mode && s == 0.0)) {                                 \
+                    HAPLA_SAVE_OB_AVX512(ob0, vb0, NV);                                     \
+                    HAPLA_SAVE_OB_AVX512(ob1, vb1, NV);                                     \
+                }                                                                           \
+                __m512d t0 = _mm512_setzero_pd(), t1 = _mm512_setzero_pd();                 \
+                __m512d vg0[NV], vg1[NV];                                                   \
+                for (int j = 0; j < (NV); j++) {                                            \
+                    vg0[j] = _mm512_mul_pd(_mm512_loadu_pd(fw0 + j * 8), vb0[j]);           \
+                    vg1[j] = _mm512_mul_pd(_mm512_loadu_pd(fw1 + j * 8), vb1[j]);           \
+                    vb0[j] = _mm512_mul_pd(_mm512_loadu_pd(p0 + j * 8), vb0[j]);            \
+                    vb1[j] = _mm512_mul_pd(_mm512_loadu_pd(p1 + j * 8), vb1[j]);            \
+                    t0 = _mm512_fmadd_pd(vq[j], vb0[j], t0);                                \
+                    t1 = _mm512_fmadd_pd(vq[j], vb1[j], t1);                                \
+                }                                                                           \
+                __m512d vm0 = vg0[0], vm1 = vg1[0];                                         \
+                for (int j = 1; j < (NV); j++) {                                            \
+                    vm0 = _mm512_max_pd(vm0, vg0[j]); vm1 = _mm512_max_pd(vm1, vg1[j]);     \
+                }                                                                           \
+                double best0 = _mm512_reduce_max_pd(vm0);                                   \
+                double best1 = _mm512_reduce_max_pd(vm1);                                   \
+                __m512d vbm0 = _mm512_set1_pd(best0), vbm1 = _mm512_set1_pd(best1);         \
+                unsigned eq0 = 0, eq1 = 0;                                                  \
+                for (int j = 0; j < (NV); j++) {                                            \
+                    eq0 |= (unsigned)_mm512_cmp_pd_mask(vg0[j], vbm0, _CMP_EQ_OQ) << (j * 8); \
+                    eq1 |= (unsigned)_mm512_cmp_pd_mask(vg1[j], vbm1, _CMP_EQ_OQ) << (j * 8); \
+                }                                                                           \
+                eq0 &= kmask; eq1 &= kmask;                                                 \
+                D0[w] = (uint8_t)(eq0 ? __builtin_ctz(eq0) : 0);                            \
+                D1[w] = (uint8_t)(eq1 ? __builtin_ctz(eq1) : 0);                            \
+                if (P0 != NULL) { P0[w] = best0; P1[w] = best1; }                           \
+                double tot0 = hapla_hsum512_pd(t0), tot1 = hapla_hsum512_pd(t1);            \
+                int is0 = (w == nxt0), is1 = (w == nxt1);                                   \
+                double inv0 = is0 ? ri0_full[ri0--] : 1.0;                                  \
+                if (is0) nxt0 = ri0 >= 0 ? rw0_full[ri0] : -1;                              \
+                double inv1 = is1 ? ri1_full[ri1--] : 1.0;                                  \
+                if (is1) nxt1 = ri1 >= 0 ? rw1_full[ri1] : -1;                              \
+                if (is0) {                                                                  \
+                    if (var_mode && !isfinite(tot0)) return -1;                             \
+                    if (HAPLA_UNLIKELY(var_mode && s == 0.0))                               \
+                        HAPLA_CHK_BWD_S0_INP_AVX512(ob0, vb0, p0, NV, K, e * inv0);         \
+                    __m512d ve_sc = _mm512_set1_pd(e * inv0);                               \
+                    __m512d vst = _mm512_set1_pd((s * tot0) * inv0);                        \
+                    for (int j = 0; j < (NV); j++)                                          \
+                        vb0[j] = _mm512_fmadd_pd(ve_sc, vb0[j], vst);                       \
+                    if (var_mode) {                                                         \
+                        double chk[(NV) * 8];                                               \
+                        for (int j = 0; j < (NV); j++) _mm512_storeu_pd(chk + j * 8, vb0[j]);\
+                        for (int64_t k = 0; k < K; k++) if (!(chk[k] <= 1e140)) return -1;  \
+                    }                                                                       \
+                } else if (HAPLA_UNLIKELY(var_mode && s == 0.0)) {                          \
+                    double nb[(NV) * 8];                                                    \
+                    __m512d ve = _mm512_set1_pd(e);                                         \
+                    for (int j = 0; j < (NV); j++) {                                        \
+                        vb0[j] = _mm512_mul_pd(ve, vb0[j]);                                 \
+                        _mm512_storeu_pd(nb + j * 8, vb0[j]);                               \
+                    }                                                                       \
+                    for (int64_t k = 0; k < K; k++)                                         \
+                        if (ob0[k] > 0.0 && p0[k] > 0.0 && nb[k] < 1e-200) return -1;       \
+                } else {                                                                    \
+                    __m512d ve = _mm512_set1_pd(e), vst = _mm512_set1_pd(s * tot0);         \
+                    for (int j = 0; j < (NV); j++)                                          \
+                        vb0[j] = _mm512_fmadd_pd(ve, vb0[j], vst);                          \
+                }                                                                           \
+                if (is1) {                                                                  \
+                    if (var_mode && !isfinite(tot1)) return -1;                             \
+                    if (HAPLA_UNLIKELY(var_mode && s == 0.0))                               \
+                        HAPLA_CHK_BWD_S0_INP_AVX512(ob1, vb1, p1, NV, K, e * inv1);         \
+                    __m512d ve_sc = _mm512_set1_pd(e * inv1);                               \
+                    __m512d vst = _mm512_set1_pd((s * tot1) * inv1);                        \
+                    for (int j = 0; j < (NV); j++)                                          \
+                        vb1[j] = _mm512_fmadd_pd(ve_sc, vb1[j], vst);                       \
+                    if (var_mode) {                                                         \
+                        double chk[(NV) * 8];                                               \
+                        for (int j = 0; j < (NV); j++) _mm512_storeu_pd(chk + j * 8, vb1[j]);\
+                        for (int64_t k = 0; k < K; k++) if (!(chk[k] <= 1e140)) return -1;  \
+                    }                                                                       \
+                } else if (HAPLA_UNLIKELY(var_mode && s == 0.0)) {                          \
+                    double nb[(NV) * 8];                                                    \
+                    __m512d ve = _mm512_set1_pd(e);                                         \
+                    for (int j = 0; j < (NV); j++) {                                        \
+                        vb1[j] = _mm512_mul_pd(ve, vb1[j]);                                 \
+                        _mm512_storeu_pd(nb + j * 8, vb1[j]);                               \
+                    }                                                                       \
+                    for (int64_t k = 0; k < K; k++)                                         \
+                        if (ob1[k] > 0.0 && p1[k] > 0.0 && nb[k] < 1e-200) return -1;       \
+                } else {                                                                    \
+                    __m512d ve = _mm512_set1_pd(e), vst = _mm512_set1_pd(s * tot1);         \
+                    for (int j = 0; j < (NV); j++)                                          \
+                        vb1[j] = _mm512_fmadd_pd(ve, vb1[j], vst);                          \
+                }                                                                           \
+            }                                                                               \
+            double g0_b[(NV) * 8], g1_b[(NV) * 8];                                          \
+            for (int j = 0; j < (NV); j++) {                                                \
+                _mm512_storeu_pd(g0_b + j * 8, _mm512_mul_pd(_mm512_loadu_pd(F0_full + j * 8), vb0[j])); \
+                _mm512_storeu_pd(g1_b + j * 8, _mm512_mul_pd(_mm512_loadu_pd(F1_full + j * 8), vb1[j])); \
+            }                                                                               \
+            double best0 = g0_b[0], best1 = g1_b[0];                                        \
+            int64_t dst0 = 0, dst1 = 0;                                                     \
+            for (int64_t k = 1; k < K; k++) {                                               \
+                if (g0_b[k] > best0) { best0 = g0_b[k]; dst0 = k; }                         \
+                if (g1_b[k] > best1) { best1 = g1_b[k]; dst1 = k; }                         \
+            }                                                                               \
+            D0[0] = (uint8_t)dst0; D1[0] = (uint8_t)dst1;                                   \
+            if (P0 != NULL) { P0[0] = best0; P1[0] = best1; }                               \
+        } else if (cq_out == NULL) {                                                        \
+            const __mmask8 tmask = (__mmask8)((1U << (K - ((NV) - 1) * 8)) - 1U);           \
+            for (int64_t w = W - 1; w >= 1; w--) {                                          \
+                HAPLA_PAIR_RESOLVE(beg + w, p0, p1);                                        \
+                if (w >= 5 && use[beg + w - 4]) {                                           \
+                    int64_t _ap = beg + w - 4, _cp = c[_ap], _kwp = c[_ap + 1] - _cp;       \
+                    uint8_t _z0p = z0[_ap], _z1p = z1[_ap];                                 \
+                    if (_z0p != 255 && (int64_t)_z0p < _kwp)                                \
+                        _mm_prefetch((const char *)(scaled + (_cp + (int64_t)_z0p) * stride),\
+                            _MM_HINT_T0);                                                   \
+                    if (_z1p != 255 && (int64_t)_z1p < _kwp)                                \
+                        _mm_prefetch((const char *)(scaled + (_cp + (int64_t)_z1p) * stride),\
+                            _MM_HINT_T0);                                                   \
+                }                                                                           \
+                const double *fw0 = F0_full + w * K_pad, *fw1 = F1_full + w * K_pad;        \
+                double *go0 = G0 + w * K, *go1 = G1 + w * K;                                \
+                double e = se[w * step], s = ss[w * step];                                  \
+                double ob0[(NV) * 8], ob1[(NV) * 8];                                        \
+                if (HAPLA_UNLIKELY(var_mode && s == 0.0)) {                                 \
+                    HAPLA_SAVE_OB_AVX512(ob0, vb0, NV);                                     \
+                    HAPLA_SAVE_OB_AVX512(ob1, vb1, NV);                                     \
+                }                                                                           \
+                __m512d t0 = _mm512_setzero_pd(), t1 = _mm512_setzero_pd();                 \
+                __m512d vg0[NV], vg1[NV];                                                   \
+                for (int j = 0; j < (NV); j++) {                                            \
+                    vg0[j] = _mm512_mul_pd(_mm512_loadu_pd(fw0 + j * 8), vb0[j]);           \
+                    vg1[j] = _mm512_mul_pd(_mm512_loadu_pd(fw1 + j * 8), vb1[j]);           \
+                    vb0[j] = _mm512_mul_pd(_mm512_loadu_pd(p0 + j * 8), vb0[j]);            \
+                    vb1[j] = _mm512_mul_pd(_mm512_loadu_pd(p1 + j * 8), vb1[j]);            \
+                    t0 = _mm512_fmadd_pd(vq[j], vb0[j], t0);                                \
+                    t1 = _mm512_fmadd_pd(vq[j], vb1[j], t1);                                \
+                }                                                                           \
+                HAPLA_STORE_K_AVX512(go0, vg0, NV, tmask);                                  \
+                HAPLA_STORE_K_AVX512(go1, vg1, NV, tmask);                                  \
+                double tot0 = hapla_hsum512_pd(t0), tot1 = hapla_hsum512_pd(t1);            \
+                int is0 = (w == nxt0), is1 = (w == nxt1);                                   \
+                double inv0 = is0 ? ri0_full[ri0--] : 1.0;                                  \
+                if (is0) nxt0 = ri0 >= 0 ? rw0_full[ri0] : -1;                              \
+                double inv1 = is1 ? ri1_full[ri1--] : 1.0;                                  \
+                if (is1) nxt1 = ri1 >= 0 ? rw1_full[ri1] : -1;                              \
+                if (is0) {                                                                  \
+                    if (var_mode && !isfinite(tot0)) return -1;                             \
+                    if (HAPLA_UNLIKELY(var_mode && s == 0.0))                               \
+                        HAPLA_CHK_BWD_S0_INP_AVX512(ob0, vb0, p0, NV, K, e * inv0);         \
+                    __m512d ve_sc = _mm512_set1_pd(e * inv0);                               \
+                    __m512d vst = _mm512_set1_pd((s * tot0) * inv0);                        \
+                    for (int j = 0; j < (NV); j++)                                          \
+                        vb0[j] = _mm512_fmadd_pd(ve_sc, vb0[j], vst);                       \
+                    if (var_mode) {                                                         \
+                        double chk[(NV) * 8];                                               \
+                        for (int j = 0; j < (NV); j++) _mm512_storeu_pd(chk + j * 8, vb0[j]);\
+                        for (int64_t k = 0; k < K; k++) if (!(chk[k] <= 1e140)) return -1;  \
+                    }                                                                       \
+                } else if (HAPLA_UNLIKELY(var_mode && s == 0.0)) {                          \
+                    double nb[(NV) * 8];                                                    \
+                    __m512d ve = _mm512_set1_pd(e);                                         \
+                    for (int j = 0; j < (NV); j++) {                                        \
+                        vb0[j] = _mm512_mul_pd(ve, vb0[j]);                                 \
+                        _mm512_storeu_pd(nb + j * 8, vb0[j]);                               \
+                    }                                                                       \
+                    for (int64_t k = 0; k < K; k++)                                         \
+                        if (ob0[k] > 0.0 && p0[k] > 0.0 && nb[k] < 1e-200) return -1;       \
+                } else {                                                                    \
+                    __m512d ve = _mm512_set1_pd(e), vst = _mm512_set1_pd(s * tot0);         \
+                    for (int j = 0; j < (NV); j++)                                          \
+                        vb0[j] = _mm512_fmadd_pd(ve, vb0[j], vst);                          \
+                }                                                                           \
+                if (is1) {                                                                  \
+                    if (var_mode && !isfinite(tot1)) return -1;                             \
+                    if (HAPLA_UNLIKELY(var_mode && s == 0.0))                               \
+                        HAPLA_CHK_BWD_S0_INP_AVX512(ob1, vb1, p1, NV, K, e * inv1);         \
+                    __m512d ve_sc = _mm512_set1_pd(e * inv1);                               \
+                    __m512d vst = _mm512_set1_pd((s * tot1) * inv1);                        \
+                    for (int j = 0; j < (NV); j++)                                          \
+                        vb1[j] = _mm512_fmadd_pd(ve_sc, vb1[j], vst);                       \
+                    if (var_mode) {                                                         \
+                        double chk[(NV) * 8];                                               \
+                        for (int j = 0; j < (NV); j++) _mm512_storeu_pd(chk + j * 8, vb1[j]);\
+                        for (int64_t k = 0; k < K; k++) if (!(chk[k] <= 1e140)) return -1;  \
+                    }                                                                       \
+                } else if (HAPLA_UNLIKELY(var_mode && s == 0.0)) {                          \
+                    double nb[(NV) * 8];                                                    \
+                    __m512d ve = _mm512_set1_pd(e);                                         \
+                    for (int j = 0; j < (NV); j++) {                                        \
+                        vb1[j] = _mm512_mul_pd(ve, vb1[j]);                                 \
+                        _mm512_storeu_pd(nb + j * 8, vb1[j]);                               \
+                    }                                                                       \
+                    for (int64_t k = 0; k < K; k++)                                         \
+                        if (ob1[k] > 0.0 && p1[k] > 0.0 && nb[k] < 1e-200) return -1;       \
+                } else {                                                                    \
+                    __m512d ve = _mm512_set1_pd(e), vst = _mm512_set1_pd(s * tot1);         \
+                    for (int j = 0; j < (NV); j++)                                          \
+                        vb1[j] = _mm512_fmadd_pd(ve, vb1[j], vst);                          \
+                }                                                                           \
+            }                                                                               \
+            __m512d vg0[NV], vg1[NV];                                                       \
+            for (int j = 0; j < (NV); j++) {                                                \
+                vg0[j] = _mm512_mul_pd(_mm512_loadu_pd(F0_full + j * 8), vb0[j]);           \
+                vg1[j] = _mm512_mul_pd(_mm512_loadu_pd(F1_full + j * 8), vb1[j]);           \
+            }                                                                               \
+            HAPLA_STORE_K_AVX512(G0, vg0, NV, tmask);                                       \
+            HAPLA_STORE_K_AVX512(G1, vg1, NV, tmask);                                       \
+        } else {                                                                            \
+            const __mmask8 tmask = (__mmask8)((1U << (K - ((NV) - 1) * 8)) - 1U);           \
+            __m512d vca0[NV], vca1[NV];                                                     \
+            for (int j = 0; j < (NV); j++) {                                                \
+                vca0[j] = _mm512_setzero_pd(); vca1[j] = _mm512_setzero_pd();               \
+            }                                                                               \
+            for (int64_t w = W - 1; w >= 1; w--) {                                          \
+                HAPLA_PAIR_RESOLVE(beg + w, p0, p1);                                        \
+                if (w >= 5 && use[beg + w - 4]) {                                           \
+                    int64_t _ap = beg + w - 4, _cp = c[_ap], _kwp = c[_ap + 1] - _cp;       \
+                    uint8_t _z0p = z0[_ap], _z1p = z1[_ap];                                 \
+                    if (_z0p != 255 && (int64_t)_z0p < _kwp)                                \
+                        _mm_prefetch((const char *)(scaled + (_cp + (int64_t)_z0p) * stride),\
+                            _MM_HINT_T0);                                                   \
+                    if (_z1p != 255 && (int64_t)_z1p < _kwp)                                \
+                        _mm_prefetch((const char *)(scaled + (_cp + (int64_t)_z1p) * stride),\
+                            _MM_HINT_T0);                                                   \
+                }                                                                           \
+                const double *fw0 = F0_full + w * K_pad, *fw1 = F1_full + w * K_pad;        \
+                double *go0 = G0 + w * K, *go1 = G1 + w * K;                                \
+                double e = se[w * step], s = ss[w * step];                                  \
+                double ob0[(NV) * 8], ob1[(NV) * 8];                                        \
+                if (HAPLA_UNLIKELY(var_mode && s == 0.0)) {                                 \
+                    HAPLA_SAVE_OB_AVX512(ob0, vb0, NV);                                     \
+                    HAPLA_SAVE_OB_AVX512(ob1, vb1, NV);                                     \
+                }                                                                           \
+                int is0 = (w == nxt0), is1 = (w == nxt1);                                   \
+                double inv0 = is0 ? ri0_full[ri0--] : 1.0;                                  \
+                if (is0) nxt0 = ri0 >= 0 ? rw0_full[ri0] : -1;                              \
+                double inv1 = is1 ? ri1_full[ri1--] : 1.0;                                  \
+                if (is1) nxt1 = ri1 >= 0 ? rw1_full[ri1] : -1;                              \
+                double cp0p = cp0_full[w - 1], cp1p = cp1_full[w - 1];                      \
+                __m512d vw0 = _mm512_set1_pd(is0 ? ((s * cp0p) * inv0) : (s * cp0p));       \
+                __m512d vw1 = _mm512_set1_pd(is1 ? ((s * cp1p) * inv1) : (s * cp1p));       \
+                __m512d t0 = _mm512_setzero_pd(), t1 = _mm512_setzero_pd();                 \
+                __m512d vg0[NV], vg1[NV];                                                   \
+                for (int j = 0; j < (NV); j++) {                                            \
+                    vg0[j] = _mm512_mul_pd(_mm512_loadu_pd(fw0 + j * 8), vb0[j]);           \
+                    vg1[j] = _mm512_mul_pd(_mm512_loadu_pd(fw1 + j * 8), vb1[j]);           \
+                    vb0[j] = _mm512_mul_pd(_mm512_loadu_pd(p0 + j * 8), vb0[j]);            \
+                    vb1[j] = _mm512_mul_pd(_mm512_loadu_pd(p1 + j * 8), vb1[j]);            \
+                    __m512d qv0 = _mm512_mul_pd(vq[j], vb0[j]);                             \
+                    __m512d qv1 = _mm512_mul_pd(vq[j], vb1[j]);                             \
+                    t0 = _mm512_add_pd(t0, qv0); t1 = _mm512_add_pd(t1, qv1);               \
+                    vca0[j] = _mm512_fmadd_pd(vw0, qv0, vca0[j]);                           \
+                    vca1[j] = _mm512_fmadd_pd(vw1, qv1, vca1[j]);                           \
+                }                                                                           \
+                HAPLA_STORE_K_AVX512(go0, vg0, NV, tmask);                                  \
+                HAPLA_STORE_K_AVX512(go1, vg1, NV, tmask);                                  \
+                double tot0 = hapla_hsum512_pd(t0), tot1 = hapla_hsum512_pd(t1);            \
+                if (is0) {                                                                  \
+                    if (var_mode && !isfinite(tot0)) return -1;                             \
+                    if (HAPLA_UNLIKELY(var_mode && s == 0.0))                               \
+                        HAPLA_CHK_BWD_S0_INP_AVX512(ob0, vb0, p0, NV, K, e * inv0);         \
+                    __m512d ve_sc = _mm512_set1_pd(e * inv0);                               \
+                    __m512d vst = _mm512_set1_pd((s * tot0) * inv0);                        \
+                    for (int j = 0; j < (NV); j++)                                          \
+                        vb0[j] = _mm512_fmadd_pd(ve_sc, vb0[j], vst);                       \
+                    if (var_mode) {                                                         \
+                        double chk[(NV) * 8];                                               \
+                        for (int j = 0; j < (NV); j++) _mm512_storeu_pd(chk + j * 8, vb0[j]);\
+                        for (int64_t k = 0; k < K; k++) if (!(chk[k] <= 1e140)) return -1;  \
+                    }                                                                       \
+                } else if (HAPLA_UNLIKELY(var_mode && s == 0.0)) {                          \
+                    double nb[(NV) * 8];                                                    \
+                    __m512d ve = _mm512_set1_pd(e);                                         \
+                    for (int j = 0; j < (NV); j++) {                                        \
+                        vb0[j] = _mm512_mul_pd(ve, vb0[j]);                                 \
+                        _mm512_storeu_pd(nb + j * 8, vb0[j]);                               \
+                    }                                                                       \
+                    for (int64_t k = 0; k < K; k++)                                         \
+                        if (ob0[k] > 0.0 && p0[k] > 0.0 && nb[k] < 1e-200) return -1;       \
+                } else {                                                                    \
+                    __m512d ve = _mm512_set1_pd(e), vst = _mm512_set1_pd(s * tot0);         \
+                    for (int j = 0; j < (NV); j++)                                          \
+                        vb0[j] = _mm512_fmadd_pd(ve, vb0[j], vst);                          \
+                }                                                                           \
+                if (is1) {                                                                  \
+                    if (var_mode && !isfinite(tot1)) return -1;                             \
+                    if (HAPLA_UNLIKELY(var_mode && s == 0.0))                               \
+                        HAPLA_CHK_BWD_S0_INP_AVX512(ob1, vb1, p1, NV, K, e * inv1);         \
+                    __m512d ve_sc = _mm512_set1_pd(e * inv1);                               \
+                    __m512d vst = _mm512_set1_pd((s * tot1) * inv1);                        \
+                    for (int j = 0; j < (NV); j++)                                          \
+                        vb1[j] = _mm512_fmadd_pd(ve_sc, vb1[j], vst);                       \
+                    if (var_mode) {                                                         \
+                        double chk[(NV) * 8];                                               \
+                        for (int j = 0; j < (NV); j++) _mm512_storeu_pd(chk + j * 8, vb1[j]);\
+                        for (int64_t k = 0; k < K; k++) if (!(chk[k] <= 1e140)) return -1;  \
+                    }                                                                       \
+                } else if (HAPLA_UNLIKELY(var_mode && s == 0.0)) {                          \
+                    double nb[(NV) * 8];                                                    \
+                    __m512d ve = _mm512_set1_pd(e);                                         \
+                    for (int j = 0; j < (NV); j++) {                                        \
+                        vb1[j] = _mm512_mul_pd(ve, vb1[j]);                                 \
+                        _mm512_storeu_pd(nb + j * 8, vb1[j]);                               \
+                    }                                                                       \
+                    for (int64_t k = 0; k < K; k++)                                         \
+                        if (ob1[k] > 0.0 && p1[k] > 0.0 && nb[k] < 1e-200) return -1;       \
+                } else {                                                                    \
+                    __m512d ve = _mm512_set1_pd(e), vst = _mm512_set1_pd(s * tot1);         \
+                    for (int j = 0; j < (NV); j++)                                          \
+                        vb1[j] = _mm512_fmadd_pd(ve, vb1[j], vst);                          \
+                }                                                                           \
+            }                                                                               \
+            double ca0_b[(NV) * 8], ca1_b[(NV) * 8], g0_b[(NV) * 8], g1_b[(NV) * 8];        \
+            for (int j = 0; j < (NV); j++) {                                                \
+                __m512d vg0 = _mm512_mul_pd(_mm512_loadu_pd(F0_full + j * 8), vb0[j]);      \
+                __m512d vg1 = _mm512_mul_pd(_mm512_loadu_pd(F1_full + j * 8), vb1[j]);      \
+                _mm512_storeu_pd(g0_b + j * 8, vg0); _mm512_storeu_pd(g1_b + j * 8, vg1);   \
+                _mm512_storeu_pd(ca0_b + j * 8, vca0[j]); _mm512_storeu_pd(ca1_b + j * 8, vca1[j]); \
+            }                                                                               \
+            for (int64_t k = 0; k < K; k++) {                                               \
+                G0[k] = g0_b[k]; G1[k] = g1_b[k];                                           \
+                cq_out[k] += (ca0_b[k] + g0_b[k]) + (ca1_b[k] + g1_b[k]);                   \
+            }                                                                               \
+        }                                                                                   \
+        if (ll0_out != NULL) *ll0_out += r0;                                                \
+        if (ll1_out != NULL) *ll1_out += r1;                                                \
+        return 0;                                                                           \
+    }
+    HAPLA_DEFINE_PAIR_FULL_AVX512(1)
+    HAPLA_DEFINE_PAIR_FULL_AVX512(2)
+    #endif
+
+    #if HAPLA_NEON
+    #define HAPLA_DEFINE_PAIR_FULL_NEON(NV)                                                 \
+    HAPLA_NOINLINE                                                                          \
+    static int hapla_fb_pair_full_neon_v##NV(                                               \
+        int var_mode,                                                                       \
+        const uint8_t *HAPLA_RESTRICT z0, const uint8_t *HAPLA_RESTRICT z1,                 \
+        const double *HAPLA_RESTRICT scaled, const int64_t *HAPLA_RESTRICT c,               \
+        const uint8_t *HAPLA_RESTRICT use, int64_t beg,                                     \
+        const double *HAPLA_RESTRICT q, int64_t W, int64_t K, int64_t K_pad,                \
+        const double *HAPLA_RESTRICT se, const double *HAPLA_RESTRICT ss,                   \
+        double *HAPLA_RESTRICT F0_full, double *HAPLA_RESTRICT F1_full,                     \
+        double *HAPLA_RESTRICT cp0_full, double *HAPLA_RESTRICT cp1_full,                   \
+        int32_t *HAPLA_RESTRICT rw0_full, int32_t *HAPLA_RESTRICT rw1_full,                 \
+        double *HAPLA_RESTRICT ri0_full, double *HAPLA_RESTRICT ri1_full,                   \
+        double *HAPLA_RESTRICT G0, double *HAPLA_RESTRICT G1,                               \
+        double *HAPLA_RESTRICT cq_out,                                                      \
+        uint8_t *HAPLA_RESTRICT D0, uint8_t *HAPLA_RESTRICT D1,                             \
+        double *HAPLA_RESTRICT P0, double *HAPLA_RESTRICT P1,                               \
+        double *HAPLA_RESTRICT ll0_out, double *HAPLA_RESTRICT ll1_out                      \
+    ) {                                                                                     \
+        const int64_t f_stride = (NV) * 2, stride = K_pad + 2, step = var_mode ? 1 : 0;     \
+        double qb[(NV) * 2], ones[16];                                                      \
+        for (int64_t k = 0; k < K; k++) { qb[k] = q[k]; ones[k] = 1.0; }                    \
+        for (int64_t k = K; k < f_stride; k++) qb[k] = 0.0;                                 \
+        for (int64_t k = K; k < K_pad + 2; k++) ones[k] = 0.0;                              \
+        float64x2_t vq[NV], vf0[NV], vf1[NV];                                               \
+        for (int j = 0; j < (NV); j++) vq[j] = vld1q_f64(qb + j * 2);                       \
+        const double *p0, *p1;                                                              \
+        HAPLA_PAIR_RESOLVE(beg, p0, p1);                                                    \
+        double sh0 = p0[K_pad], sh1 = p1[K_pad];                                            \
+        float64x2_t acc0 = vdupq_n_f64(0.0), acc1 = vdupq_n_f64(0.0);                       \
+        for (int j = 0; j < (NV); j++) {                                                    \
+            vf0[j] = vmulq_f64(vld1q_f64(p0 + j * 2), vq[j]);                               \
+            vf1[j] = vmulq_f64(vld1q_f64(p1 + j * 2), vq[j]);                               \
+            acc0 = vaddq_f64(acc0, vf0[j]); acc1 = vaddq_f64(acc1, vf1[j]);                 \
+        }                                                                                   \
+        double s0 = vaddvq_f64(acc0), s1 = vaddvq_f64(acc1);                                \
+        if (!(s0 >= 1e-140) || !(s1 >= 1e-140)) return -1;                                  \
+        double ll0 = 0.0, ll1 = 0.0;                                                        \
+        if (!(s0 >= 1e-50)) {                                                               \
+            double inv = 1.0 / s0; ll0 = log(s0); s0 = 1.0;                                 \
+            float64x2_t vi = vdupq_n_f64(inv);                                              \
+            for (int j = 0; j < (NV); j++) vf0[j] = vmulq_f64(vf0[j], vi);                  \
+        }                                                                                   \
+        if (!(s1 >= 1e-50)) {                                                               \
+            double inv = 1.0 / s1; ll1 = log(s1); s1 = 1.0;                                 \
+            float64x2_t vi = vdupq_n_f64(inv);                                              \
+            for (int j = 0; j < (NV); j++) vf1[j] = vmulq_f64(vf1[j], vi);                  \
+        }                                                                                   \
+        for (int j = 0; j < (NV); j++) {                                                    \
+            vst1q_f64(F0_full + j * 2, vf0[j]); vst1q_f64(F1_full + j * 2, vf1[j]);         \
+        }                                                                                   \
+        if (cp0_full != NULL) { cp0_full[0] = s0; cp1_full[0] = s1; }                       \
+        int32_t nr0 = 0, nr1 = 0;                                                           \
+        for (int64_t w = 1; w < W; w++) {                                                   \
+            HAPLA_PAIR_RESOLVE(beg + w, p0, p1);                                            \
+            sh0 += p0[K_pad]; sh1 += p1[K_pad];                                             \
+            double e = se[w * step], s = ss[w * step];                                      \
+            float64x2_t ve = vdupq_n_f64(e);                                                \
+            float64x2_t vs0 = vdupq_n_f64(s * s0), vs1 = vdupq_n_f64(s * s1);               \
+            acc0 = vdupq_n_f64(0.0); acc1 = vdupq_n_f64(0.0);                               \
+            if (w + 4 < W && use[beg + w + 4]) {                                            \
+                int64_t _ap = beg + w + 4, _cp = c[_ap], _kwp = c[_ap + 1] - _cp;           \
+                uint8_t _z0p = z0[_ap], _z1p = z1[_ap];                                     \
+                if (_z0p != 255 && (int64_t)_z0p < _kwp)                                    \
+                    __builtin_prefetch(scaled + (_cp + (int64_t)_z0p) * stride, 0, 3);      \
+                if (_z1p != 255 && (int64_t)_z1p < _kwp)                                    \
+                    __builtin_prefetch(scaled + (_cp + (int64_t)_z1p) * stride, 0, 3);      \
+            }                                                                               \
+            if (HAPLA_UNLIKELY(s == 0.0)) {                                                 \
+                if (p0[K_pad + 1] > 200.0 || p1[K_pad + 1] > 200.0) return -1;              \
+                if (w == 1 || ss[(w - 1) * step] > 0.0) {                                   \
+                    const double *pp0, *pp1;                                                \
+                    HAPLA_PAIR_RESOLVE(beg + w - 1, pp0, pp1);                              \
+                    if (pp0[K_pad + 1] > 200.0 || pp1[K_pad + 1] > 200.0) return -1;        \
+                }                                                                           \
+                double _f0[(NV) * 2], _f1[(NV) * 2];                                        \
+                for (int j = 0; j < (NV); j++) {                                            \
+                    vst1q_f64(_f0 + j * 2, vf0[j]); vst1q_f64(_f1 + j * 2, vf1[j]);         \
+                }                                                                           \
+                for (int64_t k = 0; k < K; k++) {                                           \
+                    double u0 = e * _f0[k], v0 = p0[k] * u0;                                \
+                    double u1 = e * _f1[k], v1 = p1[k] * u1;                                \
+                    if ((u0 > 0.0 && p0[k] > 0.0 && v0 < 1e-200)                            \
+                        || (u1 > 0.0 && p1[k] > 0.0 && v1 < 1e-200)) return -1;             \
+                    _f0[k] = v0; _f1[k] = v1;                                               \
+                }                                                                           \
+                for (int j = 0; j < (NV); j++) {                                            \
+                    vf0[j] = vld1q_f64(_f0 + j * 2); vf1[j] = vld1q_f64(_f1 + j * 2);       \
+                    acc0 = vaddq_f64(acc0, vf0[j]); acc1 = vaddq_f64(acc1, vf1[j]);         \
+                }                                                                           \
+            } else {                                                                        \
+                for (int j = 0; j < (NV); j++) {                                            \
+                    vf0[j] = vmulq_f64(vld1q_f64(p0 + j * 2),                               \
+                        vfmaq_f64(vmulq_f64(ve, vf0[j]), vs0, vq[j]));                      \
+                    vf1[j] = vmulq_f64(vld1q_f64(p1 + j * 2),                               \
+                        vfmaq_f64(vmulq_f64(ve, vf1[j]), vs1, vq[j]));                      \
+                    acc0 = vaddq_f64(acc0, vf0[j]); acc1 = vaddq_f64(acc1, vf1[j]);         \
+                }                                                                           \
+            }                                                                               \
+            s0 = vaddvq_f64(acc0); s1 = vaddvq_f64(acc1);                                   \
+            if (!(s0 >= 1e-50)) {                                                           \
+                if (!(s0 >= 1e-140)) return -1;                                             \
+                double inv = 1.0 / s0; ll0 += log(s0); s0 = 1.0;                            \
+                ri0_full[nr0] = inv; rw0_full[nr0++] = (int32_t)w;                          \
+                float64x2_t vi = vdupq_n_f64(inv);                                          \
+                for (int j = 0; j < (NV); j++) vf0[j] = vmulq_f64(vf0[j], vi);              \
+            }                                                                               \
+            if (!(s1 >= 1e-50)) {                                                           \
+                if (!(s1 >= 1e-140)) return -1;                                             \
+                double inv = 1.0 / s1; ll1 += log(s1); s1 = 1.0;                            \
+                ri1_full[nr1] = inv; rw1_full[nr1++] = (int32_t)w;                          \
+                float64x2_t vi = vdupq_n_f64(inv);                                          \
+                for (int j = 0; j < (NV); j++) vf1[j] = vmulq_f64(vf1[j], vi);              \
+            }                                                                               \
+            double *fw0 = F0_full + w * f_stride, *fw1 = F1_full + w * f_stride;            \
+            for (int j = 0; j < (NV); j++) {                                                \
+                vst1q_f64(fw0 + j * 2, vf0[j]); vst1q_f64(fw1 + j * 2, vf1[j]);             \
+            }                                                                               \
+            if (cp0_full != NULL) { cp0_full[w] = s0; cp1_full[w] = s1; }                   \
+        }                                                                                   \
+        double r0 = sh0 + (ll0 + log(s0)), r1 = sh1 + (ll1 + log(s1));                      \
+        if (!isfinite(r0) || !isfinite(r1)) return -1;                                      \
+        double b0_init[(NV) * 2], b1_init[(NV) * 2];                                        \
+        double ie0 = 1.0 / s0, ie1 = 1.0 / s1;                                              \
+        for (int64_t k = 0; k < K; k++) { b0_init[k] = ie0; b1_init[k] = ie1; }             \
+        for (int64_t k = K; k < f_stride; k++) { b0_init[k] = 0.0; b1_init[k] = 0.0; }      \
+        float64x2_t vb0[NV], vb1[NV];                                                       \
+        for (int j = 0; j < (NV); j++) {                                                    \
+            vq[j] = vld1q_f64(qb + j * 2);                                                  \
+            vb0[j] = vld1q_f64(b0_init + j * 2); vb1[j] = vld1q_f64(b1_init + j * 2);       \
+        }                                                                                   \
+        int32_t ri0 = nr0 - 1, ri1 = nr1 - 1;                                               \
+        int32_t nxt0 = ri0 >= 0 ? rw0_full[ri0] : -1;                                       \
+        int32_t nxt1 = ri1 >= 0 ? rw1_full[ri1] : -1;                                       \
+        if (D0 != NULL) {                                                                   \
+            const unsigned kmask = (1U << K) - 1U;                                          \
+            for (int64_t w = W - 1; w >= 1; w--) {                                          \
+                HAPLA_PAIR_RESOLVE(beg + w, p0, p1);                                        \
+                if (w >= 5 && use[beg + w - 4]) {                                           \
+                    int64_t _ap = beg + w - 4, _cp = c[_ap], _kwp = c[_ap + 1] - _cp;       \
+                    uint8_t _z0p = z0[_ap], _z1p = z1[_ap];                                 \
+                    if (_z0p != 255 && (int64_t)_z0p < _kwp)                                \
+                        __builtin_prefetch(scaled + (_cp + (int64_t)_z0p) * stride, 0, 3);  \
+                    if (_z1p != 255 && (int64_t)_z1p < _kwp)                                \
+                        __builtin_prefetch(scaled + (_cp + (int64_t)_z1p) * stride, 0, 3);  \
+                }                                                                           \
+                const double *fw0 = F0_full + w * f_stride, *fw1 = F1_full + w * f_stride;  \
+                double e = se[w * step], s = ss[w * step];                                  \
+                double ob0[(NV) * 2], ob1[(NV) * 2];                                        \
+                if (HAPLA_UNLIKELY(var_mode && s == 0.0)) {                                 \
+                    HAPLA_SAVE_OB_NEON(ob0, vb0, NV);                                       \
+                    HAPLA_SAVE_OB_NEON(ob1, vb1, NV);                                       \
+                }                                                                           \
+                float64x2_t t0 = vdupq_n_f64(0.0), t1 = vdupq_n_f64(0.0);                   \
+                float64x2_t vg0[NV], vg1[NV];                                               \
+                for (int j = 0; j < (NV); j++) {                                            \
+                    vg0[j] = vmulq_f64(vld1q_f64(fw0 + j * 2), vb0[j]);                     \
+                    vg1[j] = vmulq_f64(vld1q_f64(fw1 + j * 2), vb1[j]);                     \
+                    vb0[j] = vmulq_f64(vld1q_f64(p0 + j * 2), vb0[j]);                      \
+                    vb1[j] = vmulq_f64(vld1q_f64(p1 + j * 2), vb1[j]);                      \
+                    t0 = vfmaq_f64(t0, vq[j], vb0[j]);                                      \
+                    t1 = vfmaq_f64(t1, vq[j], vb1[j]);                                      \
+                }                                                                           \
+                float64x2_t vm0 = vg0[0], vm1 = vg1[0];                                     \
+                for (int j = 1; j < (NV); j++) {                                            \
+                    vm0 = vmaxq_f64(vm0, vg0[j]); vm1 = vmaxq_f64(vm1, vg1[j]);             \
+                }                                                                           \
+                double best0 = vmaxvq_f64(vm0), best1 = vmaxvq_f64(vm1);                    \
+                float64x2_t vbm0 = vdupq_n_f64(best0), vbm1 = vdupq_n_f64(best1);           \
+                unsigned eq0 = 0, eq1 = 0;                                                  \
+                for (int j = 0; j < (NV); j++) {                                            \
+                    eq0 |= hapla_neon_mask2(vceqq_f64(vg0[j], vbm0)) << (j * 2);            \
+                    eq1 |= hapla_neon_mask2(vceqq_f64(vg1[j], vbm1)) << (j * 2);            \
+                }                                                                           \
+                eq0 &= kmask; eq1 &= kmask;                                                 \
+                D0[w] = (uint8_t)(eq0 ? __builtin_ctz(eq0) : 0);                            \
+                D1[w] = (uint8_t)(eq1 ? __builtin_ctz(eq1) : 0);                            \
+                if (P0 != NULL) { P0[w] = best0; P1[w] = best1; }                           \
+                double tot0 = vaddvq_f64(t0), tot1 = vaddvq_f64(t1);                        \
+                int is0 = (w == nxt0), is1 = (w == nxt1);                                   \
+                double inv0 = is0 ? ri0_full[ri0--] : 1.0;                                  \
+                if (is0) nxt0 = ri0 >= 0 ? rw0_full[ri0] : -1;                              \
+                double inv1 = is1 ? ri1_full[ri1--] : 1.0;                                  \
+                if (is1) nxt1 = ri1 >= 0 ? rw1_full[ri1] : -1;                              \
+                if (is0) {                                                                  \
+                    if (var_mode && !isfinite(tot0)) return -1;                             \
+                    if (HAPLA_UNLIKELY(var_mode && s == 0.0))                               \
+                        HAPLA_CHK_BWD_S0_INP_NEON(ob0, vb0, p0, NV, K, e * inv0);           \
+                    float64x2_t ve_sc = vdupq_n_f64(e * inv0);                              \
+                    float64x2_t vst = vdupq_n_f64((s * tot0) * inv0);                       \
+                    for (int j = 0; j < (NV); j++) vb0[j] = vfmaq_f64(vst, ve_sc, vb0[j]);  \
+                    if (var_mode) {                                                         \
+                        double chk[(NV) * 2];                                               \
+                        for (int j = 0; j < (NV); j++) vst1q_f64(chk + j * 2, vb0[j]);      \
+                        for (int64_t k = 0; k < K; k++) if (!(chk[k] <= 1e140)) return -1;  \
+                    }                                                                       \
+                } else if (HAPLA_UNLIKELY(var_mode && s == 0.0)) {                          \
+                    double nb[(NV) * 2];                                                    \
+                    float64x2_t ve = vdupq_n_f64(e);                                        \
+                    for (int j = 0; j < (NV); j++) {                                        \
+                        vb0[j] = vmulq_f64(ve, vb0[j]);                                     \
+                        vst1q_f64(nb + j * 2, vb0[j]);                                      \
+                    }                                                                       \
+                    for (int64_t k = 0; k < K; k++)                                         \
+                        if (ob0[k] > 0.0 && p0[k] > 0.0 && nb[k] < 1e-200) return -1;       \
+                } else {                                                                    \
+                    float64x2_t ve = vdupq_n_f64(e), vst = vdupq_n_f64(s * tot0);           \
+                    for (int j = 0; j < (NV); j++) vb0[j] = vfmaq_f64(vst, ve, vb0[j]);     \
+                }                                                                           \
+                if (is1) {                                                                  \
+                    if (var_mode && !isfinite(tot1)) return -1;                             \
+                    if (HAPLA_UNLIKELY(var_mode && s == 0.0))                               \
+                        HAPLA_CHK_BWD_S0_INP_NEON(ob1, vb1, p1, NV, K, e * inv1);           \
+                    float64x2_t ve_sc = vdupq_n_f64(e * inv1);                              \
+                    float64x2_t vst = vdupq_n_f64((s * tot1) * inv1);                       \
+                    for (int j = 0; j < (NV); j++) vb1[j] = vfmaq_f64(vst, ve_sc, vb1[j]);  \
+                    if (var_mode) {                                                         \
+                        double chk[(NV) * 2];                                               \
+                        for (int j = 0; j < (NV); j++) vst1q_f64(chk + j * 2, vb1[j]);      \
+                        for (int64_t k = 0; k < K; k++) if (!(chk[k] <= 1e140)) return -1;  \
+                    }                                                                       \
+                } else if (HAPLA_UNLIKELY(var_mode && s == 0.0)) {                          \
+                    double nb[(NV) * 2];                                                    \
+                    float64x2_t ve = vdupq_n_f64(e);                                        \
+                    for (int j = 0; j < (NV); j++) {                                        \
+                        vb1[j] = vmulq_f64(ve, vb1[j]);                                     \
+                        vst1q_f64(nb + j * 2, vb1[j]);                                      \
+                    }                                                                       \
+                    for (int64_t k = 0; k < K; k++)                                         \
+                        if (ob1[k] > 0.0 && p1[k] > 0.0 && nb[k] < 1e-200) return -1;       \
+                } else {                                                                    \
+                    float64x2_t ve = vdupq_n_f64(e), vst = vdupq_n_f64(s * tot1);           \
+                    for (int j = 0; j < (NV); j++) vb1[j] = vfmaq_f64(vst, ve, vb1[j]);     \
+                }                                                                           \
+            }                                                                               \
+            double g0_b[(NV) * 2], g1_b[(NV) * 2];                                          \
+            for (int j = 0; j < (NV); j++) {                                                \
+                vst1q_f64(g0_b + j * 2, vmulq_f64(vld1q_f64(F0_full + j * 2), vb0[j]));     \
+                vst1q_f64(g1_b + j * 2, vmulq_f64(vld1q_f64(F1_full + j * 2), vb1[j]));     \
+            }                                                                               \
+            double best0 = g0_b[0], best1 = g1_b[0];                                        \
+            int64_t dst0 = 0, dst1 = 0;                                                     \
+            for (int64_t k = 1; k < K; k++) {                                               \
+                if (g0_b[k] > best0) { best0 = g0_b[k]; dst0 = k; }                         \
+                if (g1_b[k] > best1) { best1 = g1_b[k]; dst1 = k; }                         \
+            }                                                                               \
+            D0[0] = (uint8_t)dst0; D1[0] = (uint8_t)dst1;                                   \
+            if (P0 != NULL) { P0[0] = best0; P1[0] = best1; }                               \
+        } else if (cq_out == NULL) {                                                        \
+            for (int64_t w = W - 1; w >= 1; w--) {                                          \
+                HAPLA_PAIR_RESOLVE(beg + w, p0, p1);                                        \
+                if (w >= 5 && use[beg + w - 4]) {                                           \
+                    int64_t _ap = beg + w - 4, _cp = c[_ap], _kwp = c[_ap + 1] - _cp;       \
+                    uint8_t _z0p = z0[_ap], _z1p = z1[_ap];                                 \
+                    if (_z0p != 255 && (int64_t)_z0p < _kwp)                                \
+                        __builtin_prefetch(scaled + (_cp + (int64_t)_z0p) * stride, 0, 3);  \
+                    if (_z1p != 255 && (int64_t)_z1p < _kwp)                                \
+                        __builtin_prefetch(scaled + (_cp + (int64_t)_z1p) * stride, 0, 3);  \
+                }                                                                           \
+                const double *fw0 = F0_full + w * f_stride, *fw1 = F1_full + w * f_stride;  \
+                double *go0 = G0 + w * K, *go1 = G1 + w * K;                                \
+                double e = se[w * step], s = ss[w * step];                                  \
+                double ob0[(NV) * 2], ob1[(NV) * 2];                                        \
+                if (HAPLA_UNLIKELY(var_mode && s == 0.0)) {                                 \
+                    HAPLA_SAVE_OB_NEON(ob0, vb0, NV);                                       \
+                    HAPLA_SAVE_OB_NEON(ob1, vb1, NV);                                       \
+                }                                                                           \
+                float64x2_t t0 = vdupq_n_f64(0.0), t1 = vdupq_n_f64(0.0);                   \
+                for (int j = 0; j < (NV); j++) {                                            \
+                    float64x2_t g0v = vmulq_f64(vld1q_f64(fw0 + j * 2), vb0[j]);            \
+                    float64x2_t g1v = vmulq_f64(vld1q_f64(fw1 + j * 2), vb1[j]);            \
+                    if (j < (NV) - 1 || (K & 1) == 0) {                                     \
+                        vst1q_f64(go0 + j * 2, g0v); vst1q_f64(go1 + j * 2, g1v);           \
+                    } else {                                                                \
+                        go0[j * 2] = vgetq_lane_f64(g0v, 0);                                \
+                        go1[j * 2] = vgetq_lane_f64(g1v, 0);                                \
+                    }                                                                       \
+                    vb0[j] = vmulq_f64(vld1q_f64(p0 + j * 2), vb0[j]);                      \
+                    vb1[j] = vmulq_f64(vld1q_f64(p1 + j * 2), vb1[j]);                      \
+                    t0 = vfmaq_f64(t0, vq[j], vb0[j]);                                      \
+                    t1 = vfmaq_f64(t1, vq[j], vb1[j]);                                      \
+                }                                                                           \
+                double tot0 = vaddvq_f64(t0), tot1 = vaddvq_f64(t1);                        \
+                int is0 = (w == nxt0), is1 = (w == nxt1);                                   \
+                double inv0 = is0 ? ri0_full[ri0--] : 1.0;                                  \
+                if (is0) nxt0 = ri0 >= 0 ? rw0_full[ri0] : -1;                              \
+                double inv1 = is1 ? ri1_full[ri1--] : 1.0;                                  \
+                if (is1) nxt1 = ri1 >= 0 ? rw1_full[ri1] : -1;                              \
+                if (is0) {                                                                  \
+                    if (var_mode && !isfinite(tot0)) return -1;                             \
+                    if (HAPLA_UNLIKELY(var_mode && s == 0.0))                               \
+                        HAPLA_CHK_BWD_S0_INP_NEON(ob0, vb0, p0, NV, K, e * inv0);           \
+                    float64x2_t ve_sc = vdupq_n_f64(e * inv0);                              \
+                    float64x2_t vst = vdupq_n_f64((s * tot0) * inv0);                       \
+                    for (int j = 0; j < (NV); j++) vb0[j] = vfmaq_f64(vst, ve_sc, vb0[j]);  \
+                    if (var_mode) {                                                         \
+                        double chk[(NV) * 2];                                               \
+                        for (int j = 0; j < (NV); j++) vst1q_f64(chk + j * 2, vb0[j]);      \
+                        for (int64_t k = 0; k < K; k++) if (!(chk[k] <= 1e140)) return -1;  \
+                    }                                                                       \
+                } else if (HAPLA_UNLIKELY(var_mode && s == 0.0)) {                          \
+                    double nb[(NV) * 2];                                                    \
+                    float64x2_t ve = vdupq_n_f64(e);                                        \
+                    for (int j = 0; j < (NV); j++) {                                        \
+                        vb0[j] = vmulq_f64(ve, vb0[j]);                                     \
+                        vst1q_f64(nb + j * 2, vb0[j]);                                      \
+                    }                                                                       \
+                    for (int64_t k = 0; k < K; k++)                                         \
+                        if (ob0[k] > 0.0 && p0[k] > 0.0 && nb[k] < 1e-200) return -1;       \
+                } else {                                                                    \
+                    float64x2_t ve = vdupq_n_f64(e), vst = vdupq_n_f64(s * tot0);           \
+                    for (int j = 0; j < (NV); j++) vb0[j] = vfmaq_f64(vst, ve, vb0[j]);     \
+                }                                                                           \
+                if (is1) {                                                                  \
+                    if (var_mode && !isfinite(tot1)) return -1;                             \
+                    if (HAPLA_UNLIKELY(var_mode && s == 0.0))                               \
+                        HAPLA_CHK_BWD_S0_INP_NEON(ob1, vb1, p1, NV, K, e * inv1);           \
+                    float64x2_t ve_sc = vdupq_n_f64(e * inv1);                              \
+                    float64x2_t vst = vdupq_n_f64((s * tot1) * inv1);                       \
+                    for (int j = 0; j < (NV); j++) vb1[j] = vfmaq_f64(vst, ve_sc, vb1[j]);  \
+                    if (var_mode) {                                                         \
+                        double chk[(NV) * 2];                                               \
+                        for (int j = 0; j < (NV); j++) vst1q_f64(chk + j * 2, vb1[j]);      \
+                        for (int64_t k = 0; k < K; k++) if (!(chk[k] <= 1e140)) return -1;  \
+                    }                                                                       \
+                } else if (HAPLA_UNLIKELY(var_mode && s == 0.0)) {                          \
+                    double nb[(NV) * 2];                                                    \
+                    float64x2_t ve = vdupq_n_f64(e);                                        \
+                    for (int j = 0; j < (NV); j++) {                                        \
+                        vb1[j] = vmulq_f64(ve, vb1[j]);                                     \
+                        vst1q_f64(nb + j * 2, vb1[j]);                                      \
+                    }                                                                       \
+                    for (int64_t k = 0; k < K; k++)                                         \
+                        if (ob1[k] > 0.0 && p1[k] > 0.0 && nb[k] < 1e-200) return -1;       \
+                } else {                                                                    \
+                    float64x2_t ve = vdupq_n_f64(e), vst = vdupq_n_f64(s * tot1);           \
+                    for (int j = 0; j < (NV); j++) vb1[j] = vfmaq_f64(vst, ve, vb1[j]);     \
+                }                                                                           \
+            }                                                                               \
+            for (int j = 0; j < (NV); j++) {                                                \
+                float64x2_t g0v = vmulq_f64(vld1q_f64(F0_full + j * 2), vb0[j]);            \
+                float64x2_t g1v = vmulq_f64(vld1q_f64(F1_full + j * 2), vb1[j]);            \
+                if (j < (NV) - 1 || (K & 1) == 0) {                                         \
+                    vst1q_f64(G0 + j * 2, g0v); vst1q_f64(G1 + j * 2, g1v);                 \
+                } else {                                                                    \
+                    G0[j * 2] = vgetq_lane_f64(g0v, 0);                                     \
+                    G1[j * 2] = vgetq_lane_f64(g1v, 0);                                     \
+                }                                                                           \
+            }                                                                               \
+        } else {                                                                            \
+            float64x2_t vca0[NV], vca1[NV];                                                 \
+            for (int j = 0; j < (NV); j++) {                                                \
+                vca0[j] = vdupq_n_f64(0.0); vca1[j] = vdupq_n_f64(0.0);                     \
+            }                                                                               \
+            for (int64_t w = W - 1; w >= 1; w--) {                                          \
+                HAPLA_PAIR_RESOLVE(beg + w, p0, p1);                                        \
+                if (w >= 5 && use[beg + w - 4]) {                                           \
+                    int64_t _ap = beg + w - 4, _cp = c[_ap], _kwp = c[_ap + 1] - _cp;       \
+                    uint8_t _z0p = z0[_ap], _z1p = z1[_ap];                                 \
+                    if (_z0p != 255 && (int64_t)_z0p < _kwp)                                \
+                        __builtin_prefetch(scaled + (_cp + (int64_t)_z0p) * stride, 0, 3);  \
+                    if (_z1p != 255 && (int64_t)_z1p < _kwp)                                \
+                        __builtin_prefetch(scaled + (_cp + (int64_t)_z1p) * stride, 0, 3);  \
+                }                                                                           \
+                const double *fw0 = F0_full + w * f_stride, *fw1 = F1_full + w * f_stride;  \
+                double *go0 = G0 + w * K, *go1 = G1 + w * K;                                \
+                double e = se[w * step], s = ss[w * step];                                  \
+                double ob0[(NV) * 2], ob1[(NV) * 2];                                        \
+                if (HAPLA_UNLIKELY(var_mode && s == 0.0)) {                                 \
+                    HAPLA_SAVE_OB_NEON(ob0, vb0, NV);                                       \
+                    HAPLA_SAVE_OB_NEON(ob1, vb1, NV);                                       \
+                }                                                                           \
+                int is0 = (w == nxt0), is1 = (w == nxt1);                                   \
+                double inv0 = is0 ? ri0_full[ri0--] : 1.0;                                  \
+                if (is0) nxt0 = ri0 >= 0 ? rw0_full[ri0] : -1;                              \
+                double inv1 = is1 ? ri1_full[ri1--] : 1.0;                                  \
+                if (is1) nxt1 = ri1 >= 0 ? rw1_full[ri1] : -1;                              \
+                double cp0p = cp0_full[w - 1], cp1p = cp1_full[w - 1];                      \
+                float64x2_t vw0 = vdupq_n_f64(is0 ? ((s * cp0p) * inv0) : (s * cp0p));      \
+                float64x2_t vw1 = vdupq_n_f64(is1 ? ((s * cp1p) * inv1) : (s * cp1p));      \
+                float64x2_t t0 = vdupq_n_f64(0.0), t1 = vdupq_n_f64(0.0);                   \
+                for (int j = 0; j < (NV); j++) {                                            \
+                    float64x2_t g0v = vmulq_f64(vld1q_f64(fw0 + j * 2), vb0[j]);            \
+                    float64x2_t g1v = vmulq_f64(vld1q_f64(fw1 + j * 2), vb1[j]);            \
+                    if (j < (NV) - 1 || (K & 1) == 0) {                                     \
+                        vst1q_f64(go0 + j * 2, g0v); vst1q_f64(go1 + j * 2, g1v);           \
+                    } else {                                                                \
+                        go0[j * 2] = vgetq_lane_f64(g0v, 0);                                \
+                        go1[j * 2] = vgetq_lane_f64(g1v, 0);                                \
+                    }                                                                       \
+                    vb0[j] = vmulq_f64(vld1q_f64(p0 + j * 2), vb0[j]);                      \
+                    vb1[j] = vmulq_f64(vld1q_f64(p1 + j * 2), vb1[j]);                      \
+                    float64x2_t qv0 = vmulq_f64(vq[j], vb0[j]);                             \
+                    float64x2_t qv1 = vmulq_f64(vq[j], vb1[j]);                             \
+                    t0 = vaddq_f64(t0, qv0); t1 = vaddq_f64(t1, qv1);                       \
+                    vca0[j] = vfmaq_f64(vca0[j], vw0, qv0);                                 \
+                    vca1[j] = vfmaq_f64(vca1[j], vw1, qv1);                                 \
+                }                                                                           \
+                double tot0 = vaddvq_f64(t0), tot1 = vaddvq_f64(t1);                        \
+                if (is0) {                                                                  \
+                    if (var_mode && !isfinite(tot0)) return -1;                             \
+                    if (HAPLA_UNLIKELY(var_mode && s == 0.0))                               \
+                        HAPLA_CHK_BWD_S0_INP_NEON(ob0, vb0, p0, NV, K, e * inv0);           \
+                    float64x2_t ve_sc = vdupq_n_f64(e * inv0);                              \
+                    float64x2_t vst = vdupq_n_f64((s * tot0) * inv0);                       \
+                    for (int j = 0; j < (NV); j++) vb0[j] = vfmaq_f64(vst, ve_sc, vb0[j]);  \
+                    if (var_mode) {                                                         \
+                        double chk[(NV) * 2];                                               \
+                        for (int j = 0; j < (NV); j++) vst1q_f64(chk + j * 2, vb0[j]);      \
+                        for (int64_t k = 0; k < K; k++) if (!(chk[k] <= 1e140)) return -1;  \
+                    }                                                                       \
+                } else if (HAPLA_UNLIKELY(var_mode && s == 0.0)) {                          \
+                    double nb[(NV) * 2];                                                    \
+                    float64x2_t ve = vdupq_n_f64(e);                                        \
+                    for (int j = 0; j < (NV); j++) {                                        \
+                        vb0[j] = vmulq_f64(ve, vb0[j]);                                     \
+                        vst1q_f64(nb + j * 2, vb0[j]);                                      \
+                    }                                                                       \
+                    for (int64_t k = 0; k < K; k++)                                         \
+                        if (ob0[k] > 0.0 && p0[k] > 0.0 && nb[k] < 1e-200) return -1;       \
+                } else {                                                                    \
+                    float64x2_t ve = vdupq_n_f64(e), vst = vdupq_n_f64(s * tot0);           \
+                    for (int j = 0; j < (NV); j++) vb0[j] = vfmaq_f64(vst, ve, vb0[j]);     \
+                }                                                                           \
+                if (is1) {                                                                  \
+                    if (var_mode && !isfinite(tot1)) return -1;                             \
+                    if (HAPLA_UNLIKELY(var_mode && s == 0.0))                               \
+                        HAPLA_CHK_BWD_S0_INP_NEON(ob1, vb1, p1, NV, K, e * inv1);           \
+                    float64x2_t ve_sc = vdupq_n_f64(e * inv1);                              \
+                    float64x2_t vst = vdupq_n_f64((s * tot1) * inv1);                       \
+                    for (int j = 0; j < (NV); j++) vb1[j] = vfmaq_f64(vst, ve_sc, vb1[j]);  \
+                    if (var_mode) {                                                         \
+                        double chk[(NV) * 2];                                               \
+                        for (int j = 0; j < (NV); j++) vst1q_f64(chk + j * 2, vb1[j]);      \
+                        for (int64_t k = 0; k < K; k++) if (!(chk[k] <= 1e140)) return -1;  \
+                    }                                                                       \
+                } else if (HAPLA_UNLIKELY(var_mode && s == 0.0)) {                          \
+                    double nb[(NV) * 2];                                                    \
+                    float64x2_t ve = vdupq_n_f64(e);                                        \
+                    for (int j = 0; j < (NV); j++) {                                        \
+                        vb1[j] = vmulq_f64(ve, vb1[j]);                                     \
+                        vst1q_f64(nb + j * 2, vb1[j]);                                      \
+                    }                                                                       \
+                    for (int64_t k = 0; k < K; k++)                                         \
+                        if (ob1[k] > 0.0 && p1[k] > 0.0 && nb[k] < 1e-200) return -1;       \
+                } else {                                                                    \
+                    float64x2_t ve = vdupq_n_f64(e), vst = vdupq_n_f64(s * tot1);           \
+                    for (int j = 0; j < (NV); j++) vb1[j] = vfmaq_f64(vst, ve, vb1[j]);     \
+                }                                                                           \
+            }                                                                               \
+            double ca0_b[(NV) * 2], ca1_b[(NV) * 2], g0_b[(NV) * 2], g1_b[(NV) * 2];        \
+            for (int j = 0; j < (NV); j++) {                                                \
+                float64x2_t vg0 = vmulq_f64(vld1q_f64(F0_full + j * 2), vb0[j]);            \
+                float64x2_t vg1 = vmulq_f64(vld1q_f64(F1_full + j * 2), vb1[j]);            \
+                vst1q_f64(g0_b + j * 2, vg0); vst1q_f64(g1_b + j * 2, vg1);                 \
+                vst1q_f64(ca0_b + j * 2, vca0[j]); vst1q_f64(ca1_b + j * 2, vca1[j]);       \
+            }                                                                               \
+            for (int64_t k = 0; k < K; k++) {                                               \
+                G0[k] = g0_b[k]; G1[k] = g1_b[k];                                           \
+                cq_out[k] += (ca0_b[k] + g0_b[k]) + (ca1_b[k] + g1_b[k]);                   \
+            }                                                                               \
+        }                                                                                   \
+        if (ll0_out != NULL) *ll0_out += r0;                                                \
+        if (ll1_out != NULL) *ll1_out += r1;                                                \
+        return 0;                                                                           \
+    }
+    HAPLA_DEFINE_PAIR_FULL_NEON(1)
+    HAPLA_DEFINE_PAIR_FULL_NEON(2)
+    HAPLA_DEFINE_PAIR_FULL_NEON(3)
+    HAPLA_DEFINE_PAIR_FULL_NEON(4)
+    HAPLA_DEFINE_PAIR_FULL_NEON(5)
+    HAPLA_DEFINE_PAIR_FULL_NEON(6)
+
+    // General ARM64 NEON two-pass full-F diploid-pair forward-backward for K > 12
+    HAPLA_NOINLINE
+    static int hapla_fb_pair_full_neon_gen(
+        int var_mode,
+        const uint8_t *HAPLA_RESTRICT z0, const uint8_t *HAPLA_RESTRICT z1,
+        const double *HAPLA_RESTRICT scaled, const int64_t *HAPLA_RESTRICT c,
+        const uint8_t *HAPLA_RESTRICT use, int64_t beg,
+        const double *HAPLA_RESTRICT q, int64_t W, int64_t K, int64_t K_pad,
+        const double *HAPLA_RESTRICT se, const double *HAPLA_RESTRICT ss,
+        double *HAPLA_RESTRICT F0_full, double *HAPLA_RESTRICT F1_full,
+        double *HAPLA_RESTRICT cp0_full, double *HAPLA_RESTRICT cp1_full,
+        int32_t *HAPLA_RESTRICT rw0_full, int32_t *HAPLA_RESTRICT rw1_full,
+        double *HAPLA_RESTRICT ri0_full, double *HAPLA_RESTRICT ri1_full,
+        double *HAPLA_RESTRICT G0, double *HAPLA_RESTRICT G1,
+        double *HAPLA_RESTRICT cq_out,
+        uint8_t *HAPLA_RESTRICT D0, uint8_t *HAPLA_RESTRICT D1,
+        double *HAPLA_RESTRICT P0, double *HAPLA_RESTRICT P1,
+        double *HAPLA_RESTRICT ll0_out, double *HAPLA_RESTRICT ll1_out
+    ) {
+        double qb[260], f0[260], f1[260], b0[260], b1[260], v0[260], v1[260], ones[260];
+        int64_t stride = K_pad + 2, step = var_mode ? 1 : 0;
+        for (int64_t k = 0; k < K; k++) { qb[k] = q[k]; ones[k] = 1.0; }
+        for (int64_t k = K; k < K_pad; k++) { qb[k] = 0.0; ones[k] = 0.0; }
+        ones[K_pad] = 0.0; ones[K_pad + 1] = 0.0;
+        const double *p0, *p1;
+        HAPLA_PAIR_RESOLVE(beg, p0, p1);
+        double sh0 = p0[K_pad], sh1 = p1[K_pad];
+        float64x2_t acc0 = vdupq_n_f64(0.0), acc1 = vdupq_n_f64(0.0);
+        for (int64_t k = 0; k < K_pad; k += 2) {
+            float64x2_t vq = vld1q_f64(qb + k);
+            float64x2_t t0 = vmulq_f64(vld1q_f64(p0 + k), vq);
+            float64x2_t t1 = vmulq_f64(vld1q_f64(p1 + k), vq);
+            vst1q_f64(f0 + k, t0); vst1q_f64(f1 + k, t1);
+            acc0 = vaddq_f64(acc0, t0); acc1 = vaddq_f64(acc1, t1);
+        }
+        double s0 = vaddvq_f64(acc0), s1 = vaddvq_f64(acc1);
+        if (!(s0 >= 1e-140) || !(s1 >= 1e-140)) return -1;
+        double ll0 = 0.0, ll1 = 0.0;
+        if (!(s0 >= 1e-50)) {
+            double inv = 1.0 / s0; ll0 = log(s0); s0 = 1.0;
+            float64x2_t vi = vdupq_n_f64(inv);
+            for (int64_t k = 0; k < K_pad; k += 2)
+                vst1q_f64(f0 + k, vmulq_f64(vld1q_f64(f0 + k), vi));
+        }
+        if (!(s1 >= 1e-50)) {
+            double inv = 1.0 / s1; ll1 = log(s1); s1 = 1.0;
+            float64x2_t vi = vdupq_n_f64(inv);
+            for (int64_t k = 0; k < K_pad; k += 2)
+                vst1q_f64(f1 + k, vmulq_f64(vld1q_f64(f1 + k), vi));
+        }
+        memcpy(F0_full, f0, (size_t)K_pad * sizeof(double));
+        memcpy(F1_full, f1, (size_t)K_pad * sizeof(double));
+        if (cp0_full != NULL) { cp0_full[0] = s0; cp1_full[0] = s1; }
+        int32_t nr0 = 0, nr1 = 0;
+        for (int64_t w = 1; w < W; w++) {
+            HAPLA_PAIR_RESOLVE(beg + w, p0, p1);
+            sh0 += p0[K_pad]; sh1 += p1[K_pad];
+            double e = se[w * step], s = ss[w * step];
+            float64x2_t ve = vdupq_n_f64(e);
+            float64x2_t vs0 = vdupq_n_f64(s * s0), vs1 = vdupq_n_f64(s * s1);
+            acc0 = vdupq_n_f64(0.0); acc1 = vdupq_n_f64(0.0);
+            if (w + 4 < W && use[beg + w + 4]) {
+                int64_t _ap = beg + w + 4, _cp = c[_ap], _kwp = c[_ap + 1] - _cp;
+                uint8_t _z0p = z0[_ap], _z1p = z1[_ap];
+                if (_z0p != 255 && (int64_t)_z0p < _kwp)
+                    __builtin_prefetch(scaled + (_cp + (int64_t)_z0p) * stride, 0, 3);
+                if (_z1p != 255 && (int64_t)_z1p < _kwp)
+                    __builtin_prefetch(scaled + (_cp + (int64_t)_z1p) * stride, 0, 3);
+            }
+            if (HAPLA_UNLIKELY(s == 0.0)) {
+                if (p0[K_pad + 1] > 200.0 || p1[K_pad + 1] > 200.0) return -1;
+                if (w == 1 || ss[(w - 1) * step] > 0.0) {
+                    const double *pp0, *pp1;
+                    HAPLA_PAIR_RESOLVE(beg + w - 1, pp0, pp1);
+                    if (pp0[K_pad + 1] > 200.0 || pp1[K_pad + 1] > 200.0) return -1;
+                }
+                for (int64_t k = 0; k < K; k++) {
+                    double u0 = e * f0[k], t0 = p0[k] * u0;
+                    double u1 = e * f1[k], t1 = p1[k] * u1;
+                    if ((u0 > 0.0 && p0[k] > 0.0 && t0 < 1e-200)
+                        || (u1 > 0.0 && p1[k] > 0.0 && t1 < 1e-200)) return -1;
+                    f0[k] = t0; f1[k] = t1;
+                }
+                for (int64_t k = 0; k < K_pad; k += 2) {
+                    acc0 = vaddq_f64(acc0, vld1q_f64(f0 + k));
+                    acc1 = vaddq_f64(acc1, vld1q_f64(f1 + k));
+                }
+            } else {
+                for (int64_t k = 0; k < K_pad; k += 2) {
+                    float64x2_t vq = vld1q_f64(qb + k);
+                    float64x2_t t0 = vmulq_f64(vld1q_f64(p0 + k),
+                        vfmaq_f64(vmulq_f64(ve, vld1q_f64(f0 + k)), vs0, vq));
+                    float64x2_t t1 = vmulq_f64(vld1q_f64(p1 + k),
+                        vfmaq_f64(vmulq_f64(ve, vld1q_f64(f1 + k)), vs1, vq));
+                    vst1q_f64(f0 + k, t0); vst1q_f64(f1 + k, t1);
+                    acc0 = vaddq_f64(acc0, t0); acc1 = vaddq_f64(acc1, t1);
+                }
+            }
+            s0 = vaddvq_f64(acc0); s1 = vaddvq_f64(acc1);
+            if (!(s0 >= 1e-50)) {
+                if (!(s0 >= 1e-140)) return -1;
+                double inv = 1.0 / s0; ll0 += log(s0); s0 = 1.0;
+                ri0_full[nr0] = inv; rw0_full[nr0++] = (int32_t)w;
+                float64x2_t vi = vdupq_n_f64(inv);
+                for (int64_t k = 0; k < K_pad; k += 2)
+                    vst1q_f64(f0 + k, vmulq_f64(vld1q_f64(f0 + k), vi));
+            }
+            if (!(s1 >= 1e-50)) {
+                if (!(s1 >= 1e-140)) return -1;
+                double inv = 1.0 / s1; ll1 += log(s1); s1 = 1.0;
+                ri1_full[nr1] = inv; rw1_full[nr1++] = (int32_t)w;
+                float64x2_t vi = vdupq_n_f64(inv);
+                for (int64_t k = 0; k < K_pad; k += 2)
+                    vst1q_f64(f1 + k, vmulq_f64(vld1q_f64(f1 + k), vi));
+            }
+            memcpy(F0_full + w * K_pad, f0, (size_t)K_pad * sizeof(double));
+            memcpy(F1_full + w * K_pad, f1, (size_t)K_pad * sizeof(double));
+            if (cp0_full != NULL) { cp0_full[w] = s0; cp1_full[w] = s1; }
+        }
+        double r0 = sh0 + (ll0 + log(s0)), r1 = sh1 + (ll1 + log(s1));
+        if (!isfinite(r0) || !isfinite(r1)) return -1;
+        double ie0 = 1.0 / s0, ie1 = 1.0 / s1;
+        for (int64_t k = 0; k < K; k++) { b0[k] = ie0; b1[k] = ie1; }
+        for (int64_t k = K; k < K_pad; k++) { b0[k] = 0.0; b1[k] = 0.0; }
+        int32_t ri0 = nr0 - 1, ri1 = nr1 - 1;
+        int32_t nxt0 = ri0 >= 0 ? rw0_full[ri0] : -1;
+        int32_t nxt1 = ri1 >= 0 ? rw1_full[ri1] : -1;
+        if (D0 != NULL) {
+            double g0_b[260], g1_b[260];
+            for (int64_t w = W - 1; w >= 1; w--) {
+                HAPLA_PAIR_RESOLVE(beg + w, p0, p1);
+                const double *fw0 = F0_full + w * K_pad, *fw1 = F1_full + w * K_pad;
+                double e = se[w * step], s = ss[w * step];
+                float64x2_t t0 = vdupq_n_f64(0.0), t1 = vdupq_n_f64(0.0);
+                for (int64_t k = 0; k < K_pad; k += 2) {
+                    float64x2_t vb0 = vld1q_f64(b0 + k), vb1 = vld1q_f64(b1 + k);
+                    vst1q_f64(g0_b + k, vmulq_f64(vld1q_f64(fw0 + k), vb0));
+                    vst1q_f64(g1_b + k, vmulq_f64(vld1q_f64(fw1 + k), vb1));
+                    float64x2_t vv0 = vmulq_f64(vld1q_f64(p0 + k), vb0);
+                    float64x2_t vv1 = vmulq_f64(vld1q_f64(p1 + k), vb1);
+                    vst1q_f64(v0 + k, vv0); vst1q_f64(v1 + k, vv1);
+                    float64x2_t vq = vld1q_f64(qb + k);
+                    t0 = vfmaq_f64(t0, vq, vv0); t1 = vfmaq_f64(t1, vq, vv1);
+                }
+                double best0 = g0_b[0], best1 = g1_b[0];
+                int64_t dst0 = 0, dst1 = 0;
+                for (int64_t k = 1; k < K; k++) {
+                    if (g0_b[k] > best0) { best0 = g0_b[k]; dst0 = k; }
+                    if (g1_b[k] > best1) { best1 = g1_b[k]; dst1 = k; }
+                }
+                D0[w] = (uint8_t)dst0; D1[w] = (uint8_t)dst1;
+                if (P0 != NULL) { P0[w] = best0; P1[w] = best1; }
+                double tot0 = vaddvq_f64(t0), tot1 = vaddvq_f64(t1);
+                int is0 = (w == nxt0), is1 = (w == nxt1);
+                double inv0 = is0 ? ri0_full[ri0--] : 1.0;
+                if (is0) nxt0 = ri0 >= 0 ? rw0_full[ri0] : -1;
+                double inv1 = is1 ? ri1_full[ri1--] : 1.0;
+                if (is1) nxt1 = ri1 >= 0 ? rw1_full[ri1] : -1;
+                if (is0) {
+                    if (var_mode && !isfinite(tot0)) return -1;
+                    if (HAPLA_UNLIKELY(var_mode && s == 0.0))
+                        HAPLA_CHK_BWD_S0_ARR(b0, v0, p0, K, e * inv0);
+                    float64x2_t ve_sc = vdupq_n_f64(e * inv0), vst = vdupq_n_f64((s * tot0) * inv0);
+                    for (int64_t k = 0; k < K_pad; k += 2)
+                        vst1q_f64(b0 + k, vfmaq_f64(vst, ve_sc, vld1q_f64(v0 + k)));
+                    if (var_mode) for (int64_t k = 0; k < K; k++) if (!(b0[k] <= 1e140)) return -1;
+                } else if (HAPLA_UNLIKELY(var_mode && s == 0.0)) {
+                    for (int64_t k = 0; k < K; k++) {
+                        double bk = e * v0[k];
+                        if (b0[k] > 0.0 && p0[k] > 0.0 && bk < 1e-200) return -1;
+                        b0[k] = bk;
+                    }
+                } else {
+                    float64x2_t ve = vdupq_n_f64(e), vst = vdupq_n_f64(s * tot0);
+                    for (int64_t k = 0; k < K_pad; k += 2)
+                        vst1q_f64(b0 + k, vfmaq_f64(vst, ve, vld1q_f64(v0 + k)));
+                }
+                if (is1) {
+                    if (var_mode && !isfinite(tot1)) return -1;
+                    if (HAPLA_UNLIKELY(var_mode && s == 0.0))
+                        HAPLA_CHK_BWD_S0_ARR(b1, v1, p1, K, e * inv1);
+                    float64x2_t ve_sc = vdupq_n_f64(e * inv1), vst = vdupq_n_f64((s * tot1) * inv1);
+                    for (int64_t k = 0; k < K_pad; k += 2)
+                        vst1q_f64(b1 + k, vfmaq_f64(vst, ve_sc, vld1q_f64(v1 + k)));
+                    if (var_mode) for (int64_t k = 0; k < K; k++) if (!(b1[k] <= 1e140)) return -1;
+                } else if (HAPLA_UNLIKELY(var_mode && s == 0.0)) {
+                    for (int64_t k = 0; k < K; k++) {
+                        double bk = e * v1[k];
+                        if (b1[k] > 0.0 && p1[k] > 0.0 && bk < 1e-200) return -1;
+                        b1[k] = bk;
+                    }
+                } else {
+                    float64x2_t ve = vdupq_n_f64(e), vst = vdupq_n_f64(s * tot1);
+                    for (int64_t k = 0; k < K_pad; k += 2)
+                        vst1q_f64(b1 + k, vfmaq_f64(vst, ve, vld1q_f64(v1 + k)));
+                }
+            }
+            double best0 = F0_full[0] * b0[0], best1 = F1_full[0] * b1[0];
+            int64_t dst0 = 0, dst1 = 0;
+            for (int64_t k = 1; k < K; k++) {
+                double g0 = F0_full[k] * b0[k]; if (g0 > best0) { best0 = g0; dst0 = k; }
+                double g1 = F1_full[k] * b1[k]; if (g1 > best1) { best1 = g1; dst1 = k; }
+            }
+            D0[0] = (uint8_t)dst0; D1[0] = (uint8_t)dst1;
+            if (P0 != NULL) { P0[0] = best0; P1[0] = best1; }
+        } else {
+            double ca0[260], ca1[260];
+            if (cq_out != NULL) {
+                memset(ca0, 0, (size_t)K_pad * sizeof(double));
+                memset(ca1, 0, (size_t)K_pad * sizeof(double));
+            }
+            const int64_t K2 = K & ~1;
+            for (int64_t w = W - 1; w >= 1; w--) {
+                HAPLA_PAIR_RESOLVE(beg + w, p0, p1);
+                const double *fw0 = F0_full + w * K_pad, *fw1 = F1_full + w * K_pad;
+                double *go0 = G0 + w * K, *go1 = G1 + w * K;
+                double e = se[w * step], s = ss[w * step];
+                int is0 = (w == nxt0), is1 = (w == nxt1);
+                double inv0 = is0 ? ri0_full[ri0--] : 1.0;
+                if (is0) nxt0 = ri0 >= 0 ? rw0_full[ri0] : -1;
+                double inv1 = is1 ? ri1_full[ri1--] : 1.0;
+                if (is1) nxt1 = ri1 >= 0 ? rw1_full[ri1] : -1;
+                float64x2_t t0 = vdupq_n_f64(0.0), t1 = vdupq_n_f64(0.0);
+                if (cq_out == NULL) {
+                    for (int64_t k = 0; k < K2; k += 2) {
+                        float64x2_t vb0 = vld1q_f64(b0 + k), vb1 = vld1q_f64(b1 + k);
+                        vst1q_f64(go0 + k, vmulq_f64(vld1q_f64(fw0 + k), vb0));
+                        vst1q_f64(go1 + k, vmulq_f64(vld1q_f64(fw1 + k), vb1));
+                        float64x2_t vv0 = vmulq_f64(vld1q_f64(p0 + k), vb0);
+                        float64x2_t vv1 = vmulq_f64(vld1q_f64(p1 + k), vb1);
+                        vst1q_f64(v0 + k, vv0); vst1q_f64(v1 + k, vv1);
+                        float64x2_t vq = vld1q_f64(qb + k);
+                        t0 = vfmaq_f64(t0, vq, vv0); t1 = vfmaq_f64(t1, vq, vv1);
+                    }
+                    double tot0 = vaddvq_f64(t0), tot1 = vaddvq_f64(t1);
+                    if (K2 < K) {
+                        go0[K2] = fw0[K2] * b0[K2]; go1[K2] = fw1[K2] * b1[K2];
+                        double vk0 = p0[K2] * b0[K2], vk1 = p1[K2] * b1[K2];
+                        v0[K2] = vk0; v1[K2] = vk1;
+                        tot0 += qb[K2] * vk0; tot1 += qb[K2] * vk1;
+                    }
+                    for (int64_t k = K; k < K_pad; k++) { v0[k] = 0.0; v1[k] = 0.0; }
+                    if (is0) {
+                        if (var_mode && !isfinite(tot0)) return -1;
+                        if (HAPLA_UNLIKELY(var_mode && s == 0.0))
+                            HAPLA_CHK_BWD_S0_ARR(b0, v0, p0, K, e * inv0);
+                        float64x2_t ve_sc = vdupq_n_f64(e * inv0), vst = vdupq_n_f64((s * tot0) * inv0);
+                        for (int64_t k = 0; k < K_pad; k += 2)
+                            vst1q_f64(b0 + k, vfmaq_f64(vst, ve_sc, vld1q_f64(v0 + k)));
+                        if (var_mode) for (int64_t k = 0; k < K; k++) if (!(b0[k] <= 1e140)) return -1;
+                    } else if (HAPLA_UNLIKELY(var_mode && s == 0.0)) {
+                        for (int64_t k = 0; k < K; k++) {
+                            double bk = e * v0[k];
+                            if (b0[k] > 0.0 && p0[k] > 0.0 && bk < 1e-200) return -1;
+                            b0[k] = bk;
+                        }
+                    } else {
+                        float64x2_t ve = vdupq_n_f64(e), vst = vdupq_n_f64(s * tot0);
+                        for (int64_t k = 0; k < K_pad; k += 2)
+                            vst1q_f64(b0 + k, vfmaq_f64(vst, ve, vld1q_f64(v0 + k)));
+                    }
+                    if (is1) {
+                        if (var_mode && !isfinite(tot1)) return -1;
+                        if (HAPLA_UNLIKELY(var_mode && s == 0.0))
+                            HAPLA_CHK_BWD_S0_ARR(b1, v1, p1, K, e * inv1);
+                        float64x2_t ve_sc = vdupq_n_f64(e * inv1), vst = vdupq_n_f64((s * tot1) * inv1);
+                        for (int64_t k = 0; k < K_pad; k += 2)
+                            vst1q_f64(b1 + k, vfmaq_f64(vst, ve_sc, vld1q_f64(v1 + k)));
+                        if (var_mode) for (int64_t k = 0; k < K; k++) if (!(b1[k] <= 1e140)) return -1;
+                    } else if (HAPLA_UNLIKELY(var_mode && s == 0.0)) {
+                        for (int64_t k = 0; k < K; k++) {
+                            double bk = e * v1[k];
+                            if (b1[k] > 0.0 && p1[k] > 0.0 && bk < 1e-200) return -1;
+                            b1[k] = bk;
+                        }
+                    } else {
+                        float64x2_t ve = vdupq_n_f64(e), vst = vdupq_n_f64(s * tot1);
+                        for (int64_t k = 0; k < K_pad; k += 2)
+                            vst1q_f64(b1 + k, vfmaq_f64(vst, ve, vld1q_f64(v1 + k)));
+                    }
+                } else {
+                    double wsc0 = is0 ? ((s * cp0_full[w - 1]) * inv0) : (s * cp0_full[w - 1]);
+                    double wsc1 = is1 ? ((s * cp1_full[w - 1]) * inv1) : (s * cp1_full[w - 1]);
+                    float64x2_t vw0 = vdupq_n_f64(wsc0), vw1 = vdupq_n_f64(wsc1);
+                    for (int64_t k = 0; k < K2; k += 2) {
+                        float64x2_t vb0 = vld1q_f64(b0 + k), vb1 = vld1q_f64(b1 + k);
+                        vst1q_f64(go0 + k, vmulq_f64(vld1q_f64(fw0 + k), vb0));
+                        vst1q_f64(go1 + k, vmulq_f64(vld1q_f64(fw1 + k), vb1));
+                        float64x2_t vv0 = vmulq_f64(vld1q_f64(p0 + k), vb0);
+                        float64x2_t vv1 = vmulq_f64(vld1q_f64(p1 + k), vb1);
+                        vst1q_f64(v0 + k, vv0); vst1q_f64(v1 + k, vv1);
+                        float64x2_t vq = vld1q_f64(qb + k);
+                        float64x2_t qv0 = vmulq_f64(vq, vv0), qv1 = vmulq_f64(vq, vv1);
+                        t0 = vaddq_f64(t0, qv0); t1 = vaddq_f64(t1, qv1);
+                        vst1q_f64(ca0 + k, vfmaq_f64(vld1q_f64(ca0 + k), vw0, qv0));
+                        vst1q_f64(ca1 + k, vfmaq_f64(vld1q_f64(ca1 + k), vw1, qv1));
+                    }
+                    double tot0 = vaddvq_f64(t0), tot1 = vaddvq_f64(t1);
+                    if (K2 < K) {
+                        go0[K2] = fw0[K2] * b0[K2]; go1[K2] = fw1[K2] * b1[K2];
+                        double vk0 = p0[K2] * b0[K2], vk1 = p1[K2] * b1[K2];
+                        v0[K2] = vk0; v1[K2] = vk1;
+                        double qvk0 = qb[K2] * vk0, qvk1 = qb[K2] * vk1;
+                        tot0 += qvk0; tot1 += qvk1;
+                        ca0[K2] += wsc0 * qvk0; ca1[K2] += wsc1 * qvk1;
+                    }
+                    for (int64_t k = K; k < K_pad; k++) { v0[k] = 0.0; v1[k] = 0.0; }
+                    if (is0) {
+                        if (var_mode && !isfinite(tot0)) return -1;
+                        if (HAPLA_UNLIKELY(var_mode && s == 0.0))
+                            HAPLA_CHK_BWD_S0_ARR(b0, v0, p0, K, e * inv0);
+                        float64x2_t ve_sc = vdupq_n_f64(e * inv0), vst = vdupq_n_f64((s * tot0) * inv0);
+                        for (int64_t k = 0; k < K_pad; k += 2)
+                            vst1q_f64(b0 + k, vfmaq_f64(vst, ve_sc, vld1q_f64(v0 + k)));
+                        if (var_mode) for (int64_t k = 0; k < K; k++) if (!(b0[k] <= 1e140)) return -1;
+                    } else if (HAPLA_UNLIKELY(var_mode && s == 0.0)) {
+                        for (int64_t k = 0; k < K; k++) {
+                            double bk = e * v0[k];
+                            if (b0[k] > 0.0 && p0[k] > 0.0 && bk < 1e-200) return -1;
+                            b0[k] = bk;
+                        }
+                    } else {
+                        float64x2_t ve = vdupq_n_f64(e), vst = vdupq_n_f64(s * tot0);
+                        for (int64_t k = 0; k < K_pad; k += 2)
+                            vst1q_f64(b0 + k, vfmaq_f64(vst, ve, vld1q_f64(v0 + k)));
+                    }
+                    if (is1) {
+                        if (var_mode && !isfinite(tot1)) return -1;
+                        if (HAPLA_UNLIKELY(var_mode && s == 0.0))
+                            HAPLA_CHK_BWD_S0_ARR(b1, v1, p1, K, e * inv1);
+                        float64x2_t ve_sc = vdupq_n_f64(e * inv1), vst = vdupq_n_f64((s * tot1) * inv1);
+                        for (int64_t k = 0; k < K_pad; k += 2)
+                            vst1q_f64(b1 + k, vfmaq_f64(vst, ve_sc, vld1q_f64(v1 + k)));
+                        if (var_mode) for (int64_t k = 0; k < K; k++) if (!(b1[k] <= 1e140)) return -1;
+                    } else if (HAPLA_UNLIKELY(var_mode && s == 0.0)) {
+                        for (int64_t k = 0; k < K; k++) {
+                            double bk = e * v1[k];
+                            if (b1[k] > 0.0 && p1[k] > 0.0 && bk < 1e-200) return -1;
+                            b1[k] = bk;
+                        }
+                    } else {
+                        float64x2_t ve = vdupq_n_f64(e), vst = vdupq_n_f64(s * tot1);
+                        for (int64_t k = 0; k < K_pad; k += 2)
+                            vst1q_f64(b1 + k, vfmaq_f64(vst, ve, vld1q_f64(v1 + k)));
+                    }
+                }
+            }
+            for (int64_t k = 0; k < K; k++) {
+                double g0 = F0_full[k] * b0[k], g1 = F1_full[k] * b1[k];
+                G0[k] = g0; G1[k] = g1;
+                if (cq_out != NULL) cq_out[k] += (ca0[k] + g0) + (ca1[k] + g1);
+            }
+        }
+        if (ll0_out != NULL) *ll0_out += r0;
+        if (ll1_out != NULL) *ll1_out += r1;
+        return 0;
+    }
+    #endif
+
+    static inline int hapla_fb_pair_full(
+        int var_mode,
+        const uint8_t *HAPLA_RESTRICT z0, const uint8_t *HAPLA_RESTRICT z1,
+        const double *HAPLA_RESTRICT scaled, const int64_t *HAPLA_RESTRICT c,
+        const uint8_t *HAPLA_RESTRICT use, int64_t beg,
+        const double *HAPLA_RESTRICT q, int64_t W, int64_t K, int64_t K_pad,
+        const double *HAPLA_RESTRICT se, const double *HAPLA_RESTRICT ss,
+        double *HAPLA_RESTRICT F0_full, double *HAPLA_RESTRICT F1_full,
+        double *HAPLA_RESTRICT cp0_full, double *HAPLA_RESTRICT cp1_full,
+        int32_t *HAPLA_RESTRICT rw0_full, int32_t *HAPLA_RESTRICT rw1_full,
+        double *HAPLA_RESTRICT ri0_full, double *HAPLA_RESTRICT ri1_full,
+        double *HAPLA_RESTRICT G0, double *HAPLA_RESTRICT G1,
+        double *HAPLA_RESTRICT cq_out,
+        uint8_t *HAPLA_RESTRICT D0, uint8_t *HAPLA_RESTRICT D1,
+        double *HAPLA_RESTRICT P0, double *HAPLA_RESTRICT P1,
+        double *HAPLA_RESTRICT ll0_out, double *HAPLA_RESTRICT ll1_out
+    ) {
+        #if HAPLA_AVX512
+        if ((K_pad == 8 || K_pad == 16) && hapla_has_avx512()) {
+            if (K_pad == 8) return hapla_fb_pair_full_avx512_v1(
+                var_mode, z0, z1, scaled, c, use, beg, q, W, K, se, ss,
+                F0_full, F1_full, cp0_full, cp1_full, rw0_full, rw1_full, ri0_full, ri1_full,
+                G0, G1, cq_out, D0, D1, P0, P1, ll0_out, ll1_out);
+            return hapla_fb_pair_full_avx512_v2(
+                var_mode, z0, z1, scaled, c, use, beg, q, W, K, se, ss,
+                F0_full, F1_full, cp0_full, cp1_full, rw0_full, rw1_full, ri0_full, ri1_full,
+                G0, G1, cq_out, D0, D1, P0, P1, ll0_out, ll1_out);
+        }
+        #endif
+        #if HAPLA_AVX2_FMA
+        if (hapla_has_avx2_fma()) {
+            if (K_pad == 4) return hapla_fb_pair_full_avx2_v1(
+                var_mode, z0, z1, scaled, c, use, beg, q, W, K, se, ss,
+                F0_full, F1_full, cp0_full, cp1_full, rw0_full, rw1_full, ri0_full, ri1_full,
+                G0, G1, cq_out, D0, D1, P0, P1, ll0_out, ll1_out);
+            if (K_pad == 8) return hapla_fb_pair_full_avx2_v2(
+                var_mode, z0, z1, scaled, c, use, beg, q, W, K, se, ss,
+                F0_full, F1_full, cp0_full, cp1_full, rw0_full, rw1_full, ri0_full, ri1_full,
+                G0, G1, cq_out, D0, D1, P0, P1, ll0_out, ll1_out);
+            if (K_pad == 12) return hapla_fb_pair_full_avx2_v3(
+                var_mode, z0, z1, scaled, c, use, beg, q, W, K, se, ss,
+                F0_full, F1_full, cp0_full, cp1_full, rw0_full, rw1_full, ri0_full, ri1_full,
+                G0, G1, cq_out, D0, D1, P0, P1, ll0_out, ll1_out);
+            return hapla_fb_pair_full_avx2_gen(
+                var_mode, z0, z1, scaled, c, use, beg, q, W, K, K_pad, se, ss,
+                F0_full, F1_full, cp0_full, cp1_full, rw0_full, rw1_full, ri0_full, ri1_full,
+                G0, G1, cq_out, D0, D1, P0, P1, ll0_out, ll1_out);
+        }
+        #elif HAPLA_NEON
+        if (K >= 2 && K <= 12) {
+            int64_t nv = (K + 1) >> 1;
+            if (nv == 1) return hapla_fb_pair_full_neon_v1(
+                var_mode, z0, z1, scaled, c, use, beg, q, W, K, K_pad, se, ss,
+                F0_full, F1_full, cp0_full, cp1_full, rw0_full, rw1_full, ri0_full, ri1_full,
+                G0, G1, cq_out, D0, D1, P0, P1, ll0_out, ll1_out);
+            if (nv == 2) return hapla_fb_pair_full_neon_v2(
+                var_mode, z0, z1, scaled, c, use, beg, q, W, K, K_pad, se, ss,
+                F0_full, F1_full, cp0_full, cp1_full, rw0_full, rw1_full, ri0_full, ri1_full,
+                G0, G1, cq_out, D0, D1, P0, P1, ll0_out, ll1_out);
+            if (nv == 3) return hapla_fb_pair_full_neon_v3(
+                var_mode, z0, z1, scaled, c, use, beg, q, W, K, K_pad, se, ss,
+                F0_full, F1_full, cp0_full, cp1_full, rw0_full, rw1_full, ri0_full, ri1_full,
+                G0, G1, cq_out, D0, D1, P0, P1, ll0_out, ll1_out);
+            if (nv == 4) return hapla_fb_pair_full_neon_v4(
+                var_mode, z0, z1, scaled, c, use, beg, q, W, K, K_pad, se, ss,
+                F0_full, F1_full, cp0_full, cp1_full, rw0_full, rw1_full, ri0_full, ri1_full,
+                G0, G1, cq_out, D0, D1, P0, P1, ll0_out, ll1_out);
+            if (nv == 5) return hapla_fb_pair_full_neon_v5(
+                var_mode, z0, z1, scaled, c, use, beg, q, W, K, K_pad, se, ss,
+                F0_full, F1_full, cp0_full, cp1_full, rw0_full, rw1_full, ri0_full, ri1_full,
+                G0, G1, cq_out, D0, D1, P0, P1, ll0_out, ll1_out);
+            return hapla_fb_pair_full_neon_v6(
+                var_mode, z0, z1, scaled, c, use, beg, q, W, K, K_pad, se, ss,
+                F0_full, F1_full, cp0_full, cp1_full, rw0_full, rw1_full, ri0_full, ri1_full,
+                G0, G1, cq_out, D0, D1, P0, P1, ll0_out, ll1_out);
+        }
+        return hapla_fb_pair_full_neon_gen(
+            var_mode, z0, z1, scaled, c, use, beg, q, W, K, K_pad, se, ss,
+            F0_full, F1_full, cp0_full, cp1_full, rw0_full, rw1_full, ri0_full, ri1_full,
+            G0, G1, cq_out, D0, D1, P0, P1, ll0_out, ll1_out);
+        #endif
+        return hapla_fb_pair_full_base(
+            var_mode, z0, z1, scaled, c, use, beg, q, W, K, K_pad, se, ss,
+            F0_full, F1_full, cp0_full, cp1_full, rw0_full, rw1_full, ri0_full, ri1_full,
+            G0, G1, cq_out, D0, D1, P0, P1, ll0_out, ll1_out);
+    }
+
+    // L1-stripped sequential-haplotype scatter from G_chunk/G_tile into countP over [w0, w1)
     #if HAPLA_AVX2_FMA
     HAPLA_TARGET_AVX2_FMA
     static void hapla_scatter_countP_avx2(
@@ -6269,22 +8981,21 @@ cdef extern from *:
         int64_t g_w0, int64_t w0, int64_t w1, double *HAPLA_RESTRICT countP
     ) {
         int64_t g_rstride = G_wstride * G_kstride;
-        #define HAPLA_SCAT_PREF(KVAL)                                                       \
-            if (w + 4 < w1 && use[w + 4] && zr[w + 4] != 255)                               \
-                _mm_prefetch((const char *)(countP + (c[w + 4] + (int64_t)zr[w + 4]) * (KVAL)), \
-                    _MM_HINT_T0)
         #define HAPLA_SCAT_AVX2_CASE(KVAL, BODY)                                            \
-            for (int64_t r = 0; r < m; r++) {                                               \
-                const uint8_t *HAPLA_RESTRICT zr = Z + (h0 + r) * Z_stride;                 \
-                const double *HAPLA_RESTRICT gr = G_buf + r * g_rstride;                    \
-                for (int64_t w = w0; w < w1; w++) {                                         \
-                    HAPLA_SCAT_PREF(KVAL);                                                  \
-                    if (use[w]) {                                                           \
-                        uint8_t zv = zr[w];                                                 \
-                        if (zv != 255) {                                                    \
-                            double *HAPLA_RESTRICT dst = countP + (c[w] + (int64_t)zv) * (KVAL); \
-                            const double *HAPLA_RESTRICT src = gr + (w - g_w0) * G_kstride; \
-                            BODY                                                            \
+            for (int64_t wb = w0; wb < w1; wb += 64) {                                      \
+                int64_t we = wb + 64 < w1 ? wb + 64 : w1;                                   \
+                for (int64_t r = 0; r < m; r++) {                                           \
+                    const uint8_t *HAPLA_RESTRICT zr = Z + (h0 + r) * Z_stride;             \
+                    const double *HAPLA_RESTRICT src = G_buf + r * g_rstride                \
+                        + (wb - g_w0) * G_kstride;                                          \
+                    for (int64_t w = wb; w < we; w++, src += G_kstride) {                   \
+                        if (use[w]) {                                                       \
+                            uint8_t zv = zr[w];                                             \
+                            if (zv != 255) {                                                \
+                                double *HAPLA_RESTRICT dst =                                \
+                                    countP + (c[w] + (int64_t)zv) * (KVAL);                 \
+                                BODY                                                        \
+                            }                                                               \
                         }                                                                   \
                     }                                                                       \
                 }                                                                           \
@@ -6352,7 +9063,6 @@ cdef extern from *:
             break;
         }
         #undef HAPLA_SCAT_AVX2_CASE
-        #undef HAPLA_SCAT_PREF
     }
     #elif HAPLA_NEON
     static void hapla_scatter_countP_neon(
@@ -6362,21 +9072,21 @@ cdef extern from *:
         int64_t g_w0, int64_t w0, int64_t w1, double *HAPLA_RESTRICT countP
     ) {
         int64_t g_rstride = G_wstride * G_kstride;
-        #define HAPLA_SCAT_PREF_N(KVAL)                                                     \
-            if (w + 4 < w1 && use[w + 4] && zr[w + 4] != 255)                               \
-                __builtin_prefetch(countP + (c[w + 4] + (int64_t)zr[w + 4]) * (KVAL), 1, 3)
         #define HAPLA_SCAT_NEON_CASE(KVAL, BODY)                                            \
-            for (int64_t r = 0; r < m; r++) {                                               \
-                const uint8_t *HAPLA_RESTRICT zr = Z + (h0 + r) * Z_stride;                 \
-                const double *HAPLA_RESTRICT gr = G_buf + r * g_rstride;                    \
-                for (int64_t w = w0; w < w1; w++) {                                         \
-                    HAPLA_SCAT_PREF_N(KVAL);                                                \
-                    if (use[w]) {                                                           \
-                        uint8_t zv = zr[w];                                                 \
-                        if (zv != 255) {                                                    \
-                            double *HAPLA_RESTRICT dst = countP + (c[w] + (int64_t)zv) * (KVAL); \
-                            const double *HAPLA_RESTRICT src = gr + (w - g_w0) * G_kstride; \
-                            BODY                                                            \
+            for (int64_t wb = w0; wb < w1; wb += 64) {                                      \
+                int64_t we = wb + 64 < w1 ? wb + 64 : w1;                                   \
+                for (int64_t r = 0; r < m; r++) {                                           \
+                    const uint8_t *HAPLA_RESTRICT zr = Z + (h0 + r) * Z_stride;             \
+                    const double *HAPLA_RESTRICT src = G_buf + r * g_rstride                \
+                        + (wb - g_w0) * G_kstride;                                          \
+                    for (int64_t w = wb; w < we; w++, src += G_kstride) {                   \
+                        if (use[w]) {                                                       \
+                            uint8_t zv = zr[w];                                             \
+                            if (zv != 255) {                                                \
+                                double *HAPLA_RESTRICT dst =                                \
+                                    countP + (c[w] + (int64_t)zv) * (KVAL);                 \
+                                BODY                                                        \
+                            }                                                               \
                         }                                                                   \
                     }                                                                       \
                 }                                                                           \
@@ -6429,6 +9139,16 @@ cdef extern from *:
                 vst1q_f64(dst + 6, vaddq_f64(vld1q_f64(dst + 6), vld1q_f64(src + 6)));
             })
             break;
+        case 12:
+            HAPLA_SCAT_NEON_CASE(12, {
+                vst1q_f64(dst, vaddq_f64(vld1q_f64(dst), vld1q_f64(src)));
+                vst1q_f64(dst + 2, vaddq_f64(vld1q_f64(dst + 2), vld1q_f64(src + 2)));
+                vst1q_f64(dst + 4, vaddq_f64(vld1q_f64(dst + 4), vld1q_f64(src + 4)));
+                vst1q_f64(dst + 6, vaddq_f64(vld1q_f64(dst + 6), vld1q_f64(src + 6)));
+                vst1q_f64(dst + 8, vaddq_f64(vld1q_f64(dst + 8), vld1q_f64(src + 8)));
+                vst1q_f64(dst + 10, vaddq_f64(vld1q_f64(dst + 10), vld1q_f64(src + 10)));
+            })
+            break;
         default:
             HAPLA_SCAT_NEON_CASE(K, {
                 int64_t k = 0;
@@ -6439,7 +9159,6 @@ cdef extern from *:
             break;
         }
         #undef HAPLA_SCAT_NEON_CASE
-        #undef HAPLA_SCAT_PREF_N
     }
     #endif
 
@@ -6465,20 +9184,115 @@ cdef extern from *:
         }
         #endif
         int64_t g_rstride = G_wstride * G_kstride;
-        for (int64_t r = 0; r < m; r++) {
-            const uint8_t *HAPLA_RESTRICT zr = Z + (h0 + r) * Z_stride;
-            const double *HAPLA_RESTRICT gr = G_buf + r * g_rstride;
-            for (int64_t w = w0; w < w1; w++) {
-                if (use[w]) {
-                    uint8_t zv = zr[w];
-                    if (zv != 255) {
-                        double *HAPLA_RESTRICT dst = countP + (c[w] + (int64_t)zv) * K;
-                        const double *HAPLA_RESTRICT src = gr + (w - g_w0) * G_kstride;
-                        for (int64_t k = 0; k < K; k++) dst[k] += src[k];
+        for (int64_t wb = w0; wb < w1; wb += 64) {
+            int64_t we = wb + 64 < w1 ? wb + 64 : w1;
+            for (int64_t r = 0; r < m; r++) {
+                const uint8_t *HAPLA_RESTRICT zr = Z + (h0 + r) * Z_stride;
+                const double *HAPLA_RESTRICT src = G_buf + r * g_rstride + (wb - g_w0) * G_kstride;
+                for (int64_t w = wb; w < we; w++, src += G_kstride) {
+                    if (use[w]) {
+                        uint8_t zv = zr[w];
+                        if (zv != 255) {
+                            double *HAPLA_RESTRICT dst = countP + (c[w] + (int64_t)zv) * K;
+                            for (int64_t k = 0; k < K; k++) dst[k] += src[k];
+                        }
                     }
                 }
             }
         }
+    }
+
+    // Single OpenMP region driving 2-pass full-F diploid pairs + countP scatter across tiles
+    // Returns N on full completion, or failing tile start h0 >= 0 before scattering that tile
+    static int64_t hapla_refine_pair_full(
+        int var_mode,
+        const uint8_t *HAPLA_RESTRICT Z, int64_t W_full,
+        const double *HAPLA_RESTRICT scaled, const int64_t *HAPLA_RESTRICT c,
+        const uint8_t *HAPLA_RESTRICT use, int64_t beg, int64_t W,
+        const double *HAPLA_RESTRICT q, int64_t K, int64_t K_pad, double lamin,
+        const double *HAPLA_RESTRICT se, const double *HAPLA_RESTRICT ss,
+        int64_t h_start, int64_t N, int64_t T_h, int64_t nt,
+        double *HAPLA_RESTRICT F_full, double *HAPLA_RESTRICT CP_full,
+        int32_t *HAPLA_RESTRICT RW_full, double *HAPLA_RESTRICT RI_full,
+        double *HAPLA_RESTRICT G_tile, uint8_t *HAPLA_RESTRICT pair_ok,
+        double *HAPLA_RESTRICT countP, double *HAPLA_RESTRICT countQ,
+        double *HAPLA_RESTRICT ll_sub
+    ) {
+        volatile int tile_fail = 0;
+        int64_t fail_h0 = N;
+        #ifdef _OPENMP
+        int64_t nt_eff = nt < 1 ? 1 : nt;
+        #pragma omp parallel num_threads((int)nt_eff)
+        #else
+        (void)nt;
+        #endif
+        {
+            #ifdef _OPENMP
+            int64_t tid = (int64_t)omp_get_thread_num();
+            int64_t nthr = (int64_t)omp_get_num_threads();
+            #else
+            int64_t tid = 0, nthr = 1;
+            #endif
+            double *f0 = F_full + tid * (2 * W * K_pad);
+            double *f1 = f0 + W * K_pad;
+            double *cp0 = CP_full + tid * (2 * W);
+            double *cp1 = cp0 + W;
+            int32_t *rw0 = RW_full + tid * (2 * W);
+            int32_t *rw1 = rw0 + W;
+            double *ri0 = RI_full + tid * (2 * W);
+            double *ri1 = ri0 + W;
+            int64_t w0 = (W * tid) / nthr;
+            int64_t w1 = (W * (tid + 1)) / nthr;
+            for (int64_t h0 = h_start; h0 < N; h0 += T_h) {
+                int64_t m = (h0 + T_h <= N) ? T_h : (N - h0);
+                int64_t m_pair = m >> 1;
+                int64_t s0 = (m_pair * tid) / nthr;
+                int64_t s1 = (m_pair * (tid + 1)) / nthr;
+                int local_fail = 0;
+                for (int64_t s_idx = s0; s_idx < s1; s_idx++) {
+                    int64_t r = 2 * s_idx;
+                    int64_t h_idx = h0 + r;
+                    int64_t s_glob = h_idx >> 1;
+                    const double *qs = q + s_glob * K;
+                    int rc = -1;
+                    if (hapla_pair_eligible(qs, K, lamin)) {
+                        rc = hapla_fb_pair_full(
+                            var_mode, Z + h_idx * W_full, Z + (h_idx + 1) * W_full,
+                            scaled, c, use, beg, qs, W, K, K_pad, se, ss,
+                            f0, f1, cp0, cp1, rw0, rw1, ri0, ri1,
+                            G_tile + r * W * K, G_tile + (r + 1) * W * K,
+                            countQ + s_glob * K, NULL, NULL, NULL, NULL,
+                            ll_sub + h_idx, ll_sub + h_idx + 1
+                        );
+                    }
+                    if (rc == 0) {
+                        pair_ok[s_idx] = 1;
+                    } else {
+                        pair_ok[s_idx] = 0;
+                        local_fail = 1;
+                    }
+                }
+                if (local_fail) {
+                    #ifdef _OPENMP
+                    #pragma omp critical
+                    #endif
+                    tile_fail = 1;
+                }
+                hapla_omp_barrier();
+                if (tile_fail) {
+                    if (tid == 0) fail_h0 = h0;
+                    break;
+                }
+                if (w0 < w1) {
+                    hapla_scatter_countP(
+                        Z, W_full, h0, m, use, c, G_tile, W, K, K,
+                        beg, beg + w0, beg + w1, countP
+                    );
+                }
+                if (h0 + T_h < N) hapla_omp_barrier();
+            }
+        }
+        return fail_h0;
     }
 
     // Single OpenMP region driving all checkpointed chunk backward + countP scatter passes
@@ -6584,15 +9398,128 @@ cdef extern from *:
         return failed_blk;
     }
 
-    // In-place iterative radix-2 Cooley-Tukey FFT using precomputed twiddle tables
+    // In-place iterative radix-2 Cooley-Tukey FFT with stage-contiguous twiddles
+    #if HAPLA_AVX2_FMA
+    HAPLA_NOINLINE HAPLA_TARGET_AVX2_FMA
+    static void hapla_radix2_fft_avx2(
+        double *HAPLA_RESTRICT re,
+        double *HAPLA_RESTRICT im,
+        int64_t n,
+        int dir,
+        const double *HAPLA_RESTRICT tw_re,
+        const double *HAPLA_RESTRICT tw_im
+    ) {
+        const double isign = (dir < 0) ? 1.0 : -1.0;
+        const __m256d vsign = _mm256_set1_pd(isign);
+        if (n >= 2) {
+            for (int64_t i = 0; i < n; i += 2) {
+                double ur = re[i], ui = im[i], vr = re[i + 1], vi = im[i + 1];
+                re[i] = ur + vr; im[i] = ui + vi;
+                re[i + 1] = ur - vr; im[i + 1] = ui - vi;
+            }
+        }
+        if (n >= 4) {
+            for (int64_t i = 0; i < n; i += 4) {
+                double r0 = re[i], i0 = im[i], r2 = re[i + 2], i2 = im[i + 2];
+                re[i] = r0 + r2; im[i] = i0 + i2;
+                re[i + 2] = r0 - r2; im[i + 2] = i0 - i2;
+                double r1 = re[i + 1], i1 = im[i + 1];
+                double vr = isign * im[i + 3], vi = -isign * re[i + 3];
+                re[i + 1] = r1 + vr; im[i + 1] = i1 + vi;
+                re[i + 3] = r1 - vr; im[i + 3] = i1 - vi;
+            }
+        }
+        for (int64_t len = 8; len <= n; len <<= 1) {
+            int64_t half = len >> 1;
+            const double *HAPLA_RESTRICT wre = tw_re + half;
+            const double *HAPLA_RESTRICT wim = tw_im + half;
+            for (int64_t i = 0; i < n; i += len) {
+                double *HAPLA_RESTRICT ru = re + i;
+                double *HAPLA_RESTRICT iu = im + i;
+                double *HAPLA_RESTRICT rv = ru + half;
+                double *HAPLA_RESTRICT iv = iu + half;
+                for (int64_t j = 0; j < half; j += 4) {
+                    __m256d wr = _mm256_loadu_pd(wre + j);
+                    __m256d wi = _mm256_mul_pd(vsign, _mm256_loadu_pd(wim + j));
+                    __m256d rvv = _mm256_loadu_pd(rv + j);
+                    __m256d ivv = _mm256_loadu_pd(iv + j);
+                    __m256d tr = _mm256_fmsub_pd(rvv, wr, _mm256_mul_pd(ivv, wi));
+                    __m256d ti = _mm256_fmadd_pd(rvv, wi, _mm256_mul_pd(ivv, wr));
+                    __m256d ruv = _mm256_loadu_pd(ru + j);
+                    __m256d iuv = _mm256_loadu_pd(iu + j);
+                    _mm256_storeu_pd(ru + j, _mm256_add_pd(ruv, tr));
+                    _mm256_storeu_pd(iu + j, _mm256_add_pd(iuv, ti));
+                    _mm256_storeu_pd(rv + j, _mm256_sub_pd(ruv, tr));
+                    _mm256_storeu_pd(iv + j, _mm256_sub_pd(iuv, ti));
+                }
+            }
+        }
+    }
+    #elif HAPLA_NEON
+    HAPLA_NOINLINE
+    static void hapla_radix2_fft_neon(
+        double *HAPLA_RESTRICT re,
+        double *HAPLA_RESTRICT im,
+        int64_t n,
+        int dir,
+        const double *HAPLA_RESTRICT tw_re,
+        const double *HAPLA_RESTRICT tw_im
+    ) {
+        const double isign = (dir < 0) ? 1.0 : -1.0;
+        const float64x2_t vsign = vdupq_n_f64(isign);
+        if (n >= 2) {
+            for (int64_t i = 0; i < n; i += 2) {
+                double ur = re[i], ui = im[i], vr = re[i + 1], vi = im[i + 1];
+                re[i] = ur + vr; im[i] = ui + vi;
+                re[i + 1] = ur - vr; im[i + 1] = ui - vi;
+            }
+        }
+        if (n >= 4) {
+            for (int64_t i = 0; i < n; i += 4) {
+                double r0 = re[i], i0 = im[i], r2 = re[i + 2], i2 = im[i + 2];
+                re[i] = r0 + r2; im[i] = i0 + i2;
+                re[i + 2] = r0 - r2; im[i + 2] = i0 - i2;
+                double r1 = re[i + 1], i1 = im[i + 1];
+                double vr = isign * im[i + 3], vi = -isign * re[i + 3];
+                re[i + 1] = r1 + vr; im[i + 1] = i1 + vi;
+                re[i + 3] = r1 - vr; im[i + 3] = i1 - vi;
+            }
+        }
+        for (int64_t len = 8; len <= n; len <<= 1) {
+            int64_t half = len >> 1;
+            const double *HAPLA_RESTRICT wre = tw_re + half;
+            const double *HAPLA_RESTRICT wim = tw_im + half;
+            for (int64_t i = 0; i < n; i += len) {
+                double *HAPLA_RESTRICT ru = re + i;
+                double *HAPLA_RESTRICT iu = im + i;
+                double *HAPLA_RESTRICT rv = ru + half;
+                double *HAPLA_RESTRICT iv = iu + half;
+                for (int64_t j = 0; j < half; j += 2) {
+                    float64x2_t wr = vld1q_f64(wre + j);
+                    float64x2_t wi = vmulq_f64(vsign, vld1q_f64(wim + j));
+                    float64x2_t rvv = vld1q_f64(rv + j);
+                    float64x2_t ivv = vld1q_f64(iv + j);
+                    float64x2_t tr = vfmsq_f64(vmulq_f64(rvv, wr), ivv, wi);
+                    float64x2_t ti = vfmaq_f64(vmulq_f64(ivv, wr), rvv, wi);
+                    float64x2_t ruv = vld1q_f64(ru + j);
+                    float64x2_t iuv = vld1q_f64(iu + j);
+                    vst1q_f64(ru + j, vaddq_f64(ruv, tr));
+                    vst1q_f64(iu + j, vaddq_f64(iuv, ti));
+                    vst1q_f64(rv + j, vsubq_f64(ruv, tr));
+                    vst1q_f64(iv + j, vsubq_f64(iuv, ti));
+                }
+            }
+        }
+    }
+    #endif
+
     static inline void hapla_radix2_fft(
         double *HAPLA_RESTRICT re,
         double *HAPLA_RESTRICT im,
         int64_t n,
         int dir,
         const double *HAPLA_RESTRICT tw_re,
-        const double *HAPLA_RESTRICT tw_im,
-        int64_t tw_n
+        const double *HAPLA_RESTRICT tw_im
     ) {
         for (int64_t i = 1, j = 0; i < n; i++) {
             int64_t bit = n >> 1;
@@ -6603,15 +9530,26 @@ cdef extern from *:
                 double ti = im[i]; im[i] = im[j]; im[j] = ti;
             }
         }
+        #if HAPLA_AVX2_FMA
+        if (n >= 8 && hapla_has_avx2_fma()) {
+            hapla_radix2_fft_avx2(re, im, n, dir, tw_re, tw_im);
+            return;
+        }
+        #elif HAPLA_NEON
+        if (n >= 8) {
+            hapla_radix2_fft_neon(re, im, n, dir, tw_re, tw_im);
+            return;
+        }
+        #endif
         const double isign = (dir < 0) ? 1.0 : -1.0;
         for (int64_t len = 2; len <= n; len <<= 1) {
             int64_t half = len >> 1;
-            int64_t step = tw_n / len;
+            const double *HAPLA_RESTRICT wre = tw_re + half;
+            const double *HAPLA_RESTRICT wim = tw_im + half;
             for (int64_t i = 0; i < n; i += len) {
                 for (int64_t j = 0; j < half; j++) {
-                    int64_t tidx = j * step;
-                    double wr = tw_re[tidx];
-                    double wi = isign * tw_im[tidx];
+                    double wr = wre[j];
+                    double wi = isign * wim[j];
                     int64_t u = i + j;
                     int64_t v = u + half;
                     double vr = re[v] * wr - im[v] * wi;
@@ -6744,24 +9682,23 @@ cdef extern from *:
         double *HAPLA_RESTRICT fft_im,
         const double *HAPLA_RESTRICT tw_re,
         const double *HAPLA_RESTRICT tw_im,
-        int64_t tw_n,
         double *HAPLA_RESTRICT out
     ) {
-        if (fft_re != NULL && L > 128) {
+        if (fft_re != NULL && L > 64) {
             int64_t m = 1;
             while (m < n + L) m <<= 1;
             int logm = 0;
             for (int64_t t = m; t > 1; t >>= 1) logm++;
-            if ((n - L) * L > 16 * m * logm) {
+            if ((n - L) * L > 6 * m * logm) {
                 memcpy(fft_re, x, (size_t)n * sizeof(double));
                 memset(fft_re + n, 0, (size_t)(m - n) * sizeof(double));
                 memset(fft_im, 0, (size_t)m * sizeof(double));
-                hapla_radix2_fft(fft_re, fft_im, m, -1, tw_re, tw_im, tw_n);
+                hapla_radix2_fft(fft_re, fft_im, m, -1, tw_re, tw_im);
                 for (int64_t i = 0; i < m; i++) {
                     fft_re[i] = fft_re[i] * fft_re[i] + fft_im[i] * fft_im[i];
                     fft_im[i] = 0.0;
                 }
-                hapla_radix2_fft(fft_re, fft_im, m, 1, tw_re, tw_im, tw_n);
+                hapla_radix2_fft(fft_re, fft_im, m, 1, tw_re, tw_im);
                 double inv_m = 1.0 / (double)m;
                 for (int64_t lag = 0; lag <= L; lag++) out[lag] += fft_re[lag] * inv_m;
                 return;
@@ -6810,216 +9747,6 @@ cdef extern from *:
         }
     }
 
-    // Reciprocal phase-switch correction for one diploid pair (portable + AVX2/NEON run-skip)
-    #if HAPLA_AVX2_FMA
-    HAPLA_TARGET_AVX2_FMA
-    static int64_t hapla_phase_correct_pair_avx2(
-        uint8_t *HAPLA_RESTRICT d0, uint8_t *HAPLA_RESTRICT d1,
-        double *HAPLA_RESTRICT l0, double *HAPLA_RESTRICT l1,
-        int64_t beg, int64_t end, int64_t dist
-    ) {
-        uint8_t p0 = d0[beg], p1 = d1[beg], pend0 = 0, pend1 = 0;
-        int64_t pending = -1, pos = beg, n_fix = 0;
-        int phase = 0;
-        int64_t w = beg + 1;
-        while (w < end) {
-            if (pending < 0 && w + 32 <= end) {
-                __m256i vp0 = _mm256_set1_epi8((char)p0);
-                __m256i vp1 = _mm256_set1_epi8((char)p1);
-                while (w + 32 <= end) {
-                    __m256i e0 = _mm256_cmpeq_epi8(_mm256_loadu_si256((const __m256i *)(d0 + w)), vp0);
-                    __m256i e1 = _mm256_cmpeq_epi8(_mm256_loadu_si256((const __m256i *)(d1 + w)), vp1);
-                    uint32_t m = (uint32_t)_mm256_movemask_epi8(_mm256_and_si256(e0, e1));
-                    if (m == 0xFFFFFFFFU) {
-                        if (phase) {
-                            _mm256_storeu_si256((__m256i *)(d0 + w), vp1);
-                            _mm256_storeu_si256((__m256i *)(d1 + w), vp0);
-                            if (l0 != NULL) {
-                                for (int k = 0; k < 32; k += 4) {
-                                    __m256d a = _mm256_loadu_pd(l0 + w + k);
-                                    __m256d b = _mm256_loadu_pd(l1 + w + k);
-                                    _mm256_storeu_pd(l0 + w + k, b);
-                                    _mm256_storeu_pd(l1 + w + k, a);
-                                }
-                            }
-                        }
-                        w += 32;
-                    } else {
-                        int adv = __builtin_ctz(~m);
-                        if (phase && adv > 0) {
-                            memset(d0 + w, p1, (size_t)adv);
-                            memset(d1 + w, p0, (size_t)adv);
-                            if (l0 != NULL) {
-                                for (int k = 0; k < adv; k++) {
-                                    double tmp = l0[w + k]; l0[w + k] = l1[w + k]; l1[w + k] = tmp;
-                                }
-                            }
-                        }
-                        w += adv;
-                        break;
-                    }
-                }
-                if (w >= end) break;
-            }
-            uint8_t x0 = d0[w], x1 = d1[w];
-            int c0 = (p0 != x0), c1 = (p1 != x1), match = 0;
-            if (c0 && c1) {
-                match = (p0 == x1) && (p1 == x0);
-                pending = -1;
-            } else if (c0 != c1) {
-                uint8_t old_v = c0 ? p0 : p1, new_v = c0 ? x0 : x1;
-                if (pending == (c0 ? 1 : 0) && w - pos <= dist)
-                    match = (pend0 == new_v) && (pend1 == old_v);
-                if (match) {
-                    pending = -1;
-                } else {
-                    pending = c0 ? 0 : 1;
-                    pos = w;
-                    pend0 = old_v;
-                    pend1 = new_v;
-                }
-            } else if (pending >= 0 && w - pos > dist) {
-                pending = -1;
-            }
-            if (match) { phase = !phase; n_fix++; }
-            if (phase) {
-                d0[w] = x1; d1[w] = x0;
-                if (l0 != NULL) { double tmp = l0[w]; l0[w] = l1[w]; l1[w] = tmp; }
-            }
-            p0 = x0; p1 = x1;
-            w++;
-        }
-        return n_fix;
-    }
-    #elif HAPLA_NEON
-    static int64_t hapla_phase_correct_pair_neon(
-        uint8_t *HAPLA_RESTRICT d0, uint8_t *HAPLA_RESTRICT d1,
-        double *HAPLA_RESTRICT l0, double *HAPLA_RESTRICT l1,
-        int64_t beg, int64_t end, int64_t dist
-    ) {
-        uint8_t p0 = d0[beg], p1 = d1[beg], pend0 = 0, pend1 = 0;
-        int64_t pending = -1, pos = beg, n_fix = 0;
-        int phase = 0;
-        int64_t w = beg + 1;
-        while (w < end) {
-            if (pending < 0 && w + 16 <= end) {
-                uint8x16_t vp0 = vdupq_n_u8(p0);
-                uint8x16_t vp1 = vdupq_n_u8(p1);
-                while (w + 16 <= end) {
-                    uint8x16_t eq = vandq_u8(
-                        vceqq_u8(vld1q_u8(d0 + w), vp0),
-                        vceqq_u8(vld1q_u8(d1 + w), vp1));
-                    uint8x8_t nib = vshrn_n_u16(vreinterpretq_u16_u8(eq), 4);
-                    uint64_t m = vget_lane_u64(vreinterpret_u64_u8(nib), 0);
-                    if (m == ~0ULL) {
-                        if (phase) {
-                            vst1q_u8(d0 + w, vp1);
-                            vst1q_u8(d1 + w, vp0);
-                            if (l0 != NULL) {
-                                for (int k = 0; k < 16; k += 2) {
-                                    float64x2_t a = vld1q_f64(l0 + w + k);
-                                    float64x2_t b = vld1q_f64(l1 + w + k);
-                                    vst1q_f64(l0 + w + k, b);
-                                    vst1q_f64(l1 + w + k, a);
-                                }
-                            }
-                        }
-                        w += 16;
-                    } else {
-                        int adv = __builtin_ctzll(~m) >> 2;
-                        if (phase && adv > 0) {
-                            memset(d0 + w, p1, (size_t)adv);
-                            memset(d1 + w, p0, (size_t)adv);
-                            if (l0 != NULL) {
-                                for (int k = 0; k < adv; k++) {
-                                    double tmp = l0[w + k]; l0[w + k] = l1[w + k]; l1[w + k] = tmp;
-                                }
-                            }
-                        }
-                        w += adv;
-                        break;
-                    }
-                }
-                if (w >= end) break;
-            }
-            uint8_t x0 = d0[w], x1 = d1[w];
-            int c0 = (p0 != x0), c1 = (p1 != x1), match = 0;
-            if (c0 && c1) {
-                match = (p0 == x1) && (p1 == x0);
-                pending = -1;
-            } else if (c0 != c1) {
-                uint8_t old_v = c0 ? p0 : p1, new_v = c0 ? x0 : x1;
-                if (pending == (c0 ? 1 : 0) && w - pos <= dist)
-                    match = (pend0 == new_v) && (pend1 == old_v);
-                if (match) {
-                    pending = -1;
-                } else {
-                    pending = c0 ? 0 : 1;
-                    pos = w;
-                    pend0 = old_v;
-                    pend1 = new_v;
-                }
-            } else if (pending >= 0 && w - pos > dist) {
-                pending = -1;
-            }
-            if (match) { phase = !phase; n_fix++; }
-            if (phase) {
-                d0[w] = x1; d1[w] = x0;
-                if (l0 != NULL) { double tmp = l0[w]; l0[w] = l1[w]; l1[w] = tmp; }
-            }
-            p0 = x0; p1 = x1;
-            w++;
-        }
-        return n_fix;
-    }
-    #endif
-
-    static inline int64_t hapla_phase_correct_pair(
-        uint8_t *HAPLA_RESTRICT d0, uint8_t *HAPLA_RESTRICT d1,
-        double *HAPLA_RESTRICT l0, double *HAPLA_RESTRICT l1,
-        int64_t beg, int64_t end, int64_t dist
-    ) {
-        #if HAPLA_AVX2_FMA
-        if (end - beg >= 64 && hapla_has_avx2_fma())
-            return hapla_phase_correct_pair_avx2(d0, d1, l0, l1, beg, end, dist);
-        #elif HAPLA_NEON
-        if (end - beg >= 32)
-            return hapla_phase_correct_pair_neon(d0, d1, l0, l1, beg, end, dist);
-        #endif
-        uint8_t p0 = d0[beg], p1 = d1[beg], pend0 = 0, pend1 = 0;
-        int64_t pending = -1, pos = beg, n_fix = 0;
-        int phase = 0;
-        for (int64_t w = beg + 1; w < end; w++) {
-            uint8_t x0 = d0[w], x1 = d1[w];
-            int c0 = (p0 != x0), c1 = (p1 != x1), match = 0;
-            if (c0 && c1) {
-                match = (p0 == x1) && (p1 == x0);
-                pending = -1;
-            } else if (c0 != c1) {
-                uint8_t old_v = c0 ? p0 : p1, new_v = c0 ? x0 : x1;
-                if (pending == (c0 ? 1 : 0) && w - pos <= dist)
-                    match = (pend0 == new_v) && (pend1 == old_v);
-                if (match) {
-                    pending = -1;
-                } else {
-                    pending = c0 ? 0 : 1;
-                    pos = w;
-                    pend0 = old_v;
-                    pend1 = new_v;
-                }
-            } else if (pending >= 0 && w - pos > dist) {
-                pending = -1;
-            }
-            if (match) { phase = !phase; n_fix++; }
-            if (phase) {
-                d0[w] = x1; d1[w] = x0;
-                if (l0 != NULL) { double tmp = l0[w]; l0[w] = l1[w]; l1[w] = tmp; }
-            }
-            p0 = x0; p1 = x1;
-        }
-        return n_fix;
-    }
-
     // Accumulate run autocovariances for one haplotype in [beg, beg + W)
     static inline int64_t hapla_tau_hap(
         const uint8_t *HAPLA_RESTRICT z,
@@ -7036,7 +9763,6 @@ cdef extern from *:
         double *HAPLA_RESTRICT fft_im,
         const double *HAPLA_RESTRICT tw_re,
         const double *HAPLA_RESTRICT tw_im,
-        int64_t tw_n,
         double *HAPLA_RESTRICT num_h,
         double *HAPLA_RESTRICT den_h
     ) {
@@ -7106,7 +9832,7 @@ cdef extern from *:
                     if (v_max > v_min) {
                         mean /= (double)n_ok;
                         for (int64_t i = 0; i < n_ok; i++) x_buf[i] -= mean;
-                        hapla_acov_accum(x_buf, n_ok, L, fft_re, fft_im, tw_re, tw_im, tw_n, num_h);
+                        hapla_acov_accum(x_buf, n_ok, L, fft_re, fft_im, tw_re, tw_im, num_h);
                     }
                     for (int64_t lag = 0; lag <= L; lag++) den_h[lag] += (double)(n_ok - lag);
                     runs++;
@@ -7115,6 +9841,2879 @@ cdef extern from *:
             s = e;
         }
         return runs;
+    }
+
+    // Table-free full-FP64 SIMD log2(t) (t > 0, <5e-16) and exp2(x) (x <= 0, <1e-14)
+    #if HAPLA_AVX2_FMA
+    HAPLA_TARGET_AVX2_FMA_INL
+    static inline __m256d hapla_vlog2_pos_avx2(__m256d t) {
+        const __m256d v_sub_th = _mm256_set1_pd(1e-300);
+        const __m256d v_scale = _mm256_set1_pd(18014398509481984.0);
+        const __m256d is_sub = _mm256_cmp_pd(t, v_sub_th, _CMP_LT_OQ);
+        __m256d ts = _mm256_blendv_pd(t, _mm256_mul_pd(t, v_scale), is_sub);
+        __m256d bias = _mm256_blendv_pd(
+            _mm256_set1_pd(4503599627370496.0 + 1023.0),
+            _mm256_set1_pd(4503599627370496.0 + 1077.0), is_sub);
+        __m256i u = _mm256_castpd_si256(ts);
+        __m256i v_off = _mm256_set1_epi64x(0x00095F619980C433LL);
+        __m256i u_off = _mm256_add_epi64(u, v_off);
+        __m256i u_exp = _mm256_srli_epi64(u_off, 52);
+        __m256d ed = _mm256_sub_pd(
+            _mm256_castsi256_pd(_mm256_or_si256(u_exp, _mm256_set1_epi64x(0x4330000000000000LL))),
+            bias);
+        __m256i mant = _mm256_and_si256(u_off, _mm256_set1_epi64x(0x000FFFFFFFFFFFFFLL));
+        __m256d m = _mm256_castsi256_pd(_mm256_sub_epi64(
+            _mm256_or_si256(mant, _mm256_set1_epi64x(0x3FF0000000000000LL)), v_off));
+        const __m256d v_one = _mm256_set1_pd(1.0);
+        __m256d f = _mm256_div_pd(_mm256_sub_pd(m, v_one), _mm256_add_pd(m, v_one));
+        __m256d f2 = _mm256_mul_pd(f, f);
+        __m256d f4 = _mm256_mul_pd(f2, f2);
+        __m256d p01 = _mm256_fmadd_pd(
+            f2, _mm256_set1_pd(9.61796693924024115e-01), _mm256_set1_pd(2.88539008177792899e+00));
+        __m256d p23 = _mm256_fmadd_pd(
+            f2, _mm256_set1_pd(4.12198394760002640e-01), _mm256_set1_pd(5.77078017314684111e-01));
+        __m256d p45 = _mm256_fmadd_pd(
+            f2, _mm256_set1_pd(2.61432131322324735e-01), _mm256_set1_pd(3.20616805284574813e-01));
+        __m256d q = _mm256_fmadd_pd(
+            f4, _mm256_fmadd_pd(f4, _mm256_fmadd_pd(f4, _mm256_set1_pd(2.43054474996556330e-01), p45), p23),
+            p01);
+        __m256d res = _mm256_fmadd_pd(f, q, ed);
+        const __m256d v_inf = _mm256_set1_pd(INFINITY);
+        res = _mm256_blendv_pd(res, v_inf, _mm256_cmp_pd(t, v_inf, _CMP_EQ_OQ));
+        return _mm256_blendv_pd(t, res, _mm256_cmp_pd(t, t, _CMP_EQ_OQ));
+    }
+
+    HAPLA_TARGET_AVX2_FMA_INL
+    static inline __m256d hapla_vexp2_neg_avx2(__m256d x) {
+        const __m256d v_lo = _mm256_set1_pd(-1022.0);
+        const __m256d under = _mm256_cmp_pd(x, v_lo, _CMP_LT_OQ);
+        __m256d xc = _mm256_max_pd(v_lo, x);
+        __m256d vn = _mm256_round_pd(xc, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+        __m256d r = _mm256_mul_pd(_mm256_sub_pd(xc, vn), _mm256_set1_pd(6.93147180559945309417e-01));
+        __m256d r2 = _mm256_mul_pd(r, r);
+        __m256d r4 = _mm256_mul_pd(r2, r2);
+        const __m256d v_one = _mm256_set1_pd(1.0);
+        __m256d p01 = _mm256_add_pd(v_one, r);
+        __m256d p23 = _mm256_fmadd_pd(r, _mm256_set1_pd(1.0 / 6.0), _mm256_set1_pd(0.5));
+        __m256d p45 = _mm256_fmadd_pd(r, _mm256_set1_pd(1.0 / 120.0), _mm256_set1_pd(1.0 / 24.0));
+        __m256d p67 = _mm256_fmadd_pd(r, _mm256_set1_pd(1.0 / 5040.0), _mm256_set1_pd(1.0 / 720.0));
+        __m256d p89 = _mm256_fmadd_pd(r, _mm256_set1_pd(1.0 / 362880.0), _mm256_set1_pd(1.0 / 40320.0));
+        __m256d pab = _mm256_fmadd_pd(
+            r, _mm256_set1_pd(1.0 / 39916800.0), _mm256_set1_pd(1.0 / 3628800.0));
+        __m256d q03 = _mm256_fmadd_pd(r2, p23, p01);
+        __m256d q47 = _mm256_fmadd_pd(r2, p67, p45);
+        __m256d q8b = _mm256_fmadd_pd(r2, pab, p89);
+        __m256d p = _mm256_fmadd_pd(r4, _mm256_fmadd_pd(r4, q8b, q47), q03);
+        __m128i ki32 = _mm256_cvtpd_epi32(vn);
+        __m256i ki64 = _mm256_cvtepi32_epi64(ki32);
+        __m256i bits = _mm256_slli_epi64(_mm256_add_epi64(ki64, _mm256_set1_epi64x(1023)), 52);
+        __m256d res = _mm256_mul_pd(p, _mm256_castsi256_pd(bits));
+        return _mm256_andnot_pd(under, res);
+    }
+    #elif HAPLA_NEON
+    static inline float64x2_t hapla_vlog2_pos_neon(float64x2_t t) {
+        const float64x2_t v_sub_th = vdupq_n_f64(1e-300);
+        const float64x2_t v_scale = vdupq_n_f64(18014398509481984.0);
+        const uint64x2_t is_sub = vcltq_f64(t, v_sub_th);
+        float64x2_t ts = vbslq_f64(is_sub, vmulq_f64(t, v_scale), t);
+        float64x2_t bias = vbslq_f64(is_sub, vdupq_n_f64(1077.0), vdupq_n_f64(1023.0));
+        uint64x2_t u = vreinterpretq_u64_f64(ts);
+        uint64x2_t v_off = vdupq_n_u64(0x00095F619980C433ULL);
+        uint64x2_t u_off = vaddq_u64(u, v_off);
+        uint64x2_t u_exp = vshrq_n_u64(u_off, 52);
+        float64x2_t ed = vsubq_f64(vcvtq_f64_u64(u_exp), bias);
+        uint64x2_t mant = vandq_u64(u_off, vdupq_n_u64(0x000FFFFFFFFFFFFFULL));
+        float64x2_t m = vreinterpretq_f64_u64(vsubq_u64(
+            vorrq_u64(mant, vdupq_n_u64(0x3FF0000000000000ULL)), v_off));
+        const float64x2_t v_one = vdupq_n_f64(1.0);
+        float64x2_t f = vdivq_f64(vsubq_f64(m, v_one), vaddq_f64(m, v_one));
+        float64x2_t f2 = vmulq_f64(f, f);
+        float64x2_t f4 = vmulq_f64(f2, f2);
+        float64x2_t p01 = vfmaq_f64(
+            vdupq_n_f64(2.88539008177792899e+00), f2, vdupq_n_f64(9.61796693924024115e-01));
+        float64x2_t p23 = vfmaq_f64(
+            vdupq_n_f64(5.77078017314684111e-01), f2, vdupq_n_f64(4.12198394760002640e-01));
+        float64x2_t p45 = vfmaq_f64(
+            vdupq_n_f64(3.20616805284574813e-01), f2, vdupq_n_f64(2.61432131322324735e-01));
+        float64x2_t q = vfmaq_f64(
+            p01, f4, vfmaq_f64(p23, f4, vfmaq_f64(p45, f4, vdupq_n_f64(2.43054474996556330e-01))));
+        float64x2_t res = vfmaq_f64(ed, f, q);
+        const float64x2_t v_inf = vdupq_n_f64(INFINITY);
+        res = vbslq_f64(vceqq_f64(t, v_inf), v_inf, res);
+        return vbslq_f64(vceqq_f64(t, t), res, t);
+    }
+
+    static inline float64x2_t hapla_vexp2_neg_neon(float64x2_t x) {
+        const float64x2_t v_lo = vdupq_n_f64(-1022.0);
+        const uint64x2_t under = vcltq_f64(x, v_lo);
+        float64x2_t xc = vmaxq_f64(x, v_lo);
+        float64x2_t vn = vrndnq_f64(xc);
+        float64x2_t r = vmulq_f64(vsubq_f64(xc, vn), vdupq_n_f64(6.93147180559945309417e-01));
+        float64x2_t r2 = vmulq_f64(r, r);
+        float64x2_t r4 = vmulq_f64(r2, r2);
+        const float64x2_t v_one = vdupq_n_f64(1.0);
+        float64x2_t p01 = vaddq_f64(v_one, r);
+        float64x2_t p23 = vfmaq_f64(vdupq_n_f64(0.5), r, vdupq_n_f64(1.0 / 6.0));
+        float64x2_t p45 = vfmaq_f64(vdupq_n_f64(1.0 / 24.0), r, vdupq_n_f64(1.0 / 120.0));
+        float64x2_t p67 = vfmaq_f64(vdupq_n_f64(1.0 / 720.0), r, vdupq_n_f64(1.0 / 5040.0));
+        float64x2_t p89 = vfmaq_f64(vdupq_n_f64(1.0 / 40320.0), r, vdupq_n_f64(1.0 / 362880.0));
+        float64x2_t pab = vfmaq_f64(vdupq_n_f64(1.0 / 3628800.0), r, vdupq_n_f64(1.0 / 39916800.0));
+        float64x2_t q03 = vfmaq_f64(p01, r2, p23);
+        float64x2_t q47 = vfmaq_f64(p45, r2, p67);
+        float64x2_t q8b = vfmaq_f64(p89, r2, pab);
+        float64x2_t p = vfmaq_f64(q03, r4, vfmaq_f64(q47, r4, q8b));
+        int64x2_t ki = vcvtq_s64_f64(vn);
+        uint64x2_t bits = vshlq_n_u64(vreinterpretq_u64_s64(vaddq_s64(ki, vdupq_n_s64(1023))), 52);
+        float64x2_t res = vmulq_f64(p, vreinterpretq_f64_u64(bits));
+        return vbslq_f64(under, vdupq_n_f64(0.0), res);
+    }
+    #endif
+
+    // L1-tiled unit-stride-idx + unit-stride-G vote scatter over [w0, w1)
+    #if HAPLA_AVX2_FMA
+    HAPLA_TARGET_AVX2_FMA
+    static int hapla_scatter_votes_avx2(
+        const void *idx_ptr, int idx_bytes, int64_t H_total, int64_t h_glob, int64_t m,
+        const int64_t *HAPLA_RESTRICT ptr, const double *HAPLA_RESTRICT G_buf,
+        int64_t G_wstride, int64_t K, int64_t G_kstride,
+        int64_t g_w0, int64_t w0, int64_t w1, double *HAPLA_RESTRICT votes
+    ) {
+        const int64_t g_rstride = G_wstride * G_kstride;
+        int bad = 0;
+        #define HAPLA_VSCAT_AVX2_LOOP(ITYPE, KVAL, BODY) do {                               \
+            const ITYPE *HAPLA_RESTRICT ix = (const ITYPE *)idx_ptr;                        \
+            int32_t ix_tile[64][16];                                                        \
+            double *v_loc[16];                                                              \
+            int64_t nw_loc[16];                                                             \
+            for (int64_t wb = w0; wb < w1; wb += 16) {                                      \
+                int64_t we = wb + 16 < w1 ? wb + 16 : w1;                                   \
+                int64_t nw_blk = we - wb;                                                   \
+                for (int64_t dw = 0; dw < nw_blk; dw++) {                                   \
+                    int64_t pw = ptr[wb + dw];                                              \
+                    v_loc[dw] = votes + pw * (KVAL);                                        \
+                    nw_loc[dw] = ptr[wb + dw + 1] - pw;                                     \
+                }                                                                           \
+                for (int64_t r0 = 0; r0 < m; r0 += 64) {                                    \
+                    int64_t nr = r0 + 64 < m ? 64 : (m - r0);                               \
+                    for (int64_t dw = 0; dw < nw_blk; dw++) {                               \
+                        const ITYPE *HAPLA_RESTRICT ix_w =                                  \
+                            ix + (wb + dw) * H_total + h_glob + r0;                         \
+                        for (int64_t r = 0; r < nr; r++) ix_tile[r][dw] = (int32_t)ix_w[r]; \
+                    }                                                                       \
+                    const double *g_base = G_buf + (wb - g_w0) * G_kstride;                 \
+                    for (int64_t r = 0; r < nr; r++) {                                      \
+                        const double *HAPLA_RESTRICT src = g_base + (r0 + r) * g_rstride;   \
+                        for (int64_t dw = 0; dw < nw_blk; dw++, src += G_kstride) {         \
+                            int64_t a = (int64_t)ix_tile[r][dw];                            \
+                            if (a < 0) continue;                                            \
+                            if (HAPLA_UNLIKELY(a >= nw_loc[dw])) { bad = 1; continue; }     \
+                            double *HAPLA_RESTRICT dst = v_loc[dw] + a * (KVAL);            \
+                            BODY                                                            \
+                        }                                                                   \
+                    }                                                                       \
+                }                                                                           \
+            }                                                                               \
+        } while (0)
+        #define HAPLA_VSCAT_AVX2_CASE(KVAL, BODY)                                           \
+            if (idx_bytes == 2) { HAPLA_VSCAT_AVX2_LOOP(int16_t, KVAL, BODY); }             \
+            else { HAPLA_VSCAT_AVX2_LOOP(int32_t, KVAL, BODY); }
+        switch (K) {
+        case 2:
+            HAPLA_VSCAT_AVX2_CASE(2, {
+                _mm_storeu_pd(dst, _mm_add_pd(_mm_loadu_pd(dst), _mm_loadu_pd(src)));
+            })
+            break;
+        case 3:
+            HAPLA_VSCAT_AVX2_CASE(3, {
+                _mm_storeu_pd(dst, _mm_add_pd(_mm_loadu_pd(dst), _mm_loadu_pd(src)));
+                dst[2] += src[2];
+            })
+            break;
+        case 4:
+            HAPLA_VSCAT_AVX2_CASE(4, {
+                _mm256_storeu_pd(dst, _mm256_add_pd(_mm256_loadu_pd(dst), _mm256_loadu_pd(src)));
+            })
+            break;
+        case 5:
+            HAPLA_VSCAT_AVX2_CASE(5, {
+                _mm256_storeu_pd(dst, _mm256_add_pd(_mm256_loadu_pd(dst), _mm256_loadu_pd(src)));
+                dst[4] += src[4];
+            })
+            break;
+        case 6:
+            HAPLA_VSCAT_AVX2_CASE(6, {
+                _mm256_storeu_pd(dst, _mm256_add_pd(_mm256_loadu_pd(dst), _mm256_loadu_pd(src)));
+                _mm_storeu_pd(dst + 4, _mm_add_pd(_mm_loadu_pd(dst + 4), _mm_loadu_pd(src + 4)));
+            })
+            break;
+        case 7:
+            HAPLA_VSCAT_AVX2_CASE(7, {
+                _mm256_storeu_pd(dst, _mm256_add_pd(_mm256_loadu_pd(dst), _mm256_loadu_pd(src)));
+                _mm_storeu_pd(dst + 4, _mm_add_pd(_mm_loadu_pd(dst + 4), _mm_loadu_pd(src + 4)));
+                dst[6] += src[6];
+            })
+            break;
+        case 8:
+            HAPLA_VSCAT_AVX2_CASE(8, {
+                _mm256_storeu_pd(dst, _mm256_add_pd(_mm256_loadu_pd(dst), _mm256_loadu_pd(src)));
+                _mm256_storeu_pd(dst + 4, _mm256_add_pd(
+                    _mm256_loadu_pd(dst + 4), _mm256_loadu_pd(src + 4)));
+            })
+            break;
+        case 12:
+            HAPLA_VSCAT_AVX2_CASE(12, {
+                _mm256_storeu_pd(dst, _mm256_add_pd(_mm256_loadu_pd(dst), _mm256_loadu_pd(src)));
+                _mm256_storeu_pd(dst + 4, _mm256_add_pd(
+                    _mm256_loadu_pd(dst + 4), _mm256_loadu_pd(src + 4)));
+                _mm256_storeu_pd(dst + 8, _mm256_add_pd(
+                    _mm256_loadu_pd(dst + 8), _mm256_loadu_pd(src + 8)));
+            })
+            break;
+        default:
+            HAPLA_VSCAT_AVX2_CASE(K, {
+                int64_t k = 0;
+                for (; k + 4 <= K; k += 4)
+                    _mm256_storeu_pd(dst + k, _mm256_add_pd(
+                        _mm256_loadu_pd(dst + k), _mm256_loadu_pd(src + k)));
+                for (; k < K; k++) dst[k] += src[k];
+            })
+            break;
+        }
+        #undef HAPLA_VSCAT_AVX2_CASE
+        #undef HAPLA_VSCAT_AVX2_LOOP
+        return bad;
+    }
+    #elif HAPLA_NEON
+    static int hapla_scatter_votes_neon(
+        const void *idx_ptr, int idx_bytes, int64_t H_total, int64_t h_glob, int64_t m,
+        const int64_t *HAPLA_RESTRICT ptr, const double *HAPLA_RESTRICT G_buf,
+        int64_t G_wstride, int64_t K, int64_t G_kstride,
+        int64_t g_w0, int64_t w0, int64_t w1, double *HAPLA_RESTRICT votes
+    ) {
+        const int64_t g_rstride = G_wstride * G_kstride;
+        int bad = 0;
+        #define HAPLA_VSCAT_NEON_LOOP(ITYPE, KVAL, BODY) do {                               \
+            const ITYPE *HAPLA_RESTRICT ix = (const ITYPE *)idx_ptr;                        \
+            int32_t ix_tile[64][16];                                                        \
+            double *v_loc[16];                                                              \
+            int64_t nw_loc[16];                                                             \
+            for (int64_t wb = w0; wb < w1; wb += 16) {                                      \
+                int64_t we = wb + 16 < w1 ? wb + 16 : w1;                                   \
+                int64_t nw_blk = we - wb;                                                   \
+                for (int64_t dw = 0; dw < nw_blk; dw++) {                                   \
+                    int64_t pw = ptr[wb + dw];                                              \
+                    v_loc[dw] = votes + pw * (KVAL);                                        \
+                    nw_loc[dw] = ptr[wb + dw + 1] - pw;                                     \
+                }                                                                           \
+                for (int64_t r0 = 0; r0 < m; r0 += 64) {                                    \
+                    int64_t nr = r0 + 64 < m ? 64 : (m - r0);                               \
+                    for (int64_t dw = 0; dw < nw_blk; dw++) {                               \
+                        const ITYPE *HAPLA_RESTRICT ix_w =                                  \
+                            ix + (wb + dw) * H_total + h_glob + r0;                         \
+                        for (int64_t r = 0; r < nr; r++) ix_tile[r][dw] = (int32_t)ix_w[r]; \
+                    }                                                                       \
+                    const double *g_base = G_buf + (wb - g_w0) * G_kstride;                 \
+                    for (int64_t r = 0; r < nr; r++) {                                      \
+                        const double *HAPLA_RESTRICT src = g_base + (r0 + r) * g_rstride;   \
+                        for (int64_t dw = 0; dw < nw_blk; dw++, src += G_kstride) {         \
+                            int64_t a = (int64_t)ix_tile[r][dw];                            \
+                            if (a < 0) continue;                                            \
+                            if (HAPLA_UNLIKELY(a >= nw_loc[dw])) { bad = 1; continue; }     \
+                            double *HAPLA_RESTRICT dst = v_loc[dw] + a * (KVAL);            \
+                            BODY                                                            \
+                        }                                                                   \
+                    }                                                                       \
+                }                                                                           \
+            }                                                                               \
+        } while (0)
+        #define HAPLA_VSCAT_NEON_CASE(KVAL, BODY)                                           \
+            if (idx_bytes == 2) { HAPLA_VSCAT_NEON_LOOP(int16_t, KVAL, BODY); }             \
+            else { HAPLA_VSCAT_NEON_LOOP(int32_t, KVAL, BODY); }
+        switch (K) {
+        case 2:
+            HAPLA_VSCAT_NEON_CASE(2, {
+                vst1q_f64(dst, vaddq_f64(vld1q_f64(dst), vld1q_f64(src)));
+            })
+            break;
+        case 3:
+            HAPLA_VSCAT_NEON_CASE(3, {
+                vst1q_f64(dst, vaddq_f64(vld1q_f64(dst), vld1q_f64(src)));
+                dst[2] += src[2];
+            })
+            break;
+        case 4:
+            HAPLA_VSCAT_NEON_CASE(4, {
+                vst1q_f64(dst, vaddq_f64(vld1q_f64(dst), vld1q_f64(src)));
+                vst1q_f64(dst + 2, vaddq_f64(vld1q_f64(dst + 2), vld1q_f64(src + 2)));
+            })
+            break;
+        case 5:
+            HAPLA_VSCAT_NEON_CASE(5, {
+                vst1q_f64(dst, vaddq_f64(vld1q_f64(dst), vld1q_f64(src)));
+                vst1q_f64(dst + 2, vaddq_f64(vld1q_f64(dst + 2), vld1q_f64(src + 2)));
+                dst[4] += src[4];
+            })
+            break;
+        case 6:
+            HAPLA_VSCAT_NEON_CASE(6, {
+                vst1q_f64(dst, vaddq_f64(vld1q_f64(dst), vld1q_f64(src)));
+                vst1q_f64(dst + 2, vaddq_f64(vld1q_f64(dst + 2), vld1q_f64(src + 2)));
+                vst1q_f64(dst + 4, vaddq_f64(vld1q_f64(dst + 4), vld1q_f64(src + 4)));
+            })
+            break;
+        case 7:
+            HAPLA_VSCAT_NEON_CASE(7, {
+                vst1q_f64(dst, vaddq_f64(vld1q_f64(dst), vld1q_f64(src)));
+                vst1q_f64(dst + 2, vaddq_f64(vld1q_f64(dst + 2), vld1q_f64(src + 2)));
+                vst1q_f64(dst + 4, vaddq_f64(vld1q_f64(dst + 4), vld1q_f64(src + 4)));
+                dst[6] += src[6];
+            })
+            break;
+        case 8:
+            HAPLA_VSCAT_NEON_CASE(8, {
+                vst1q_f64(dst, vaddq_f64(vld1q_f64(dst), vld1q_f64(src)));
+                vst1q_f64(dst + 2, vaddq_f64(vld1q_f64(dst + 2), vld1q_f64(src + 2)));
+                vst1q_f64(dst + 4, vaddq_f64(vld1q_f64(dst + 4), vld1q_f64(src + 4)));
+                vst1q_f64(dst + 6, vaddq_f64(vld1q_f64(dst + 6), vld1q_f64(src + 6)));
+            })
+            break;
+        case 12:
+            HAPLA_VSCAT_NEON_CASE(12, {
+                vst1q_f64(dst, vaddq_f64(vld1q_f64(dst), vld1q_f64(src)));
+                vst1q_f64(dst + 2, vaddq_f64(vld1q_f64(dst + 2), vld1q_f64(src + 2)));
+                vst1q_f64(dst + 4, vaddq_f64(vld1q_f64(dst + 4), vld1q_f64(src + 4)));
+                vst1q_f64(dst + 6, vaddq_f64(vld1q_f64(dst + 6), vld1q_f64(src + 6)));
+                vst1q_f64(dst + 8, vaddq_f64(vld1q_f64(dst + 8), vld1q_f64(src + 8)));
+                vst1q_f64(dst + 10, vaddq_f64(vld1q_f64(dst + 10), vld1q_f64(src + 10)));
+            })
+            break;
+        default:
+            HAPLA_VSCAT_NEON_CASE(K, {
+                int64_t k = 0;
+                for (; k + 2 <= K; k += 2)
+                    vst1q_f64(dst + k, vaddq_f64(vld1q_f64(dst + k), vld1q_f64(src + k)));
+                if (k < K) dst[k] += src[k];
+            })
+            break;
+        }
+        #undef HAPLA_VSCAT_NEON_CASE
+        #undef HAPLA_VSCAT_NEON_LOOP
+        return bad;
+    }
+    #endif
+
+    static inline int hapla_scatter_votes(
+        const void *idx_ptr, int idx_bytes, int64_t H_total, int64_t h_glob, int64_t m,
+        const int64_t *HAPLA_RESTRICT ptr, const double *HAPLA_RESTRICT G_buf,
+        int64_t G_wstride, int64_t K, int64_t G_kstride,
+        int64_t g_w0, int64_t w0, int64_t w1, double *HAPLA_RESTRICT votes
+    ) {
+        #if HAPLA_AVX2_FMA
+        if (K >= 2 && hapla_has_avx2_fma()) {
+            return hapla_scatter_votes_avx2(
+                idx_ptr, idx_bytes, H_total, h_glob, m, ptr, G_buf,
+                G_wstride, K, G_kstride, g_w0, w0, w1, votes);
+        }
+        #elif HAPLA_NEON
+        if (K >= 2) {
+            return hapla_scatter_votes_neon(
+                idx_ptr, idx_bytes, H_total, h_glob, m, ptr, G_buf,
+                G_wstride, K, G_kstride, g_w0, w0, w1, votes);
+        }
+        #endif
+        const int64_t g_rstride = G_wstride * G_kstride;
+        int bad = 0;
+        int32_t ix_tile[64][16];
+        double *v_loc[16];
+        int64_t nw_loc[16];
+        for (int64_t wb = w0; wb < w1; wb += 16) {
+            int64_t we = wb + 16 < w1 ? wb + 16 : w1;
+            int64_t nw_blk = we - wb;
+            for (int64_t dw = 0; dw < nw_blk; dw++) {
+                int64_t pw = ptr[wb + dw];
+                v_loc[dw] = votes + pw * K;
+                nw_loc[dw] = ptr[wb + dw + 1] - pw;
+            }
+            for (int64_t r0 = 0; r0 < m; r0 += 64) {
+                int64_t nr = r0 + 64 < m ? 64 : (m - r0);
+                if (idx_bytes == 2) {
+                    const int16_t *HAPLA_RESTRICT idx16 = (const int16_t *)idx_ptr;
+                    for (int64_t dw = 0; dw < nw_blk; dw++) {
+                        const int16_t *HAPLA_RESTRICT ix_w =
+                            idx16 + (wb + dw) * H_total + h_glob + r0;
+                        for (int64_t r = 0; r < nr; r++) ix_tile[r][dw] = (int32_t)ix_w[r];
+                    }
+                } else {
+                    const int32_t *HAPLA_RESTRICT idx32 = (const int32_t *)idx_ptr;
+                    for (int64_t dw = 0; dw < nw_blk; dw++) {
+                        const int32_t *HAPLA_RESTRICT ix_w =
+                            idx32 + (wb + dw) * H_total + h_glob + r0;
+                        for (int64_t r = 0; r < nr; r++) ix_tile[r][dw] = ix_w[r];
+                    }
+                }
+                const double *g_base = G_buf + (wb - g_w0) * G_kstride;
+                for (int64_t r = 0; r < nr; r++) {
+                    const double *HAPLA_RESTRICT src = g_base + (r0 + r) * g_rstride;
+                    for (int64_t dw = 0; dw < nw_blk; dw++, src += G_kstride) {
+                        int64_t a = (int64_t)ix_tile[r][dw];
+                        if (a < 0) continue;
+                        if (HAPLA_UNLIKELY(a >= nw_loc[dw])) { bad = 1; continue; }
+                        double *HAPLA_RESTRICT dst = v_loc[dw] + a * K;
+                        for (int64_t k = 0; k < K; k++) dst[k] += src[k];
+                    }
+                }
+            }
+        }
+        return bad;
+    }
+
+    // Single OpenMP region driving 2-pass full-F posteriors + vote scatter across tiles
+    // Returns N on completion, -1 on bad index, or failing tile start h0 >= 0 before scatter
+    static int64_t hapla_match_collect_full(
+        int var_mode,
+        const uint8_t *HAPLA_RESTRICT Z, int64_t W_full,
+        const double *HAPLA_RESTRICT scaled, const int64_t *HAPLA_RESTRICT c,
+        const uint8_t *HAPLA_RESTRICT use, int64_t beg, int64_t W,
+        const double *HAPLA_RESTRICT q, int64_t K, int64_t K_pad, double lamin,
+        const double *HAPLA_RESTRICT se, const double *HAPLA_RESTRICT ss,
+        int64_t h_glob, int64_t h_start, int64_t N, int64_t T_h, int64_t nt,
+        double *HAPLA_RESTRICT F_full, int32_t *HAPLA_RESTRICT RW_full,
+        double *HAPLA_RESTRICT RI_full, double *HAPLA_RESTRICT G_tile,
+        uint8_t *HAPLA_RESTRICT pair_ok,
+        const void *idx_ptr, int idx_bytes, int64_t H_total,
+        const int64_t *HAPLA_RESTRICT ptr, double *HAPLA_RESTRICT votes
+    ) {
+        volatile int tile_fail = 0;
+        volatile int bad_idx = 0;
+        int64_t fail_h0 = N;
+        #ifdef _OPENMP
+        int64_t nt_eff = nt < 1 ? 1 : nt;
+        #pragma omp parallel num_threads((int)nt_eff)
+        #else
+        (void)nt;
+        #endif
+        {
+            #ifdef _OPENMP
+            int64_t tid = (int64_t)omp_get_thread_num();
+            int64_t nthr = (int64_t)omp_get_num_threads();
+            #else
+            int64_t tid = 0, nthr = 1;
+            #endif
+            double *f0 = F_full + tid * (2 * W * K_pad);
+            double *f1 = f0 + W * K_pad;
+            int32_t *rw0 = RW_full + tid * (2 * W);
+            int32_t *rw1 = rw0 + W;
+            double *ri0 = RI_full + tid * (2 * W);
+            double *ri1 = ri0 + W;
+            int64_t w0 = (W * tid) / nthr;
+            int64_t w1 = (W * (tid + 1)) / nthr;
+            for (int64_t h0 = h_start; h0 < N; h0 += T_h) {
+                int64_t m = (h0 + T_h <= N) ? T_h : (N - h0);
+                int64_t m_pair = m >> 1;
+                int64_t s0 = (m_pair * tid) / nthr;
+                int64_t s1 = (m_pair * (tid + 1)) / nthr;
+                int local_fail = 0;
+                for (int64_t s_idx = s0; s_idx < s1; s_idx++) {
+                    int64_t r = 2 * s_idx;
+                    int64_t h_idx = h0 + r;
+                    const double *qs = q + (h_idx >> 1) * K;
+                    int rc = -1;
+                    if (hapla_pair_eligible(qs, K, lamin)) {
+                        rc = hapla_fb_pair_full(
+                            var_mode, Z + h_idx * W_full, Z + (h_idx + 1) * W_full,
+                            scaled, c, use, beg, qs, W, K, K_pad, se, ss,
+                            f0, f1, NULL, NULL, rw0, rw1, ri0, ri1,
+                            G_tile + r * W * K, G_tile + (r + 1) * W * K,
+                            NULL, NULL, NULL, NULL, NULL, NULL, NULL
+                        );
+                    }
+                    if (rc == 0) {
+                        pair_ok[s_idx] = 1;
+                    } else {
+                        pair_ok[s_idx] = 0;
+                        local_fail = 1;
+                    }
+                }
+                if (local_fail) {
+                    #ifdef _OPENMP
+                    #pragma omp critical
+                    #endif
+                    tile_fail = 1;
+                }
+                hapla_omp_barrier();
+                if (tile_fail) {
+                    if (tid == 0) fail_h0 = h0;
+                    break;
+                }
+                if (w0 < w1) {
+                    if (hapla_scatter_votes(
+                        idx_ptr, idx_bytes, H_total, h_glob + h0, m, ptr,
+                        G_tile, W, K, K, 0, w0, w1, votes
+                    )) {
+                        #ifdef _OPENMP
+                        #pragma omp critical
+                        #endif
+                        bad_idx = 1;
+                    }
+                }
+                if (h0 + T_h < N) {
+                    hapla_omp_barrier();
+                    if (bad_idx) break;
+                }
+            }
+        }
+        return bad_idx ? -1 : fail_h0;
+    }
+
+    // Single OpenMP region driving chunked backward posteriors + vote scatter without full G
+    // Return 1 to rebuild all votes for this region after a backward failure
+    static int hapla_match_collect_bwd_scatter(
+        int var_mode,
+        const uint8_t *HAPLA_RESTRICT Z, int64_t W_full,
+        const double *HAPLA_RESTRICT scaled, const int64_t *HAPLA_RESTRICT c,
+        const uint8_t *HAPLA_RESTRICT use, int64_t beg, int64_t W,
+        const double *HAPLA_RESTRICT q, int64_t K, int64_t K_pad,
+        const double *HAPLA_RESTRICT se, const double *HAPLA_RESTRICT ss,
+        int64_t h_glob, int64_t h0, int64_t m, int64_t n_chk,
+        int64_t W_CHUNK, int64_t G_wstride, int64_t nt,
+        const double *HAPLA_RESTRICT F_ckpt, const double *HAPLA_RESTRICT S_ckpt,
+        const double *HAPLA_RESTRICT CP_prev, const double *HAPLA_RESTRICT RI_ckpt,
+        double *HAPLA_RESTRICT B_state, double *HAPLA_RESTRICT F_loc,
+        double *HAPLA_RESTRICT G_chunk, const double *HAPLA_RESTRICT G_fb,
+        uint8_t *HAPLA_RESTRICT pair_ok, const int64_t *HAPLA_RESTRICT fail_map,
+        const void *idx_ptr, int idx_bytes, int64_t H_total,
+        const int64_t *HAPLA_RESTRICT ptr, double *HAPLA_RESTRICT votes
+    ) {
+        int64_t m_pair = m >> 1;
+        volatile int chunk_fail = 0;
+        volatile int bad_idx = 0;
+        #ifdef _OPENMP
+        int64_t nt_eff = nt < 1 ? 1 : nt;
+        #pragma omp parallel num_threads((int)nt_eff)
+        #else
+        (void)nt;
+        #endif
+        {
+            #ifdef _OPENMP
+            int64_t tid = (int64_t)omp_get_thread_num();
+            int64_t nthr = (int64_t)omp_get_num_threads();
+            #else
+            int64_t tid = 0, nthr = 1;
+            #endif
+            double *f0_loc = F_loc + tid * (2 * W_CHUNK * K_pad);
+            double *f1_loc = f0_loc + W_CHUNK * K_pad;
+            double ca0_d[260], ca1_d[260], c0_d[260], c1_d[260];
+            memset(ca0_d, 0, (size_t)K_pad * sizeof(double));
+            memset(ca1_d, 0, (size_t)K_pad * sizeof(double));
+            memset(c0_d, 0, (size_t)K * sizeof(double));
+            memset(c1_d, 0, (size_t)K * sizeof(double));
+            int64_t s0 = (m_pair * tid) / nthr;
+            int64_t s1 = (m_pair * (tid + 1)) / nthr;
+            for (int64_t blk = n_chk - 1; blk >= 0; blk--) {
+                int64_t c0_w = blk * W_CHUNK;
+                int64_t c1_w = c0_w + W_CHUNK;
+                if (c1_w > W) c1_w = W;
+                int64_t L_chk = c1_w - c0_w;
+                int local_fail = 0;
+                for (int64_t s_idx = s0; s_idx < s1; s_idx++) {
+                    int64_t r = 2 * s_idx;
+                    int64_t h_idx = h0 + r;
+                    double *g0 = G_chunk + r * G_wstride * K_pad;
+                    double *g1 = g0 + G_wstride * K_pad;
+                    if (pair_ok[s_idx] == 1) {
+                        if (hapla_fb_pair_bwd_chunk(
+                            var_mode, Z + h_idx * W_full, Z + (h_idx + 1) * W_full,
+                            scaled, c, use, beg, q + (h_idx >> 1) * K,
+                            c0_w, c1_w, K, K_pad, se, ss,
+                            F_ckpt + (r * n_chk + blk) * K_pad,
+                            F_ckpt + ((r + 1) * n_chk + blk) * K_pad,
+                            S_ckpt[r * n_chk + blk], S_ckpt[(r + 1) * n_chk + blk],
+                            CP_prev[r * n_chk + blk], CP_prev[(r + 1) * n_chk + blk],
+                            RI_ckpt[r * n_chk + blk], RI_ckpt[(r + 1) * n_chk + blk],
+                            B_state + r * K_pad, B_state + (r + 1) * K_pad,
+                            ca0_d, ca1_d, f0_loc, f1_loc, g0, g1,
+                            c0_d, c1_d, NULL, NULL, NULL, NULL
+                        ) < 0) {
+                            local_fail = 1;
+                        }
+                    } else {
+                        int64_t fi = 2 * fail_map[s_idx];
+                        const double *fb0 = G_fb + (fi * W + c0_w) * K;
+                        const double *fb1 = G_fb + ((fi + 1) * W + c0_w) * K;
+                        for (int64_t lw = 0; lw < L_chk; lw++) {
+                            memcpy(g0 + lw * K_pad, fb0 + lw * K, (size_t)K * sizeof(double));
+                            memcpy(g1 + lw * K_pad, fb1 + lw * K, (size_t)K * sizeof(double));
+                        }
+                    }
+                }
+                if (local_fail) {
+                    #ifdef _OPENMP
+                    #pragma omp critical
+                    #endif
+                    chunk_fail = 1;
+                }
+                hapla_omp_barrier();
+                if (chunk_fail) break;
+                int64_t lw0 = (L_chk * tid) / nthr;
+                int64_t lw1 = (L_chk * (tid + 1)) / nthr;
+                if (lw0 < lw1) {
+                    if (hapla_scatter_votes(
+                        idx_ptr, idx_bytes, H_total, h_glob + h0, m, ptr,
+                        G_chunk, G_wstride, K, K_pad, c0_w, c0_w + lw0, c0_w + lw1, votes
+                    )) {
+                        #ifdef _OPENMP
+                        #pragma omp critical
+                        #endif
+                        bad_idx = 1;
+                    }
+                }
+                if (blk > 0) hapla_omp_barrier();
+            }
+        }
+        return bad_idx ? -1 : chunk_fail;
+    }
+
+    static inline void hapla_store_u8_relaxed(uint8_t *p, uint8_t v) {
+        __atomic_store_n(p, v, __ATOMIC_RELAXED);
+    }
+
+    // Distinguish invalid nonfinite inputs (-1) from finite r = t * inv_x overflow (1)
+    static int hapla_sqrt_nonfinite_rc(
+        const double *v_row, const double *g_self, const double *g_sib,
+        const double *pr_row, const double *sr_row, int64_t K
+    ) {
+        for (int64_t k = 0; k < K; k++) {
+            if (sr_row[k] > 0.0) {
+                if (!isfinite(v_row[k]) || !isfinite(g_self[k])
+                    || (g_sib != NULL && !isfinite(g_sib[k])) || !isfinite(pr_row[k]))
+                    return -1;
+            }
+        }
+        return 1;
+    }
+
+    // Exact log-free matched emission row for ew == 1.0: u_k = sqrt(sqrt(s_k^3 * max(t_k / x_k, 1e-20)))
+    static inline int hapla_match_row_emit_sqrt_base(
+        const double *HAPLA_RESTRICT v_row,
+        const double *g_self,
+        const double *g_sib,
+        const double *HAPLA_RESTRICT pr_row,
+        const double *HAPLA_RESTRICT sr_row,
+        const double *HAPLA_RESTRICT inv_x,
+        int64_t K, int has_zero, double span_thresh,
+        double *dst
+    ) {
+        double u_buf[260];
+        double m = 0.0, sum_u = 0.0;
+        for (int64_t k = 0; k < K; k++) {
+            double s = sr_row[k];
+            double u = 0.0;
+            if (s > 0.0) {
+                double v = v_row[k] - g_self[k];
+                if (g_sib != NULL) v -= g_sib[k];
+                double t = (v <= 0.0 ? 0.0 : v) + pr_row[k];
+                double r = t * inv_x[k];
+                if (r < 1e-20) r = 1e-20;
+                u = sqrt(sqrt((s * s * s) * r));
+            }
+            u_buf[k] = u;
+            sum_u += u;
+            if (u > m) m = u;
+        }
+        if (HAPLA_UNLIKELY(!isfinite(sum_u)))
+            return hapla_sqrt_nonfinite_rc(v_row, g_self, g_sib, pr_row, sr_row, K);
+        if (!(m > 0.0)) return 1;
+        double inv_m = 1.0 / m;
+        for (int64_t k = 0; k < K; k++) dst[k] = u_buf[k] * inv_m;
+        if (HAPLA_UNLIKELY(has_zero && span_thresh > 0.0)) {
+            for (int64_t k = 0; k < K; k++)
+                if (dst[k] > 0.0 && dst[k] < span_thresh) return 1;
+        }
+        return 0;
+    }
+
+    // Build one matched emission row (scaled probabilities or log emissions)
+    static inline int hapla_match_row_emit_base(
+        const double *HAPLA_RESTRICT v_row,
+        const double *g_self,
+        const double *g_sib,
+        const double *HAPLA_RESTRICT pr_row,
+        const double *HAPLA_RESTRICT p_row,
+        const double *HAPLA_RESTRICT tb_row,
+        const double *HAPLA_RESTRICT x,
+        const double *HAPLA_RESTRICT lx,
+        const double *HAPLA_RESTRICT lx2,
+        double ew_q, double log_min, int64_t K,
+        int want_scaled, int has_zero, double max_span,
+        double *dst
+    ) {
+        (void)lx2;
+        double e_buf[260];
+        for (int64_t k = 0; k < K; k++) {
+            double ek = tb_row[k];
+            if (x[k] > 0.0 && p_row[k] > 0.0) {
+                double v = v_row[k] - g_self[k];
+                if (g_sib != NULL) v -= g_sib[k];
+                double t = (v <= 0.0 ? 0.0 : v) + pr_row[k];
+                double lv = (t <= 0.0) ? log_min : (log(t) - lx[k]);
+                if (lv < log_min) lv = log_min;
+                ek = 0.75 * ek + ew_q * lv;
+            }
+            e_buf[k] = ek;
+        }
+        if (!want_scaled) {
+            memcpy(dst, e_buf, (size_t)K * sizeof(double));
+            return 0;
+        }
+        double m = -INFINITY, lo = INFINITY;
+        for (int64_t k = 0; k < K; k++) {
+            double ek = e_buf[k];
+            if (ek != ek || ek == INFINITY) return -1;
+            if (ek > m) m = ek;
+            if (ek != -INFINITY && ek < lo) lo = ek;
+        }
+        if (m == -INFINITY) return 1;
+        if (has_zero && (m - lo) > max_span) return 1;
+        for (int64_t k = 0; k < K; k++) dst[k] = exp(e_buf[k] - m);
+        return 0;
+    }
+
+    #if HAPLA_AVX2_FMA
+    HAPLA_TARGET_AVX2_FMA_INL
+    static inline int hapla_match_row_emit_sqrt_avx2(
+        const double *HAPLA_RESTRICT v_row,
+        const double *g_self,
+        const double *g_sib,
+        const double *HAPLA_RESTRICT pr_row,
+        const double *HAPLA_RESTRICT sr_row,
+        const double *HAPLA_RESTRICT inv_x,
+        int64_t K, int has_zero, double span_thresh,
+        double *dst
+    ) {
+        double u_buf[260];
+        const __m256d vzero = _mm256_setzero_pd();
+        const __m256d vone = _mm256_set1_pd(1.0);
+        const __m256d vrmin = _mm256_set1_pd(1e-20);
+        __m256d vmax = vzero, vsum = vzero;
+        int64_t k = 0;
+        for (; k + 4 <= K; k += 4) {
+            __m256d vs = _mm256_loadu_pd(sr_row + k);
+            __m256d vpos = _mm256_cmp_pd(vs, vzero, _CMP_GT_OQ);
+            __m256d vv = _mm256_sub_pd(_mm256_loadu_pd(v_row + k), _mm256_loadu_pd(g_self + k));
+            if (g_sib != NULL) vv = _mm256_sub_pd(vv, _mm256_loadu_pd(g_sib + k));
+            __m256d vt = _mm256_add_pd(_mm256_max_pd(vzero, vv), _mm256_loadu_pd(pr_row + k));
+            __m256d vr = _mm256_max_pd(vrmin, _mm256_mul_pd(vt, _mm256_loadu_pd(inv_x + k)));
+            vr = _mm256_blendv_pd(vone, vr, vpos);
+            __m256d vs3 = _mm256_mul_pd(_mm256_mul_pd(vs, vs), vs);
+            __m256d vu = _mm256_sqrt_pd(_mm256_sqrt_pd(_mm256_mul_pd(vs3, vr)));
+            _mm256_storeu_pd(u_buf + k, vu);
+            vmax = _mm256_max_pd(vmax, vu);
+            vsum = _mm256_add_pd(vsum, vu);
+        }
+        double sum_u = hapla_hsum256_pd(vsum);
+        __m128d hm = _mm_max_pd(_mm256_castpd256_pd128(vmax), _mm256_extractf128_pd(vmax, 1));
+        double m = _mm_cvtsd_f64(_mm_max_sd(hm, _mm_unpackhi_pd(hm, hm)));
+        for (; k < K; k++) {
+            double s = sr_row[k];
+            double u = 0.0;
+            if (s > 0.0) {
+                double v = v_row[k] - g_self[k];
+                if (g_sib != NULL) v -= g_sib[k];
+                double t = (v <= 0.0 ? 0.0 : v) + pr_row[k];
+                double r = t * inv_x[k];
+                if (r < 1e-20) r = 1e-20;
+                u = sqrt(sqrt((s * s * s) * r));
+            }
+            u_buf[k] = u;
+            sum_u += u;
+            if (u > m) m = u;
+        }
+        if (HAPLA_UNLIKELY(!isfinite(sum_u)))
+            return hapla_sqrt_nonfinite_rc(v_row, g_self, g_sib, pr_row, sr_row, K);
+        if (!(m > 0.0)) return 1;
+        double inv_m = 1.0 / m;
+        __m256d vim = _mm256_set1_pd(inv_m);
+        k = 0;
+        for (; k + 4 <= K; k += 4)
+            _mm256_storeu_pd(dst + k, _mm256_mul_pd(_mm256_loadu_pd(u_buf + k), vim));
+        for (; k < K; k++) dst[k] = u_buf[k] * inv_m;
+        if (HAPLA_UNLIKELY(has_zero && span_thresh > 0.0)) {
+            for (int64_t i = 0; i < K; i++)
+                if (dst[i] > 0.0 && dst[i] < span_thresh) return 1;
+        }
+        return 0;
+    }
+
+    HAPLA_TARGET_AVX2_FMA_INL
+    static inline int hapla_match_row_emit_avx2(
+        const double *HAPLA_RESTRICT v_row,
+        const double *g_self,
+        const double *g_sib,
+        const double *HAPLA_RESTRICT pr_row,
+        const double *HAPLA_RESTRICT p_row,
+        const double *HAPLA_RESTRICT tb_row,
+        const double *HAPLA_RESTRICT x,
+        const double *HAPLA_RESTRICT lx,
+        const double *HAPLA_RESTRICT lx2,
+        double ew_q, double log_min, int64_t K,
+        int want_scaled, int has_zero, double max_span,
+        double *dst
+    ) {
+        if (!want_scaled) {
+            return hapla_match_row_emit_base(
+                v_row, g_self, g_sib, pr_row, p_row, tb_row, x, lx, lx2,
+                ew_q, log_min, K, 0, has_zero, max_span, dst);
+        }
+        const double log2e = 1.44269504088896340736;
+        const double l2_min = log_min * log2e;
+        double e_buf[260];
+        const __m256d vzero = _mm256_setzero_pd();
+        const __m256d vone = _mm256_set1_pd(1.0);
+        const __m256d vlog2e = _mm256_set1_pd(log2e);
+        const __m256d vc_tb = _mm256_set1_pd(0.75 * log2e);
+        const __m256d vewq = _mm256_set1_pd(ew_q);
+        const __m256d vlmin = _mm256_set1_pd(l2_min);
+        int64_t k = 0;
+        for (; k + 4 <= K; k += 4) {
+            __m256d vv = _mm256_sub_pd(_mm256_loadu_pd(v_row + k), _mm256_loadu_pd(g_self + k));
+            if (g_sib != NULL) vv = _mm256_sub_pd(vv, _mm256_loadu_pd(g_sib + k));
+            vv = _mm256_max_pd(vzero, vv);
+            __m256d vt = _mm256_add_pd(vv, _mm256_loadu_pd(pr_row + k));
+            __m256d vpos = _mm256_and_pd(
+                _mm256_cmp_pd(_mm256_loadu_pd(x + k), vzero, _CMP_GT_OQ),
+                _mm256_cmp_pd(_mm256_loadu_pd(p_row + k), vzero, _CMP_GT_OQ));
+            __m256d vtle = _mm256_cmp_pd(vt, vzero, _CMP_LE_OQ);
+            __m256d vuse = _mm256_andnot_pd(vtle, vpos);
+            __m256d vlt = hapla_vlog2_pos_avx2(_mm256_blendv_pd(vone, vt, vuse));
+            __m256d vlv = _mm256_blendv_pd(
+                _mm256_sub_pd(vlt, _mm256_loadu_pd(lx2 + k)), vlmin, vtle);
+            vlv = _mm256_max_pd(vlmin, vlv);
+            __m256d vtb = _mm256_loadu_pd(tb_row + k);
+            __m256d vbl = _mm256_fmadd_pd(vewq, vlv, _mm256_mul_pd(vc_tb, vtb));
+            _mm256_storeu_pd(e_buf + k, _mm256_blendv_pd(_mm256_mul_pd(vlog2e, vtb), vbl, vpos));
+        }
+        if (k < K) {
+            double t_pad[4] = {1.0, 1.0, 1.0, 1.0};
+            double lx_pad[4] = {0.0, 0.0, 0.0, 0.0};
+            int pos_m[4] = {0, 0, 0, 0}, tpos_m[4] = {0, 0, 0, 0};
+            for (int64_t j = 0; k + j < K; j++) {
+                int64_t kj = k + j;
+                if (x[kj] > 0.0 && p_row[kj] > 0.0) {
+                    double v = v_row[kj] - g_self[kj];
+                    if (g_sib != NULL) v -= g_sib[kj];
+                    double t = (v <= 0.0 ? 0.0 : v) + pr_row[kj];
+                    pos_m[j] = 1;
+                    if (!(t <= 0.0)) { t_pad[j] = t; tpos_m[j] = 1; }
+                    lx_pad[j] = lx2[kj];
+                }
+            }
+            double lt_pad[4];
+            _mm256_storeu_pd(lt_pad, hapla_vlog2_pos_avx2(_mm256_loadu_pd(t_pad)));
+            for (int64_t j = 0; k + j < K; j++) {
+                int64_t kj = k + j;
+                if (pos_m[j]) {
+                    double lv = tpos_m[j] ? (lt_pad[j] - lx_pad[j]) : l2_min;
+                    if (lv < l2_min) lv = l2_min;
+                    e_buf[kj] = (0.75 * log2e) * tb_row[kj] + ew_q * lv;
+                } else {
+                    e_buf[kj] = log2e * tb_row[kj];
+                }
+            }
+        }
+        double m = -INFINITY, lo = INFINITY;
+        for (int64_t i = 0; i < K; i++) {
+            double ek = e_buf[i];
+            if (ek != ek || ek == INFINITY) return -1;
+            if (ek > m) m = ek;
+            if (ek != -INFINITY && ek < lo) lo = ek;
+        }
+        if (m == -INFINITY) return 1;
+        if (has_zero && (m - lo) > max_span * log2e) return 1;
+        __m256d vm = _mm256_set1_pd(m);
+        k = 0;
+        for (; k + 4 <= K; k += 4)
+            _mm256_storeu_pd(dst + k, hapla_vexp2_neg_avx2(_mm256_sub_pd(_mm256_loadu_pd(e_buf + k), vm)));
+        if (k < K) {
+            double d_pad[4] = {0.0, 0.0, 0.0, 0.0}, o_pad[4];
+            for (int64_t j = 0; k + j < K; j++) d_pad[j] = e_buf[k + j] - m;
+            _mm256_storeu_pd(o_pad, hapla_vexp2_neg_avx2(_mm256_loadu_pd(d_pad)));
+            for (int64_t j = 0; k + j < K; j++) dst[k + j] = o_pad[j];
+        }
+        return 0;
+    }
+
+    HAPLA_TARGET_AVX2_FMA_INL
+    static inline int hapla_match_pair_emit_sqrt_avx2(
+        const double *HAPLA_RESTRICT v0, const double *HAPLA_RESTRICT v1,
+        double *d0, double *d1,
+        const double *HAPLA_RESTRICT pr0, const double *HAPLA_RESTRICT pr1,
+        const double *HAPLA_RESTRICT sr0, const double *HAPLA_RESTRICT sr1,
+        const double *HAPLA_RESTRICT inv_x,
+        int64_t K, int has_zero, double span_thresh
+    ) {
+        double u0_buf[260], u1_buf[260];
+        const __m256d vzero = _mm256_setzero_pd();
+        const __m256d vone = _mm256_set1_pd(1.0);
+        const __m256d vrmin = _mm256_set1_pd(1e-20);
+        __m256d vmax0 = vzero, vsum0 = vzero, vmax1 = vzero, vsum1 = vzero;
+        int64_t k = 0;
+        for (; k + 4 <= K; k += 4) {
+            __m256d ix = _mm256_loadu_pd(inv_x + k);
+            __m256d s0 = _mm256_loadu_pd(sr0 + k), s1 = _mm256_loadu_pd(sr1 + k);
+            __m256d t0 = _mm256_add_pd(
+                _mm256_max_pd(vzero, _mm256_sub_pd(_mm256_loadu_pd(v0 + k), _mm256_loadu_pd(d0 + k))),
+                _mm256_loadu_pd(pr0 + k));
+            __m256d t1 = _mm256_add_pd(
+                _mm256_max_pd(vzero, _mm256_sub_pd(_mm256_loadu_pd(v1 + k), _mm256_loadu_pd(d1 + k))),
+                _mm256_loadu_pd(pr1 + k));
+            __m256d r0 = _mm256_blendv_pd(
+                vone, _mm256_max_pd(vrmin, _mm256_mul_pd(t0, ix)), _mm256_cmp_pd(s0, vzero, _CMP_GT_OQ));
+            __m256d r1 = _mm256_blendv_pd(
+                vone, _mm256_max_pd(vrmin, _mm256_mul_pd(t1, ix)), _mm256_cmp_pd(s1, vzero, _CMP_GT_OQ));
+            __m256d u0 = _mm256_sqrt_pd(_mm256_sqrt_pd(_mm256_mul_pd(_mm256_mul_pd(_mm256_mul_pd(s0, s0), s0), r0)));
+            __m256d u1 = _mm256_sqrt_pd(_mm256_sqrt_pd(_mm256_mul_pd(_mm256_mul_pd(_mm256_mul_pd(s1, s1), s1), r1)));
+            _mm256_storeu_pd(u0_buf + k, u0); _mm256_storeu_pd(u1_buf + k, u1);
+            vmax0 = _mm256_max_pd(vmax0, u0); vsum0 = _mm256_add_pd(vsum0, u0);
+            vmax1 = _mm256_max_pd(vmax1, u1); vsum1 = _mm256_add_pd(vsum1, u1);
+        }
+        double sum0 = hapla_hsum256_pd(vsum0), sum1 = hapla_hsum256_pd(vsum1);
+        __m128d hm0 = _mm_max_pd(_mm256_castpd256_pd128(vmax0), _mm256_extractf128_pd(vmax0, 1));
+        double m0 = _mm_cvtsd_f64(_mm_max_sd(hm0, _mm_unpackhi_pd(hm0, hm0)));
+        __m128d hm1 = _mm_max_pd(_mm256_castpd256_pd128(vmax1), _mm256_extractf128_pd(vmax1, 1));
+        double m1 = _mm_cvtsd_f64(_mm_max_sd(hm1, _mm_unpackhi_pd(hm1, hm1)));
+        if (k + 2 <= K) {
+            __m128d ix2 = _mm_loadu_pd(inv_x + k);
+            __m256d ix = _mm256_insertf128_pd(_mm256_castpd128_pd256(ix2), ix2, 1);
+            __m256d sv = _mm256_insertf128_pd(_mm256_castpd128_pd256(_mm_loadu_pd(sr0 + k)), _mm_loadu_pd(sr1 + k), 1);
+            __m256d vv = _mm256_sub_pd(
+                _mm256_insertf128_pd(_mm256_castpd128_pd256(_mm_loadu_pd(v0 + k)), _mm_loadu_pd(v1 + k), 1),
+                _mm256_insertf128_pd(_mm256_castpd128_pd256(_mm_loadu_pd(d0 + k)), _mm_loadu_pd(d1 + k), 1));
+            __m256d tv = _mm256_add_pd(
+                _mm256_max_pd(vzero, vv),
+                _mm256_insertf128_pd(_mm256_castpd128_pd256(_mm_loadu_pd(pr0 + k)), _mm_loadu_pd(pr1 + k), 1));
+            __m256d rv = _mm256_blendv_pd(
+                vone, _mm256_max_pd(vrmin, _mm256_mul_pd(tv, ix)), _mm256_cmp_pd(sv, vzero, _CMP_GT_OQ));
+            __m256d uv = _mm256_sqrt_pd(_mm256_sqrt_pd(_mm256_mul_pd(_mm256_mul_pd(_mm256_mul_pd(sv, sv), sv), rv)));
+            __m128d u0_2 = _mm256_castpd256_pd128(uv), u1_2 = _mm256_extractf128_pd(uv, 1);
+            _mm_storeu_pd(u0_buf + k, u0_2); _mm_storeu_pd(u1_buf + k, u1_2);
+            sum0 += _mm_cvtsd_f64(_mm_add_sd(u0_2, _mm_unpackhi_pd(u0_2, u0_2)));
+            sum1 += _mm_cvtsd_f64(_mm_add_sd(u1_2, _mm_unpackhi_pd(u1_2, u1_2)));
+            double t0m = _mm_cvtsd_f64(_mm_max_sd(u0_2, _mm_unpackhi_pd(u0_2, u0_2)));
+            double t1m = _mm_cvtsd_f64(_mm_max_sd(u1_2, _mm_unpackhi_pd(u1_2, u1_2)));
+            if (t0m > m0) m0 = t0m;
+            if (t1m > m1) m1 = t1m;
+            k += 2;
+        }
+        if (k < K) {
+            __m128d st = _mm_set_pd(sr1[k], sr0[k]);
+            double x0 = v0[k] - d0[k], x1 = v1[k] - d1[k];
+            __m128d tt = _mm_set_pd((x1 <= 0.0 ? 0.0 : x1) + pr1[k], (x0 <= 0.0 ? 0.0 : x0) + pr0[k]);
+            __m128d vzero2 = _mm_setzero_pd(), vone2 = _mm_set1_pd(1.0), vrmin2 = _mm_set1_pd(1e-20);
+            __m128d rt = _mm_blendv_pd(
+                vone2, _mm_max_pd(vrmin2, _mm_mul_pd(tt, _mm_set1_pd(inv_x[k]))), _mm_cmpgt_pd(st, vzero2));
+            __m128d ut = _mm_sqrt_pd(_mm_sqrt_pd(_mm_mul_pd(_mm_mul_pd(_mm_mul_pd(st, st), st), rt)));
+            double u0k = _mm_cvtsd_f64(ut), u1k = _mm_cvtsd_f64(_mm_unpackhi_pd(ut, ut));
+            u0_buf[k] = u0k; u1_buf[k] = u1k;
+            sum0 += u0k; if (u0k > m0) m0 = u0k;
+            sum1 += u1k; if (u1k > m1) m1 = u1k;
+        }
+        if (HAPLA_UNLIKELY(!isfinite(sum0) || !isfinite(sum1))) {
+            if (!isfinite(sum0) && hapla_sqrt_nonfinite_rc(v0, d0, NULL, pr0, sr0, K) < 0) return -1;
+            if (!isfinite(sum1) && hapla_sqrt_nonfinite_rc(v1, d1, NULL, pr1, sr1, K) < 0) return -1;
+            return 1;
+        }
+        if (!(m0 > 0.0) || !(m1 > 0.0)) return 1;
+        double im0 = 1.0 / m0, im1 = 1.0 / m1;
+        __m256d vim0 = _mm256_set1_pd(im0), vim1 = _mm256_set1_pd(im1);
+        k = 0;
+        for (; k + 4 <= K; k += 4) {
+            _mm256_storeu_pd(d0 + k, _mm256_mul_pd(_mm256_loadu_pd(u0_buf + k), vim0));
+            _mm256_storeu_pd(d1 + k, _mm256_mul_pd(_mm256_loadu_pd(u1_buf + k), vim1));
+        }
+        for (; k < K; k++) { d0[k] = u0_buf[k] * im0; d1[k] = u1_buf[k] * im1; }
+        if (HAPLA_UNLIKELY(has_zero && span_thresh > 0.0)) {
+            for (int64_t i = 0; i < K; i++) {
+                if ((d0[i] > 0.0 && d0[i] < span_thresh)
+                    || (d1[i] > 0.0 && d1[i] < span_thresh)) return 1;
+            }
+        }
+        return 0;
+    }
+
+    HAPLA_TARGET_AVX2_FMA_INL
+    static inline int hapla_match_pair_emit_gen_avx2(
+        const double *HAPLA_RESTRICT v0, const double *HAPLA_RESTRICT v1,
+        double *d0, double *d1,
+        const double *HAPLA_RESTRICT pr0, const double *HAPLA_RESTRICT pr1,
+        const double *HAPLA_RESTRICT p0, const double *HAPLA_RESTRICT p1,
+        const double *HAPLA_RESTRICT tb0, const double *HAPLA_RESTRICT tb1,
+        const double *HAPLA_RESTRICT lx2,
+        double ew_q, double log_min, int64_t K, int has_zero, double max_span
+    ) {
+        const double log2e = 1.44269504088896340736;
+        const double l2_min = log_min * log2e;
+        double e0[260], e1[260];
+        const __m256d vzero = _mm256_setzero_pd(), vone = _mm256_set1_pd(1.0);
+        const __m256d vlog2e = _mm256_set1_pd(log2e), vc_tb = _mm256_set1_pd(0.75 * log2e);
+        const __m256d vewq = _mm256_set1_pd(ew_q), vlmin = _mm256_set1_pd(l2_min);
+        const __m256d vpinf = _mm256_set1_pd(INFINITY), vninf = _mm256_set1_pd(-INFINITY);
+        __m256d vmax0 = vninf, vmax1 = vninf;
+        int ok_mask = 0xF;
+        int64_t k = 0;
+        for (; k + 4 <= K; k += 4) {
+            __m256d lxk = _mm256_loadu_pd(lx2 + k);
+            __m256d t0 = _mm256_add_pd(
+                _mm256_max_pd(vzero, _mm256_sub_pd(_mm256_loadu_pd(v0 + k), _mm256_loadu_pd(d0 + k))),
+                _mm256_loadu_pd(pr0 + k));
+            __m256d t1 = _mm256_add_pd(
+                _mm256_max_pd(vzero, _mm256_sub_pd(_mm256_loadu_pd(v1 + k), _mm256_loadu_pd(d1 + k))),
+                _mm256_loadu_pd(pr1 + k));
+            __m256d vp0 = _mm256_cmp_pd(_mm256_loadu_pd(p0 + k), vzero, _CMP_GT_OQ);
+            __m256d vp1 = _mm256_cmp_pd(_mm256_loadu_pd(p1 + k), vzero, _CMP_GT_OQ);
+            __m256d vle0 = _mm256_cmp_pd(t0, vzero, _CMP_LE_OQ);
+            __m256d vle1 = _mm256_cmp_pd(t1, vzero, _CMP_LE_OQ);
+            __m256d lt0 = hapla_vlog2_pos_avx2(_mm256_blendv_pd(vone, t0, _mm256_andnot_pd(vle0, vp0)));
+            __m256d lt1 = hapla_vlog2_pos_avx2(_mm256_blendv_pd(vone, t1, _mm256_andnot_pd(vle1, vp1)));
+            __m256d lv0 = _mm256_max_pd(vlmin, _mm256_blendv_pd(_mm256_sub_pd(lt0, lxk), vlmin, vle0));
+            __m256d lv1 = _mm256_max_pd(vlmin, _mm256_blendv_pd(_mm256_sub_pd(lt1, lxk), vlmin, vle1));
+            __m256d vtb0 = _mm256_loadu_pd(tb0 + k), vtb1 = _mm256_loadu_pd(tb1 + k);
+            __m256d ve0 = _mm256_blendv_pd(
+                _mm256_mul_pd(vlog2e, vtb0), _mm256_fmadd_pd(vewq, lv0, _mm256_mul_pd(vc_tb, vtb0)), vp0);
+            __m256d ve1 = _mm256_blendv_pd(
+                _mm256_mul_pd(vlog2e, vtb1), _mm256_fmadd_pd(vewq, lv1, _mm256_mul_pd(vc_tb, vtb1)), vp1);
+            _mm256_storeu_pd(e0 + k, ve0); _mm256_storeu_pd(e1 + k, ve1);
+            ok_mask &= _mm256_movemask_pd(_mm256_and_pd(
+                _mm256_cmp_pd(ve0, vpinf, _CMP_LT_OQ), _mm256_cmp_pd(ve1, vpinf, _CMP_LT_OQ)));
+            vmax0 = _mm256_max_pd(vmax0, ve0);
+            vmax1 = _mm256_max_pd(vmax1, ve1);
+        }
+        __m128d hm0 = _mm_max_pd(_mm256_castpd256_pd128(vmax0), _mm256_extractf128_pd(vmax0, 1));
+        double m0 = _mm_cvtsd_f64(_mm_max_sd(hm0, _mm_unpackhi_pd(hm0, hm0)));
+        __m128d hm1 = _mm_max_pd(_mm256_castpd256_pd128(vmax1), _mm256_extractf128_pd(vmax1, 1));
+        double m1 = _mm_cvtsd_f64(_mm_max_sd(hm1, _mm_unpackhi_pd(hm1, hm1)));
+        if (k + 2 <= K) {
+            __m128d lx_2 = _mm_loadu_pd(lx2 + k);
+            __m256d lxk = _mm256_insertf128_pd(_mm256_castpd128_pd256(lx_2), lx_2, 1);
+            __m256d vv = _mm256_sub_pd(
+                _mm256_insertf128_pd(_mm256_castpd128_pd256(_mm_loadu_pd(v0 + k)), _mm_loadu_pd(v1 + k), 1),
+                _mm256_insertf128_pd(_mm256_castpd128_pd256(_mm_loadu_pd(d0 + k)), _mm_loadu_pd(d1 + k), 1));
+            __m256d tv = _mm256_add_pd(
+                _mm256_max_pd(vzero, vv),
+                _mm256_insertf128_pd(_mm256_castpd128_pd256(_mm_loadu_pd(pr0 + k)), _mm_loadu_pd(pr1 + k), 1));
+            __m256d pv = _mm256_insertf128_pd(_mm256_castpd128_pd256(_mm_loadu_pd(p0 + k)), _mm_loadu_pd(p1 + k), 1);
+            __m256d vp = _mm256_cmp_pd(pv, vzero, _CMP_GT_OQ);
+            __m256d vle = _mm256_cmp_pd(tv, vzero, _CMP_LE_OQ);
+            __m256d lt = hapla_vlog2_pos_avx2(_mm256_blendv_pd(vone, tv, _mm256_andnot_pd(vle, vp)));
+            __m256d lv = _mm256_max_pd(vlmin, _mm256_blendv_pd(_mm256_sub_pd(lt, lxk), vlmin, vle));
+            __m256d vtb = _mm256_insertf128_pd(_mm256_castpd128_pd256(_mm_loadu_pd(tb0 + k)), _mm_loadu_pd(tb1 + k), 1);
+            __m256d ve = _mm256_blendv_pd(
+                _mm256_mul_pd(vlog2e, vtb), _mm256_fmadd_pd(vewq, lv, _mm256_mul_pd(vc_tb, vtb)), vp);
+            ok_mask &= _mm256_movemask_pd(_mm256_cmp_pd(ve, vpinf, _CMP_LT_OQ));
+            __m128d e0_2 = _mm256_castpd256_pd128(ve), e1_2 = _mm256_extractf128_pd(ve, 1);
+            _mm_storeu_pd(e0 + k, e0_2); _mm_storeu_pd(e1 + k, e1_2);
+            double t0m = _mm_cvtsd_f64(_mm_max_sd(e0_2, _mm_unpackhi_pd(e0_2, e0_2)));
+            double t1m = _mm_cvtsd_f64(_mm_max_sd(e1_2, _mm_unpackhi_pd(e1_2, e1_2)));
+            if (t0m > m0) m0 = t0m;
+            if (t1m > m1) m1 = t1m;
+            k += 2;
+        }
+        if (k < K) {
+            double x0 = v0[k] - d0[k], x1 = v1[k] - d1[k];
+            double t0k = (x0 <= 0.0 ? 0.0 : x0) + pr0[k];
+            double t1k = (x1 <= 0.0 ? 0.0 : x1) + pr1[k];
+            __m256d tt = _mm256_set_pd(1.0, 1.0, t1k, t0k);
+            __m256d pt = _mm256_set_pd(0.0, 0.0, p1[k], p0[k]);
+            __m256d vp = _mm256_cmp_pd(pt, vzero, _CMP_GT_OQ);
+            __m256d vle = _mm256_cmp_pd(tt, vzero, _CMP_LE_OQ);
+            __m256d lt = hapla_vlog2_pos_avx2(_mm256_blendv_pd(vone, tt, _mm256_andnot_pd(vle, vp)));
+            __m256d lv = _mm256_max_pd(vlmin, _mm256_blendv_pd(_mm256_sub_pd(lt, _mm256_set1_pd(lx2[k])), vlmin, vle));
+            __m256d vtb = _mm256_set_pd(0.0, 0.0, tb1[k], tb0[k]);
+            __m256d ve = _mm256_blendv_pd(
+                _mm256_mul_pd(vlog2e, vtb), _mm256_fmadd_pd(vewq, lv, _mm256_mul_pd(vc_tb, vtb)), vp);
+            ok_mask &= _mm256_movemask_pd(_mm256_cmp_pd(ve, vpinf, _CMP_LT_OQ));
+            __m128d et = _mm256_castpd256_pd128(ve);
+            double e0k = _mm_cvtsd_f64(et), e1k = _mm_cvtsd_f64(_mm_unpackhi_pd(et, et));
+            e0[k] = e0k; e1[k] = e1k;
+            if (e0k > m0) m0 = e0k;
+            if (e1k > m1) m1 = e1k;
+        }
+        if (HAPLA_UNLIKELY(ok_mask != 0xF)) return -1;
+        if (m0 == -INFINITY || m1 == -INFINITY) return 1;
+        if (HAPLA_UNLIKELY(has_zero)) {
+            double lo0 = INFINITY, lo1 = INFINITY;
+            for (int64_t i = 0; i < K; i++) {
+                if (e0[i] != -INFINITY && e0[i] < lo0) lo0 = e0[i];
+                if (e1[i] != -INFINITY && e1[i] < lo1) lo1 = e1[i];
+            }
+            if ((m0 - lo0) > max_span * log2e || (m1 - lo1) > max_span * log2e) return 1;
+        }
+        __m256d vm0 = _mm256_set1_pd(m0), vm1 = _mm256_set1_pd(m1);
+        k = 0;
+        for (; k + 4 <= K; k += 4) {
+            _mm256_storeu_pd(d0 + k, hapla_vexp2_neg_avx2(_mm256_sub_pd(_mm256_loadu_pd(e0 + k), vm0)));
+            _mm256_storeu_pd(d1 + k, hapla_vexp2_neg_avx2(_mm256_sub_pd(_mm256_loadu_pd(e1 + k), vm1)));
+        }
+        if (k + 2 <= K) {
+            __m256d ev = _mm256_sub_pd(
+                _mm256_insertf128_pd(_mm256_castpd128_pd256(_mm_loadu_pd(e0 + k)), _mm_loadu_pd(e1 + k), 1),
+                _mm256_insertf128_pd(_mm256_castpd128_pd256(_mm_set1_pd(m0)), _mm_set1_pd(m1), 1));
+            __m256d ov = hapla_vexp2_neg_avx2(ev);
+            _mm_storeu_pd(d0 + k, _mm256_castpd256_pd128(ov));
+            _mm_storeu_pd(d1 + k, _mm256_extractf128_pd(ov, 1));
+            k += 2;
+        }
+        if (k < K) {
+            __m256d ov = hapla_vexp2_neg_avx2(_mm256_set_pd(0.0, 0.0, e1[k] - m1, e0[k] - m0));
+            __m128d ot = _mm256_castpd256_pd128(ov);
+            d0[k] = _mm_cvtsd_f64(ot);
+            d1[k] = _mm_cvtsd_f64(_mm_unpackhi_pd(ot, ot));
+        }
+        return 0;
+    }
+    #elif HAPLA_NEON
+    static inline int hapla_match_row_emit_sqrt_neon(
+        const double *HAPLA_RESTRICT v_row,
+        const double *g_self,
+        const double *g_sib,
+        const double *HAPLA_RESTRICT pr_row,
+        const double *HAPLA_RESTRICT sr_row,
+        const double *HAPLA_RESTRICT inv_x,
+        int64_t K, int has_zero, double span_thresh,
+        double *dst
+    ) {
+        double u_buf[260];
+        const float64x2_t vzero = vdupq_n_f64(0.0);
+        const float64x2_t vone = vdupq_n_f64(1.0);
+        const float64x2_t vrmin = vdupq_n_f64(1e-20);
+        float64x2_t vmax = vzero, vsum = vzero;
+        int64_t k = 0;
+        for (; k + 2 <= K; k += 2) {
+            float64x2_t vs = vld1q_f64(sr_row + k);
+            uint64x2_t vpos = vcgtq_f64(vs, vzero);
+            float64x2_t vv = vsubq_f64(vld1q_f64(v_row + k), vld1q_f64(g_self + k));
+            if (g_sib != NULL) vv = vsubq_f64(vv, vld1q_f64(g_sib + k));
+            float64x2_t vt = vaddq_f64(vmaxq_f64(vzero, vv), vld1q_f64(pr_row + k));
+            float64x2_t vr = vmaxq_f64(vrmin, vmulq_f64(vt, vld1q_f64(inv_x + k)));
+            vr = vbslq_f64(vpos, vr, vone);
+            float64x2_t vs3 = vmulq_f64(vmulq_f64(vs, vs), vs);
+            float64x2_t vu = vsqrtq_f64(vsqrtq_f64(vmulq_f64(vs3, vr)));
+            vst1q_f64(u_buf + k, vu);
+            vmax = vmaxq_f64(vmax, vu);
+            vsum = vaddq_f64(vsum, vu);
+        }
+        double sum_u = vaddvq_f64(vsum);
+        double m = vmaxvq_f64(vmax);
+        if (k < K) {
+            double s = sr_row[k];
+            double u = 0.0;
+            if (s > 0.0) {
+                double v = v_row[k] - g_self[k];
+                if (g_sib != NULL) v -= g_sib[k];
+                double t = (v <= 0.0 ? 0.0 : v) + pr_row[k];
+                double r = t * inv_x[k];
+                if (r < 1e-20) r = 1e-20;
+                u = sqrt(sqrt((s * s * s) * r));
+            }
+            u_buf[k] = u;
+            sum_u += u;
+            if (u > m) m = u;
+        }
+        if (HAPLA_UNLIKELY(!isfinite(sum_u)))
+            return hapla_sqrt_nonfinite_rc(v_row, g_self, g_sib, pr_row, sr_row, K);
+        if (!(m > 0.0)) return 1;
+        double inv_m = 1.0 / m;
+        float64x2_t vim = vdupq_n_f64(inv_m);
+        k = 0;
+        for (; k + 2 <= K; k += 2)
+            vst1q_f64(dst + k, vmulq_f64(vld1q_f64(u_buf + k), vim));
+        if (k < K) dst[k] = u_buf[k] * inv_m;
+        if (HAPLA_UNLIKELY(has_zero && span_thresh > 0.0)) {
+            for (int64_t i = 0; i < K; i++)
+                if (dst[i] > 0.0 && dst[i] < span_thresh) return 1;
+        }
+        return 0;
+    }
+
+    #define HAPLA_DEFINE_MATCH_PAIR_SQRT_NEON_FIXED(KVAL, NV, ODD)                          \
+    static inline int hapla_match_pair_emit_sqrt_neon_k##KVAL(                              \
+        const double *HAPLA_RESTRICT v0, const double *HAPLA_RESTRICT v1,                   \
+        double *d0, double *d1,                                                             \
+        const double *HAPLA_RESTRICT pr0, const double *HAPLA_RESTRICT pr1,                  \
+        const double *HAPLA_RESTRICT sr0, const double *HAPLA_RESTRICT sr1,                  \
+        const double *HAPLA_RESTRICT inv_x, int has_zero, double span_thresh                \
+    ) {                                                                                     \
+        const float64x2_t vzero = vdupq_n_f64(0.0);                                         \
+        const float64x2_t vone = vdupq_n_f64(1.0);                                          \
+        const float64x2_t vrmin = vdupq_n_f64(1e-20);                                       \
+        float64x2_t u0[NV], u1[NV];                                                         \
+        float64x2_t vmax0 = vzero, vsum0 = vzero, vmax1 = vzero, vsum1 = vzero;             \
+        for (int j = 0; j < (NV); j++) {                                                    \
+            int64_t k = (int64_t)j * 2;                                                     \
+            float64x2_t ix = vld1q_f64(inv_x + k);                                          \
+            float64x2_t s0 = vld1q_f64(sr0 + k), s1 = vld1q_f64(sr1 + k);                   \
+            float64x2_t t0 = vaddq_f64(                                                     \
+                vmaxq_f64(vzero, vsubq_f64(vld1q_f64(v0 + k), vld1q_f64(d0 + k))),          \
+                vld1q_f64(pr0 + k));                                                        \
+            float64x2_t t1 = vaddq_f64(                                                     \
+                vmaxq_f64(vzero, vsubq_f64(vld1q_f64(v1 + k), vld1q_f64(d1 + k))),          \
+                vld1q_f64(pr1 + k));                                                        \
+            float64x2_t r0 = vbslq_f64(                                                     \
+                vcgtq_f64(s0, vzero), vmaxq_f64(vrmin, vmulq_f64(t0, ix)), vone);           \
+            float64x2_t r1 = vbslq_f64(                                                     \
+                vcgtq_f64(s1, vzero), vmaxq_f64(vrmin, vmulq_f64(t1, ix)), vone);           \
+            u0[j] = vsqrtq_f64(vsqrtq_f64(vmulq_f64(vmulq_f64(vmulq_f64(s0, s0), s0), r0)));\
+            u1[j] = vsqrtq_f64(vsqrtq_f64(vmulq_f64(vmulq_f64(vmulq_f64(s1, s1), s1), r1)));\
+            vmax0 = vmaxq_f64(vmax0, u0[j]); vsum0 = vaddq_f64(vsum0, u0[j]);               \
+            vmax1 = vmaxq_f64(vmax1, u1[j]); vsum1 = vaddq_f64(vsum1, u1[j]);               \
+        }                                                                                   \
+        double sum0 = vaddvq_f64(vsum0), m0 = vmaxvq_f64(vmax0);                            \
+        double sum1 = vaddvq_f64(vsum1), m1 = vmaxvq_f64(vmax1);                            \
+        double u0t = 0.0, u1t = 0.0;                                                        \
+        if (ODD) {                                                                          \
+            const int64_t k = (int64_t)(NV) * 2;                                            \
+            float64x2_t st = vsetq_lane_f64(sr1[k], vdupq_n_f64(sr0[k]), 1);                \
+            double x0 = v0[k] - d0[k], x1 = v1[k] - d1[k];                                  \
+            double t0k = (x0 <= 0.0 ? 0.0 : x0) + pr0[k];                                   \
+            double t1k = (x1 <= 0.0 ? 0.0 : x1) + pr1[k];                                   \
+            float64x2_t tt = vsetq_lane_f64(t1k, vdupq_n_f64(t0k), 1);                      \
+            float64x2_t rt = vbslq_f64(                                                     \
+                vcgtq_f64(st, vzero),                                                       \
+                vmaxq_f64(vrmin, vmulq_f64(tt, vdupq_n_f64(inv_x[k]))), vone);              \
+            float64x2_t ut = vsqrtq_f64(vsqrtq_f64(vmulq_f64(vmulq_f64(vmulq_f64(st, st), st), rt))); \
+            u0t = vgetq_lane_f64(ut, 0); u1t = vgetq_lane_f64(ut, 1);                       \
+            sum0 += u0t; if (u0t > m0) m0 = u0t;                                            \
+            sum1 += u1t; if (u1t > m1) m1 = u1t;                                            \
+        }                                                                                   \
+        if (HAPLA_UNLIKELY(!isfinite(sum0) || !isfinite(sum1))) {                           \
+            if (!isfinite(sum0) && hapla_sqrt_nonfinite_rc(v0, d0, NULL, pr0, sr0, KVAL) < 0) return -1; \
+            if (!isfinite(sum1) && hapla_sqrt_nonfinite_rc(v1, d1, NULL, pr1, sr1, KVAL) < 0) return -1; \
+            return 1;                                                                       \
+        }                                                                                   \
+        if (!(m0 > 0.0) || !(m1 > 0.0)) return 1;                                           \
+        double im0 = 1.0 / m0, im1 = 1.0 / m1;                                              \
+        float64x2_t vim0 = vdupq_n_f64(im0), vim1 = vdupq_n_f64(im1);                       \
+        for (int j = 0; j < (NV); j++) {                                                    \
+            u0[j] = vmulq_f64(u0[j], vim0);                                                 \
+            u1[j] = vmulq_f64(u1[j], vim1);                                                 \
+            vst1q_f64(d0 + (int64_t)j * 2, u0[j]);                                          \
+            vst1q_f64(d1 + (int64_t)j * 2, u1[j]);                                          \
+        }                                                                                   \
+        if (ODD) {                                                                          \
+            d0[(int64_t)(NV) * 2] = u0t * im0;                                              \
+            d1[(int64_t)(NV) * 2] = u1t * im1;                                              \
+        }                                                                                   \
+        if (HAPLA_UNLIKELY(has_zero && span_thresh > 0.0)) {                                \
+            float64x2_t vth = vdupq_n_f64(span_thresh);                                     \
+            uint64x2_t vbad = vdupq_n_u64(0);                                               \
+            for (int j = 0; j < (NV); j++) {                                                \
+                vbad = vorrq_u64(vbad, vandq_u64(vcgtq_f64(u0[j], vzero), vcltq_f64(u0[j], vth))); \
+                vbad = vorrq_u64(vbad, vandq_u64(vcgtq_f64(u1[j], vzero), vcltq_f64(u1[j], vth))); \
+            }                                                                               \
+            if (vgetq_lane_u64(vbad, 0) | vgetq_lane_u64(vbad, 1)) return 1;                \
+            if (ODD) {                                                                      \
+                double a = d0[(int64_t)(NV) * 2], b = d1[(int64_t)(NV) * 2];                \
+                if ((a > 0.0 && a < span_thresh) || (b > 0.0 && b < span_thresh)) return 1; \
+            }                                                                               \
+        }                                                                                   \
+        return 0;                                                                           \
+    }
+    HAPLA_DEFINE_MATCH_PAIR_SQRT_NEON_FIXED(2, 1, 0)
+    HAPLA_DEFINE_MATCH_PAIR_SQRT_NEON_FIXED(3, 1, 1)
+    HAPLA_DEFINE_MATCH_PAIR_SQRT_NEON_FIXED(4, 2, 0)
+    HAPLA_DEFINE_MATCH_PAIR_SQRT_NEON_FIXED(5, 2, 1)
+    HAPLA_DEFINE_MATCH_PAIR_SQRT_NEON_FIXED(6, 3, 0)
+    HAPLA_DEFINE_MATCH_PAIR_SQRT_NEON_FIXED(7, 3, 1)
+    HAPLA_DEFINE_MATCH_PAIR_SQRT_NEON_FIXED(8, 4, 0)
+
+    HAPLA_NOINLINE
+    static int hapla_match_pair_emit_sqrt_neon_gen(
+        const double *HAPLA_RESTRICT v0, const double *HAPLA_RESTRICT v1,
+        double *d0, double *d1,
+        const double *HAPLA_RESTRICT pr0, const double *HAPLA_RESTRICT pr1,
+        const double *HAPLA_RESTRICT sr0, const double *HAPLA_RESTRICT sr1,
+        const double *HAPLA_RESTRICT inv_x,
+        int64_t K, int has_zero, double span_thresh
+    ) {
+        double u0_buf[260], u1_buf[260];
+        const float64x2_t vzero = vdupq_n_f64(0.0);
+        const float64x2_t vone = vdupq_n_f64(1.0);
+        const float64x2_t vrmin = vdupq_n_f64(1e-20);
+        float64x2_t vmax0 = vzero, vsum0 = vzero, vmax1 = vzero, vsum1 = vzero;
+        int64_t k = 0;
+        for (; k + 2 <= K; k += 2) {
+            float64x2_t ix = vld1q_f64(inv_x + k);
+            float64x2_t s0 = vld1q_f64(sr0 + k), s1 = vld1q_f64(sr1 + k);
+            float64x2_t t0 = vaddq_f64(
+                vmaxq_f64(vzero, vsubq_f64(vld1q_f64(v0 + k), vld1q_f64(d0 + k))),
+                vld1q_f64(pr0 + k));
+            float64x2_t t1 = vaddq_f64(
+                vmaxq_f64(vzero, vsubq_f64(vld1q_f64(v1 + k), vld1q_f64(d1 + k))),
+                vld1q_f64(pr1 + k));
+            float64x2_t r0 = vbslq_f64(
+                vcgtq_f64(s0, vzero), vmaxq_f64(vrmin, vmulq_f64(t0, ix)), vone);
+            float64x2_t r1 = vbslq_f64(
+                vcgtq_f64(s1, vzero), vmaxq_f64(vrmin, vmulq_f64(t1, ix)), vone);
+            float64x2_t u0 = vsqrtq_f64(vsqrtq_f64(vmulq_f64(vmulq_f64(vmulq_f64(s0, s0), s0), r0)));
+            float64x2_t u1 = vsqrtq_f64(vsqrtq_f64(vmulq_f64(vmulq_f64(vmulq_f64(s1, s1), s1), r1)));
+            vst1q_f64(u0_buf + k, u0); vst1q_f64(u1_buf + k, u1);
+            vmax0 = vmaxq_f64(vmax0, u0); vsum0 = vaddq_f64(vsum0, u0);
+            vmax1 = vmaxq_f64(vmax1, u1); vsum1 = vaddq_f64(vsum1, u1);
+        }
+        double sum0 = vaddvq_f64(vsum0), m0 = vmaxvq_f64(vmax0);
+        double sum1 = vaddvq_f64(vsum1), m1 = vmaxvq_f64(vmax1);
+        if (k < K) {
+            float64x2_t st = vsetq_lane_f64(sr1[k], vdupq_n_f64(sr0[k]), 1);
+            double x0 = v0[k] - d0[k], x1 = v1[k] - d1[k];
+            double t0k = (x0 <= 0.0 ? 0.0 : x0) + pr0[k];
+            double t1k = (x1 <= 0.0 ? 0.0 : x1) + pr1[k];
+            float64x2_t tt = vsetq_lane_f64(t1k, vdupq_n_f64(t0k), 1);
+            float64x2_t rt = vbslq_f64(
+                vcgtq_f64(st, vzero),
+                vmaxq_f64(vrmin, vmulq_f64(tt, vdupq_n_f64(inv_x[k]))), vone);
+            float64x2_t ut = vsqrtq_f64(vsqrtq_f64(vmulq_f64(vmulq_f64(vmulq_f64(st, st), st), rt)));
+            double u0k = vgetq_lane_f64(ut, 0), u1k = vgetq_lane_f64(ut, 1);
+            u0_buf[k] = u0k; u1_buf[k] = u1k;
+            sum0 += u0k; if (u0k > m0) m0 = u0k;
+            sum1 += u1k; if (u1k > m1) m1 = u1k;
+        }
+        if (HAPLA_UNLIKELY(!isfinite(sum0) || !isfinite(sum1))) {
+            if (!isfinite(sum0) && hapla_sqrt_nonfinite_rc(v0, d0, NULL, pr0, sr0, K) < 0) return -1;
+            if (!isfinite(sum1) && hapla_sqrt_nonfinite_rc(v1, d1, NULL, pr1, sr1, K) < 0) return -1;
+            return 1;
+        }
+        if (!(m0 > 0.0) || !(m1 > 0.0)) return 1;
+        double im0 = 1.0 / m0, im1 = 1.0 / m1;
+        float64x2_t vim0 = vdupq_n_f64(im0), vim1 = vdupq_n_f64(im1);
+        k = 0;
+        for (; k + 2 <= K; k += 2) {
+            vst1q_f64(d0 + k, vmulq_f64(vld1q_f64(u0_buf + k), vim0));
+            vst1q_f64(d1 + k, vmulq_f64(vld1q_f64(u1_buf + k), vim1));
+        }
+        if (k < K) { d0[k] = u0_buf[k] * im0; d1[k] = u1_buf[k] * im1; }
+        if (HAPLA_UNLIKELY(has_zero && span_thresh > 0.0)) {
+            for (int64_t i = 0; i < K; i++) {
+                if ((d0[i] > 0.0 && d0[i] < span_thresh)
+                    || (d1[i] > 0.0 && d1[i] < span_thresh)) return 1;
+            }
+        }
+        return 0;
+    }
+
+    static inline int hapla_match_pair_emit_sqrt_neon(
+        const double *HAPLA_RESTRICT v0, const double *HAPLA_RESTRICT v1,
+        double *d0, double *d1,
+        const double *HAPLA_RESTRICT pr0, const double *HAPLA_RESTRICT pr1,
+        const double *HAPLA_RESTRICT sr0, const double *HAPLA_RESTRICT sr1,
+        const double *HAPLA_RESTRICT inv_x,
+        int64_t K, int has_zero, double span_thresh
+    ) {
+        switch (K) {
+        case 2: return hapla_match_pair_emit_sqrt_neon_k2(v0, v1, d0, d1, pr0, pr1, sr0, sr1, inv_x, has_zero, span_thresh);
+        case 3: return hapla_match_pair_emit_sqrt_neon_k3(v0, v1, d0, d1, pr0, pr1, sr0, sr1, inv_x, has_zero, span_thresh);
+        case 4: return hapla_match_pair_emit_sqrt_neon_k4(v0, v1, d0, d1, pr0, pr1, sr0, sr1, inv_x, has_zero, span_thresh);
+        case 5: return hapla_match_pair_emit_sqrt_neon_k5(v0, v1, d0, d1, pr0, pr1, sr0, sr1, inv_x, has_zero, span_thresh);
+        case 6: return hapla_match_pair_emit_sqrt_neon_k6(v0, v1, d0, d1, pr0, pr1, sr0, sr1, inv_x, has_zero, span_thresh);
+        case 7: return hapla_match_pair_emit_sqrt_neon_k7(v0, v1, d0, d1, pr0, pr1, sr0, sr1, inv_x, has_zero, span_thresh);
+        case 8: return hapla_match_pair_emit_sqrt_neon_k8(v0, v1, d0, d1, pr0, pr1, sr0, sr1, inv_x, has_zero, span_thresh);
+        default: return hapla_match_pair_emit_sqrt_neon_gen(v0, v1, d0, d1, pr0, pr1, sr0, sr1, inv_x, K, has_zero, span_thresh);
+        }
+    }
+
+    static inline int hapla_match_row_emit_neon(
+        const double *HAPLA_RESTRICT v_row,
+        const double *g_self,
+        const double *g_sib,
+        const double *HAPLA_RESTRICT pr_row,
+        const double *HAPLA_RESTRICT p_row,
+        const double *HAPLA_RESTRICT tb_row,
+        const double *HAPLA_RESTRICT x,
+        const double *HAPLA_RESTRICT lx,
+        const double *HAPLA_RESTRICT lx2,
+        double ew_q, double log_min, int64_t K,
+        int want_scaled, int has_zero, double max_span,
+        double *dst
+    ) {
+        if (!want_scaled) {
+            return hapla_match_row_emit_base(
+                v_row, g_self, g_sib, pr_row, p_row, tb_row, x, lx, lx2,
+                ew_q, log_min, K, 0, has_zero, max_span, dst);
+        }
+        const double log2e = 1.44269504088896340736;
+        const double l2_min = log_min * log2e;
+        double e_buf[260];
+        const float64x2_t vzero = vdupq_n_f64(0.0);
+        const float64x2_t vone = vdupq_n_f64(1.0);
+        const float64x2_t vlog2e = vdupq_n_f64(log2e);
+        const float64x2_t vc_tb = vdupq_n_f64(0.75 * log2e);
+        const float64x2_t vewq = vdupq_n_f64(ew_q);
+        const float64x2_t vlmin = vdupq_n_f64(l2_min);
+        int64_t k = 0;
+        for (; k + 2 <= K; k += 2) {
+            float64x2_t vv = vsubq_f64(vld1q_f64(v_row + k), vld1q_f64(g_self + k));
+            if (g_sib != NULL) vv = vsubq_f64(vv, vld1q_f64(g_sib + k));
+            vv = vmaxq_f64(vzero, vv);
+            float64x2_t vt = vaddq_f64(vv, vld1q_f64(pr_row + k));
+            uint64x2_t vpos = vandq_u64(
+                vcgtq_f64(vld1q_f64(x + k), vzero),
+                vcgtq_f64(vld1q_f64(p_row + k), vzero));
+            uint64x2_t vtle = vcleq_f64(vt, vzero);
+            uint64x2_t vuse = vbicq_u64(vpos, vtle);
+            float64x2_t vlt = hapla_vlog2_pos_neon(vbslq_f64(vuse, vt, vone));
+            float64x2_t vlv = vbslq_f64(vtle, vlmin, vsubq_f64(vlt, vld1q_f64(lx2 + k)));
+            vlv = vmaxq_f64(vlmin, vlv);
+            float64x2_t vtb = vld1q_f64(tb_row + k);
+            float64x2_t vbl = vfmaq_f64(vmulq_f64(vc_tb, vtb), vewq, vlv);
+            vst1q_f64(e_buf + k, vbslq_f64(vpos, vbl, vmulq_f64(vlog2e, vtb)));
+        }
+        if (k < K) {
+            if (x[k] > 0.0 && p_row[k] > 0.0) {
+                double v = v_row[k] - g_self[k];
+                if (g_sib != NULL) v -= g_sib[k];
+                double t = (v <= 0.0 ? 0.0 : v) + pr_row[k];
+                double lv = l2_min;
+                if (!(t <= 0.0)) {
+                    double lt = vgetq_lane_f64(hapla_vlog2_pos_neon(vdupq_n_f64(t)), 0);
+                    lv = lt - lx2[k];
+                    if (lv < l2_min) lv = l2_min;
+                }
+                e_buf[k] = (0.75 * log2e) * tb_row[k] + ew_q * lv;
+            } else {
+                e_buf[k] = log2e * tb_row[k];
+            }
+        }
+        double m = -INFINITY, lo = INFINITY;
+        for (int64_t i = 0; i < K; i++) {
+            double ek = e_buf[i];
+            if (ek != ek || ek == INFINITY) return -1;
+            if (ek > m) m = ek;
+            if (ek != -INFINITY && ek < lo) lo = ek;
+        }
+        if (m == -INFINITY) return 1;
+        if (has_zero && (m - lo) > max_span * log2e) return 1;
+        float64x2_t vm = vdupq_n_f64(m);
+        k = 0;
+        for (; k + 2 <= K; k += 2)
+            vst1q_f64(dst + k, hapla_vexp2_neg_neon(vsubq_f64(vld1q_f64(e_buf + k), vm)));
+        if (k < K)
+            dst[k] = vgetq_lane_f64(hapla_vexp2_neg_neon(vdupq_n_f64(e_buf[k] - m)), 0);
+        return 0;
+    }
+
+    #define HAPLA_DEFINE_MATCH_PAIR_GEN_NEON_FIXED(KVAL, NV, ODD)                           \
+    HAPLA_NOINLINE                                                                          \
+    static int hapla_match_pair_emit_gen_neon_k##KVAL(                                      \
+        const double *HAPLA_RESTRICT v0, const double *HAPLA_RESTRICT v1,                   \
+        double *d0, double *d1,                                                             \
+        const double *HAPLA_RESTRICT pr0, const double *HAPLA_RESTRICT pr1,                  \
+        const double *HAPLA_RESTRICT p0, const double *HAPLA_RESTRICT p1,                   \
+        const double *HAPLA_RESTRICT tb0, const double *HAPLA_RESTRICT tb1,                  \
+        const double *HAPLA_RESTRICT lx2,                                                   \
+        double ew_q, double log_min, int has_zero, double max_span                          \
+    ) {                                                                                     \
+        const double log2e = 1.44269504088896340736;                                        \
+        const double l2_min = log_min * log2e;                                              \
+        const float64x2_t vzero = vdupq_n_f64(0.0), vone = vdupq_n_f64(1.0);                \
+        const float64x2_t vlog2e = vdupq_n_f64(log2e), vc_tb = vdupq_n_f64(0.75 * log2e);   \
+        const float64x2_t vewq = vdupq_n_f64(ew_q), vlmin = vdupq_n_f64(l2_min);            \
+        const float64x2_t vpinf = vdupq_n_f64(INFINITY), vninf = vdupq_n_f64(-INFINITY);    \
+        float64x2_t e0[NV], e1[NV], vmax0 = vninf, vmax1 = vninf;                           \
+        uint64x2_t ok_all = vdupq_n_u64(~(uint64_t)0);                                      \
+        for (int j = 0; j < (NV); j++) {                                                    \
+            int64_t k = (int64_t)j * 2;                                                     \
+            float64x2_t lxk = vld1q_f64(lx2 + k);                                           \
+            float64x2_t t0 = vaddq_f64(                                                     \
+                vmaxq_f64(vzero, vsubq_f64(vld1q_f64(v0 + k), vld1q_f64(d0 + k))),          \
+                vld1q_f64(pr0 + k));                                                        \
+            float64x2_t t1 = vaddq_f64(                                                     \
+                vmaxq_f64(vzero, vsubq_f64(vld1q_f64(v1 + k), vld1q_f64(d1 + k))),          \
+                vld1q_f64(pr1 + k));                                                        \
+            uint64x2_t vp0 = vcgtq_f64(vld1q_f64(p0 + k), vzero);                           \
+            uint64x2_t vp1 = vcgtq_f64(vld1q_f64(p1 + k), vzero);                           \
+            uint64x2_t vle0 = vcleq_f64(t0, vzero), vle1 = vcleq_f64(t1, vzero);            \
+            float64x2_t lt0 = hapla_vlog2_pos_neon(vbslq_f64(vbicq_u64(vp0, vle0), t0, vone)); \
+            float64x2_t lt1 = hapla_vlog2_pos_neon(vbslq_f64(vbicq_u64(vp1, vle1), t1, vone)); \
+            float64x2_t lv0 = vmaxq_f64(vlmin, vbslq_f64(vle0, vlmin, vsubq_f64(lt0, lxk)));\
+            float64x2_t lv1 = vmaxq_f64(vlmin, vbslq_f64(vle1, vlmin, vsubq_f64(lt1, lxk)));\
+            float64x2_t vtb0 = vld1q_f64(tb0 + k), vtb1 = vld1q_f64(tb1 + k);               \
+            e0[j] = vbslq_f64(                                                              \
+                vp0, vfmaq_f64(vmulq_f64(vc_tb, vtb0), vewq, lv0), vmulq_f64(vlog2e, vtb0));\
+            e1[j] = vbslq_f64(                                                              \
+                vp1, vfmaq_f64(vmulq_f64(vc_tb, vtb1), vewq, lv1), vmulq_f64(vlog2e, vtb1));\
+            ok_all = vandq_u64(ok_all, vandq_u64(vcltq_f64(e0[j], vpinf), vcltq_f64(e1[j], vpinf))); \
+            vmax0 = vmaxq_f64(vmax0, e0[j]);                                                \
+            vmax1 = vmaxq_f64(vmax1, e1[j]);                                                \
+        }                                                                                   \
+        double m0 = vmaxvq_f64(vmax0), m1 = vmaxvq_f64(vmax1);                              \
+        float64x2_t et = vzero;                                                             \
+        if (ODD) {                                                                          \
+            const int64_t k = (int64_t)(NV) * 2;                                            \
+            double x0 = v0[k] - d0[k], x1 = v1[k] - d1[k];                                  \
+            double t0k = (x0 <= 0.0 ? 0.0 : x0) + pr0[k];                                   \
+            double t1k = (x1 <= 0.0 ? 0.0 : x1) + pr1[k];                                   \
+            float64x2_t tt = vsetq_lane_f64(t1k, vdupq_n_f64(t0k), 1);                      \
+            float64x2_t pt = vsetq_lane_f64(p1[k], vdupq_n_f64(p0[k]), 1);                  \
+            uint64x2_t vp = vcgtq_f64(pt, vzero), vle = vcleq_f64(tt, vzero);               \
+            float64x2_t ltt = hapla_vlog2_pos_neon(vbslq_f64(vbicq_u64(vp, vle), tt, vone));\
+            float64x2_t lvt = vmaxq_f64(                                                    \
+                vlmin, vbslq_f64(vle, vlmin, vsubq_f64(ltt, vdupq_n_f64(lx2[k]))));         \
+            float64x2_t tbt = vsetq_lane_f64(tb1[k], vdupq_n_f64(tb0[k]), 1);               \
+            et = vbslq_f64(                                                                 \
+                vp, vfmaq_f64(vmulq_f64(vc_tb, tbt), vewq, lvt), vmulq_f64(vlog2e, tbt));   \
+            ok_all = vandq_u64(ok_all, vcltq_f64(et, vpinf));                               \
+            double e0t = vgetq_lane_f64(et, 0), e1t = vgetq_lane_f64(et, 1);                \
+            if (e0t > m0) m0 = e0t;                                                         \
+            if (e1t > m1) m1 = e1t;                                                         \
+        }                                                                                   \
+        if (HAPLA_UNLIKELY(vminvq_u32(vreinterpretq_u32_u64(ok_all)) == 0)) return -1;      \
+        if (m0 == -INFINITY || m1 == -INFINITY) return 1;                                   \
+        if (HAPLA_UNLIKELY(has_zero)) {                                                     \
+            float64x2_t vlo0 = vpinf, vlo1 = vpinf;                                         \
+            for (int j = 0; j < (NV); j++) {                                                \
+                vlo0 = vminq_f64(vlo0, vbslq_f64(vceqq_f64(e0[j], vninf), vpinf, e0[j]));   \
+                vlo1 = vminq_f64(vlo1, vbslq_f64(vceqq_f64(e1[j], vninf), vpinf, e1[j]));   \
+            }                                                                               \
+            double lo0 = vminvq_f64(vlo0), lo1 = vminvq_f64(vlo1);                          \
+            if (ODD) {                                                                      \
+                double e0t = vgetq_lane_f64(et, 0), e1t = vgetq_lane_f64(et, 1);            \
+                if (e0t != -INFINITY && e0t < lo0) lo0 = e0t;                               \
+                if (e1t != -INFINITY && e1t < lo1) lo1 = e1t;                               \
+            }                                                                               \
+            if ((m0 - lo0) > max_span * log2e || (m1 - lo1) > max_span * log2e) return 1;   \
+        }                                                                                   \
+        float64x2_t vm0 = vdupq_n_f64(m0), vm1 = vdupq_n_f64(m1);                           \
+        for (int j = 0; j < (NV); j++) {                                                    \
+            vst1q_f64(d0 + (int64_t)j * 2, hapla_vexp2_neg_neon(vsubq_f64(e0[j], vm0)));    \
+            vst1q_f64(d1 + (int64_t)j * 2, hapla_vexp2_neg_neon(vsubq_f64(e1[j], vm1)));    \
+        }                                                                                   \
+        if (ODD) {                                                                          \
+            float64x2_t ot = hapla_vexp2_neg_neon(                                          \
+                vsubq_f64(et, vsetq_lane_f64(m1, vdupq_n_f64(m0), 1)));                     \
+            d0[(int64_t)(NV) * 2] = vgetq_lane_f64(ot, 0);                                  \
+            d1[(int64_t)(NV) * 2] = vgetq_lane_f64(ot, 1);                                  \
+        }                                                                                   \
+        return 0;                                                                           \
+    }
+    HAPLA_DEFINE_MATCH_PAIR_GEN_NEON_FIXED(2, 1, 0)
+    HAPLA_DEFINE_MATCH_PAIR_GEN_NEON_FIXED(3, 1, 1)
+    HAPLA_DEFINE_MATCH_PAIR_GEN_NEON_FIXED(4, 2, 0)
+    HAPLA_DEFINE_MATCH_PAIR_GEN_NEON_FIXED(5, 2, 1)
+    HAPLA_DEFINE_MATCH_PAIR_GEN_NEON_FIXED(6, 3, 0)
+    HAPLA_DEFINE_MATCH_PAIR_GEN_NEON_FIXED(7, 3, 1)
+    HAPLA_DEFINE_MATCH_PAIR_GEN_NEON_FIXED(8, 4, 0)
+
+    HAPLA_NOINLINE
+    static int hapla_match_pair_emit_gen_neon_any(
+        const double *HAPLA_RESTRICT v0, const double *HAPLA_RESTRICT v1,
+        double *d0, double *d1,
+        const double *HAPLA_RESTRICT pr0, const double *HAPLA_RESTRICT pr1,
+        const double *HAPLA_RESTRICT p0, const double *HAPLA_RESTRICT p1,
+        const double *HAPLA_RESTRICT tb0, const double *HAPLA_RESTRICT tb1,
+        const double *HAPLA_RESTRICT lx2,
+        double ew_q, double log_min, int64_t K, int has_zero, double max_span
+    ) {
+        const double log2e = 1.44269504088896340736;
+        const double l2_min = log_min * log2e;
+        double e0[260], e1[260];
+        const float64x2_t vzero = vdupq_n_f64(0.0), vone = vdupq_n_f64(1.0);
+        const float64x2_t vlog2e = vdupq_n_f64(log2e), vc_tb = vdupq_n_f64(0.75 * log2e);
+        const float64x2_t vewq = vdupq_n_f64(ew_q), vlmin = vdupq_n_f64(l2_min);
+        const float64x2_t vpinf = vdupq_n_f64(INFINITY), vninf = vdupq_n_f64(-INFINITY);
+        float64x2_t vmax0 = vninf, vmax1 = vninf;
+        uint64x2_t ok_all = vdupq_n_u64(~(uint64_t)0);
+        int64_t k = 0;
+        for (; k + 2 <= K; k += 2) {
+            float64x2_t lxk = vld1q_f64(lx2 + k);
+            float64x2_t t0 = vaddq_f64(
+                vmaxq_f64(vzero, vsubq_f64(vld1q_f64(v0 + k), vld1q_f64(d0 + k))),
+                vld1q_f64(pr0 + k));
+            float64x2_t t1 = vaddq_f64(
+                vmaxq_f64(vzero, vsubq_f64(vld1q_f64(v1 + k), vld1q_f64(d1 + k))),
+                vld1q_f64(pr1 + k));
+            uint64x2_t vp0 = vcgtq_f64(vld1q_f64(p0 + k), vzero);
+            uint64x2_t vp1 = vcgtq_f64(vld1q_f64(p1 + k), vzero);
+            uint64x2_t vle0 = vcleq_f64(t0, vzero), vle1 = vcleq_f64(t1, vzero);
+            float64x2_t lt0 = hapla_vlog2_pos_neon(vbslq_f64(vbicq_u64(vp0, vle0), t0, vone));
+            float64x2_t lt1 = hapla_vlog2_pos_neon(vbslq_f64(vbicq_u64(vp1, vle1), t1, vone));
+            float64x2_t lv0 = vmaxq_f64(vlmin, vbslq_f64(vle0, vlmin, vsubq_f64(lt0, lxk)));
+            float64x2_t lv1 = vmaxq_f64(vlmin, vbslq_f64(vle1, vlmin, vsubq_f64(lt1, lxk)));
+            float64x2_t vtb0 = vld1q_f64(tb0 + k), vtb1 = vld1q_f64(tb1 + k);
+            float64x2_t ve0 = vbslq_f64(
+                vp0, vfmaq_f64(vmulq_f64(vc_tb, vtb0), vewq, lv0), vmulq_f64(vlog2e, vtb0));
+            float64x2_t ve1 = vbslq_f64(
+                vp1, vfmaq_f64(vmulq_f64(vc_tb, vtb1), vewq, lv1), vmulq_f64(vlog2e, vtb1));
+            vst1q_f64(e0 + k, ve0); vst1q_f64(e1 + k, ve1);
+            ok_all = vandq_u64(ok_all, vandq_u64(vcltq_f64(ve0, vpinf), vcltq_f64(ve1, vpinf)));
+            vmax0 = vmaxq_f64(vmax0, ve0);
+            vmax1 = vmaxq_f64(vmax1, ve1);
+        }
+        double m0 = vmaxvq_f64(vmax0), m1 = vmaxvq_f64(vmax1);
+        if (k < K) {
+            double x0 = v0[k] - d0[k], x1 = v1[k] - d1[k];
+            double t0k = (x0 <= 0.0 ? 0.0 : x0) + pr0[k];
+            double t1k = (x1 <= 0.0 ? 0.0 : x1) + pr1[k];
+            float64x2_t tt = vsetq_lane_f64(t1k, vdupq_n_f64(t0k), 1);
+            float64x2_t pt = vsetq_lane_f64(p1[k], vdupq_n_f64(p0[k]), 1);
+            uint64x2_t vp = vcgtq_f64(pt, vzero), vle = vcleq_f64(tt, vzero);
+            float64x2_t ltt = hapla_vlog2_pos_neon(vbslq_f64(vbicq_u64(vp, vle), tt, vone));
+            float64x2_t lvt = vmaxq_f64(
+                vlmin, vbslq_f64(vle, vlmin, vsubq_f64(ltt, vdupq_n_f64(lx2[k]))));
+            float64x2_t tbt = vsetq_lane_f64(tb1[k], vdupq_n_f64(tb0[k]), 1);
+            float64x2_t et = vbslq_f64(
+                vp, vfmaq_f64(vmulq_f64(vc_tb, tbt), vewq, lvt), vmulq_f64(vlog2e, tbt));
+            ok_all = vandq_u64(ok_all, vcltq_f64(et, vpinf));
+            double e0k = vgetq_lane_f64(et, 0), e1k = vgetq_lane_f64(et, 1);
+            e0[k] = e0k; e1[k] = e1k;
+            if (e0k > m0) m0 = e0k;
+            if (e1k > m1) m1 = e1k;
+        }
+        if (HAPLA_UNLIKELY(vminvq_u32(vreinterpretq_u32_u64(ok_all)) == 0)) return -1;
+        if (m0 == -INFINITY || m1 == -INFINITY) return 1;
+        if (HAPLA_UNLIKELY(has_zero)) {
+            double lo0 = INFINITY, lo1 = INFINITY;
+            for (int64_t i = 0; i < K; i++) {
+                if (e0[i] != -INFINITY && e0[i] < lo0) lo0 = e0[i];
+                if (e1[i] != -INFINITY && e1[i] < lo1) lo1 = e1[i];
+            }
+            if ((m0 - lo0) > max_span * log2e || (m1 - lo1) > max_span * log2e) return 1;
+        }
+        float64x2_t vm0 = vdupq_n_f64(m0), vm1 = vdupq_n_f64(m1);
+        k = 0;
+        for (; k + 2 <= K; k += 2) {
+            vst1q_f64(d0 + k, hapla_vexp2_neg_neon(vsubq_f64(vld1q_f64(e0 + k), vm0)));
+            vst1q_f64(d1 + k, hapla_vexp2_neg_neon(vsubq_f64(vld1q_f64(e1 + k), vm1)));
+        }
+        if (k < K) {
+            float64x2_t dt = vsetq_lane_f64(e1[k] - m1, vdupq_n_f64(e0[k] - m0), 1);
+            float64x2_t ot = hapla_vexp2_neg_neon(dt);
+            d0[k] = vgetq_lane_f64(ot, 0);
+            d1[k] = vgetq_lane_f64(ot, 1);
+        }
+        return 0;
+    }
+
+    static inline int hapla_match_pair_emit_gen_neon(
+        const double *HAPLA_RESTRICT v0, const double *HAPLA_RESTRICT v1,
+        double *d0, double *d1,
+        const double *HAPLA_RESTRICT pr0, const double *HAPLA_RESTRICT pr1,
+        const double *HAPLA_RESTRICT p0, const double *HAPLA_RESTRICT p1,
+        const double *HAPLA_RESTRICT tb0, const double *HAPLA_RESTRICT tb1,
+        const double *HAPLA_RESTRICT lx2,
+        double ew_q, double log_min, int64_t K, int has_zero, double max_span
+    ) {
+        switch (K) {
+        case 2: return hapla_match_pair_emit_gen_neon_k2(v0, v1, d0, d1, pr0, pr1, p0, p1, tb0, tb1, lx2, ew_q, log_min, has_zero, max_span);
+        case 3: return hapla_match_pair_emit_gen_neon_k3(v0, v1, d0, d1, pr0, pr1, p0, p1, tb0, tb1, lx2, ew_q, log_min, has_zero, max_span);
+        case 4: return hapla_match_pair_emit_gen_neon_k4(v0, v1, d0, d1, pr0, pr1, p0, p1, tb0, tb1, lx2, ew_q, log_min, has_zero, max_span);
+        case 5: return hapla_match_pair_emit_gen_neon_k5(v0, v1, d0, d1, pr0, pr1, p0, p1, tb0, tb1, lx2, ew_q, log_min, has_zero, max_span);
+        case 6: return hapla_match_pair_emit_gen_neon_k6(v0, v1, d0, d1, pr0, pr1, p0, p1, tb0, tb1, lx2, ew_q, log_min, has_zero, max_span);
+        case 7: return hapla_match_pair_emit_gen_neon_k7(v0, v1, d0, d1, pr0, pr1, p0, p1, tb0, tb1, lx2, ew_q, log_min, has_zero, max_span);
+        case 8: return hapla_match_pair_emit_gen_neon_k8(v0, v1, d0, d1, pr0, pr1, p0, p1, tb0, tb1, lx2, ew_q, log_min, has_zero, max_span);
+        default: return hapla_match_pair_emit_gen_neon_any(v0, v1, d0, d1, pr0, pr1, p0, p1, tb0, tb1, lx2, ew_q, log_min, K, has_zero, max_span);
+        }
+    }
+    #endif
+
+    // Replace both first-pass haplotype posteriors with matched emissions
+    // Returns 0 on success, 1 if want_scaled needs log fallback, -1 on invalid index
+    #define HAPLA_DEFINE_MATCH_PAIR_EMIT(NAME, ATTR, ROW_FN, SQRT_FN, PAIR_SQRT_EXPR, PAIR_GEN_EXPR) \
+    ATTR HAPLA_NOINLINE                                                                     \
+    static int NAME##_slow(                                                                 \
+        uint8_t zv0, uint8_t zv1, int64_t a0, int64_t a1, int64_t cw, int64_t pw,           \
+        int same_grp, int same, int want_scaled, int can_sqrt,                              \
+        const double *HAPLA_RESTRICT p, const double *HAPLA_RESTRICT table,                 \
+        const double *HAPLA_RESTRICT scaled, const double *HAPLA_RESTRICT prior_tab,        \
+        const double *HAPLA_RESTRICT x, const double *HAPLA_RESTRICT lx,                    \
+        const double *HAPLA_RESTRICT lx2, const double *HAPLA_RESTRICT inv_x,               \
+        double ew_q, double log_min, int64_t K, int64_t K_pad,                              \
+        const double *HAPLA_RESTRICT votes, double *d0, double *d1,                         \
+        int has_zero, double max_span, double span_thresh                                   \
+    ) {                                                                                     \
+        const int64_t s_stride = K_pad + 2;                                                 \
+        const int64_t pr_stride = K + 1;                                                    \
+        double g0_orig[260];                                                                \
+        const double *g0_sib = NULL;                                                        \
+        if (HAPLA_UNLIKELY(same_grp && !same)) {                                            \
+            memcpy(g0_orig, d0, (size_t)K * sizeof(double));                                \
+            g0_sib = g0_orig;                                                               \
+        }                                                                                   \
+        if (zv0 == 255) {                                                                   \
+            if (want_scaled) { for (int64_t k = 0; k < K; k++) d0[k] = 1.0; }               \
+            else memset(d0, 0, (size_t)K * sizeof(double));                                 \
+        } else {                                                                            \
+            int64_t u0 = cw + (int64_t)zv0;                                                 \
+            const double *pr0 = prior_tab + u0 * pr_stride;                                 \
+            if (a0 < 0 || pr0[K] == 0.0) {                                                  \
+                if (want_scaled) {                                                          \
+                    const double *sr = scaled + u0 * s_stride;                              \
+                    double m = sr[K_pad];                                                   \
+                    if (!isfinite(m)) return (m == -INFINITY) ? 1 : -1;                     \
+                    if (has_zero && sr[K_pad + 1] > max_span) return 1;                     \
+                    memcpy(d0, sr, (size_t)K * sizeof(double));                             \
+                } else {                                                                    \
+                    memcpy(d0, table + u0 * K, (size_t)K * sizeof(double));                 \
+                }                                                                           \
+            } else {                                                                        \
+                int rc;                                                                     \
+                const double *sr = can_sqrt ? (scaled + u0 * s_stride) : NULL;              \
+                if (sr != NULL && isfinite(sr[K_pad]) && sr[K_pad + 1] <= 200.0) {          \
+                    rc = SQRT_FN(                                                           \
+                        votes + (pw + a0) * K, d0, same_grp ? d1 : NULL,                    \
+                        pr0, sr, inv_x, K, has_zero, span_thresh, d0                        \
+                    );                                                                      \
+                } else {                                                                    \
+                    rc = ROW_FN(                                                            \
+                        votes + (pw + a0) * K, d0, same_grp ? d1 : NULL,                    \
+                        pr0, p + u0 * K, table + u0 * K, x, lx, lx2,                        \
+                        ew_q, log_min, K, want_scaled, has_zero, max_span, d0               \
+                    );                                                                      \
+                }                                                                           \
+                if (rc != 0) return rc;                                                     \
+            }                                                                               \
+        }                                                                                   \
+        if (same) {                                                                         \
+            memcpy(d1, d0, (size_t)K * sizeof(double));                                     \
+            return 0;                                                                       \
+        }                                                                                   \
+        if (zv1 == 255) {                                                                   \
+            if (want_scaled) { for (int64_t k = 0; k < K; k++) d1[k] = 1.0; }               \
+            else memset(d1, 0, (size_t)K * sizeof(double));                                 \
+        } else {                                                                            \
+            int64_t u1 = cw + (int64_t)zv1;                                                 \
+            const double *pr1 = prior_tab + u1 * pr_stride;                                 \
+            if (a1 < 0 || pr1[K] == 0.0) {                                                  \
+                if (want_scaled) {                                                          \
+                    const double *sr = scaled + u1 * s_stride;                              \
+                    double m = sr[K_pad];                                                   \
+                    if (!isfinite(m)) return (m == -INFINITY) ? 1 : -1;                     \
+                    if (has_zero && sr[K_pad + 1] > max_span) return 1;                     \
+                    memcpy(d1, sr, (size_t)K * sizeof(double));                             \
+                } else {                                                                    \
+                    memcpy(d1, table + u1 * K, (size_t)K * sizeof(double));                 \
+                }                                                                           \
+            } else {                                                                        \
+                int rc;                                                                     \
+                const double *sr = can_sqrt ? (scaled + u1 * s_stride) : NULL;              \
+                if (sr != NULL && isfinite(sr[K_pad]) && sr[K_pad + 1] <= 200.0) {          \
+                    rc = SQRT_FN(                                                           \
+                        votes + (pw + a1) * K, d1, g0_sib,                                  \
+                        pr1, sr, inv_x, K, has_zero, span_thresh, d1                        \
+                    );                                                                      \
+                } else {                                                                    \
+                    rc = ROW_FN(                                                            \
+                        votes + (pw + a1) * K, d1, g0_sib,                                  \
+                        pr1, p + u1 * K, table + u1 * K, x, lx, lx2,                        \
+                        ew_q, log_min, K, want_scaled, has_zero, max_span, d1               \
+                    );                                                                      \
+                }                                                                           \
+                if (rc != 0) return rc;                                                     \
+            }                                                                               \
+        }                                                                                   \
+        return 0;                                                                           \
+    }                                                                                       \
+    ATTR                                                                                    \
+    static int NAME(                                                                        \
+        const uint8_t *HAPLA_RESTRICT z0, const uint8_t *HAPLA_RESTRICT z1,                 \
+        const int64_t *HAPLA_RESTRICT c, const uint8_t *HAPLA_RESTRICT use,                 \
+        const double *HAPLA_RESTRICT p, const double *HAPLA_RESTRICT table,                 \
+        const double *HAPLA_RESTRICT scaled, const double *HAPLA_RESTRICT prior_tab,        \
+        const double *HAPLA_RESTRICT x, const double *HAPLA_RESTRICT lx,                    \
+        const double *HAPLA_RESTRICT lx2, const double *HAPLA_RESTRICT inv_x,               \
+        int all_x_pos, int can_sqrt_x,                                                      \
+        double ew, int64_t K, int64_t K_pad,                                                \
+        const void *idx0_ptr, const void *idx1_ptr, int idx_bytes, int64_t idx_stride,      \
+        const int64_t *HAPLA_RESTRICT ptr, const double *HAPLA_RESTRICT votes,              \
+        double *out0, double *out1,                                                         \
+        int64_t W, int has_zero, double max_span, double span_thresh                        \
+    ) {                                                                                     \
+        const int want_scaled = scaled != NULL;                                             \
+        const int can_sqrt = want_scaled && ew == 1.0 && can_sqrt_x;                        \
+        const double ew_q = 0.25 * ew;                                                      \
+        const double log_min = -46.05170185988091368036;                                    \
+        const int64_t s_stride = K_pad + 2;                                                 \
+        const int64_t pr_stride = K + 1;                                                    \
+        const int16_t *i0_16 = (const int16_t *)idx0_ptr;                                   \
+        const int16_t *i1_16 = (const int16_t *)idx1_ptr;                                   \
+        const int32_t *i0_32 = (const int32_t *)idx0_ptr;                                   \
+        const int32_t *i1_32 = (const int32_t *)idx1_ptr;                                   \
+        for (int64_t w = 0; w < W; w++) {                                                   \
+            double *d0 = out0 + w * K;                                                      \
+            double *d1 = out1 + w * K;                                                      \
+            if (!use[w]) {                                                                  \
+                if (want_scaled) {                                                          \
+                    for (int64_t k = 0; k < K; k++) { d0[k] = 1.0; d1[k] = 1.0; }           \
+                } else {                                                                    \
+                    memset(d0, 0, (size_t)K * sizeof(double));                              \
+                    memset(d1, 0, (size_t)K * sizeof(double));                              \
+                }                                                                           \
+                continue;                                                                   \
+            }                                                                               \
+            int64_t cw = c[w], kw = c[w + 1] - cw;                                          \
+            int64_t pw = ptr[w], nw = ptr[w + 1] - pw;                                      \
+            uint8_t zv0 = z0[w], zv1 = z1[w];                                               \
+            int64_t a0 = (idx_bytes == 2) ? (int64_t)i0_16[w * idx_stride]                  \
+                : (int64_t)i0_32[w * idx_stride];                                           \
+            int64_t a1 = (idx_bytes == 2) ? (int64_t)i1_16[w * idx_stride]                  \
+                : (int64_t)i1_32[w * idx_stride];                                           \
+            if ((zv0 != 255 && ((int64_t)zv0 >= kw || a0 >= nw))                            \
+                || (zv1 != 255 && ((int64_t)zv1 >= kw || a1 >= nw))) return -1;             \
+            int same_grp = (zv0 != 255 && zv1 != 255 && a0 >= 0 && a0 == a1);               \
+            int same = same_grp && (zv0 == zv1);                                            \
+            if (!same_grp && want_scaled && all_x_pos && zv0 != 255 && zv1 != 255           \
+                && a0 >= 0 && a1 >= 0) {                                                    \
+                int64_t u0 = cw + (int64_t)zv0, u1 = cw + (int64_t)zv1;                     \
+                const double *pr0 = prior_tab + u0 * pr_stride;                             \
+                const double *pr1 = prior_tab + u1 * pr_stride;                             \
+                if (pr0[K] != 0.0 && pr1[K] != 0.0) {                                       \
+                    const double *sr0 = scaled + u0 * s_stride;                             \
+                    const double *sr1 = scaled + u1 * s_stride;                             \
+                    if (can_sqrt && isfinite(sr0[K_pad]) && isfinite(sr1[K_pad])            \
+                        && sr0[K_pad + 1] <= 200.0 && sr1[K_pad + 1] <= 200.0) {            \
+                        int rc;                                                             \
+                        PAIR_SQRT_EXPR                                                      \
+                        if (rc != 0) return rc;                                             \
+                        continue;                                                           \
+                    }                                                                       \
+                    int rc;                                                                 \
+                    PAIR_GEN_EXPR                                                           \
+                    if (rc != 0) return rc;                                                 \
+                    continue;                                                               \
+                }                                                                           \
+            }                                                                               \
+            int rc = NAME##_slow(                                                           \
+                zv0, zv1, a0, a1, cw, pw, same_grp, same, want_scaled, can_sqrt,            \
+                p, table, scaled, prior_tab, x, lx, lx2, inv_x,                             \
+                ew_q, log_min, K, K_pad, votes, d0, d1, has_zero, max_span, span_thresh     \
+            );                                                                              \
+            if (rc != 0) return rc;                                                         \
+        }                                                                                   \
+        return 0;                                                                           \
+    }                                                                                       \
+    ATTR HAPLA_NOINLINE                                                                     \
+    static int NAME##_block(                                                                \
+        const uint8_t *HAPLA_RESTRICT Z, int64_t W_full, int64_t beg, int64_t W,            \
+        int64_t w0, int64_t w1, int64_t n_samp, int64_t h_glob,                             \
+        const int64_t *HAPLA_RESTRICT c, const uint8_t *HAPLA_RESTRICT use,                 \
+        const double *HAPLA_RESTRICT p, const double *HAPLA_RESTRICT table,                 \
+        const double *HAPLA_RESTRICT scaled, const double *HAPLA_RESTRICT prior_tab,        \
+        const double *HAPLA_RESTRICT x, const double *HAPLA_RESTRICT lx,                    \
+        const double *HAPLA_RESTRICT lx2, const double *HAPLA_RESTRICT inv_x,               \
+        int all_x_pos, int can_sqrt_x, double ew, int64_t K, int64_t K_pad,                 \
+        const uint8_t *HAPLA_RESTRICT ix_base, int idx_bytes, int64_t H_total,              \
+        const int64_t *HAPLA_RESTRICT ptr, const double *HAPLA_RESTRICT votes,              \
+        const uint8_t *HAPLA_RESTRICT pair_mode, const double *HAPLA_RESTRICT pair_span,    \
+        const double *HAPLA_RESTRICT pair_thresh, uint8_t *HAPLA_RESTRICT need_retry,       \
+        double *G, int has_zero                                                             \
+    ) {                                                                                     \
+        const int64_t nw = w1 - w0;                                                         \
+        const int64_t *c_sub = c + beg + w0;                                                \
+        const uint8_t *use_sub = use + beg + w0;                                            \
+        const int64_t *ptr_sub = ptr + w0;                                                  \
+        const uint8_t *ix_w0 = ix_base + (w0 * H_total + h_glob) * (int64_t)idx_bytes;      \
+        for (int64_t s_idx = 0; s_idx < n_samp; s_idx++) {                                  \
+            int64_t h_idx = 2 * s_idx;                                                      \
+            int rc = NAME(                                                                  \
+                Z + h_idx * W_full + beg + w0,                                              \
+                Z + (h_idx + 1) * W_full + beg + w0,                                        \
+                c_sub, use_sub, p, table, pair_mode[s_idx] ? scaled : NULL, prior_tab,      \
+                x, lx, lx2, inv_x, all_x_pos, can_sqrt_x, ew, K, K_pad,                     \
+                ix_w0 + h_idx * (int64_t)idx_bytes,                                         \
+                ix_w0 + (h_idx + 1) * (int64_t)idx_bytes,                                   \
+                idx_bytes, H_total, ptr_sub, votes,                                         \
+                G + (h_idx * W + w0) * K,                                                   \
+                G + ((h_idx + 1) * W + w0) * K,                                             \
+                nw, has_zero, pair_span[s_idx], pair_thresh[s_idx]                          \
+            );                                                                              \
+            if (HAPLA_UNLIKELY(rc < 0)) return -1;                                          \
+            if (HAPLA_UNLIKELY(rc > 0)) hapla_store_u8_relaxed(need_retry + s_idx, 1);      \
+        }                                                                                   \
+        return 0;                                                                           \
+    }
+
+    #define HAPLA_PAIR_SQRT_FALLBACK(SQRT_FN)                                               \
+        rc = SQRT_FN(votes + (pw + a0) * K, d0, NULL, pr0, sr0, inv_x, K,                   \
+                     has_zero, span_thresh, d0);                                            \
+        if (rc == 0) rc = SQRT_FN(votes + (pw + a1) * K, d1, NULL, pr1, sr1, inv_x, K,      \
+                                  has_zero, span_thresh, d1);
+    #define HAPLA_PAIR_GEN_FALLBACK(ROW_FN)                                                 \
+        rc = ROW_FN(votes + (pw + a0) * K, d0, NULL, pr0, p + u0 * K, table + u0 * K,       \
+                    x, lx, lx2, ew_q, log_min, K, 1, has_zero, max_span, d0);               \
+        if (rc == 0) rc = ROW_FN(votes + (pw + a1) * K, d1, NULL, pr1, p + u1 * K,          \
+                                 table + u1 * K, x, lx, lx2, ew_q, log_min, K, 1,           \
+                                 has_zero, max_span, d1);
+
+    HAPLA_DEFINE_MATCH_PAIR_EMIT(
+        hapla_match_pair_emit_base, , hapla_match_row_emit_base, hapla_match_row_emit_sqrt_base,
+        HAPLA_PAIR_SQRT_FALLBACK(hapla_match_row_emit_sqrt_base),
+        HAPLA_PAIR_GEN_FALLBACK(hapla_match_row_emit_base))
+    #if HAPLA_AVX2_FMA
+    HAPLA_DEFINE_MATCH_PAIR_EMIT(
+        hapla_match_pair_emit_avx2, HAPLA_TARGET_AVX2_FMA,
+        hapla_match_row_emit_avx2, hapla_match_row_emit_sqrt_avx2,
+        rc = hapla_match_pair_emit_sqrt_avx2(
+            votes + (pw + a0) * K, votes + (pw + a1) * K, d0, d1,
+            pr0, pr1, sr0, sr1, inv_x, K, has_zero, span_thresh);,
+        rc = hapla_match_pair_emit_gen_avx2(
+            votes + (pw + a0) * K, votes + (pw + a1) * K, d0, d1,
+            pr0, pr1, p + u0 * K, p + u1 * K, table + u0 * K, table + u1 * K,
+            lx2, ew_q, log_min, K, has_zero, max_span);)
+    #elif HAPLA_NEON
+    HAPLA_DEFINE_MATCH_PAIR_EMIT(
+        hapla_match_pair_emit_neon, , hapla_match_row_emit_neon, hapla_match_row_emit_sqrt_neon,
+        rc = hapla_match_pair_emit_sqrt_neon(
+            votes + (pw + a0) * K, votes + (pw + a1) * K, d0, d1,
+            pr0, pr1, sr0, sr1, inv_x, K, has_zero, span_thresh);,
+        rc = hapla_match_pair_emit_gen_neon(
+            votes + (pw + a0) * K, votes + (pw + a1) * K, d0, d1,
+            pr0, pr1, p + u0 * K, p + u1 * K, table + u0 * K, table + u1 * K,
+            lx2, ew_q, log_min, K, has_zero, max_span);)
+    #endif
+
+    static inline int hapla_match_pair_emit(
+        const uint8_t *HAPLA_RESTRICT z0, const uint8_t *HAPLA_RESTRICT z1,
+        const int64_t *HAPLA_RESTRICT c, const uint8_t *HAPLA_RESTRICT use,
+        const double *HAPLA_RESTRICT p, const double *HAPLA_RESTRICT table,
+        const double *HAPLA_RESTRICT scaled, const double *HAPLA_RESTRICT prior_tab,
+        const double *HAPLA_RESTRICT x, const double *HAPLA_RESTRICT lx,
+        const double *HAPLA_RESTRICT lx2, const double *HAPLA_RESTRICT inv_x,
+        int all_x_pos, int can_sqrt_x,
+        double ew, int64_t K, int64_t K_pad,
+        const void *idx0_ptr, const void *idx1_ptr, int idx_bytes, int64_t idx_stride,
+        const int64_t *HAPLA_RESTRICT ptr, const double *HAPLA_RESTRICT votes,
+        double *out0, double *out1,
+        int64_t W, int has_zero, double max_span
+    ) {
+        const double span_thresh = (has_zero && max_span <= 700.0) ? exp(-max_span) : 0.0;
+        #if HAPLA_AVX2_FMA
+        if (K >= 2 && hapla_has_avx2_fma()) {
+            return hapla_match_pair_emit_avx2(
+                z0, z1, c, use, p, table, scaled, prior_tab,
+                x, lx, lx2, inv_x, all_x_pos, can_sqrt_x, ew, K, K_pad,
+                idx0_ptr, idx1_ptr, idx_bytes, idx_stride, ptr, votes,
+                out0, out1, W, has_zero, max_span, span_thresh);
+        }
+        #elif HAPLA_NEON
+        if (K >= 2) {
+            return hapla_match_pair_emit_neon(
+                z0, z1, c, use, p, table, scaled, prior_tab,
+                x, lx, lx2, inv_x, all_x_pos, can_sqrt_x, ew, K, K_pad,
+                idx0_ptr, idx1_ptr, idx_bytes, idx_stride, ptr, votes,
+                out0, out1, W, has_zero, max_span, span_thresh);
+        }
+        #endif
+        return hapla_match_pair_emit_base(
+            z0, z1, c, use, p, table, scaled, prior_tab,
+            x, lx, lx2, inv_x, all_x_pos, can_sqrt_x, ew, K, K_pad,
+            idx0_ptr, idx1_ptr, idx_bytes, idx_stride, ptr, votes,
+            out0, out1, W, has_zero, max_span, span_thresh);
+    }
+
+    static inline int hapla_match_emit_block(
+        const uint8_t *HAPLA_RESTRICT Z, int64_t W_full, int64_t beg, int64_t W,
+        int64_t w0, int64_t w1, int64_t n_samp, int64_t h_glob,
+        const int64_t *HAPLA_RESTRICT c, const uint8_t *HAPLA_RESTRICT use,
+        const double *HAPLA_RESTRICT p, const double *HAPLA_RESTRICT table,
+        const double *HAPLA_RESTRICT scaled, const double *HAPLA_RESTRICT prior_tab,
+        const double *HAPLA_RESTRICT x, const double *HAPLA_RESTRICT lx,
+        const double *HAPLA_RESTRICT lx2, const double *HAPLA_RESTRICT inv_x,
+        int all_x_pos, int can_sqrt_x, double ew, int64_t K, int64_t K_pad,
+        const uint8_t *HAPLA_RESTRICT ix_base, int idx_bytes, int64_t H_total,
+        const int64_t *HAPLA_RESTRICT ptr, const double *HAPLA_RESTRICT votes,
+        const uint8_t *HAPLA_RESTRICT pair_mode, const double *HAPLA_RESTRICT pair_span,
+        const double *HAPLA_RESTRICT pair_thresh, uint8_t *HAPLA_RESTRICT need_retry,
+        double *G, int has_zero
+    ) {
+        #if HAPLA_AVX2_FMA
+        if (K >= 2 && hapla_has_avx2_fma()) {
+            return hapla_match_pair_emit_avx2_block(
+                Z, W_full, beg, W, w0, w1, n_samp, h_glob, c, use, p, table, scaled, prior_tab,
+                x, lx, lx2, inv_x, all_x_pos, can_sqrt_x, ew, K, K_pad,
+                ix_base, idx_bytes, H_total, ptr, votes, pair_mode, pair_span, pair_thresh,
+                need_retry, G, has_zero);
+        }
+        #elif HAPLA_NEON
+        if (K >= 2) {
+            return hapla_match_pair_emit_neon_block(
+                Z, W_full, beg, W, w0, w1, n_samp, h_glob, c, use, p, table, scaled, prior_tab,
+                x, lx, lx2, inv_x, all_x_pos, can_sqrt_x, ew, K, K_pad,
+                ix_base, idx_bytes, H_total, ptr, votes, pair_mode, pair_span, pair_thresh,
+                need_retry, G, has_zero);
+        }
+        #endif
+        return hapla_match_pair_emit_base_block(
+            Z, W_full, beg, W, w0, w1, n_samp, h_glob, c, use, p, table, scaled, prior_tab,
+            x, lx, lx2, inv_x, all_x_pos, can_sqrt_x, ew, K, K_pad,
+            ix_base, idx_bytes, H_total, ptr, votes, pair_mode, pair_span, pair_thresh,
+            need_retry, G, has_zero);
+    }
+
+    // Checkpointed or full-F diploid-paired MAP decode from contiguous scaled emissions S0, S1
+    HAPLA_NOINLINE
+    static int hapla_fb_pair_S_decode_base(
+        int var_mode, int full_F,
+        const double *HAPLA_RESTRICT S0, const double *HAPLA_RESTRICT S1,
+        const double *HAPLA_RESTRICT q, int64_t W, int64_t K, int64_t K_pad,
+        const double *HAPLA_RESTRICT se, const double *HAPLA_RESTRICT ss,
+        double *HAPLA_RESTRICT F_ckpt0, double *HAPLA_RESTRICT F_ckpt1,
+        double *HAPLA_RESTRICT S_ckpt0, double *HAPLA_RESTRICT S_ckpt1,
+        double *HAPLA_RESTRICT RI_ckpt0, double *HAPLA_RESTRICT RI_ckpt1,
+        double *HAPLA_RESTRICT F0_loc, double *HAPLA_RESTRICT F1_loc,
+        int32_t *HAPLA_RESTRICT rw0_full, int32_t *HAPLA_RESTRICT rw1_full,
+        double *HAPLA_RESTRICT ri0_full, double *HAPLA_RESTRICT ri1_full,
+        uint8_t *HAPLA_RESTRICT D0, uint8_t *HAPLA_RESTRICT D1,
+        double *HAPLA_RESTRICT P0, double *HAPLA_RESTRICT P1
+    ) {
+        const int64_t step = var_mode ? 1 : 0;
+        double ql[256], f0[256], f1[256], b0[256], b1[256], v0[256], v1[256];
+        double ri0_loc[HAPLA_PAIR_CHUNK], ri1_loc[HAPLA_PAIR_CHUNK];
+        int32_t rw0_loc[HAPLA_PAIR_CHUNK], rw1_loc[HAPLA_PAIR_CHUNK];
+        for (int64_t k = 0; k < K; k++) ql[k] = q[k];
+        double s0 = 0.0, s1 = 0.0;
+        for (int64_t k = 0; k < K; k++) {
+            double t0 = S0[k] * ql[k], t1 = S1[k] * ql[k];
+            f0[k] = t0; s0 += t0;
+            f1[k] = t1; s1 += t1;
+        }
+        if (!(s0 >= 1e-140) || !(s1 >= 1e-140)) return -1;
+        if (!(s0 >= 1e-50)) { double inv = 1.0 / s0; s0 = 1.0; for (int64_t k = 0; k < K; k++) f0[k] *= inv; }
+        if (!(s1 >= 1e-50)) { double inv = 1.0 / s1; s1 = 1.0; for (int64_t k = 0; k < K; k++) f1[k] *= inv; }
+        int32_t nr0_f = 0, nr1_f = 0;
+        if (full_F) {
+            memcpy(F0_loc, f0, (size_t)K * sizeof(double));
+            memcpy(F1_loc, f1, (size_t)K * sizeof(double));
+        } else {
+            memcpy(F_ckpt0, f0, (size_t)K * sizeof(double));
+            memcpy(F_ckpt1, f1, (size_t)K * sizeof(double));
+            S_ckpt0[0] = s0; S_ckpt1[0] = s1;
+            RI_ckpt0[0] = 0.0; RI_ckpt1[0] = 0.0;
+        }
+        for (int64_t w = 1; w < W; w++) {
+            const double *p0 = S0 + w * K, *p1 = S1 + w * K;
+            double e = se[w * step], s = ss[w * step], ss0 = s * s0, ss1 = s * s1;
+            double ns0 = 0.0, ns1 = 0.0;
+            if (HAPLA_UNLIKELY(var_mode && s == 0.0)) {
+                for (int64_t k = 0; k < K; k++) {
+                    double u0 = e * f0[k], t0 = p0[k] * u0;
+                    double u1 = e * f1[k], t1 = p1[k] * u1;
+                    if ((u0 > 0.0 && p0[k] > 0.0 && t0 < 1e-200)
+                        || (u1 > 0.0 && p1[k] > 0.0 && t1 < 1e-200)) return -1;
+                    f0[k] = t0; ns0 += t0;
+                    f1[k] = t1; ns1 += t1;
+                }
+            } else {
+                for (int64_t k = 0; k < K; k++) {
+                    double qk = ql[k];
+                    double t0 = p0[k] * (e * f0[k] + ss0 * qk);
+                    double t1 = p1[k] * (e * f1[k] + ss1 * qk);
+                    f0[k] = t0; ns0 += t0;
+                    f1[k] = t1; ns1 += t1;
+                }
+            }
+            s0 = ns0; s1 = ns1;
+            double ri0 = 0.0, ri1 = 0.0;
+            if (!(s0 >= 1e-50)) {
+                if (!(s0 >= 1e-140)) return -1;
+                ri0 = 1.0 / s0; s0 = 1.0;
+                if (full_F) { ri0_full[nr0_f] = ri0; rw0_full[nr0_f++] = (int32_t)w; }
+                for (int64_t k = 0; k < K; k++) f0[k] *= ri0;
+            }
+            if (!(s1 >= 1e-50)) {
+                if (!(s1 >= 1e-140)) return -1;
+                ri1 = 1.0 / s1; s1 = 1.0;
+                if (full_F) { ri1_full[nr1_f] = ri1; rw1_full[nr1_f++] = (int32_t)w; }
+                for (int64_t k = 0; k < K; k++) f1[k] *= ri1;
+            }
+            if (full_F) {
+                memcpy(F0_loc + w * K_pad, f0, (size_t)K * sizeof(double));
+                memcpy(F1_loc + w * K_pad, f1, (size_t)K * sizeof(double));
+            } else if ((w & (HAPLA_PAIR_CHUNK - 1)) == 0) {
+                int64_t blk = w >> 9;
+                memcpy(F_ckpt0 + blk * K_pad, f0, (size_t)K * sizeof(double));
+                memcpy(F_ckpt1 + blk * K_pad, f1, (size_t)K * sizeof(double));
+                S_ckpt0[blk] = s0; S_ckpt1[blk] = s1;
+                RI_ckpt0[blk] = ri0; RI_ckpt1[blk] = ri1;
+            }
+        }
+        double inv0e = 1.0 / s0, inv1e = 1.0 / s1;
+        for (int64_t k = 0; k < K; k++) { b0[k] = inv0e; b1[k] = inv1e; }
+        int64_t n_chk = full_F ? 1 : ((W + HAPLA_PAIR_CHUNK - 1) / HAPLA_PAIR_CHUNK);
+        for (int64_t blk = n_chk - 1; blk >= 0; blk--) {
+            int64_t c0 = full_F ? 0 : (blk * HAPLA_PAIR_CHUNK);
+            int64_t c1 = full_F ? W : (c0 + HAPLA_PAIR_CHUNK);
+            if (c1 > W) c1 = W;
+            int64_t L = c1 - c0;
+            int32_t nr0 = nr0_f, nr1 = nr1_f;
+            const int32_t *rw0_p = rw0_full, *rw1_p = rw1_full;
+            const double *ri0_p = ri0_full, *ri1_p = ri1_full;
+            if (!full_F) {
+                memcpy(f0, F_ckpt0 + blk * K_pad, (size_t)K * sizeof(double));
+                memcpy(f1, F_ckpt1 + blk * K_pad, (size_t)K * sizeof(double));
+                memcpy(F0_loc, f0, (size_t)K * sizeof(double));
+                memcpy(F1_loc, f1, (size_t)K * sizeof(double));
+                s0 = S_ckpt0[blk]; s1 = S_ckpt1[blk];
+                nr0 = 0; nr1 = 0;
+                for (int64_t lw = 1; lw < L; lw++) {
+                    int64_t w = c0 + lw;
+                    const double *p0 = S0 + w * K, *p1 = S1 + w * K;
+                    double e = se[w * step], s = ss[w * step], ss0 = s * s0, ss1 = s * s1;
+                    double ns0 = 0.0, ns1 = 0.0;
+                    for (int64_t k = 0; k < K; k++) {
+                        double qk = ql[k];
+                        double t0 = p0[k] * (e * f0[k] + ss0 * qk);
+                        double t1 = p1[k] * (e * f1[k] + ss1 * qk);
+                        f0[k] = t0; ns0 += t0;
+                        f1[k] = t1; ns1 += t1;
+                    }
+                    s0 = ns0; s1 = ns1;
+                    if (!(s0 >= 1e-50)) {
+                        double inv = 1.0 / s0; ri0_loc[nr0] = inv; rw0_loc[nr0++] = (int32_t)lw;
+                        s0 = 1.0; for (int64_t k = 0; k < K; k++) f0[k] *= inv;
+                    }
+                    if (!(s1 >= 1e-50)) {
+                        double inv = 1.0 / s1; ri1_loc[nr1] = inv; rw1_loc[nr1++] = (int32_t)lw;
+                        s1 = 1.0; for (int64_t k = 0; k < K; k++) f1[k] *= inv;
+                    }
+                    memcpy(F0_loc + lw * K_pad, f0, (size_t)K * sizeof(double));
+                    memcpy(F1_loc + lw * K_pad, f1, (size_t)K * sizeof(double));
+                }
+                rw0_p = rw0_loc; rw1_p = rw1_loc;
+                ri0_p = ri0_loc; ri1_p = ri1_loc;
+            }
+            int32_t r0 = nr0 - 1, r1 = nr1 - 1;
+            int32_t nxt0 = r0 >= 0 ? rw0_p[r0] : -1;
+            int32_t nxt1 = r1 >= 0 ? rw1_p[r1] : -1;
+            double ri_c0_0 = full_F ? 0.0 : RI_ckpt0[blk];
+            double ri_c0_1 = full_F ? 0.0 : RI_ckpt1[blk];
+            int64_t lw_min = (c0 == 0) ? 1 : 0;
+            for (int64_t lw = L - 1; lw >= lw_min; lw--) {
+                int64_t w = c0 + lw;
+                const double *p0 = S0 + w * K, *p1 = S1 + w * K;
+                const double *fw0 = F0_loc + lw * K_pad, *fw1 = F1_loc + lw * K_pad;
+                double e = se[w * step], s = ss[w * step];
+                double best0 = fw0[0] * b0[0], best1 = fw1[0] * b1[0];
+                int64_t dst0 = 0, dst1 = 0;
+                double tot0 = 0.0, tot1 = 0.0;
+                for (int64_t k = 0; k < K; k++) {
+                    double qk = ql[k];
+                    double g0 = fw0[k] * b0[k]; if (k > 0 && g0 > best0) { best0 = g0; dst0 = k; }
+                    double vk0 = p0[k] * b0[k]; v0[k] = vk0; tot0 += qk * vk0;
+                    double g1 = fw1[k] * b1[k]; if (k > 0 && g1 > best1) { best1 = g1; dst1 = k; }
+                    double vk1 = p1[k] * b1[k]; v1[k] = vk1; tot1 += qk * vk1;
+                }
+                D0[w] = (uint8_t)dst0; D1[w] = (uint8_t)dst1;
+                if (P0 != NULL) { P0[w] = best0; P1[w] = best1; }
+                int is0 = (lw > 0) ? (lw == nxt0) : (ri_c0_0 != 0.0);
+                double inv0 = (lw > 0) ? (is0 ? ri0_p[r0--] : 1.0) : ri_c0_0;
+                if (lw > 0 && is0) nxt0 = r0 >= 0 ? rw0_p[r0] : -1;
+                int is1 = (lw > 0) ? (lw == nxt1) : (ri_c0_1 != 0.0);
+                double inv1 = (lw > 0) ? (is1 ? ri1_p[r1--] : 1.0) : ri_c0_1;
+                if (lw > 0 && is1) nxt1 = r1 >= 0 ? rw1_p[r1] : -1;
+                if (is0) {
+                    if (var_mode && !isfinite(tot0)) return -1;
+                    if (HAPLA_UNLIKELY(var_mode && s == 0.0))
+                        HAPLA_CHK_BWD_S0_ARR(b0, v0, p0, K, e * inv0);
+                    double e_sc = e * inv0, st_sc = (s * tot0) * inv0;
+                    for (int64_t k = 0; k < K; k++) {
+                        double bk = e_sc * v0[k] + st_sc;
+                        if (var_mode && !(bk <= 1e140)) return -1;
+                        b0[k] = bk;
+                    }
+                } else if (HAPLA_UNLIKELY(var_mode && s == 0.0)) {
+                    for (int64_t k = 0; k < K; k++) {
+                        double bk = e * v0[k];
+                        if (b0[k] > 0.0 && p0[k] > 0.0 && bk < 1e-200) return -1;
+                        b0[k] = bk;
+                    }
+                } else {
+                    double st = s * tot0;
+                    for (int64_t k = 0; k < K; k++) b0[k] = e * v0[k] + st;
+                }
+                if (is1) {
+                    if (var_mode && !isfinite(tot1)) return -1;
+                    if (HAPLA_UNLIKELY(var_mode && s == 0.0))
+                        HAPLA_CHK_BWD_S0_ARR(b1, v1, p1, K, e * inv1);
+                    double e_sc = e * inv1, st_sc = (s * tot1) * inv1;
+                    for (int64_t k = 0; k < K; k++) {
+                        double bk = e_sc * v1[k] + st_sc;
+                        if (var_mode && !(bk <= 1e140)) return -1;
+                        b1[k] = bk;
+                    }
+                } else if (HAPLA_UNLIKELY(var_mode && s == 0.0)) {
+                    for (int64_t k = 0; k < K; k++) {
+                        double bk = e * v1[k];
+                        if (b1[k] > 0.0 && p1[k] > 0.0 && bk < 1e-200) return -1;
+                        b1[k] = bk;
+                    }
+                } else {
+                    double st = s * tot1;
+                    for (int64_t k = 0; k < K; k++) b1[k] = e * v1[k] + st;
+                }
+            }
+            if (c0 == 0) {
+                double best0 = F0_loc[0] * b0[0], best1 = F1_loc[0] * b1[0];
+                int64_t dst0 = 0, dst1 = 0;
+                for (int64_t k = 1; k < K; k++) {
+                    double g0 = F0_loc[k] * b0[k]; if (g0 > best0) { best0 = g0; dst0 = k; }
+                    double g1 = F1_loc[k] * b1[k]; if (g1 > best1) { best1 = g1; dst1 = k; }
+                }
+                D0[0] = (uint8_t)dst0; D1[0] = (uint8_t)dst1;
+                if (P0 != NULL) { P0[0] = best0; P1[0] = best1; }
+            }
+        }
+        return 0;
+    }
+
+    #if HAPLA_AVX2_FMA
+    #define HAPLA_DEFINE_PAIR_S_DEC_AVX2(NV)                                                \
+    HAPLA_TARGET_AVX2_FMA HAPLA_NOINLINE                                                    \
+    static int hapla_fb_pair_S_decode_avx2_v##NV(                                           \
+        int var_mode, int full_F,                                                           \
+        const double *HAPLA_RESTRICT S0, const double *HAPLA_RESTRICT S1,                   \
+        const double *HAPLA_RESTRICT q, int64_t W, int64_t K, int64_t K_pad,                \
+        const double *HAPLA_RESTRICT se, const double *HAPLA_RESTRICT ss,                   \
+        double *HAPLA_RESTRICT F_ckpt0, double *HAPLA_RESTRICT F_ckpt1,                     \
+        double *HAPLA_RESTRICT S_ckpt0, double *HAPLA_RESTRICT S_ckpt1,                     \
+        double *HAPLA_RESTRICT RI_ckpt0, double *HAPLA_RESTRICT RI_ckpt1,                   \
+        double *HAPLA_RESTRICT F0_loc, double *HAPLA_RESTRICT F1_loc,                       \
+        int32_t *HAPLA_RESTRICT rw0_full, int32_t *HAPLA_RESTRICT rw1_full,                 \
+        double *HAPLA_RESTRICT ri0_full, double *HAPLA_RESTRICT ri1_full,                   \
+        uint8_t *HAPLA_RESTRICT D0, uint8_t *HAPLA_RESTRICT D1,                             \
+        double *HAPLA_RESTRICT P0, double *HAPLA_RESTRICT P1                                \
+    ) {                                                                                     \
+        const int64_t K4 = (NV - 1) * 4, step = var_mode ? 1 : 0;                           \
+        const int k_rem = (int)(K - K4);                                                    \
+        const __m256i tmask = hapla_tail_mask256(k_rem);                                    \
+        const unsigned kmask = (1U << K) - 1U;                                              \
+        double qb[4 * NV], ri0_loc[HAPLA_PAIR_CHUNK], ri1_loc[HAPLA_PAIR_CHUNK];            \
+        int32_t rw0_loc[HAPLA_PAIR_CHUNK], rw1_loc[HAPLA_PAIR_CHUNK];                       \
+        for (int64_t k = 0; k < 4 * NV; k++) qb[k] = k < K ? q[k] : 0.0;                    \
+        __m256d vq[NV], vf0[NV], vf1[NV], vp0[NV], vp1[NV];                                 \
+        for (int j = 0; j < (NV); j++) vq[j] = _mm256_loadu_pd(qb + j * 4);                 \
+        HAPLA_LAZY_LOAD_SW(S0, K4, k_rem, NV, tmask, vp0);                                  \
+        HAPLA_LAZY_LOAD_SW(S1, K4, k_rem, NV, tmask, vp1);                                  \
+        __m256d a0 = _mm256_setzero_pd(), a1 = _mm256_setzero_pd();                         \
+        for (int j = 0; j < (NV); j++) {                                                    \
+            vf0[j] = _mm256_mul_pd(vp0[j], vq[j]); a0 = _mm256_add_pd(a0, vf0[j]);          \
+            vf1[j] = _mm256_mul_pd(vp1[j], vq[j]); a1 = _mm256_add_pd(a1, vf1[j]);          \
+        }                                                                                   \
+        double s0 = hapla_hsum256_pd(a0), s1 = hapla_hsum256_pd(a1);                        \
+        if (!(s0 >= 1e-140) || !(s1 >= 1e-140)) return -1;                                  \
+        if (!(s0 >= 1e-50)) {                                                               \
+            __m256d vi = _mm256_set1_pd(1.0 / s0); s0 = 1.0;                                \
+            for (int j = 0; j < (NV); j++) vf0[j] = _mm256_mul_pd(vf0[j], vi);              \
+        }                                                                                   \
+        if (!(s1 >= 1e-50)) {                                                               \
+            __m256d vi = _mm256_set1_pd(1.0 / s1); s1 = 1.0;                                \
+            for (int j = 0; j < (NV); j++) vf1[j] = _mm256_mul_pd(vf1[j], vi);              \
+        }                                                                                   \
+        int32_t nr0_f = 0, nr1_f = 0;                                                       \
+        if (full_F) {                                                                       \
+            for (int j = 0; j < (NV); j++) {                                                \
+                _mm256_storeu_pd(F0_loc + j * 4, vf0[j]);                                   \
+                _mm256_storeu_pd(F1_loc + j * 4, vf1[j]);                                   \
+            }                                                                               \
+        } else {                                                                            \
+            for (int j = 0; j < (NV); j++) {                                                \
+                _mm256_storeu_pd(F_ckpt0 + j * 4, vf0[j]);                                  \
+                _mm256_storeu_pd(F_ckpt1 + j * 4, vf1[j]);                                  \
+            }                                                                               \
+            S_ckpt0[0] = s0; S_ckpt1[0] = s1; RI_ckpt0[0] = 0.0; RI_ckpt1[0] = 0.0;         \
+        }                                                                                   \
+        for (int64_t w = 1; w < W; w++) {                                                   \
+            const double *p0 = S0 + w * K, *p1 = S1 + w * K;                                \
+            double e = se[w * step], s = ss[w * step];                                      \
+            if (HAPLA_UNLIKELY(var_mode && s == 0.0)) {                                     \
+                double fl0[4 * NV], fl1[4 * NV];                                            \
+                for (int j = 0; j < (NV); j++) {                                            \
+                    _mm256_storeu_pd(fl0 + j * 4, vf0[j]);                                  \
+                    _mm256_storeu_pd(fl1 + j * 4, vf1[j]);                                  \
+                }                                                                           \
+                for (int64_t k = 0; k < K; k++) {                                           \
+                    double u0 = e * fl0[k], t0 = p0[k] * u0;                                \
+                    double u1 = e * fl1[k], t1 = p1[k] * u1;                                \
+                    if ((u0 > 0.0 && p0[k] > 0.0 && t0 < 1e-200)                            \
+                        || (u1 > 0.0 && p1[k] > 0.0 && t1 < 1e-200)) return -1;             \
+                    fl0[k] = t0; fl1[k] = t1;                                               \
+                }                                                                           \
+                for (int64_t k = K; k < 4 * NV; k++) { fl0[k] = 0.0; fl1[k] = 0.0; }        \
+                a0 = _mm256_setzero_pd(); a1 = _mm256_setzero_pd();                         \
+                for (int j = 0; j < (NV); j++) {                                            \
+                    vf0[j] = _mm256_loadu_pd(fl0 + j * 4);                                  \
+                    vf1[j] = _mm256_loadu_pd(fl1 + j * 4);                                  \
+                    a0 = _mm256_add_pd(a0, vf0[j]); a1 = _mm256_add_pd(a1, vf1[j]);         \
+                }                                                                           \
+                s0 = hapla_hsum256_pd(a0); s1 = hapla_hsum256_pd(a1);                       \
+            } else {                                                                        \
+                HAPLA_LAZY_LOAD_SW(p0, K4, k_rem, NV, tmask, vp0);                          \
+                HAPLA_LAZY_LOAD_SW(p1, K4, k_rem, NV, tmask, vp1);                          \
+                __m256d ve = _mm256_set1_pd(e);                                             \
+                __m256d vs0 = _mm256_set1_pd(s * s0), vs1 = _mm256_set1_pd(s * s1);         \
+                a0 = _mm256_setzero_pd(); a1 = _mm256_setzero_pd();                         \
+                for (int j = 0; j < (NV); j++) {                                            \
+                    vf0[j] = _mm256_mul_pd(vp0[j],                                          \
+                        _mm256_fmadd_pd(vs0, vq[j], _mm256_mul_pd(ve, vf0[j])));            \
+                    vf1[j] = _mm256_mul_pd(vp1[j],                                          \
+                        _mm256_fmadd_pd(vs1, vq[j], _mm256_mul_pd(ve, vf1[j])));            \
+                    a0 = _mm256_add_pd(a0, vf0[j]); a1 = _mm256_add_pd(a1, vf1[j]);         \
+                }                                                                           \
+                s0 = hapla_hsum256_pd(a0); s1 = hapla_hsum256_pd(a1);                       \
+            }                                                                               \
+            double ri0 = 0.0, ri1 = 0.0;                                                    \
+            if (!(s0 >= 1e-50)) {                                                           \
+                if (!(s0 >= 1e-140)) return -1;                                             \
+                ri0 = 1.0 / s0; s0 = 1.0;                                                   \
+                if (full_F) { ri0_full[nr0_f] = ri0; rw0_full[nr0_f++] = (int32_t)w; }      \
+                __m256d vi = _mm256_set1_pd(ri0);                                           \
+                for (int j = 0; j < (NV); j++) vf0[j] = _mm256_mul_pd(vf0[j], vi);          \
+            }                                                                               \
+            if (!(s1 >= 1e-50)) {                                                           \
+                if (!(s1 >= 1e-140)) return -1;                                             \
+                ri1 = 1.0 / s1; s1 = 1.0;                                                   \
+                if (full_F) { ri1_full[nr1_f] = ri1; rw1_full[nr1_f++] = (int32_t)w; }      \
+                __m256d vi = _mm256_set1_pd(ri1);                                           \
+                for (int j = 0; j < (NV); j++) vf1[j] = _mm256_mul_pd(vf1[j], vi);          \
+            }                                                                               \
+            if (full_F) {                                                                   \
+                for (int j = 0; j < (NV); j++) {                                            \
+                    _mm256_storeu_pd(F0_loc + w * K_pad + j * 4, vf0[j]);                   \
+                    _mm256_storeu_pd(F1_loc + w * K_pad + j * 4, vf1[j]);                   \
+                }                                                                           \
+            } else if ((w & (HAPLA_PAIR_CHUNK - 1)) == 0) {                                 \
+                int64_t blk = w >> 9;                                                       \
+                for (int j = 0; j < (NV); j++) {                                            \
+                    _mm256_storeu_pd(F_ckpt0 + blk * K_pad + j * 4, vf0[j]);                \
+                    _mm256_storeu_pd(F_ckpt1 + blk * K_pad + j * 4, vf1[j]);                \
+                }                                                                           \
+                S_ckpt0[blk] = s0; S_ckpt1[blk] = s1;                                       \
+                RI_ckpt0[blk] = ri0; RI_ckpt1[blk] = ri1;                                   \
+            }                                                                               \
+        }                                                                                   \
+        __m256d vb0[NV], vb1[NV];                                                           \
+        __m256d vi0e = _mm256_set1_pd(1.0 / s0), vi1e = _mm256_set1_pd(1.0 / s1);           \
+        for (int j = 0; j < (NV); j++) { vb0[j] = vi0e; vb1[j] = vi1e; }                    \
+        int64_t n_chk = full_F ? 1 : ((W + HAPLA_PAIR_CHUNK - 1) / HAPLA_PAIR_CHUNK);       \
+        for (int64_t blk = n_chk - 1; blk >= 0; blk--) {                                    \
+            int64_t c0 = full_F ? 0 : (blk * HAPLA_PAIR_CHUNK);                             \
+            int64_t c1 = full_F ? W : (c0 + HAPLA_PAIR_CHUNK);                              \
+            if (c1 > W) c1 = W;                                                             \
+            int64_t L = c1 - c0;                                                            \
+            int32_t nr0 = nr0_f, nr1 = nr1_f;                                               \
+            const int32_t *rw0_p = rw0_full, *rw1_p = rw1_full;                             \
+            const double *ri0_p = ri0_full, *ri1_p = ri1_full;                              \
+            if (!full_F) {                                                                  \
+                for (int j = 0; j < (NV); j++) {                                            \
+                    vf0[j] = _mm256_loadu_pd(F_ckpt0 + blk * K_pad + j * 4);                \
+                    vf1[j] = _mm256_loadu_pd(F_ckpt1 + blk * K_pad + j * 4);                \
+                    _mm256_storeu_pd(F0_loc + j * 4, vf0[j]);                               \
+                    _mm256_storeu_pd(F1_loc + j * 4, vf1[j]);                               \
+                }                                                                           \
+                s0 = S_ckpt0[blk]; s1 = S_ckpt1[blk];                                       \
+                nr0 = 0; nr1 = 0;                                                           \
+                for (int64_t lw = 1; lw < L; lw++) {                                        \
+                    int64_t w = c0 + lw;                                                    \
+                    HAPLA_LAZY_LOAD_SW(S0 + w * K, K4, k_rem, NV, tmask, vp0);              \
+                    HAPLA_LAZY_LOAD_SW(S1 + w * K, K4, k_rem, NV, tmask, vp1);              \
+                    double e = se[w * step], s = ss[w * step];                              \
+                    __m256d ve = _mm256_set1_pd(e);                                         \
+                    __m256d vs0 = _mm256_set1_pd(s * s0), vs1 = _mm256_set1_pd(s * s1);     \
+                    a0 = _mm256_setzero_pd(); a1 = _mm256_setzero_pd();                     \
+                    for (int j = 0; j < (NV); j++) {                                        \
+                        vf0[j] = _mm256_mul_pd(vp0[j],                                      \
+                            _mm256_fmadd_pd(vs0, vq[j], _mm256_mul_pd(ve, vf0[j])));        \
+                        vf1[j] = _mm256_mul_pd(vp1[j],                                      \
+                            _mm256_fmadd_pd(vs1, vq[j], _mm256_mul_pd(ve, vf1[j])));        \
+                        a0 = _mm256_add_pd(a0, vf0[j]); a1 = _mm256_add_pd(a1, vf1[j]);     \
+                    }                                                                       \
+                    s0 = hapla_hsum256_pd(a0); s1 = hapla_hsum256_pd(a1);                   \
+                    if (!(s0 >= 1e-50)) {                                                   \
+                        double inv = 1.0 / s0; ri0_loc[nr0] = inv; rw0_loc[nr0++] = (int32_t)lw;\
+                        s0 = 1.0; __m256d vi = _mm256_set1_pd(inv);                         \
+                        for (int j = 0; j < (NV); j++) vf0[j] = _mm256_mul_pd(vf0[j], vi);  \
+                    }                                                                       \
+                    if (!(s1 >= 1e-50)) {                                                   \
+                        double inv = 1.0 / s1; ri1_loc[nr1] = inv; rw1_loc[nr1++] = (int32_t)lw;\
+                        s1 = 1.0; __m256d vi = _mm256_set1_pd(inv);                         \
+                        for (int j = 0; j < (NV); j++) vf1[j] = _mm256_mul_pd(vf1[j], vi);  \
+                    }                                                                       \
+                    for (int j = 0; j < (NV); j++) {                                        \
+                        _mm256_storeu_pd(F0_loc + lw * K_pad + j * 4, vf0[j]);              \
+                        _mm256_storeu_pd(F1_loc + lw * K_pad + j * 4, vf1[j]);              \
+                    }                                                                       \
+                }                                                                           \
+                rw0_p = rw0_loc; rw1_p = rw1_loc;                                           \
+                ri0_p = ri0_loc; ri1_p = ri1_loc;                                           \
+            }                                                                               \
+            for (int j = 0; j < (NV); j++) vq[j] = _mm256_loadu_pd(qb + j * 4);             \
+            int32_t r0 = nr0 - 1, r1 = nr1 - 1;                                             \
+            int32_t nxt0 = r0 >= 0 ? rw0_p[r0] : -1;                                        \
+            int32_t nxt1 = r1 >= 0 ? rw1_p[r1] : -1;                                        \
+            double ri_c0_0 = full_F ? 0.0 : RI_ckpt0[blk];                                  \
+            double ri_c0_1 = full_F ? 0.0 : RI_ckpt1[blk];                                  \
+            int64_t lw_min = (c0 == 0) ? 1 : 0;                                             \
+            for (int64_t lw = L - 1; lw >= lw_min; lw--) {                                  \
+                int64_t w = c0 + lw;                                                        \
+                const double *p0 = S0 + w * K, *p1 = S1 + w * K;                            \
+                HAPLA_LAZY_LOAD_SW(p0, K4, k_rem, NV, tmask, vp0);                          \
+                HAPLA_LAZY_LOAD_SW(p1, K4, k_rem, NV, tmask, vp1);                          \
+                const double *fw0 = F0_loc + lw * K_pad, *fw1 = F1_loc + lw * K_pad;        \
+                double e = se[w * step], s = ss[w * step];                                  \
+                double ob0[4 * NV], ob1[4 * NV];                                            \
+                if (HAPLA_UNLIKELY(var_mode && s == 0.0)) {                                 \
+                    HAPLA_SAVE_OB_AVX2(ob0, vb0, NV);                                       \
+                    HAPLA_SAVE_OB_AVX2(ob1, vb1, NV);                                       \
+                }                                                                           \
+                __m256d t0 = _mm256_setzero_pd(), t1 = _mm256_setzero_pd();                 \
+                __m256d vg0[NV], vg1[NV];                                                   \
+                for (int j = 0; j < (NV); j++) {                                            \
+                    vg0[j] = _mm256_mul_pd(_mm256_loadu_pd(fw0 + j * 4), vb0[j]);           \
+                    vg1[j] = _mm256_mul_pd(_mm256_loadu_pd(fw1 + j * 4), vb1[j]);           \
+                    vb0[j] = _mm256_mul_pd(vp0[j], vb0[j]);                                 \
+                    vb1[j] = _mm256_mul_pd(vp1[j], vb1[j]);                                 \
+                    t0 = _mm256_fmadd_pd(vq[j], vb0[j], t0);                                \
+                    t1 = _mm256_fmadd_pd(vq[j], vb1[j], t1);                                \
+                }                                                                           \
+                __m256d vm0 = vg0[0], vm1 = vg1[0];                                         \
+                for (int j = 1; j < (NV); j++) {                                            \
+                    vm0 = _mm256_max_pd(vm0, vg0[j]); vm1 = _mm256_max_pd(vm1, vg1[j]);     \
+                }                                                                           \
+                __m128d m0 = _mm_max_pd(_mm256_castpd256_pd128(vm0), _mm256_extractf128_pd(vm0, 1)); \
+                m0 = _mm_max_pd(m0, _mm_unpackhi_pd(m0, m0));                               \
+                double best0 = _mm_cvtsd_f64(m0);                                           \
+                __m256d vbm0 = _mm256_set1_pd(best0);                                       \
+                unsigned eq0 = 0;                                                           \
+                for (int j = 0; j < (NV); j++)                                              \
+                    eq0 |= (unsigned)_mm256_movemask_pd(_mm256_cmp_pd(vg0[j], vbm0, _CMP_EQ_OQ)) << (j * 4); \
+                eq0 &= kmask;                                                               \
+                __m128d m1 = _mm_max_pd(_mm256_castpd256_pd128(vm1), _mm256_extractf128_pd(vm1, 1)); \
+                m1 = _mm_max_pd(m1, _mm_unpackhi_pd(m1, m1));                               \
+                double best1 = _mm_cvtsd_f64(m1);                                           \
+                __m256d vbm1 = _mm256_set1_pd(best1);                                       \
+                unsigned eq1 = 0;                                                           \
+                for (int j = 0; j < (NV); j++)                                              \
+                    eq1 |= (unsigned)_mm256_movemask_pd(_mm256_cmp_pd(vg1[j], vbm1, _CMP_EQ_OQ)) << (j * 4); \
+                eq1 &= kmask;                                                               \
+                D0[w] = (uint8_t)(eq0 ? __builtin_ctz(eq0) : 0);                            \
+                D1[w] = (uint8_t)(eq1 ? __builtin_ctz(eq1) : 0);                            \
+                if (P0 != NULL) { P0[w] = best0; P1[w] = best1; }                           \
+                double tot0 = hapla_hsum256_pd(t0), tot1 = hapla_hsum256_pd(t1);            \
+                int is0 = (lw > 0) ? (lw == nxt0) : (ri_c0_0 != 0.0);                       \
+                double inv0 = (lw > 0) ? (is0 ? ri0_p[r0--] : 1.0) : ri_c0_0;               \
+                if (lw > 0 && is0) nxt0 = r0 >= 0 ? rw0_p[r0] : -1;                         \
+                int is1 = (lw > 0) ? (lw == nxt1) : (ri_c0_1 != 0.0);                       \
+                double inv1 = (lw > 0) ? (is1 ? ri1_p[r1--] : 1.0) : ri_c0_1;               \
+                if (lw > 0 && is1) nxt1 = r1 >= 0 ? rw1_p[r1] : -1;                         \
+                if (is0) {                                                                  \
+                    if (var_mode && !isfinite(tot0)) return -1;                             \
+                    if (HAPLA_UNLIKELY(var_mode && s == 0.0))                               \
+                        HAPLA_CHK_BWD_S0_INP_AVX2(ob0, vb0, p0, NV, K, e * inv0);           \
+                    __m256d ve_sc = _mm256_set1_pd(e * inv0), vst = _mm256_set1_pd((s * tot0) * inv0); \
+                    for (int j = 0; j < (NV); j++) vb0[j] = _mm256_fmadd_pd(ve_sc, vb0[j], vst); \
+                    if (var_mode) {                                                         \
+                        double chk[4 * NV];                                                 \
+                        for (int j = 0; j < (NV); j++) _mm256_storeu_pd(chk + j * 4, vb0[j]); \
+                        for (int64_t k = 0; k < K; k++) if (!(chk[k] <= 1e140)) return -1;  \
+                    }                                                                       \
+                } else if (HAPLA_UNLIKELY(var_mode && s == 0.0)) {                          \
+                    HAPLA_CHK_BWD_S0_INP_AVX2(ob0, vb0, p0, NV, K, e);                      \
+                    __m256d ve = _mm256_set1_pd(e);                                         \
+                    for (int j = 0; j < (NV); j++) vb0[j] = _mm256_mul_pd(ve, vb0[j]);      \
+                } else {                                                                    \
+                    __m256d ve = _mm256_set1_pd(e), vst = _mm256_set1_pd(s * tot0);         \
+                    for (int j = 0; j < (NV); j++) vb0[j] = _mm256_fmadd_pd(ve, vb0[j], vst); \
+                }                                                                           \
+                if (is1) {                                                                  \
+                    if (var_mode && !isfinite(tot1)) return -1;                             \
+                    if (HAPLA_UNLIKELY(var_mode && s == 0.0))                               \
+                        HAPLA_CHK_BWD_S0_INP_AVX2(ob1, vb1, p1, NV, K, e * inv1);           \
+                    __m256d ve_sc = _mm256_set1_pd(e * inv1), vst = _mm256_set1_pd((s * tot1) * inv1); \
+                    for (int j = 0; j < (NV); j++) vb1[j] = _mm256_fmadd_pd(ve_sc, vb1[j], vst); \
+                    if (var_mode) {                                                         \
+                        double chk[4 * NV];                                                 \
+                        for (int j = 0; j < (NV); j++) _mm256_storeu_pd(chk + j * 4, vb1[j]); \
+                        for (int64_t k = 0; k < K; k++) if (!(chk[k] <= 1e140)) return -1;  \
+                    }                                                                       \
+                } else if (HAPLA_UNLIKELY(var_mode && s == 0.0)) {                          \
+                    HAPLA_CHK_BWD_S0_INP_AVX2(ob1, vb1, p1, NV, K, e);                      \
+                    __m256d ve = _mm256_set1_pd(e);                                         \
+                    for (int j = 0; j < (NV); j++) vb1[j] = _mm256_mul_pd(ve, vb1[j]);      \
+                } else {                                                                    \
+                    __m256d ve = _mm256_set1_pd(e), vst = _mm256_set1_pd(s * tot1);         \
+                    for (int j = 0; j < (NV); j++) vb1[j] = _mm256_fmadd_pd(ve, vb1[j], vst); \
+                }                                                                           \
+            }                                                                               \
+            if (c0 == 0) {                                                                  \
+                double g0_b[4 * NV], g1_b[4 * NV];                                          \
+                for (int j = 0; j < (NV); j++) {                                            \
+                    _mm256_storeu_pd(g0_b + j * 4, _mm256_mul_pd(_mm256_loadu_pd(F0_loc + j * 4), vb0[j])); \
+                    _mm256_storeu_pd(g1_b + j * 4, _mm256_mul_pd(_mm256_loadu_pd(F1_loc + j * 4), vb1[j])); \
+                }                                                                           \
+                double best0 = g0_b[0], best1 = g1_b[0];                                    \
+                int64_t dst0 = 0, dst1 = 0;                                                 \
+                for (int64_t k = 1; k < K; k++) {                                           \
+                    if (g0_b[k] > best0) { best0 = g0_b[k]; dst0 = k; }                     \
+                    if (g1_b[k] > best1) { best1 = g1_b[k]; dst1 = k; }                     \
+                }                                                                           \
+                D0[0] = (uint8_t)dst0; D1[0] = (uint8_t)dst1;                               \
+                if (P0 != NULL) { P0[0] = best0; P1[0] = best1; }                           \
+            }                                                                               \
+        }                                                                                   \
+        return 0;                                                                           \
+    }
+    HAPLA_DEFINE_PAIR_S_DEC_AVX2(1)
+    HAPLA_DEFINE_PAIR_S_DEC_AVX2(2)
+    HAPLA_DEFINE_PAIR_S_DEC_AVX2(3)
+    HAPLA_DEFINE_PAIR_S_DEC_AVX2(4)
+    #elif HAPLA_NEON
+    #define HAPLA_DEFINE_PAIR_S_DEC_NEON(NV)                                                \
+    HAPLA_NOINLINE                                                                          \
+    static int hapla_fb_pair_S_decode_neon_v##NV(                                           \
+        int var_mode, int full_F,                                                           \
+        const double *HAPLA_RESTRICT S0, const double *HAPLA_RESTRICT S1,                   \
+        const double *HAPLA_RESTRICT q, int64_t W, int64_t K, int64_t K_pad,                \
+        const double *HAPLA_RESTRICT se, const double *HAPLA_RESTRICT ss,                   \
+        double *HAPLA_RESTRICT F_ckpt0, double *HAPLA_RESTRICT F_ckpt1,                     \
+        double *HAPLA_RESTRICT S_ckpt0, double *HAPLA_RESTRICT S_ckpt1,                     \
+        double *HAPLA_RESTRICT RI_ckpt0, double *HAPLA_RESTRICT RI_ckpt1,                   \
+        double *HAPLA_RESTRICT F0_loc, double *HAPLA_RESTRICT F1_loc,                       \
+        int32_t *HAPLA_RESTRICT rw0_full, int32_t *HAPLA_RESTRICT rw1_full,                 \
+        double *HAPLA_RESTRICT ri0_full, double *HAPLA_RESTRICT ri1_full,                   \
+        uint8_t *HAPLA_RESTRICT D0, uint8_t *HAPLA_RESTRICT D1,                             \
+        double *HAPLA_RESTRICT P0, double *HAPLA_RESTRICT P1                                \
+    ) {                                                                                     \
+        const int64_t K2 = (NV - 1) * 2, step = var_mode ? 1 : 0;                           \
+        const int k_rem = (int)(K - K2);                                                    \
+        const unsigned kmask = (1U << K) - 1U;                                              \
+        double qb[2 * NV], ri0_loc[HAPLA_PAIR_CHUNK], ri1_loc[HAPLA_PAIR_CHUNK];            \
+        int32_t rw0_loc[HAPLA_PAIR_CHUNK], rw1_loc[HAPLA_PAIR_CHUNK];                       \
+        for (int64_t k = 0; k < 2 * NV; k++) qb[k] = k < K ? q[k] : 0.0;                    \
+        float64x2_t vq[NV], vf0[NV], vf1[NV], vp0[NV], vp1[NV];                             \
+        for (int j = 0; j < (NV); j++) vq[j] = vld1q_f64(qb + j * 2);                       \
+        HAPLA_LAZY_LOAD_SW_NEON(S0, K2, k_rem, NV, vp0);                                    \
+        HAPLA_LAZY_LOAD_SW_NEON(S1, K2, k_rem, NV, vp1);                                    \
+        float64x2_t a0 = vdupq_n_f64(0.0), a1 = vdupq_n_f64(0.0);                           \
+        for (int j = 0; j < (NV); j++) {                                                    \
+            vf0[j] = vmulq_f64(vp0[j], vq[j]); a0 = vaddq_f64(a0, vf0[j]);                  \
+            vf1[j] = vmulq_f64(vp1[j], vq[j]); a1 = vaddq_f64(a1, vf1[j]);                  \
+        }                                                                                   \
+        double s0 = vaddvq_f64(a0), s1 = vaddvq_f64(a1);                                    \
+        if (!(s0 >= 1e-140) || !(s1 >= 1e-140)) return -1;                                  \
+        if (!(s0 >= 1e-50)) {                                                               \
+            float64x2_t vi = vdupq_n_f64(1.0 / s0); s0 = 1.0;                               \
+            for (int j = 0; j < (NV); j++) vf0[j] = vmulq_f64(vf0[j], vi);                  \
+        }                                                                                   \
+        if (!(s1 >= 1e-50)) {                                                               \
+            float64x2_t vi = vdupq_n_f64(1.0 / s1); s1 = 1.0;                               \
+            for (int j = 0; j < (NV); j++) vf1[j] = vmulq_f64(vf1[j], vi);                  \
+        }                                                                                   \
+        int32_t nr0_f = 0, nr1_f = 0;                                                       \
+        if (full_F) {                                                                       \
+            for (int j = 0; j < (NV); j++) {                                                \
+                vst1q_f64(F0_loc + j * 2, vf0[j]); vst1q_f64(F1_loc + j * 2, vf1[j]);       \
+            }                                                                               \
+        } else {                                                                            \
+            for (int j = 0; j < (NV); j++) {                                                \
+                vst1q_f64(F_ckpt0 + j * 2, vf0[j]); vst1q_f64(F_ckpt1 + j * 2, vf1[j]);     \
+            }                                                                               \
+            S_ckpt0[0] = s0; S_ckpt1[0] = s1; RI_ckpt0[0] = 0.0; RI_ckpt1[0] = 0.0;         \
+        }                                                                                   \
+        for (int64_t w = 1; w < W; w++) {                                                   \
+            const double *p0 = S0 + w * K, *p1 = S1 + w * K;                                \
+            double e = se[w * step], s = ss[w * step];                                      \
+            if (HAPLA_UNLIKELY(var_mode && s == 0.0)) {                                     \
+                double fl0[2 * NV], fl1[2 * NV];                                            \
+                for (int j = 0; j < (NV); j++) {                                            \
+                    vst1q_f64(fl0 + j * 2, vf0[j]); vst1q_f64(fl1 + j * 2, vf1[j]);         \
+                }                                                                           \
+                for (int64_t k = 0; k < K; k++) {                                           \
+                    double u0 = e * fl0[k], t0 = p0[k] * u0;                                \
+                    double u1 = e * fl1[k], t1 = p1[k] * u1;                                \
+                    if ((u0 > 0.0 && p0[k] > 0.0 && t0 < 1e-200)                            \
+                        || (u1 > 0.0 && p1[k] > 0.0 && t1 < 1e-200)) return -1;             \
+                    fl0[k] = t0; fl1[k] = t1;                                               \
+                }                                                                           \
+                for (int64_t k = K; k < 2 * NV; k++) { fl0[k] = 0.0; fl1[k] = 0.0; }        \
+                a0 = vdupq_n_f64(0.0); a1 = vdupq_n_f64(0.0);                               \
+                for (int j = 0; j < (NV); j++) {                                            \
+                    vf0[j] = vld1q_f64(fl0 + j * 2); vf1[j] = vld1q_f64(fl1 + j * 2);       \
+                    a0 = vaddq_f64(a0, vf0[j]); a1 = vaddq_f64(a1, vf1[j]);                 \
+                }                                                                           \
+                s0 = vaddvq_f64(a0); s1 = vaddvq_f64(a1);                                   \
+            } else {                                                                        \
+                HAPLA_LAZY_LOAD_SW_NEON(p0, K2, k_rem, NV, vp0);                            \
+                HAPLA_LAZY_LOAD_SW_NEON(p1, K2, k_rem, NV, vp1);                            \
+                float64x2_t ve = vdupq_n_f64(e);                                            \
+                float64x2_t vs0 = vdupq_n_f64(s * s0), vs1 = vdupq_n_f64(s * s1);           \
+                a0 = vdupq_n_f64(0.0); a1 = vdupq_n_f64(0.0);                               \
+                for (int j = 0; j < (NV); j++) {                                            \
+                    vf0[j] = vmulq_f64(vp0[j], vfmaq_f64(vmulq_f64(ve, vf0[j]), vs0, vq[j])); \
+                    vf1[j] = vmulq_f64(vp1[j], vfmaq_f64(vmulq_f64(ve, vf1[j]), vs1, vq[j])); \
+                    a0 = vaddq_f64(a0, vf0[j]); a1 = vaddq_f64(a1, vf1[j]);                 \
+                }                                                                           \
+                s0 = vaddvq_f64(a0); s1 = vaddvq_f64(a1);                                   \
+            }                                                                               \
+            double ri0 = 0.0, ri1 = 0.0;                                                    \
+            if (!(s0 >= 1e-50)) {                                                           \
+                if (!(s0 >= 1e-140)) return -1;                                             \
+                ri0 = 1.0 / s0; s0 = 1.0;                                                   \
+                if (full_F) { ri0_full[nr0_f] = ri0; rw0_full[nr0_f++] = (int32_t)w; }      \
+                float64x2_t vi = vdupq_n_f64(ri0);                                          \
+                for (int j = 0; j < (NV); j++) vf0[j] = vmulq_f64(vf0[j], vi);              \
+            }                                                                               \
+            if (!(s1 >= 1e-50)) {                                                           \
+                if (!(s1 >= 1e-140)) return -1;                                             \
+                ri1 = 1.0 / s1; s1 = 1.0;                                                   \
+                if (full_F) { ri1_full[nr1_f] = ri1; rw1_full[nr1_f++] = (int32_t)w; }      \
+                float64x2_t vi = vdupq_n_f64(ri1);                                          \
+                for (int j = 0; j < (NV); j++) vf1[j] = vmulq_f64(vf1[j], vi);              \
+            }                                                                               \
+            if (full_F) {                                                                   \
+                for (int j = 0; j < (NV); j++) {                                            \
+                    vst1q_f64(F0_loc + w * K_pad + j * 2, vf0[j]);                          \
+                    vst1q_f64(F1_loc + w * K_pad + j * 2, vf1[j]);                          \
+                }                                                                           \
+            } else if ((w & (HAPLA_PAIR_CHUNK - 1)) == 0) {                                 \
+                int64_t blk = w >> 9;                                                       \
+                for (int j = 0; j < (NV); j++) {                                            \
+                    vst1q_f64(F_ckpt0 + blk * K_pad + j * 2, vf0[j]);                       \
+                    vst1q_f64(F_ckpt1 + blk * K_pad + j * 2, vf1[j]);                       \
+                }                                                                           \
+                S_ckpt0[blk] = s0; S_ckpt1[blk] = s1;                                       \
+                RI_ckpt0[blk] = ri0; RI_ckpt1[blk] = ri1;                                   \
+            }                                                                               \
+        }                                                                                   \
+        float64x2_t vb0[NV], vb1[NV];                                                       \
+        float64x2_t vi0e = vdupq_n_f64(1.0 / s0), vi1e = vdupq_n_f64(1.0 / s1);             \
+        for (int j = 0; j < (NV); j++) { vb0[j] = vi0e; vb1[j] = vi1e; }                    \
+        int64_t n_chk = full_F ? 1 : ((W + HAPLA_PAIR_CHUNK - 1) / HAPLA_PAIR_CHUNK);       \
+        for (int64_t blk = n_chk - 1; blk >= 0; blk--) {                                    \
+            int64_t c0 = full_F ? 0 : (blk * HAPLA_PAIR_CHUNK);                             \
+            int64_t c1 = full_F ? W : (c0 + HAPLA_PAIR_CHUNK);                              \
+            if (c1 > W) c1 = W;                                                             \
+            int64_t L = c1 - c0;                                                            \
+            int32_t nr0 = nr0_f, nr1 = nr1_f;                                               \
+            const int32_t *rw0_p = rw0_full, *rw1_p = rw1_full;                             \
+            const double *ri0_p = ri0_full, *ri1_p = ri1_full;                              \
+            if (!full_F) {                                                                  \
+                for (int j = 0; j < (NV); j++) {                                            \
+                    vf0[j] = vld1q_f64(F_ckpt0 + blk * K_pad + j * 2);                      \
+                    vf1[j] = vld1q_f64(F_ckpt1 + blk * K_pad + j * 2);                      \
+                    vst1q_f64(F0_loc + j * 2, vf0[j]); vst1q_f64(F1_loc + j * 2, vf1[j]);   \
+                }                                                                           \
+                s0 = S_ckpt0[blk]; s1 = S_ckpt1[blk];                                       \
+                nr0 = 0; nr1 = 0;                                                           \
+                for (int64_t lw = 1; lw < L; lw++) {                                        \
+                    int64_t w = c0 + lw;                                                    \
+                    HAPLA_LAZY_LOAD_SW_NEON(S0 + w * K, K2, k_rem, NV, vp0);                \
+                    HAPLA_LAZY_LOAD_SW_NEON(S1 + w * K, K2, k_rem, NV, vp1);                \
+                    double e = se[w * step], s = ss[w * step];                              \
+                    float64x2_t ve = vdupq_n_f64(e);                                        \
+                    float64x2_t vs0 = vdupq_n_f64(s * s0), vs1 = vdupq_n_f64(s * s1);       \
+                    a0 = vdupq_n_f64(0.0); a1 = vdupq_n_f64(0.0);                           \
+                    for (int j = 0; j < (NV); j++) {                                        \
+                        vf0[j] = vmulq_f64(vp0[j], vfmaq_f64(vmulq_f64(ve, vf0[j]), vs0, vq[j])); \
+                        vf1[j] = vmulq_f64(vp1[j], vfmaq_f64(vmulq_f64(ve, vf1[j]), vs1, vq[j])); \
+                        a0 = vaddq_f64(a0, vf0[j]); a1 = vaddq_f64(a1, vf1[j]);             \
+                    }                                                                       \
+                    s0 = vaddvq_f64(a0); s1 = vaddvq_f64(a1);                               \
+                    if (!(s0 >= 1e-50)) {                                                   \
+                        double inv = 1.0 / s0; ri0_loc[nr0] = inv; rw0_loc[nr0++] = (int32_t)lw;\
+                        s0 = 1.0; float64x2_t vi = vdupq_n_f64(inv);                        \
+                        for (int j = 0; j < (NV); j++) vf0[j] = vmulq_f64(vf0[j], vi);      \
+                    }                                                                       \
+                    if (!(s1 >= 1e-50)) {                                                   \
+                        double inv = 1.0 / s1; ri1_loc[nr1] = inv; rw1_loc[nr1++] = (int32_t)lw;\
+                        s1 = 1.0; float64x2_t vi = vdupq_n_f64(inv);                        \
+                        for (int j = 0; j < (NV); j++) vf1[j] = vmulq_f64(vf1[j], vi);      \
+                    }                                                                       \
+                    for (int j = 0; j < (NV); j++) {                                        \
+                        vst1q_f64(F0_loc + lw * K_pad + j * 2, vf0[j]);                     \
+                        vst1q_f64(F1_loc + lw * K_pad + j * 2, vf1[j]);                     \
+                    }                                                                       \
+                }                                                                           \
+                rw0_p = rw0_loc; rw1_p = rw1_loc;                                           \
+                ri0_p = ri0_loc; ri1_p = ri1_loc;                                           \
+            }                                                                               \
+            for (int j = 0; j < (NV); j++) vq[j] = vld1q_f64(qb + j * 2);                   \
+            int32_t r0 = nr0 - 1, r1 = nr1 - 1;                                             \
+            int32_t nxt0 = r0 >= 0 ? rw0_p[r0] : -1;                                        \
+            int32_t nxt1 = r1 >= 0 ? rw1_p[r1] : -1;                                        \
+            double ri_c0_0 = full_F ? 0.0 : RI_ckpt0[blk];                                  \
+            double ri_c0_1 = full_F ? 0.0 : RI_ckpt1[blk];                                  \
+            int64_t lw_min = (c0 == 0) ? 1 : 0;                                             \
+            for (int64_t lw = L - 1; lw >= lw_min; lw--) {                                  \
+                int64_t w = c0 + lw;                                                        \
+                const double *p0 = S0 + w * K, *p1 = S1 + w * K;                            \
+                HAPLA_LAZY_LOAD_SW_NEON(p0, K2, k_rem, NV, vp0);                            \
+                HAPLA_LAZY_LOAD_SW_NEON(p1, K2, k_rem, NV, vp1);                            \
+                const double *fw0 = F0_loc + lw * K_pad, *fw1 = F1_loc + lw * K_pad;        \
+                double e = se[w * step], s = ss[w * step];                                  \
+                double ob0[2 * NV], ob1[2 * NV];                                            \
+                if (HAPLA_UNLIKELY(var_mode && s == 0.0)) {                                 \
+                    HAPLA_SAVE_OB_NEON(ob0, vb0, NV);                                       \
+                    HAPLA_SAVE_OB_NEON(ob1, vb1, NV);                                       \
+                }                                                                           \
+                float64x2_t t0 = vdupq_n_f64(0.0), t1 = vdupq_n_f64(0.0);                   \
+                float64x2_t vg0[NV], vg1[NV];                                               \
+                for (int j = 0; j < (NV); j++) {                                            \
+                    vg0[j] = vmulq_f64(vld1q_f64(fw0 + j * 2), vb0[j]);                     \
+                    vg1[j] = vmulq_f64(vld1q_f64(fw1 + j * 2), vb1[j]);                     \
+                    vb0[j] = vmulq_f64(vp0[j], vb0[j]);                                     \
+                    vb1[j] = vmulq_f64(vp1[j], vb1[j]);                                     \
+                    t0 = vfmaq_f64(t0, vq[j], vb0[j]);                                      \
+                    t1 = vfmaq_f64(t1, vq[j], vb1[j]);                                      \
+                }                                                                           \
+                float64x2_t vm0 = vg0[0], vm1 = vg1[0];                                     \
+                for (int j = 1; j < (NV); j++) {                                            \
+                    vm0 = vmaxq_f64(vm0, vg0[j]); vm1 = vmaxq_f64(vm1, vg1[j]);             \
+                }                                                                           \
+                double best0 = vmaxvq_f64(vm0), best1 = vmaxvq_f64(vm1);                    \
+                float64x2_t vbm0 = vdupq_n_f64(best0), vbm1 = vdupq_n_f64(best1);           \
+                unsigned eq0 = 0, eq1 = 0;                                                  \
+                for (int j = 0; j < (NV); j++) {                                            \
+                    eq0 |= hapla_neon_mask2(vceqq_f64(vg0[j], vbm0)) << (j * 2);            \
+                    eq1 |= hapla_neon_mask2(vceqq_f64(vg1[j], vbm1)) << (j * 2);            \
+                }                                                                           \
+                eq0 &= kmask; eq1 &= kmask;                                                 \
+                D0[w] = (uint8_t)(eq0 ? __builtin_ctz(eq0) : 0);                            \
+                D1[w] = (uint8_t)(eq1 ? __builtin_ctz(eq1) : 0);                            \
+                if (P0 != NULL) { P0[w] = best0; P1[w] = best1; }                           \
+                double tot0 = vaddvq_f64(t0), tot1 = vaddvq_f64(t1);                        \
+                int is0 = (lw > 0) ? (lw == nxt0) : (ri_c0_0 != 0.0);                       \
+                double inv0 = (lw > 0) ? (is0 ? ri0_p[r0--] : 1.0) : ri_c0_0;               \
+                if (lw > 0 && is0) nxt0 = r0 >= 0 ? rw0_p[r0] : -1;                         \
+                int is1 = (lw > 0) ? (lw == nxt1) : (ri_c0_1 != 0.0);                       \
+                double inv1 = (lw > 0) ? (is1 ? ri1_p[r1--] : 1.0) : ri_c0_1;               \
+                if (lw > 0 && is1) nxt1 = r1 >= 0 ? rw1_p[r1] : -1;                         \
+                if (is0) {                                                                  \
+                    if (var_mode && !isfinite(tot0)) return -1;                             \
+                    if (HAPLA_UNLIKELY(var_mode && s == 0.0))                               \
+                        HAPLA_CHK_BWD_S0_INP_NEON(ob0, vb0, p0, NV, K, e * inv0);           \
+                    float64x2_t ve_sc = vdupq_n_f64(e * inv0), vst = vdupq_n_f64((s * tot0) * inv0); \
+                    for (int j = 0; j < (NV); j++) vb0[j] = vfmaq_f64(vst, ve_sc, vb0[j]);  \
+                    if (var_mode) {                                                         \
+                        double chk[2 * NV];                                                 \
+                        for (int j = 0; j < (NV); j++) vst1q_f64(chk + j * 2, vb0[j]);      \
+                        for (int64_t k = 0; k < K; k++) if (!(chk[k] <= 1e140)) return -1;  \
+                    }                                                                       \
+                } else if (HAPLA_UNLIKELY(var_mode && s == 0.0)) {                          \
+                    HAPLA_CHK_BWD_S0_INP_NEON(ob0, vb0, p0, NV, K, e);                      \
+                    float64x2_t ve = vdupq_n_f64(e);                                        \
+                    for (int j = 0; j < (NV); j++) vb0[j] = vmulq_f64(ve, vb0[j]);          \
+                } else {                                                                    \
+                    float64x2_t ve = vdupq_n_f64(e), vst = vdupq_n_f64(s * tot0);           \
+                    for (int j = 0; j < (NV); j++) vb0[j] = vfmaq_f64(vst, ve, vb0[j]);     \
+                }                                                                           \
+                if (is1) {                                                                  \
+                    if (var_mode && !isfinite(tot1)) return -1;                             \
+                    if (HAPLA_UNLIKELY(var_mode && s == 0.0))                               \
+                        HAPLA_CHK_BWD_S0_INP_NEON(ob1, vb1, p1, NV, K, e * inv1);           \
+                    float64x2_t ve_sc = vdupq_n_f64(e * inv1), vst = vdupq_n_f64((s * tot1) * inv1); \
+                    for (int j = 0; j < (NV); j++) vb1[j] = vfmaq_f64(vst, ve_sc, vb1[j]);  \
+                    if (var_mode) {                                                         \
+                        double chk[2 * NV];                                                 \
+                        for (int j = 0; j < (NV); j++) vst1q_f64(chk + j * 2, vb1[j]);      \
+                        for (int64_t k = 0; k < K; k++) if (!(chk[k] <= 1e140)) return -1;  \
+                    }                                                                       \
+                } else if (HAPLA_UNLIKELY(var_mode && s == 0.0)) {                          \
+                    HAPLA_CHK_BWD_S0_INP_NEON(ob1, vb1, p1, NV, K, e);                      \
+                    float64x2_t ve = vdupq_n_f64(e);                                        \
+                    for (int j = 0; j < (NV); j++) vb1[j] = vmulq_f64(ve, vb1[j]);          \
+                } else {                                                                    \
+                    float64x2_t ve = vdupq_n_f64(e), vst = vdupq_n_f64(s * tot1);           \
+                    for (int j = 0; j < (NV); j++) vb1[j] = vfmaq_f64(vst, ve, vb1[j]);     \
+                }                                                                           \
+            }                                                                               \
+            if (c0 == 0) {                                                                  \
+                double g0_b[2 * NV], g1_b[2 * NV];                                          \
+                for (int j = 0; j < (NV); j++) {                                            \
+                    vst1q_f64(g0_b + j * 2, vmulq_f64(vld1q_f64(F0_loc + j * 2), vb0[j]));  \
+                    vst1q_f64(g1_b + j * 2, vmulq_f64(vld1q_f64(F1_loc + j * 2), vb1[j]));  \
+                }                                                                           \
+                double best0 = g0_b[0], best1 = g1_b[0];                                    \
+                int64_t dst0 = 0, dst1 = 0;                                                 \
+                for (int64_t k = 1; k < K; k++) {                                           \
+                    if (g0_b[k] > best0) { best0 = g0_b[k]; dst0 = k; }                     \
+                    if (g1_b[k] > best1) { best1 = g1_b[k]; dst1 = k; }                     \
+                }                                                                           \
+                D0[0] = (uint8_t)dst0; D1[0] = (uint8_t)dst1;                               \
+                if (P0 != NULL) { P0[0] = best0; P1[0] = best1; }                           \
+            }                                                                               \
+        }                                                                                   \
+        return 0;                                                                           \
+    }
+    HAPLA_DEFINE_PAIR_S_DEC_NEON(1)
+    HAPLA_DEFINE_PAIR_S_DEC_NEON(2)
+    HAPLA_DEFINE_PAIR_S_DEC_NEON(3)
+    HAPLA_DEFINE_PAIR_S_DEC_NEON(4)
+    HAPLA_DEFINE_PAIR_S_DEC_NEON(5)
+    HAPLA_DEFINE_PAIR_S_DEC_NEON(6)
+    HAPLA_DEFINE_PAIR_S_DEC_NEON(7)
+    HAPLA_DEFINE_PAIR_S_DEC_NEON(8)
+    #endif
+
+    static inline int hapla_fb_pair_S_decode(
+        int var_mode, int full_F,
+        const double *HAPLA_RESTRICT S0, const double *HAPLA_RESTRICT S1,
+        const double *HAPLA_RESTRICT q, int64_t W, int64_t K, int64_t K_pad,
+        const double *HAPLA_RESTRICT se, const double *HAPLA_RESTRICT ss,
+        double *HAPLA_RESTRICT F_ckpt0, double *HAPLA_RESTRICT F_ckpt1,
+        double *HAPLA_RESTRICT S_ckpt0, double *HAPLA_RESTRICT S_ckpt1,
+        double *HAPLA_RESTRICT RI_ckpt0, double *HAPLA_RESTRICT RI_ckpt1,
+        double *HAPLA_RESTRICT F0_loc, double *HAPLA_RESTRICT F1_loc,
+        int32_t *HAPLA_RESTRICT rw0_full, int32_t *HAPLA_RESTRICT rw1_full,
+        double *HAPLA_RESTRICT ri0_full, double *HAPLA_RESTRICT ri1_full,
+        uint8_t *HAPLA_RESTRICT D0, uint8_t *HAPLA_RESTRICT D1,
+        double *HAPLA_RESTRICT P0, double *HAPLA_RESTRICT P1
+    ) {
+        #if HAPLA_AVX2_FMA
+        if (K >= 2 && K <= 16 && hapla_has_avx2_fma()) {
+            int nv = (int)((K + 3) >> 2);
+            if (nv == 1) return hapla_fb_pair_S_decode_avx2_v1(
+                var_mode, full_F, S0, S1, q, W, K, K_pad, se, ss, F_ckpt0, F_ckpt1, S_ckpt0, S_ckpt1,
+                RI_ckpt0, RI_ckpt1, F0_loc, F1_loc, rw0_full, rw1_full, ri0_full, ri1_full, D0, D1, P0, P1);
+            if (nv == 2) return hapla_fb_pair_S_decode_avx2_v2(
+                var_mode, full_F, S0, S1, q, W, K, K_pad, se, ss, F_ckpt0, F_ckpt1, S_ckpt0, S_ckpt1,
+                RI_ckpt0, RI_ckpt1, F0_loc, F1_loc, rw0_full, rw1_full, ri0_full, ri1_full, D0, D1, P0, P1);
+            if (nv == 3) return hapla_fb_pair_S_decode_avx2_v3(
+                var_mode, full_F, S0, S1, q, W, K, K_pad, se, ss, F_ckpt0, F_ckpt1, S_ckpt0, S_ckpt1,
+                RI_ckpt0, RI_ckpt1, F0_loc, F1_loc, rw0_full, rw1_full, ri0_full, ri1_full, D0, D1, P0, P1);
+            return hapla_fb_pair_S_decode_avx2_v4(
+                var_mode, full_F, S0, S1, q, W, K, K_pad, se, ss, F_ckpt0, F_ckpt1, S_ckpt0, S_ckpt1,
+                RI_ckpt0, RI_ckpt1, F0_loc, F1_loc, rw0_full, rw1_full, ri0_full, ri1_full, D0, D1, P0, P1);
+        }
+        #elif HAPLA_NEON
+        if (K >= 2 && K <= 16) {
+            int nv = (int)((K + 1) >> 1);
+            switch (nv) {
+                case 1: return hapla_fb_pair_S_decode_neon_v1(
+                    var_mode, full_F, S0, S1, q, W, K, K_pad, se, ss, F_ckpt0, F_ckpt1, S_ckpt0, S_ckpt1,
+                    RI_ckpt0, RI_ckpt1, F0_loc, F1_loc, rw0_full, rw1_full, ri0_full, ri1_full, D0, D1, P0, P1);
+                case 2: return hapla_fb_pair_S_decode_neon_v2(
+                    var_mode, full_F, S0, S1, q, W, K, K_pad, se, ss, F_ckpt0, F_ckpt1, S_ckpt0, S_ckpt1,
+                    RI_ckpt0, RI_ckpt1, F0_loc, F1_loc, rw0_full, rw1_full, ri0_full, ri1_full, D0, D1, P0, P1);
+                case 3: return hapla_fb_pair_S_decode_neon_v3(
+                    var_mode, full_F, S0, S1, q, W, K, K_pad, se, ss, F_ckpt0, F_ckpt1, S_ckpt0, S_ckpt1,
+                    RI_ckpt0, RI_ckpt1, F0_loc, F1_loc, rw0_full, rw1_full, ri0_full, ri1_full, D0, D1, P0, P1);
+                case 4: return hapla_fb_pair_S_decode_neon_v4(
+                    var_mode, full_F, S0, S1, q, W, K, K_pad, se, ss, F_ckpt0, F_ckpt1, S_ckpt0, S_ckpt1,
+                    RI_ckpt0, RI_ckpt1, F0_loc, F1_loc, rw0_full, rw1_full, ri0_full, ri1_full, D0, D1, P0, P1);
+                case 5: return hapla_fb_pair_S_decode_neon_v5(
+                    var_mode, full_F, S0, S1, q, W, K, K_pad, se, ss, F_ckpt0, F_ckpt1, S_ckpt0, S_ckpt1,
+                    RI_ckpt0, RI_ckpt1, F0_loc, F1_loc, rw0_full, rw1_full, ri0_full, ri1_full, D0, D1, P0, P1);
+                case 6: return hapla_fb_pair_S_decode_neon_v6(
+                    var_mode, full_F, S0, S1, q, W, K, K_pad, se, ss, F_ckpt0, F_ckpt1, S_ckpt0, S_ckpt1,
+                    RI_ckpt0, RI_ckpt1, F0_loc, F1_loc, rw0_full, rw1_full, ri0_full, ri1_full, D0, D1, P0, P1);
+                case 7: return hapla_fb_pair_S_decode_neon_v7(
+                    var_mode, full_F, S0, S1, q, W, K, K_pad, se, ss, F_ckpt0, F_ckpt1, S_ckpt0, S_ckpt1,
+                    RI_ckpt0, RI_ckpt1, F0_loc, F1_loc, rw0_full, rw1_full, ri0_full, ri1_full, D0, D1, P0, P1);
+                default: return hapla_fb_pair_S_decode_neon_v8(
+                    var_mode, full_F, S0, S1, q, W, K, K_pad, se, ss, F_ckpt0, F_ckpt1, S_ckpt0, S_ckpt1,
+                    RI_ckpt0, RI_ckpt1, F0_loc, F1_loc, rw0_full, rw1_full, ri0_full, ri1_full, D0, D1, P0, P1);
+            }
+        }
+        #endif
+        return hapla_fb_pair_S_decode_base(
+            var_mode, full_F, S0, S1, q, W, K, K_pad, se, ss, F_ckpt0, F_ckpt1, S_ckpt0, S_ckpt1,
+            RI_ckpt0, RI_ckpt1, F0_loc, F1_loc, rw0_full, rw1_full, ri0_full, ri1_full, D0, D1, P0, P1);
     }
     """
     f64 hapla_small_s(f64 a) noexcept nogil
@@ -7158,10 +12757,36 @@ cdef extern from *:
         f64* F0_loc, f64* F1_loc, u8* D0, u8* D1, f64* P0, f64* P1,
         f64* ll0_out, f64* ll1_out
     ) noexcept nogil
+    int hapla_fb_pair_posteriors(
+        int var_mode, const u8* z0, const u8* z1, const f64* scaled, const i64* c,
+        const u8* use, i64 beg, const f64* q, i64 W, i64 K, i64 K_pad,
+        const f64* se, const f64* ss,
+        f64* F_ckpt0, f64* F_ckpt1, f64* S_ckpt0, f64* S_ckpt1,
+        f64* CP_prev0, f64* CP_prev1, f64* RI_ckpt0, f64* RI_ckpt1,
+        f64* F0_loc, f64* F1_loc, f64* G0_loc, f64* G1_loc,
+        f64* G0_out, f64* G1_out, i64 G_stride,
+        f64* ll0_out, f64* ll1_out
+    ) noexcept nogil
+    int hapla_fb_pair_full(
+        int var_mode, const u8* z0, const u8* z1, const f64* scaled, const i64* c,
+        const u8* use, i64 beg, const f64* q, i64 W, i64 K, i64 K_pad,
+        const f64* se, const f64* ss,
+        f64* F0_full, f64* F1_full, f64* cp0_full, f64* cp1_full,
+        i32* rw0_full, i32* rw1_full, f64* ri0_full, f64* ri1_full,
+        f64* G0, f64* G1, f64* cq_out, u8* D0, u8* D1, f64* P0, f64* P1,
+        f64* ll0_out, f64* ll1_out
+    ) noexcept nogil
     void hapla_scatter_countP(
         const u8* Z, i64 Z_stride, i64 h0, i64 m, const u8* use, const i64* c,
         const f64* G_buf, i64 G_wstride, i64 K, i64 G_kstride,
         i64 g_w0, i64 w0, i64 w1, f64* countP
+    ) noexcept nogil
+    i64 hapla_refine_pair_full(
+        int var_mode, const u8* Z, i64 W_full, const f64* scaled, const i64* c,
+        const u8* use, i64 beg, i64 W, const f64* q, i64 K, i64 K_pad, f64 lamin,
+        const f64* se, const f64* ss, i64 h_start, i64 N, i64 T_h, i64 nt,
+        f64* F_full, f64* CP_full, i32* RW_full, f64* RI_full,
+        f64* G_tile, u8* pair_ok, f64* countP, f64* countQ, f64* ll_sub
     ) noexcept nogil
     i64 hapla_refine_pair_bwd_scatter(
         int var_mode, const u8* Z, i64 W_full, const f64* scaled, const i64* c,
@@ -7176,19 +12801,14 @@ cdef extern from *:
         const u8* z, const f64* scaled, const i64* c, const u8* use,
         i64 beg, i64 W, i64 K, i64 K_pad, f64* S, f64* shift_sum_out, f64* span_out
     ) noexcept nogil
-    int hapla_viterbi_pair_dispatch(
-        const u8* z0, const u8* z1, const f64* table, const i64* c, const u8* use,
-        i64 beg, const f64* q, u8* D0, u8* D1, u8* prev0, u8* prev1,
-        i64 W, i64 K, const f64* step_a, const f64* step_ls
-    ) noexcept nogil
-    int hapla_viterbi_dispatch(
-        const f64* E, const u8* z, const f64* table, const i64* c,
-        const u8* use, i64 beg, const f64* q, u8* D_out, u8* prev,
-        i64 W, i64 K, f64 alpha, const f64* step_a, const f64* step_ls
-    ) noexcept nogil
     int hapla_map_fwd_pair_dispatch(
         const u8* z0, const u8* z1, const f64* p, const i64* c, const u8* use,
         const f64* q, const f64* se, const f64* ss, i64 W, i64 K,
+        f64* ll0_out, f64* ll1_out
+    ) noexcept nogil
+    int hapla_map_fwd_batch_pair_dispatch(
+        int B, const u8* z0, const u8* z1, const f64* p, const i64* c, const u8* use,
+        const f64* q, const f64* se, const f64* ss, i64 step_stride, i64 W, i64 K,
         f64* ll0_out, f64* ll1_out
     ) noexcept nogil
     int hapla_map_fwd_batch_dispatch(
@@ -7202,7 +12822,7 @@ cdef extern from *:
     size_t hapla_fmt_u8_cols(
         const u8* row, i64 w0, i64 w1, i64 W, u8* buf
     ) noexcept nogil
-    int hapla_fmt_f64_val(f64 x, u8* buf, size_t* pos) noexcept nogil
+    size_t hapla_fmt_f64_val(f64 x, u8* buf, size_t pos) noexcept nogil
     int hapla_fmt_f64_rows(
         const f64* P, i64 r0, i64 r1, i64 W, u8* buf, size_t* out_len
     ) noexcept nogil
@@ -7213,11 +12833,60 @@ cdef extern from *:
         const u8* z, const u8* d, const u8* use, const i64* c, const f64* table,
         i64 beg, i64 W, i64 K, i64 L,
         f64* x_buf, f64* fft_re, f64* fft_im, const f64* tw_re, const f64* tw_im,
-        i64 tw_n, f64* num_h, f64* den_h
+        f64* num_h, f64* den_h
     ) noexcept nogil
-    i64 hapla_phase_correct_pair(
-        u8* d0, u8* d1, f64* l0, f64* l1, i64 beg, i64 end, i64 dist
+    int hapla_scatter_votes(
+        const void* idx_ptr, int idx_bytes, i64 H_total, i64 h_glob, i64 m,
+        const i64* ptr, const f64* G_buf, i64 G_wstride, i64 K, i64 G_kstride,
+        i64 g_w0, i64 w0, i64 w1, f64* votes
     ) noexcept nogil
+    i64 hapla_match_collect_full(
+        int var_mode, const u8* Z, i64 W_full, const f64* scaled, const i64* c,
+        const u8* use, i64 beg, i64 W, const f64* q, i64 K, i64 K_pad, f64 lamin,
+        const f64* se, const f64* ss, i64 h_glob, i64 h_start, i64 N, i64 T_h, i64 nt,
+        f64* F_full, i32* RW_full, f64* RI_full, f64* G_tile, u8* pair_ok,
+        const void* idx_ptr, int idx_bytes, i64 H_total, const i64* ptr, f64* votes
+    ) noexcept nogil
+    int hapla_match_collect_bwd_scatter(
+        int var_mode, const u8* Z, i64 W_full, const f64* scaled, const i64* c,
+        const u8* use, i64 beg, i64 W, const f64* q, i64 K, i64 K_pad,
+        const f64* se, const f64* ss, i64 h_glob, i64 h0, i64 m, i64 n_chk,
+        i64 W_CHUNK, i64 G_wstride, i64 nt,
+        const f64* F_ckpt, const f64* S_ckpt, const f64* CP_prev, const f64* RI_ckpt,
+        f64* B_state, f64* F_loc, f64* G_chunk, const f64* G_fb,
+        u8* pair_ok, const i64* fail_map,
+        const void* idx_ptr, int idx_bytes, i64 H_total, const i64* ptr, f64* votes
+    ) noexcept nogil
+    int hapla_match_pair_emit(
+        const u8* z0, const u8* z1, const i64* c, const u8* use,
+        const f64* p, const f64* table, const f64* scaled, const f64* prior_tab,
+        const f64* x, const f64* lx, const f64* lx2, const f64* inv_x,
+        int all_x_pos, int can_sqrt_x, f64 ew, i64 K, i64 K_pad,
+        const void* idx0_ptr, const void* idx1_ptr, int idx_bytes, i64 idx_stride,
+        const i64* ptr, const f64* votes,
+        f64* out0, f64* out1, i64 W, int has_zero, f64 max_span
+    ) noexcept nogil
+    int hapla_match_emit_block(
+        const u8* Z, i64 W_full, i64 beg, i64 W,
+        i64 w0, i64 w1, i64 n_samp, i64 h_glob,
+        const i64* c, const u8* use,
+        const f64* p, const f64* table, const f64* scaled, const f64* prior_tab,
+        const f64* x, const f64* lx, const f64* lx2, const f64* inv_x,
+        int all_x_pos, int can_sqrt_x, f64 ew, i64 K, i64 K_pad,
+        const u8* ix_base, int idx_bytes, i64 H_total,
+        const i64* ptr, const f64* votes,
+        const u8* pair_mode, const f64* pair_span, const f64* pair_thresh,
+        u8* need_retry, f64* G, int has_zero
+    ) noexcept nogil
+    int hapla_fb_pair_S_decode(
+        int var_mode, int full_F, const f64* S0, const f64* S1, const f64* q,
+        i64 W, i64 K, i64 K_pad, const f64* se, const f64* ss,
+        f64* F_ckpt0, f64* F_ckpt1, f64* S_ckpt0, f64* S_ckpt1,
+        f64* RI_ckpt0, f64* RI_ckpt1, f64* F0_loc, f64* F1_loc,
+        i32* rw0_full, i32* rw1_full, f64* ri0_full, f64* ri1_full,
+        u8* D0, u8* D1, f64* P0, f64* P1
+    ) noexcept nogil
+    void hapla_store_u8_relaxed(u8* p, u8 v) noexcept nogil
 
 
 hapla_simd_caps()
@@ -7504,6 +13173,8 @@ def emissionTable(
         int bad = 0
     if W < 1 or not 1 <= K <= 255 or c[0] != 0 or c[W] * K != P.shape[0]:
         raise ValueError("Invalid emission table dimensions")
+    if not isfinite(ew) or ew <= 0.0:
+        raise ValueError("Emission weight must be finite and positive")
     counts = np.diff(c)
     if np.any((counts < 0) | (counts > 255)):
         raise ValueError("Emission tables require 0..255 clusters per window")
@@ -7538,6 +13209,8 @@ def emissionTable(
 ### Scale an array in-place in parallel
 def scaleValues(f64[::1] x, f64 factor):
     cdef Py_ssize_t n = x.shape[0], i
+    if not isfinite(factor) or factor <= 0.0:
+        raise ValueError("Scale factor must be finite and positive")
     if factor == 1.0 or n == 0:
         return
     for i in prange(n, nogil=True, schedule="static", use_threads_if=n >= 32768):
@@ -7627,6 +13300,7 @@ def emissions(
     Py_ssize_t K,
     Py_ssize_t beg,
     Py_ssize_t end,
+    f64[:, :, ::1] E = None,
 ):
     cdef:
         Py_ssize_t N = Z.shape[0], W = Z.shape[1], i, w, k, off, z
@@ -7640,7 +13314,10 @@ def emissions(
         or table.shape[0] != c[W] * K
     ):
         raise ValueError("Emission metadata dimensions differ")
-    cdef f64[:, :, ::1] E = np.empty((N, end - beg, K))
+    if E is None:
+        E = np.empty((N, end - beg, K))
+    elif E.shape[0] != N or E.shape[1] != end - beg or E.shape[2] != K:
+        raise ValueError("Invalid emission buffer dimensions")
     for i in prange(N, nogil=True, schedule="static"):
         for w in range(beg, end):
             z = Z[i, w]
@@ -7698,21 +13375,6 @@ def _stepProb(dist, f64 alpha, Py_ssize_t W):
         pos = a1[a1 > 0]
         amin = float(pos.min()) if len(pos) else 1.0
         return d, step_e, step_s, has_zero, amin
-
-
-### Precompute distance-scaled log-transition tables (W,) for Viterbi
-def _stepLog(dist, f64 alpha, Py_ssize_t W):
-    if dist is None:
-        return None, None
-    d = np.asarray(dist, dtype=np.float64)
-    if d.shape != (W,) or not np.isfinite(d).all() or np.any(d < 0):
-        raise ValueError("Genetic distances must be finite, nonnegative, and match the windows")
-    with np.errstate(over="ignore", divide="ignore"):
-        step_a = np.ascontiguousarray(d * alpha)
-        if not np.isfinite(step_a).all():
-            raise ValueError("Time times genetic distance must be finite")
-        step_ls = np.ascontiguousarray(np.log(-np.expm1(-step_a)))
-        return step_a, step_ls
 
 
 ### Decide whether probability-space recursion needs logarithmic fallback
@@ -7791,54 +13453,8 @@ cdef inline int _scaleRow(
     return 0
 
 
-### Rescale dense emissions once per haplotype, compacting zero-prior states
+### Scale dense or indexed emissions and compact zero-prior states
 cdef int _prepare(
-    const f64* E,
-    f64* S,
-    f64* shift_sum_out,
-    f64* lsq_out,
-    const f64* q,
-    u8* act,
-    f64* q_act,
-    Py_ssize_t* ka_out,
-    Py_ssize_t W,
-    Py_ssize_t K,
-    f64 lamin,
-    bint has_zero,
-) noexcept nogil:
-    cdef:
-        Py_ssize_t w, k, j, Ka
-        f64 value, span = 0, qm = 1, shift_sum = 0, lsq
-        const f64* ew
-    Ka = _activeStates(q, K, act, q_act, &qm)
-    ka_out[0] = Ka
-    if Ka == 0:
-        return -1
-    lsq = log(qm) + lamin
-    lsq_out[0] = lsq
-    if Ka == 1:
-        j = act[0]
-        for w in range(W):
-            ew = E + w * K
-            for k in range(K):
-                value = ew[k]
-                if value != value or value == INFINITY:
-                    return -1
-            value = ew[j]
-            if value == -INFINITY:
-                return -1
-            shift_sum += value
-        shift_sum_out[0] = shift_sum
-        return 0
-    for w in range(W):
-        if _scaleRow(E + w * K, S + w * Ka, act, K, Ka, &shift_sum, &span) < 0:
-            return -1
-    shift_sum_out[0] = shift_sum
-    return _needsLog(lsq, span, has_zero)
-
-
-### Gather scaled values directly from scaleTable or log emission table without an E cube
-cdef int _prepareFromTables(
     const f64* E,
     f64* S,
     f64* shift_sum_out,
@@ -7859,7 +13475,7 @@ cdef int _prepareFromTables(
     bint has_zero,
 ) noexcept nogil:
     cdef:
-        Py_ssize_t w, k, j, a, Ka
+        Py_ssize_t w, k, a, Ka, K_pad = (K + 3) & ~3
         f64 qm = 1, span = 0, value, shift_sum = 0, lsq
         const f64* row
         f64* sw
@@ -7869,47 +13485,40 @@ cdef int _prepareFromTables(
         return -1
     lsq = log(qm) + lamin
     lsq_out[0] = lsq
-    cdef Py_ssize_t K_pad = (K + 3) & ~3
     if Ka == K and scaled != NULL:
         if hapla_gather_scaled(z, scaled, c, use, beg, W, K, K_pad, S, &shift_sum, &span) < 0:
             return -1
         shift_sum_out[0] = shift_sum
         return _needsLog(lsq, span, has_zero)
-    if E != NULL:
-        return _prepare(E, S, shift_sum_out, lsq_out, q, act, q_act, ka_out, W, K, lamin, has_zero)
-    if Ka == 1:
-        j = act[0]
-        for w in range(W):
-            a = beg + w
-            if use[a] and z[a] != 255:
-                if z[a] >= c[a + 1] - c[a]:
-                    return -1
-                row = table + (c[a] + z[a]) * K
-                for k in range(K):
-                    value = row[k]
-                    if value != value or value == INFINITY:
-                        return -1
-                value = row[j]
-                if value == -INFINITY:
-                    return -1
-                shift_sum += value
-        shift_sum_out[0] = shift_sum
-        return 0
+
+    # Dense emissions are already in window order. Missing labels are neutral
     for w in range(W):
-        a = beg + w
         sw = S + w * Ka
-        if use[a] and z[a] != 255:
+        if E != NULL:
+            row = E + w * K
+        else:
+            a = beg + w
+            if not use[a] or z[a] == 255:
+                for k in range(Ka):
+                    sw[k] = 1.0
+                continue
             if z[a] >= c[a + 1] - c[a]:
                 return -1
-            if _scaleRow(
-                table + (c[a] + z[a]) * K, sw, act, K, Ka, &shift_sum, &span
-            ) < 0:
+            row = table + (c[a] + z[a]) * K
+
+        # A single active ancestry only needs the log likelihood
+        if Ka == 1:
+            for k in range(K):
+                value = row[k]
+                if value != value or value == INFINITY:
+                    return -1
+            if row[act[0]] == -INFINITY:
                 return -1
-        else:
-            for j in range(Ka):
-                sw[j] = 1.0
+            shift_sum += row[act[0]]
+        elif _scaleRow(row, sw, act, K, Ka, &shift_sum, &span) < 0:
+            return -1
     shift_sum_out[0] = shift_sum
-    return _needsLog(lsq, span, has_zero)
+    return 0 if Ka == 1 else _needsLog(lsq, span, has_zero)
 
 
 ### Materialize one haplotype's log emissions into scratch for rare log fallback
@@ -8091,17 +13700,6 @@ cdef inline void _argmaxDecode(
             P_out[w] = best
 
 
-### Compute per-thread F scratch length covering both checkpointed AVX2 lazy FB and full fallback
-cdef inline Py_ssize_t _lazyFSize(Py_ssize_t W, Py_ssize_t K) noexcept nogil:
-    cdef:
-        Py_ssize_t K_pad = (K + 3) & ~3
-        Py_ssize_t w_loc = 512 if W > 512 else W
-        Py_ssize_t n_chk = (W + 511) // 512 if W > 512 else 0
-        Py_ssize_t ckpt = (w_loc + n_chk) * K_pad + n_chk
-        Py_ssize_t full = W * K
-    return ckpt if ckpt > full else full
-
-
 ### Run single-rate forward/backward for one haplotype in either probability or log space
 cdef int _runHaplotype(
     const f64* E_row,
@@ -8151,7 +13749,7 @@ cdef int _runHaplotype(
         f64* c_dst
         bint score_only = G_out == NULL and D_out == NULL
         bint compact, fallback = False
-    mode = _prepareFromTables(
+    mode = _prepare(
         E_row, S_buf, &shift_sum, &lsq, q_row, act, q_act, &Ka,
         z_row, scaled, table, c, use, beg, W, K, lamin, has_zero,
     )
@@ -8311,7 +13909,7 @@ cdef _posterior(
         f64[:, ::1] P = (np.empty((N, W)) if confidence else np.empty((0, 0))) if decode else None
         f64[:, ::1] C = np.zeros((N, K)) if resets else np.empty((0, 0))
         f64[::1] ll = np.empty(N)
-        f64[:, ::1] F = np.empty((nt, W * K if score else _lazyFSize(W, K)))
+        f64[:, ::1] F = np.empty((nt, W * K + 3))
         f64[:, ::1] S = np.empty((nt, W * K))
         f64[:, ::1] g_thr = None if score else np.empty((nt, W * K))
         f64[:, ::1] shift = np.empty((nt, W))
@@ -8386,8 +13984,159 @@ def posteriorDecode(
     return _posterior(E, Q, alpha, False, False, True, confidence, dist, cache)
 
 
+### Compare straight and crossed haplotypes at each window boundary
+cdef Py_ssize_t _switches(
+    f64* A, const f64* q, const f64* se, const f64* ss,
+    Py_ssize_t W, Py_ssize_t K, f64* buf, u8* flip,
+) noexcept nogil:
+    cdef:
+        Py_ssize_t w, k, j, ja, Ka, peak = 0, count = 0
+        # Two scaled emission rows per window and both forward chains
+        f64* B = A + W * K
+        u8[255] act
+        f64[255] q_act, r, c
+        f64 qm = 1.0
+        f64* a
+        f64* b
+        f64* F
+        const f64* x
+        const f64* y
+        f64* g
+        f64* z
+        f64 e, s, u, v, aa, ab, ba, bb, ratio, best = 1.0
+        f64 shift = 0.0, span = 0.0
+
+    Ka = _activeStates(q, K, act, q_act, &qm)
+    if Ka <= 1:
+        return 0
+    a = buf
+    b = a + W * Ka
+    F = b + W * Ka
+    x = q_act
+    y = q_act
+
+    # Forward probabilities for both haplotypes
+    for w in range(W):
+        j = w * K
+        ja = w * Ka
+        g = F + 2 * ja
+        z = g + Ka
+        if (
+            _scaleRow(A + j, a + ja, act, K, Ka, &shift, &span) < 0
+            or _scaleRow(B + j, b + ja, act, K, Ka, &shift, &span) < 0
+        ):
+            return -1
+        e, s = se[w], ss[w]
+        u = v = 0.0
+        for k in range(Ka):
+            g[k] = (e * x[k] + s * q_act[k]) * a[ja + k]
+            z[k] = (e * y[k] + s * q_act[k]) * b[ja + k]
+            u += g[k]
+            v += z[k]
+        if not (u > 0.0 and v > 0.0):
+            return -1
+        for k in range(Ka):
+            g[k] /= u
+            z[k] /= v
+        x, y = g, z
+
+    # Join the forward and backward chains in both orders
+    for k in range(Ka):
+        r[k] = c[k] = 1.0
+    for w in range(W - 1, 0, -1):
+        ja = w * Ka
+        g = F + 2 * (ja - Ka)
+        z = g + Ka
+        e, s = se[w], ss[w]
+        u = v = 0.0
+        for k in range(Ka):
+            r[k] *= a[ja + k]
+            c[k] *= b[ja + k]
+            u += q_act[k] * r[k]
+            v += q_act[k] * c[k]
+        if not (u > 0.0 and v > 0.0):
+            return -1
+        aa = ab = ba = bb = 0.0
+        for k in range(Ka):
+            r[k] = s + e * r[k] / u
+            c[k] = s + e * c[k] / v
+            aa += g[k] * r[k]
+            ab += g[k] * c[k]
+            ba += z[k] * r[k]
+            bb += z[k] * c[k]
+        if not (aa * bb > 0.0):
+            return -1
+        ratio = (ab * ba) / (aa * bb)
+        if not isfinite(ratio):
+            return -1
+
+        # Keep the leftmost peak in each run favoring a switch
+        if ratio >= best * (1.0 - 1e-12):
+            best, peak = ratio, w
+        if ratio <= 1.0 + 1e-12 or w == 1:
+            if best > 10.0:
+                flip[peak] = 1
+                count += 1
+            best = 1.0
+
+    # Apply switches only after the full scan succeeds
+    if not count:
+        return 0
+    for w in range(1, W):
+        flip[w] ^= flip[w - 1]
+        if flip[w]:
+            for j in range(w * K, (w + 1) * K):
+                A[j], B[j] = B[j], A[j]
+    return count
+
+
+### Decode in place and restore input haplotype order
+def phaseDecode(f64[:, :, ::1] E, Q, alpha, dist=None, bint confidence=False):
+    cdef:
+        Py_ssize_t N = E.shape[0] // 2, W = E.shape[1], K = E.shape[2]
+        Py_ssize_t nt = min(N, omp.omp_get_max_threads()), i, t, w, h, n, count = 0
+    if not N or E.shape[0] % 2 or not W or not 1 <= K <= 255:
+        raise ValueError("Phase correction requires paired haplotypes and 1..255 ancestries")
+    Q, rate = _checkQA(Q, N, K, alpha)
+    if dist is None:
+        se, ss = np.full(W, exp(-rate)), np.full(W, -expm1(-rate))
+    else:
+        _, se, ss, _, _ = _stepProb(dist, rate, W)
+    cdef:
+        const f64[::1] e = se, s = ss
+        const f64[:, ::1] q = Q
+        f64[:, ::1] buf = np.empty((nt, 4 * W * K))
+        u8[:, ::1] flip = np.zeros((N, W), np.uint8)
+        u8[:, ::1] D
+        f64[:, ::1] P
+    for i in prange(N, nogil=True, schedule="static", num_threads=nt):
+        t = threadid()
+        n = _switches(
+            &E[2 * i, 0, 0], &q[i, 0], &e[0], &s[0], W, K, &buf[t, 0], &flip[i, 0],
+        )
+        # Fall back to the original chain if scaled messages lose support
+        if n < 0:
+            memset(&flip[i, 0], 0, W)
+        else:
+            count += n
+    buf = None
+
+    # Decode with the same HMM and undo the swaps for both output files
+    d, p, _ = posteriorDecode(E, Q.repeat(2, axis=0), rate, confidence, dist)
+    if count:
+        D, P = d, p
+        for i in prange(N, nogil=True, schedule="static", num_threads=nt):
+            h = 2 * i
+            for w in range(W):
+                if flip[i, w]:
+                    D[h, w], D[h + 1, w] = D[h + 1, w], D[h, w]
+                    if confidence:
+                        P[h, w], P[h + 1, w] = P[h + 1, w], P[h, w]
+    return d, p, count
+
+
 ### Grow a flat scratch buffer in work only when needed and return a reshaped view
-cdef _growBuf(dict work, str name, tuple shape, dtype=np.float64, bint zero=False):
+cdef _growBuf(work, str name, tuple shape, dtype=np.float64, bint zero=False):
     cdef Py_ssize_t need = 1, dim
     for dim in shape:
         need *= dim
@@ -8416,6 +14165,95 @@ cdef inline bint _pairEligible(const f64* q, Py_ssize_t K, f64 lamin) noexcept n
     return (log(qm) + lamin) >= -160.0
 
 
+cdef tuple _FULL_KEYS = (
+    "F_full", "CP_full", "RW_full", "RI_full", "G_tile", "F_full_d", "rw_full_d", "ri_full_d",
+)
+cdef tuple _CKPT_KEYS = (
+    "F_ckpt", "S_ckpt", "CP_prev", "RI_ckpt", "B_state", "CA_state", "LL_tile",
+    "C_tile", "fail_map", "F_loc", "G_chunk",
+    "F_ck_d", "S_ck_d", "CP_ck_d", "RI_ck_d", "F_loc_d", "G_loc_d",
+)
+cdef tuple _FB_KEYS = ("F", "S", "g", "scale", "cpost", "rescw", "rescinv", "shift", "tmp", "G_fb")
+cdef frozenset _SCRATCH_KEYS = frozenset(_FULL_KEYS + _CKPT_KEYS + _FB_KEYS)
+
+
+cdef inline void _dropKeys(work, tuple keys):
+    if work is not None:
+        for key in keys:
+            work.pop(key, None)
+
+
+cdef inline void _trimKeys(work, tuple keys):
+    if work is None or not hasattr(work, "budget"):
+        return
+    cdef Py_ssize_t lim = work.budget, used = 0
+    if lim <= 0:
+        _dropKeys(work, keys)
+        return
+    for arr in work.values():
+        used += arr.nbytes
+    if used > lim:
+        _dropKeys(work, keys)
+
+
+cdef inline void _dropIfOver(work, Py_ssize_t extra_bytes, tuple keys):
+    if work is None or not hasattr(work, "budget"):
+        return
+    cdef Py_ssize_t lim = work.budget, used = extra_bytes
+    if lim <= 0:
+        _dropKeys(work, keys)
+        return
+    for arr in work.values():
+        used += arr.nbytes
+    if used > lim:
+        _dropKeys(work, keys)
+
+
+cdef Py_ssize_t _fullFAvail(work, dict need, Py_ssize_t extra_cap):
+    if work is None or not hasattr(work, "budget"):
+        return extra_cap
+    cdef Py_ssize_t lim = work.budget
+    if lim <= 0:
+        return -1
+    cdef Py_ssize_t used = 0, cur, rem
+    for key, arr in work.items():
+        if key not in need and key not in _SCRATCH_KEYS:
+            used += arr.nbytes
+    for key, sz in need.items():
+        arr = work.get(key)
+        cur = arr.nbytes if arr is not None else 0
+        used += cur if cur > sz else sz
+    if used > lim:
+        return -1
+    rem = lim - used
+    return rem if rem < extra_cap else extra_cap
+
+
+cdef Py_ssize_t _fullFTileCap(
+    work, dict need, str g_key, Py_ssize_t min_g, Py_ssize_t max_g
+):
+    if work is None or not hasattr(work, "budget"):
+        return max_g
+    cdef Py_ssize_t lim = work.budget
+    if lim <= 0:
+        return -1
+    cdef Py_ssize_t used = 0, cur, cur_g = 0, avail, req_g
+    for key, arr in work.items():
+        if key == g_key:
+            cur_g = arr.nbytes
+        elif key not in need and key not in _SCRATCH_KEYS:
+            used += arr.nbytes
+    for key, sz in need.items():
+        arr = work.get(key)
+        cur = arr.nbytes if arr is not None else 0
+        used += cur if cur > sz else sz
+    avail = lim - used
+    req_g = min_g if min_g > cur_g else cur_g
+    if avail < req_g:
+        return -1
+    return avail if avail < max_g else max_g
+
+
 ### Fused zero-E tiled HMM E-step + sequential countP/countQ accumulation
 def refineRegion(
     const u8[:, ::1] Z,
@@ -8432,7 +14270,7 @@ def refineRegion(
     f64[::1] countP,
     f64[:, ::1] countQ_sub,
     f64[::1] ll_sub,
-    dict work = None,
+    work = None,
 ):
     cdef:
         Py_ssize_t N = Z.shape[0], W_full = Z.shape[1], W = end - beg
@@ -8477,6 +14315,7 @@ def refineRegion(
         Py_ssize_t G_wstride = W_CHUNK + max(1, 8 // K_pad)
         Py_ssize_t blk, blk_cur, failed_blk, c0_w, c1_w, L_chk, n_sub, sb
         int bad = 0, rc
+        bint used_fb = False
         const f64* scaled_ptr = (
             &scaled[0, 0] if scaled_arr is not None and scaled.shape[0] else NULL
         )
@@ -8486,6 +14325,8 @@ def refineRegion(
         const f64* pair_se = se_ptr if var_mode else &exp_e
         const f64* pair_ss = ss_ptr if var_mode else &exp_s
         Py_ssize_t h_idx, s_idx, m_pair, n_fail, old_fail, fi, lw
+        Py_ssize_t nt_pair = min(n_samp, nt), nt_fb, fb_need
+        Py_ssize_t h_cur, fail_h0, g_cap, min_g, pair_cap, thr_bytes
         f64 v0, v1
         f64* c_row
 
@@ -8511,6 +14352,10 @@ def refineRegion(
         u8[::1] pair_ok
         i64[::1] fail_map
         f64[:, ::1] F_loc
+        f64[:, ::1] F_full
+        f64[:, ::1] CP_full
+        i32[:, ::1] RW_full
+        f64[:, ::1] RI_full
         f64[:, :, ::1] G_chunk
         f64[:, :, ::1] G_fb = None
 
@@ -8541,39 +14386,51 @@ def refineRegion(
                 if pair_ok[s_idx] == 0:
                     n_fail += 1
             if n_fail:
-                F = _growBuf(work, "F", (nt, W * K))
-                S = _growBuf(work, "S", (nt, W * K))
-                shift = _growBuf(work, "shift", (nt, W))
-                tmp = _growBuf(work, "tmp", (nt, 3 * K))
-                for s_idx in prange(n_samp, nogil=True, schedule="static", num_threads=min(n_samp, nt)):
+                fail_map = _growBuf(work, "fail_map", (n_fail,), np.int64)
+                fi = 0
+                for s_idx in range(n_samp):
                     if pair_ok[s_idx] == 0:
-                        t = threadid()
-                        h_idx = 2 * s_idx
-                        v0 = 0.0
-                        v1 = 0.0
-                        if (
-                            _runHaplotype(
-                                NULL, &Z[h_idx, 0], scaled_ptr, table_ptr, &c[0], &use[0], beg,
-                                &q[s_idx, 0], W, K, rate, exp_e, exp_s, lamin, has_zero,
-                                dist_ptr, se_ptr, ss_ptr,
-                                &S[t, 0], &F[t, 0], NULL, NULL, NULL, NULL, NULL,
-                                &shift[t, 0], &tmp[t, 0],
-                                NULL, NULL, NULL, NULL, &v0,
-                            ) < 0
-                            or _runHaplotype(
-                                NULL, &Z[h_idx + 1, 0], scaled_ptr, table_ptr, &c[0], &use[0], beg,
-                                &q[s_idx, 0], W, K, rate, exp_e, exp_s, lamin, has_zero,
-                                dist_ptr, se_ptr, ss_ptr,
-                                &S[t, 0], &F[t, 0], NULL, NULL, NULL, NULL, NULL,
-                                &shift[t, 0], &tmp[t, 0],
-                                NULL, NULL, NULL, NULL, &v1,
-                            ) < 0
-                        ):
-                            bad |= 1
-                        else:
-                            ll_sub[h_idx] += v0
-                            ll_sub[h_idx + 1] += v1
+                        fail_map[fi] = s_idx
+                        fi += 1
+                nt_fb = min(n_fail, nt_pair)
+                fb_need = nt_fb * ((2 * W * K + W + 3 * K) * 8)
+                _dropIfOver(work, fb_need, _FULL_KEYS + _CKPT_KEYS)
+                F = _growBuf(work, "F", (nt_fb, W * K))
+                S = _growBuf(work, "S", (nt_fb, W * K))
+                shift = _growBuf(work, "shift", (nt_fb, W))
+                tmp = _growBuf(work, "tmp", (nt_fb, 3 * K))
+                for fi in prange(n_fail, nogil=True, schedule="static", num_threads=nt_fb):
+                    t = threadid()
+                    s_idx = fail_map[fi]
+                    h_idx = 2 * s_idx
+                    v0 = 0.0
+                    v1 = 0.0
+                    if (
+                        _runHaplotype(
+                            NULL, &Z[h_idx, 0], scaled_ptr, table_ptr, &c[0], &use[0], beg,
+                            &q[s_idx, 0], W, K, rate, exp_e, exp_s, lamin, has_zero,
+                            dist_ptr, se_ptr, ss_ptr,
+                            &S[t, 0], &F[t, 0], NULL, NULL, NULL, NULL, NULL,
+                            &shift[t, 0], &tmp[t, 0],
+                            NULL, NULL, NULL, NULL, &v0,
+                        ) < 0
+                        or _runHaplotype(
+                            NULL, &Z[h_idx + 1, 0], scaled_ptr, table_ptr, &c[0], &use[0], beg,
+                            &q[s_idx, 0], W, K, rate, exp_e, exp_s, lamin, has_zero,
+                            dist_ptr, se_ptr, ss_ptr,
+                            &S[t, 0], &F[t, 0], NULL, NULL, NULL, NULL, NULL,
+                            &shift[t, 0], &tmp[t, 0],
+                            NULL, NULL, NULL, NULL, &v1,
+                        ) < 0
+                    ):
+                        bad |= 1
+                    else:
+                        ll_sub[h_idx] += v0
+                        ll_sub[h_idx + 1] += v1
+                _trimKeys(work, _FB_KEYS)
         else:
+            _dropKeys(work, _FULL_KEYS)
+            _dropKeys(work, _CKPT_KEYS)
             F = _growBuf(work, "F", (nt, W * K))
             S = _growBuf(work, "S", (nt, W * K))
             shift = _growBuf(work, "shift", (nt, W))
@@ -8593,191 +14450,317 @@ def refineRegion(
                 else:
                     ll_sub[h_idx] += v0
     elif use_pair:
-        # Keep G_chunk inside L3 (~8 MiB) while streaming large haplotype tiles across countP
-        tile_cap = max(2 * nt, (8 * 1024 * 1024) // max(1, W_CHUNK * K_pad * 8))
-        tile_cap = (tile_cap // 2) * 2
-        T_h = min(N, max(2, tile_cap))
-        F_ckpt = _growBuf(work, "F_ckpt", (T_h, n_chk, K_pad))
-        S_ckpt = _growBuf(work, "S_ckpt", (T_h, n_chk))
-        CP_prev = _growBuf(work, "CP_prev", (T_h, n_chk))
-        RI_ckpt = _growBuf(work, "RI_ckpt", (T_h, n_chk))
-        B_state = _growBuf(work, "B_state", (T_h, K_pad))
-        CA_state = _growBuf(work, "CA_state", (T_h, K_pad))
-        LL_tile = _growBuf(work, "LL_tile", (T_h,))
-        C_tile = _growBuf(work, "C_tile", (T_h, K))
-        pair_ok = _growBuf(work, "pair_ok", (T_h // 2,), np.uint8)
-        fail_map = _growBuf(work, "fail_map", (T_h // 2,), np.int64)
-        F_loc = _growBuf(work, "F_loc", (nt, 2 * W_CHUNK * K_pad))
-        G_chunk = _growBuf(work, "G_chunk", (T_h, G_wstride, K_pad))
-        for h0 in range(0, N, T_h):
-            m = min(T_h, N - h0)
-            m_pair = m // 2
-            for s_idx in prange(m_pair, nogil=True, schedule="static", num_threads=min(m_pair, nt)):
-                r = 2 * s_idx
-                h_idx = h0 + r
-                memset(&C_tile[r, 0], 0, <size_t>(2 * K) * sizeof(f64))
-                memset(&CA_state[r, 0], 0, <size_t>(2 * K_pad) * sizeof(f64))
-                rc = -1
-                if _pairEligible(&q[h_idx >> 1, 0], K, lamin):
-                    rc = hapla_fb_pair_fwd(
-                        var_mode, &Z[h_idx, 0], &Z[h_idx + 1, 0], scaled_ptr, &c[0], &use[0], beg,
-                        &q[h_idx >> 1, 0], W, K, K_pad, pair_se, pair_ss,
-                        &F_ckpt[r, 0, 0], &F_ckpt[r + 1, 0, 0],
-                        &S_ckpt[r, 0], &S_ckpt[r + 1, 0],
-                        &CP_prev[r, 0], &CP_prev[r + 1, 0],
-                        &RI_ckpt[r, 0], &RI_ckpt[r + 1, 0],
-                        &B_state[r, 0], &B_state[r + 1, 0],
-                        &LL_tile[r], &LL_tile[r + 1],
-                    )
-                pair_ok[s_idx] = 1 if rc == 0 else 0
-            n_fail = 0
-            for s_idx in range(m_pair):
-                if pair_ok[s_idx] == 0:
-                    fail_map[s_idx] = n_fail
-                    n_fail += 1
-                else:
-                    fail_map[s_idx] = -1
-            if n_fail:
-                F = _growBuf(work, "F", (nt, _lazyFSize(W, K)))
-                S = _growBuf(work, "S", (nt, W * K))
-                g_thr = _growBuf(work, "g", (nt, W * K))
-                scale = _growBuf(work, "scale", (nt, W))
-                c_post = _growBuf(work, "cpost", (nt, W))
-                resc_w = _growBuf(work, "rescw", (nt, W), np.int64)
-                resc_inv = _growBuf(work, "rescinv", (nt, W))
-                shift = _growBuf(work, "shift", (nt, W))
-                tmp = _growBuf(work, "tmp", (nt, 3 * K))
-                G_fb = _growBuf(work, "G_fb", (2 * n_fail, W, K))
-                for s_idx in prange(m_pair, nogil=True, schedule="static", num_threads=min(m_pair, nt)):
-                    if pair_ok[s_idx] == 0:
-                        t = threadid()
-                        r = 2 * s_idx
-                        h_idx = h0 + r
-                        fi = 2 * fail_map[s_idx]
-                        if (
-                            _runHaplotype(
-                                NULL, &Z[h_idx, 0], scaled_ptr, table_ptr, &c[0], &use[0], beg,
-                                &q[h_idx >> 1, 0], W, K, rate, exp_e, exp_s, lamin, has_zero,
-                                dist_ptr, se_ptr, ss_ptr,
-                                &S[t, 0], &F[t, 0], &g_thr[t, 0], &scale[t, 0],
-                                &c_post[t, 0], &resc_w[t, 0], &resc_inv[t, 0],
-                                &shift[t, 0], &tmp[t, 0],
-                                &G_fb[fi, 0, 0], &C_tile[r, 0], NULL, NULL, &LL_tile[r],
-                            ) < 0
-                            or _runHaplotype(
-                                NULL, &Z[h_idx + 1, 0], scaled_ptr, table_ptr, &c[0], &use[0], beg,
-                                &q[h_idx >> 1, 0], W, K, rate, exp_e, exp_s, lamin, has_zero,
-                                dist_ptr, se_ptr, ss_ptr,
-                                &S[t, 0], &F[t, 0], &g_thr[t, 0], &scale[t, 0],
-                                &c_post[t, 0], &resc_w[t, 0], &resc_inv[t, 0],
-                                &shift[t, 0], &tmp[t, 0],
-                                &G_fb[fi + 1, 0, 0], &C_tile[r + 1, 0], NULL, NULL, &LL_tile[r + 1],
-                            ) < 0
-                        ):
-                            bad |= 1
-            if bad:
-                break
-            blk_cur = n_chk - 1
-            while blk_cur >= 0:
+        # Prefer 2-pass full-F paired recursion when F_full + G_tile fit within budget
+        thr_bytes = nt_pair * (16 * W * K_pad + 40 * W)
+        min_g = 2 * nt_pair * W * K * 8
+        g_cap = -1
+        if W * K_pad <= 131072 and thr_bytes <= 32 * 1024 * 1024:
+            g_cap = _fullFTileCap(
+                work,
+                {
+                    "F_full": nt_pair * 16 * W * K_pad,
+                    "CP_full": nt_pair * 16 * W,
+                    "RW_full": nt_pair * 8 * W,
+                    "RI_full": nt_pair * 16 * W,
+                    "pair_ok": n_samp,
+                },
+                "G_tile",
+                min_g,
+                max(<Py_ssize_t>64 * 1024 * 1024, min(<Py_ssize_t>128 * 1024 * 1024, 2 * (c[end] - c[beg]) * K * 8)),
+            )
+        if g_cap >= min_g:
+            _dropKeys(work, _CKPT_KEYS)
+            _dropKeys(work, _FB_KEYS)
+            _dropKeys(work, ("F_full_d", "rw_full_d", "ri_full_d"))
+            pair_cap = g_cap // (2 * W * K * 8)
+            if pair_cap >= 2 * nt_pair:
+                pair_cap = (pair_cap // nt_pair) * nt_pair
+            elif pair_cap < nt_pair:
+                pair_cap = nt_pair
+            T_h = 2 * (n_samp if n_samp < pair_cap else pair_cap)
+            F_full = _growBuf(work, "F_full", (nt_pair, 2 * W * K_pad))
+            CP_full = _growBuf(work, "CP_full", (nt_pair, 2 * W))
+            RW_full = _growBuf(work, "RW_full", (nt_pair, 2 * W), np.int32)
+            RI_full = _growBuf(work, "RI_full", (nt_pair, 2 * W))
+            G_tile = _growBuf(work, "G_tile", (T_h, W, K))
+            pair_ok = _growBuf(work, "pair_ok", (T_h // 2,), np.uint8)
+            h_cur = 0
+            while h_cur < N:
                 with nogil:
-                    failed_blk = hapla_refine_pair_bwd_scatter(
+                    fail_h0 = hapla_refine_pair_full(
                         var_mode, &Z[0, 0], W_full, scaled_ptr, &c[0], &use[0], beg, W,
-                        &q[0, 0], K, K_pad, pair_se, pair_ss, h0, m, blk_cur, n_chk, W_CHUNK,
-                        G_wstride, nt, &F_ckpt[0, 0, 0], &S_ckpt[0, 0], &CP_prev[0, 0],
-                        &RI_ckpt[0, 0], &B_state[0, 0], &CA_state[0, 0], &F_loc[0, 0],
-                        &G_chunk[0, 0, 0], &C_tile[0, 0],
-                        &G_fb[0, 0, 0] if G_fb is not None and G_fb.shape[0] else NULL,
-                        &pair_ok[0], &fail_map[0], &countP[0],
+                        &q[0, 0], K, K_pad, lamin, pair_se, pair_ss, h_cur, N, T_h, nt_pair,
+                        &F_full[0, 0], &CP_full[0, 0], &RW_full[0, 0], &RI_full[0, 0],
+                        &G_tile[0, 0, 0], &pair_ok[0], &countP[0], &countQ_sub[0, 0], &ll_sub[0],
                     )
-                if failed_blk < 0:
+                if fail_h0 >= N:
                     break
-                blk = failed_blk
-                c0_w = blk * W_CHUNK
-                c1_w = W if c0_w + W_CHUNK > W else c0_w + W_CHUNK
-                L_chk = c1_w - c0_w
-                old_fail = n_fail
+                h0 = fail_h0
+                m = T_h if h0 + T_h <= N else N - h0
+                m_pair = m >> 1
+                n_fail = 0
                 for s_idx in range(m_pair):
-                    if pair_ok[s_idx] == 2:
-                        fail_map[s_idx] = n_fail
+                    if pair_ok[s_idx] == 0:
                         n_fail += 1
-                G_fb_old = np.asarray(G_fb)[: 2 * old_fail] if old_fail else None
-                F = _growBuf(work, "F", (nt, _lazyFSize(W, K)))
-                S = _growBuf(work, "S", (nt, W * K))
-                g_thr = _growBuf(work, "g", (nt, W * K))
-                scale = _growBuf(work, "scale", (nt, W))
-                c_post = _growBuf(work, "cpost", (nt, W))
-                resc_w = _growBuf(work, "rescw", (nt, W), np.int64)
-                resc_inv = _growBuf(work, "rescinv", (nt, W))
-                shift = _growBuf(work, "shift", (nt, W))
-                tmp = _growBuf(work, "tmp", (nt, 3 * K))
-                G_fb = _growBuf(work, "G_fb", (2 * n_fail, W, K))
-                if G_fb_old is not None:
-                    np.asarray(G_fb)[: 2 * old_fail] = G_fb_old
-                for s_idx in prange(
-                    m_pair, nogil=True, schedule="static", num_threads=min(m_pair, nt)
-                ):
-                    if pair_ok[s_idx] == 2:
-                        t = threadid()
-                        r = 2 * s_idx
-                        h_idx = h0 + r
-                        fi = 2 * fail_map[s_idx]
-                        memset(&C_tile[r, 0], 0, <size_t>(2 * K) * sizeof(f64))
-                        if (
-                            _runHaplotype(
-                                NULL, &Z[h_idx, 0], scaled_ptr, table_ptr, &c[0], &use[0], beg,
-                                &q[h_idx >> 1, 0], W, K, rate, exp_e, exp_s, lamin, has_zero,
-                                dist_ptr, se_ptr, ss_ptr,
-                                &S[t, 0], &F[t, 0], &g_thr[t, 0], &scale[t, 0],
-                                &c_post[t, 0], &resc_w[t, 0], &resc_inv[t, 0],
-                                &shift[t, 0], &tmp[t, 0],
-                                &G_fb[fi, 0, 0], &C_tile[r, 0], NULL, NULL, &LL_tile[r],
-                            ) < 0
-                            or _runHaplotype(
-                                NULL, &Z[h_idx + 1, 0], scaled_ptr, table_ptr, &c[0], &use[0],
-                                beg, &q[h_idx >> 1, 0], W, K, rate, exp_e, exp_s, lamin,
-                                has_zero, dist_ptr, se_ptr, ss_ptr,
-                                &S[t, 0], &F[t, 0], &g_thr[t, 0], &scale[t, 0],
-                                &c_post[t, 0], &resc_w[t, 0], &resc_inv[t, 0],
-                                &shift[t, 0], &tmp[t, 0],
-                                &G_fb[fi + 1, 0, 0], &C_tile[r + 1, 0], NULL, NULL,
-                                &LL_tile[r + 1],
-                            ) < 0
-                        ):
-                            bad |= 1
-                        else:
-                            for lw in range(L_chk):
-                                for k in range(K):
-                                    G_chunk[r, lw, k] = G_fb[fi, c0_w + lw, k]
-                                    G_chunk[r + 1, lw, k] = G_fb[fi + 1, c0_w + lw, k]
-                            pair_ok[s_idx] = 0
+                fail_map = _growBuf(work, "fail_map", (n_fail,), np.int64)
+                fi = 0
+                for s_idx in range(m_pair):
+                    if pair_ok[s_idx] == 0:
+                        fail_map[fi] = s_idx
+                        fi += 1
+                nt_fb = min(n_fail, nt_pair)
+                used_fb = True
+                F = _growBuf(work, "F", (nt_fb, W * K + 3))
+                S = _growBuf(work, "S", (nt_fb, W * K))
+                g_thr = _growBuf(work, "g", (nt_fb, W * K))
+                scale = _growBuf(work, "scale", (nt_fb, W))
+                c_post = _growBuf(work, "cpost", (nt_fb, W))
+                resc_w = _growBuf(work, "rescw", (nt_fb, W), np.int64)
+                resc_inv = _growBuf(work, "rescinv", (nt_fb, W))
+                shift = _growBuf(work, "shift", (nt_fb, W))
+                tmp = _growBuf(work, "tmp", (nt_fb, 3 * K))
+                C_tile = _growBuf(work, "C_tile", (2 * nt_fb, K))
+                for fi in prange(n_fail, nogil=True, schedule="static", num_threads=nt_fb):
+                    t = threadid()
+                    s_idx = fail_map[fi]
+                    r = 2 * s_idx
+                    h_idx = h0 + r
+                    memset(&C_tile[2 * t, 0], 0, <size_t>(2 * K) * sizeof(f64))
+                    v0 = 0.0
+                    v1 = 0.0
+                    if (
+                        _runHaplotype(
+                            NULL, &Z[h_idx, 0], scaled_ptr, table_ptr, &c[0], &use[0], beg,
+                            &q[h_idx >> 1, 0], W, K, rate, exp_e, exp_s, lamin, has_zero,
+                            dist_ptr, se_ptr, ss_ptr,
+                            &S[t, 0], &F[t, 0], &g_thr[t, 0], &scale[t, 0],
+                            &c_post[t, 0], &resc_w[t, 0], &resc_inv[t, 0],
+                            &shift[t, 0], &tmp[t, 0],
+                            &G_tile[r, 0, 0], &C_tile[2 * t, 0], NULL, NULL, &v0,
+                        ) < 0
+                        or _runHaplotype(
+                            NULL, &Z[h_idx + 1, 0], scaled_ptr, table_ptr, &c[0], &use[0],
+                            beg, &q[h_idx >> 1, 0], W, K, rate, exp_e, exp_s, lamin,
+                            has_zero, dist_ptr, se_ptr, ss_ptr,
+                            &S[t, 0], &F[t, 0], &g_thr[t, 0], &scale[t, 0],
+                            &c_post[t, 0], &resc_w[t, 0], &resc_inv[t, 0],
+                            &shift[t, 0], &tmp[t, 0],
+                            &G_tile[r + 1, 0, 0], &C_tile[2 * t + 1, 0], NULL, NULL, &v1,
+                        ) < 0
+                    ):
+                        bad |= 1
+                    else:
+                        ll_sub[h_idx] += v0
+                        ll_sub[h_idx + 1] += v1
+                        for k in range(K):
+                            countQ_sub[h_idx >> 1, k] += C_tile[2 * t, k] + C_tile[2 * t + 1, k]
                 if bad:
                     break
-                n_sub = min(nt, L_chk)
+                n_sub = min(nt, W)
                 for sb in prange(n_sub, nogil=True, schedule="static", num_threads=n_sub):
-                    w0 = beg + c0_w + (L_chk * sb) // n_sub
-                    w1 = beg + c0_w + (L_chk * (sb + 1)) // n_sub
+                    w0 = beg + (W * sb) // n_sub
+                    w1 = beg + (W * (sb + 1)) // n_sub
                     if w0 < w1:
                         hapla_scatter_countP(
                             &Z[0, 0], W_full, h0, m, &use[0], &c[0],
-                            &G_chunk[0, 0, 0], G_wstride, K, K_pad, beg + c0_w, w0, w1, &countP[0],
+                            &G_tile[0, 0, 0], W, K, K, beg, w0, w1, &countP[0],
                         )
-                blk_cur = blk - 1
-            if bad:
-                break
-            with nogil:
-                for r in range(m):
-                    ll_sub[h0 + r] += LL_tile[r]
-                for r in range(0, m, 2):
-                    s_idx = (h0 + r) >> 1
-                    for k in range(K):
-                        countQ_sub[s_idx, k] += C_tile[r, k] + C_tile[r + 1, k]
+                h_cur = h0 + m
+            if used_fb:
+                _trimKeys(work, _FB_KEYS + ("C_tile",))
+        else:
+            # Keep G_chunk inside L3 (~8 MiB) while streaming large haplotype tiles across countP
+            _dropKeys(work, _FULL_KEYS)
+            tile_cap = max(2 * nt, (8 * 1024 * 1024) // max(1, W_CHUNK * K_pad * 8))
+            tile_cap = (tile_cap // 2) * 2
+            T_h = min(N, max(2, tile_cap))
+            F_ckpt = _growBuf(work, "F_ckpt", (T_h, n_chk, K_pad))
+            S_ckpt = _growBuf(work, "S_ckpt", (T_h, n_chk))
+            CP_prev = _growBuf(work, "CP_prev", (T_h, n_chk))
+            RI_ckpt = _growBuf(work, "RI_ckpt", (T_h, n_chk))
+            B_state = _growBuf(work, "B_state", (T_h, K_pad))
+            CA_state = _growBuf(work, "CA_state", (T_h, K_pad))
+            LL_tile = _growBuf(work, "LL_tile", (T_h,))
+            C_tile = _growBuf(work, "C_tile", (T_h, K))
+            pair_ok = _growBuf(work, "pair_ok", (T_h // 2,), np.uint8)
+            fail_map = _growBuf(work, "fail_map", (T_h // 2,), np.int64)
+            F_loc = _growBuf(work, "F_loc", (nt, 2 * W_CHUNK * K_pad))
+            G_chunk = _growBuf(work, "G_chunk", (T_h, G_wstride, K_pad))
+            for h0 in range(0, N, T_h):
+                m = min(T_h, N - h0)
+                m_pair = m // 2
+                for s_idx in prange(m_pair, nogil=True, schedule="static", num_threads=min(m_pair, nt)):
+                    r = 2 * s_idx
+                    h_idx = h0 + r
+                    memset(&C_tile[r, 0], 0, <size_t>(2 * K) * sizeof(f64))
+                    memset(&CA_state[r, 0], 0, <size_t>(2 * K_pad) * sizeof(f64))
+                    rc = -1
+                    if _pairEligible(&q[h_idx >> 1, 0], K, lamin):
+                        rc = hapla_fb_pair_fwd(
+                            var_mode, &Z[h_idx, 0], &Z[h_idx + 1, 0], scaled_ptr, &c[0], &use[0], beg,
+                            &q[h_idx >> 1, 0], W, K, K_pad, pair_se, pair_ss,
+                            &F_ckpt[r, 0, 0], &F_ckpt[r + 1, 0, 0],
+                            &S_ckpt[r, 0], &S_ckpt[r + 1, 0],
+                            &CP_prev[r, 0], &CP_prev[r + 1, 0],
+                            &RI_ckpt[r, 0], &RI_ckpt[r + 1, 0],
+                            &B_state[r, 0], &B_state[r + 1, 0],
+                            &LL_tile[r], &LL_tile[r + 1],
+                        )
+                    pair_ok[s_idx] = 1 if rc == 0 else 0
+                n_fail = 0
+                for s_idx in range(m_pair):
+                    if pair_ok[s_idx] == 0:
+                        fail_map[s_idx] = n_fail
+                        n_fail += 1
+                    else:
+                        fail_map[s_idx] = -1
+                if n_fail:
+                    used_fb = True
+                    F = _growBuf(work, "F", (nt, W * K + 3))
+                    S = _growBuf(work, "S", (nt, W * K))
+                    g_thr = _growBuf(work, "g", (nt, W * K))
+                    scale = _growBuf(work, "scale", (nt, W))
+                    c_post = _growBuf(work, "cpost", (nt, W))
+                    resc_w = _growBuf(work, "rescw", (nt, W), np.int64)
+                    resc_inv = _growBuf(work, "rescinv", (nt, W))
+                    shift = _growBuf(work, "shift", (nt, W))
+                    tmp = _growBuf(work, "tmp", (nt, 3 * K))
+                    G_fb = _growBuf(work, "G_fb", (2 * n_fail, W, K))
+                    for s_idx in prange(m_pair, nogil=True, schedule="static", num_threads=min(m_pair, nt)):
+                        if pair_ok[s_idx] == 0:
+                            t = threadid()
+                            r = 2 * s_idx
+                            h_idx = h0 + r
+                            fi = 2 * fail_map[s_idx]
+                            if (
+                                _runHaplotype(
+                                    NULL, &Z[h_idx, 0], scaled_ptr, table_ptr, &c[0], &use[0], beg,
+                                    &q[h_idx >> 1, 0], W, K, rate, exp_e, exp_s, lamin, has_zero,
+                                    dist_ptr, se_ptr, ss_ptr,
+                                    &S[t, 0], &F[t, 0], &g_thr[t, 0], &scale[t, 0],
+                                    &c_post[t, 0], &resc_w[t, 0], &resc_inv[t, 0],
+                                    &shift[t, 0], &tmp[t, 0],
+                                    &G_fb[fi, 0, 0], &C_tile[r, 0], NULL, NULL, &LL_tile[r],
+                                ) < 0
+                                or _runHaplotype(
+                                    NULL, &Z[h_idx + 1, 0], scaled_ptr, table_ptr, &c[0], &use[0], beg,
+                                    &q[h_idx >> 1, 0], W, K, rate, exp_e, exp_s, lamin, has_zero,
+                                    dist_ptr, se_ptr, ss_ptr,
+                                    &S[t, 0], &F[t, 0], &g_thr[t, 0], &scale[t, 0],
+                                    &c_post[t, 0], &resc_w[t, 0], &resc_inv[t, 0],
+                                    &shift[t, 0], &tmp[t, 0],
+                                    &G_fb[fi + 1, 0, 0], &C_tile[r + 1, 0], NULL, NULL, &LL_tile[r + 1],
+                                ) < 0
+                            ):
+                                bad |= 1
+                if bad:
+                    break
+                blk_cur = n_chk - 1
+                while blk_cur >= 0:
+                    with nogil:
+                        failed_blk = hapla_refine_pair_bwd_scatter(
+                            var_mode, &Z[0, 0], W_full, scaled_ptr, &c[0], &use[0], beg, W,
+                            &q[0, 0], K, K_pad, pair_se, pair_ss, h0, m, blk_cur, n_chk, W_CHUNK,
+                            G_wstride, nt, &F_ckpt[0, 0, 0], &S_ckpt[0, 0], &CP_prev[0, 0],
+                            &RI_ckpt[0, 0], &B_state[0, 0], &CA_state[0, 0], &F_loc[0, 0],
+                            &G_chunk[0, 0, 0], &C_tile[0, 0],
+                            &G_fb[0, 0, 0] if G_fb is not None and G_fb.shape[0] else NULL,
+                            &pair_ok[0], &fail_map[0], &countP[0],
+                        )
+                    if failed_blk < 0:
+                        break
+                    blk = failed_blk
+                    c0_w = blk * W_CHUNK
+                    c1_w = W if c0_w + W_CHUNK > W else c0_w + W_CHUNK
+                    L_chk = c1_w - c0_w
+                    old_fail = n_fail
+                    for s_idx in range(m_pair):
+                        if pair_ok[s_idx] == 2:
+                            fail_map[s_idx] = n_fail
+                            n_fail += 1
+                    G_fb_old = np.asarray(G_fb)[: 2 * old_fail] if old_fail else None
+                    used_fb = True
+                    F = _growBuf(work, "F", (nt, W * K + 3))
+                    S = _growBuf(work, "S", (nt, W * K))
+                    g_thr = _growBuf(work, "g", (nt, W * K))
+                    scale = _growBuf(work, "scale", (nt, W))
+                    c_post = _growBuf(work, "cpost", (nt, W))
+                    resc_w = _growBuf(work, "rescw", (nt, W), np.int64)
+                    resc_inv = _growBuf(work, "rescinv", (nt, W))
+                    shift = _growBuf(work, "shift", (nt, W))
+                    tmp = _growBuf(work, "tmp", (nt, 3 * K))
+                    G_fb = _growBuf(work, "G_fb", (2 * n_fail, W, K))
+                    if G_fb_old is not None:
+                        np.asarray(G_fb)[: 2 * old_fail] = G_fb_old
+                    for s_idx in prange(
+                        m_pair, nogil=True, schedule="static", num_threads=min(m_pair, nt)
+                    ):
+                        if pair_ok[s_idx] == 2:
+                            t = threadid()
+                            r = 2 * s_idx
+                            h_idx = h0 + r
+                            fi = 2 * fail_map[s_idx]
+                            memset(&C_tile[r, 0], 0, <size_t>(2 * K) * sizeof(f64))
+                            if (
+                                _runHaplotype(
+                                    NULL, &Z[h_idx, 0], scaled_ptr, table_ptr, &c[0], &use[0], beg,
+                                    &q[h_idx >> 1, 0], W, K, rate, exp_e, exp_s, lamin, has_zero,
+                                    dist_ptr, se_ptr, ss_ptr,
+                                    &S[t, 0], &F[t, 0], &g_thr[t, 0], &scale[t, 0],
+                                    &c_post[t, 0], &resc_w[t, 0], &resc_inv[t, 0],
+                                    &shift[t, 0], &tmp[t, 0],
+                                    &G_fb[fi, 0, 0], &C_tile[r, 0], NULL, NULL, &LL_tile[r],
+                                ) < 0
+                                or _runHaplotype(
+                                    NULL, &Z[h_idx + 1, 0], scaled_ptr, table_ptr, &c[0], &use[0],
+                                    beg, &q[h_idx >> 1, 0], W, K, rate, exp_e, exp_s, lamin,
+                                    has_zero, dist_ptr, se_ptr, ss_ptr,
+                                    &S[t, 0], &F[t, 0], &g_thr[t, 0], &scale[t, 0],
+                                    &c_post[t, 0], &resc_w[t, 0], &resc_inv[t, 0],
+                                    &shift[t, 0], &tmp[t, 0],
+                                    &G_fb[fi + 1, 0, 0], &C_tile[r + 1, 0], NULL, NULL,
+                                    &LL_tile[r + 1],
+                                ) < 0
+                            ):
+                                bad |= 1
+                            else:
+                                for lw in range(L_chk):
+                                    for k in range(K):
+                                        G_chunk[r, lw, k] = G_fb[fi, c0_w + lw, k]
+                                        G_chunk[r + 1, lw, k] = G_fb[fi + 1, c0_w + lw, k]
+                                pair_ok[s_idx] = 0
+                    if bad:
+                        break
+                    n_sub = min(nt, L_chk)
+                    for sb in prange(n_sub, nogil=True, schedule="static", num_threads=n_sub):
+                        w0 = beg + c0_w + (L_chk * sb) // n_sub
+                        w1 = beg + c0_w + (L_chk * (sb + 1)) // n_sub
+                        if w0 < w1:
+                            hapla_scatter_countP(
+                                &Z[0, 0], W_full, h0, m, &use[0], &c[0],
+                                &G_chunk[0, 0, 0], G_wstride, K, K_pad, beg + c0_w, w0, w1, &countP[0],
+                            )
+                    blk_cur = blk - 1
+                if bad:
+                    break
+                with nogil:
+                    for r in range(m):
+                        ll_sub[h0 + r] += LL_tile[r]
+                    for r in range(0, m, 2):
+                        s_idx = (h0 + r) >> 1
+                        for k in range(K):
+                            countQ_sub[s_idx, k] += C_tile[r, k] + C_tile[r + 1, k]
+            if used_fb:
+                _trimKeys(work, _FB_KEYS)
     else:
         # Keep G_tile near L3 cache (~24 MiB) while avoiding repeated passes over huge countP
+        _dropKeys(work, _FULL_KEYS)
+        _dropKeys(work, _CKPT_KEYS)
         tile_bytes = max(24 * 1024 * 1024, min(128 * 1024 * 1024, 2 * (c[end] - c[beg]) * K * 8))
         tile_cap = max(2 * nt, tile_bytes // max(1, W * K * 8))
         tile_cap = (tile_cap // 2) * 2
         T_h = min(N, max(2, tile_cap))
-        F = _growBuf(work, "F", (nt, _lazyFSize(W, K)))
+        F = _growBuf(work, "F", (nt, W * K + 3))
         S = _growBuf(work, "S", (nt, W * K))
         g_thr = _growBuf(work, "g", (nt, W * K))
         scale = _growBuf(work, "scale", (nt, W))
@@ -8826,7 +14809,865 @@ def refineRegion(
         raise ValueError("Nonfinite emissions or no supported HMM path for an observed haplotype")
 
 
-### Fused zero-E decoding directly into D[:, beg:end] (and optional P[:, beg:end])
+### Index shared triples in haplotype order, excluding matches within a single individual
+cdef int _triples(
+    const u8* z0,
+    const u8* z1,
+    const u8* z2,
+    Py_ssize_t H,
+    int shift,
+    u64 ep_hi,
+    u64* slot,
+    Py_ssize_t mask,
+    idx_t* out,
+) noexcept nogil:
+    cdef:
+        Py_ssize_t i, j, a
+        u32 key
+        u64 tag, ent
+        u64 ep_mask = (<u64>0xFF) << 56
+        u64 tag_mask = (<u64>0xFFFFFFFF) << 32
+        u64 val_mask = <u64>0xFFFFFFFF
+        u8 v0, v1, v2
+        int n = 0
+
+    for i in range(H):
+        v0 = z0[i]
+        v1 = z1[i]
+        v2 = z2[i]
+        if v0 == 255 or v1 == 255 or v2 == 255:
+            continue
+        key = ((<u32>v0) << 16) | ((<u32>v1) << 8) | (<u32>v2)
+        tag = ep_hi | ((<u64>key) << 32)
+        j = (key * <u32>2654435761) >> shift
+        a = -1
+        while True:
+            ent = slot[j]
+            if (ent & ep_mask) != ep_hi:
+                slot[j] = tag | <u64>i
+                a = -1
+                break
+            if (ent & tag_mask) == tag:
+                a = <Py_ssize_t>(ent & val_mask)
+                break
+            j = (j + 1) & mask
+        if a < 0:
+            continue
+        if (a >> 1) == (i >> 1):
+            out[a] = -2  # both copies pending a match in another individual
+            continue
+        if out[a] < 0:
+            if out[a] == -2:
+                out[a + 1] = n
+            out[a] = n
+            n += 1
+        out[i] = out[a]
+    return n
+
+
+### Share one matching kernel across 16-bit and 32-bit indices
+cdef const u8[:, :, ::1] _indexView(idx):
+    if (
+        not isinstance(idx, np.ndarray) or idx.ndim != 2 or idx.dtype not in (np.int16, np.int32)
+        or not idx.flags.c_contiguous or not idx.flags.aligned
+    ):
+        raise ValueError("Invalid matching index")
+    return idx.view(np.uint8).reshape(idx.shape + (idx.itemsize,))
+
+
+### Use the closest full triple at either end of the chromosome
+def matchIndex(
+    const u8[:, ::1] Z, const u8[::1] use, const f64[::1] dist, idx,
+    Py_ssize_t budget,
+):
+    cdef:
+        const u8[:, :, ::1] ix = _indexView(idx)
+        int width = ix.shape[2]
+        Py_ssize_t W = Z.shape[0], H = Z.shape[1], w, l, size = 1, t, mask
+        f64 gap = 0.004 - 1e-14  # Allow for roundoff when subtracting map positions
+        int shift = 32
+        u8 ep
+    if (
+        H < 2 or H % 2 or H > 2147483647 or W < 3 or use.shape[0] != W
+        or not idx.flags.writeable or (width == 2 and H > 65536)
+        or (dist is not None and dist.shape[0] != W) or ix.shape[0] != W or ix.shape[1] != H
+    ):
+        raise ValueError("Invalid three-window matching dimensions")
+    while size < 2 * H:
+        size *= 2
+        shift -= 1
+    mask = size - 1
+    cdef:
+        Py_ssize_t nt = min(W, omp.omp_get_max_threads(), max(1, budget // (8 * size)))
+        u64[:, ::1] slot = np.empty((nt, size), np.uint64)
+        u8[::1] epoch = np.zeros(nt, np.uint8)
+        i64[::1] n = np.zeros(W + 1, np.int64)
+    for w in prange(W, nogil=True, num_threads=nt, schedule="static"):
+        l = max(0, min(w - 1, W - 3))
+        memset(<void*>&ix[w, 0, 0], -1, H * width)
+        if not (use[l] and use[l + 1] and use[l + 2]):
+            continue
+        if dist is not None and (dist[l + 1] >= gap or dist[l + 2] >= gap):
+            continue
+        t = threadid()
+        ep = epoch[t]
+        if ep == 0 or ep == 255:
+            memset(&slot[t, 0], 0, size * sizeof(u64))
+            ep = 1
+        else:
+            ep = ep + 1
+        epoch[t] = ep
+        if width == 2:
+            n[w + 1] = _triples(
+                &Z[l, 0], &Z[l + 1, 0], &Z[l + 2, 0], H, shift, (<u64>ep) << 56,
+                &slot[t, 0], mask, <short*>&ix[w, 0, 0],
+            )
+        else:
+            n[w + 1] = _triples(
+                &Z[l, 0], &Z[l + 1, 0], &Z[l + 2, 0], H, shift, (<u64>ep) << 56,
+                &slot[t, 0], mask, <int*>&ix[w, 0, 0],
+            )
+    return np.cumsum(n)
+
+
+### Precompute three-copy single-window priors once per file for three-window matching
+def matchPriorTable(const f64[::1] p, const f64[::1] x, Py_ssize_t K):
+    cdef:
+        Py_ssize_t M, a, k, off
+        f64 s
+    if not 1 <= K <= 255 or x.shape[0] != K or p.shape[0] % K:
+        raise ValueError("Invalid matching prior table dimensions")
+    M = p.shape[0] // K
+    cdef f64[:, ::1] out = np.empty((M, K + 1), dtype=np.float64)
+    for a in prange(M, nogil=True, schedule="static", use_threads_if=M * K >= 32768):
+        off = a * K
+        s = 0.0
+        for k in range(K):
+            s = s + p[off + k] * x[k]
+        if s > 0.0:
+            for k in range(K):
+                out[a, k] = 3.0 * (p[off + k] * x[k] / s)
+            out[a, K] = 1.0
+        else:
+            for k in range(K + 1):
+                out[a, k] = 0.0
+    return np.asarray(out)
+
+
+### Sum first-pass votes in haplotype order
+def matchVotes(
+    const f64[:, :, ::1] G, idx, const i64[::1] ptr, f64[:, ::1] votes,
+    Py_ssize_t h0 = 0,
+):
+    cdef:
+        const u8[:, :, ::1] ix = _indexView(idx)
+        int width = ix.shape[2]
+        Py_ssize_t H = G.shape[0], W = G.shape[1], K = G.shape[2], wb, w0, w1
+        int bad = 0
+    if (
+        H < 2 or H % 2 or not 1 <= K <= 255 or ix.shape[0] != W
+        or h0 < 0 or h0 % 2 or h0 > ix.shape[1] - H
+        or ptr.shape[0] != W + 1 or not _offsetsValid(ptr)
+        or ptr[W] != votes.shape[0] or votes.shape[1] != K
+    ):
+        raise ValueError("Invalid matching buffers")
+    for wb in prange((W + 63) // 64, nogil=True, schedule="static"):
+        w0 = wb * 64
+        w1 = min(w0 + 64, W)
+        if hapla_scatter_votes(
+            &ix[0, 0, 0], width, ix.shape[1], h0, H,
+            &ptr[0], &G[0, 0, 0], W, K, K, 0, w0, w1, &votes[0, 0],
+        ):
+            bad |= 1
+    if bad:
+        raise ValueError("Invalid cluster or matching index")
+
+
+### Collect first-pass matching votes in L2/L3 chunks without a full W x K batch buffer
+def matchCollectRegion(
+    const u8[:, ::1] Z,
+    const f64[::1] table,
+    scaled_arr,
+    Q_sub,
+    const i64[::1] c,
+    const u8[::1] use,
+    Py_ssize_t beg,
+    Py_ssize_t end,
+    alpha,
+    dist,
+    Py_ssize_t h_glob,
+    idx,
+    const i64[::1] ptr,
+    f64[:, ::1] votes,
+    work = None,
+):
+    cdef:
+        const u8[:, :, ::1] ix = _indexView(idx)
+        int width = ix.shape[2]
+        Py_ssize_t N = Z.shape[0], W_full = Z.shape[1], W = end - beg
+        Py_ssize_t n_samp = N // 2, K = Q_sub.shape[1], H_total = ix.shape[1]
+    if (
+        N < 2 or N % 2 or h_glob < 0 or h_glob % 2 or h_glob > H_total - N
+        or not 0 <= beg < end <= W_full or not 1 <= K <= 255
+        or c.shape[0] != W_full + 1 or use.shape[0] != W_full or not _offsetsValid(c)
+        or table.shape[0] != c[W_full] * K
+        or ix.shape[0] != W or ptr.shape[0] != W + 1 or not _offsetsValid(ptr)
+        or ptr[W] != votes.shape[0] or votes.shape[1] != K
+    ):
+        raise ValueError("Invalid matching collection dimensions")
+    Q_norm, rate_val = _checkQA(Q_sub, n_samp, K, alpha)
+    d_arr, se_arr, ss_arr, has_zero_flag, amin_val = _stepProb(dist, rate_val, W)
+    cdef:
+        const f64[:, ::1] q = Q_norm
+        f64 rate = rate_val
+        Py_ssize_t nt = min(N, omp.omp_get_max_threads())
+        const f64[::1] dist_v = d_arr
+        const f64[::1] step_e = se_arr
+        const f64[::1] step_s = ss_arr
+        const f64* dist_ptr = &dist_v[0] if d_arr is not None else NULL
+        const f64* se_ptr = &step_e[0] if se_arr is not None else NULL
+        const f64* ss_ptr = &step_s[0] if ss_arr is not None else NULL
+        const f64[:, ::1] scaled = scaled_arr
+        Py_ssize_t K_pad = (K + 3) & ~3
+    if scaled_arr is not None:
+        if scaled.shape[1] != K_pad + 2 or scaled.shape[0] != c[W_full]:
+            raise ValueError("Invalid scaled emission cache dimensions")
+    cdef:
+        bint has_zero = has_zero_flag
+        f64 amin = amin_val
+        f64 lamin = log(-expm1(-amin))
+        f64 exp_e = exp(-rate)
+        f64 exp_s = -expm1(-rate)
+        const f64* scaled_ptr = (
+            &scaled[0, 0] if scaled_arr is not None and scaled.shape[0] else NULL
+        )
+        const f64* table_ptr = &table[0] if table.shape[0] else NULL
+        bint use_pair = K >= 2 and scaled_ptr != NULL
+        int var_mode = 1 if se_ptr != NULL else 0
+        const f64* pair_se = se_ptr if var_mode else &exp_e
+        const f64* pair_ss = ss_ptr if var_mode else &exp_s
+        Py_ssize_t W_CHUNK = min(W, 512), n_chk = (W + 511) // 512
+        Py_ssize_t G_wstride = W_CHUNK + max(1, 8 // K_pad)
+        Py_ssize_t tile_cap, T_h, h0, m, m_pair, r, t, s_idx, h_idx, fi
+        Py_ssize_t n_fail, wb, n_wblk, w0, w1, nt_pair = min(n_samp, nt), nt_fb
+        Py_ssize_t h_cur, fail_h0, g_cap, min_g, pair_cap, thr_bytes, n_sub, sb
+        int bad = 0, bad_idx = 0, rc
+        bint used_fb = False
+        f64 v0, v1
+        f64[:, ::1] F
+        f64[:, ::1] S
+        f64[:, ::1] g_thr
+        f64[:, ::1] scale
+        i64[:, ::1] resc_w
+        f64[:, ::1] resc_inv
+        f64[:, ::1] shift
+        f64[:, ::1] tmp
+        f64[:, :, ::1] G_tile
+        f64[:, :, ::1] F_ckpt
+        f64[:, ::1] S_ckpt
+        f64[:, ::1] CP_prev
+        f64[:, ::1] RI_ckpt
+        f64[:, ::1] B_state
+        u8[::1] pair_ok
+        i64[::1] fail_map
+        f64[:, ::1] F_loc
+        f64[:, ::1] F_full
+        i32[:, ::1] RW_full
+        f64[:, ::1] RI_full
+        f64[:, :, ::1] G_chunk
+        f64[:, :, ::1] G_fb = None
+
+    if use_pair:
+        thr_bytes = nt_pair * (16 * W * K_pad + 24 * W)
+        min_g = 2 * nt_pair * W * K * 8
+        g_cap = -1
+        if W * K_pad <= 131072 and thr_bytes <= 32 * 1024 * 1024:
+            g_cap = _fullFTileCap(
+                work,
+                {
+                    "F_full": nt_pair * 16 * W * K_pad,
+                    "RW_full": nt_pair * 8 * W,
+                    "RI_full": nt_pair * 16 * W,
+                    "pair_ok": n_samp,
+                },
+                "G_tile",
+                min_g,
+                max(<Py_ssize_t>64 * 1024 * 1024, min(<Py_ssize_t>128 * 1024 * 1024, 2 * ptr[W] * K * 8)),
+            )
+        if g_cap >= min_g:
+            _dropKeys(work, _CKPT_KEYS)
+            _dropKeys(work, _FB_KEYS)
+            _dropKeys(work, ("CP_full", "F_full_d", "rw_full_d", "ri_full_d"))
+            pair_cap = g_cap // (2 * W * K * 8)
+            if pair_cap >= 2 * nt_pair:
+                pair_cap = (pair_cap // nt_pair) * nt_pair
+            elif pair_cap < nt_pair:
+                pair_cap = nt_pair
+            T_h = 2 * (n_samp if n_samp < pair_cap else pair_cap)
+            F_full = _growBuf(work, "F_full", (nt_pair, 2 * W * K_pad))
+            RW_full = _growBuf(work, "RW_full", (nt_pair, 2 * W), np.int32)
+            RI_full = _growBuf(work, "RI_full", (nt_pair, 2 * W))
+            G_tile = _growBuf(work, "G_tile", (T_h, W, K))
+            pair_ok = _growBuf(work, "pair_ok", (T_h // 2,), np.uint8)
+            h_cur = 0
+            while h_cur < N:
+                with nogil:
+                    fail_h0 = hapla_match_collect_full(
+                        var_mode, &Z[0, 0], W_full, scaled_ptr, &c[0], &use[0], beg, W,
+                        &q[0, 0], K, K_pad, lamin, pair_se, pair_ss, h_glob, h_cur, N, T_h, nt_pair,
+                        &F_full[0, 0], &RW_full[0, 0], &RI_full[0, 0], &G_tile[0, 0, 0],
+                        &pair_ok[0], &ix[0, 0, 0], width, H_total, &ptr[0], &votes[0, 0],
+                    )
+                if fail_h0 < 0:
+                    raise ValueError("Invalid cluster or matching index")
+                if fail_h0 >= N:
+                    break
+                h0 = fail_h0
+                m = T_h if h0 + T_h <= N else N - h0
+                m_pair = m >> 1
+                n_fail = 0
+                for s_idx in range(m_pair):
+                    if pair_ok[s_idx] == 0:
+                        n_fail += 1
+                fail_map = _growBuf(work, "fail_map", (n_fail,), np.int64)
+                fi = 0
+                for s_idx in range(m_pair):
+                    if pair_ok[s_idx] == 0:
+                        fail_map[fi] = s_idx
+                        fi += 1
+                nt_fb = min(n_fail, nt_pair)
+                used_fb = True
+                F = _growBuf(work, "F", (nt_fb, W * K + 3))
+                S = _growBuf(work, "S", (nt_fb, W * K))
+                g_thr = _growBuf(work, "g", (nt_fb, W * K))
+                scale = _growBuf(work, "scale", (nt_fb, W))
+                resc_w = _growBuf(work, "rescw", (nt_fb, W), np.int64)
+                resc_inv = _growBuf(work, "rescinv", (nt_fb, W))
+                shift = _growBuf(work, "shift", (nt_fb, W))
+                tmp = _growBuf(work, "tmp", (nt_fb, 3 * K))
+                for fi in prange(n_fail, nogil=True, schedule="static", num_threads=nt_fb):
+                    t = threadid()
+                    s_idx = fail_map[fi]
+                    r = 2 * s_idx
+                    h_idx = h0 + r
+                    v0 = 0.0
+                    v1 = 0.0
+                    if (
+                        _runHaplotype(
+                            NULL, &Z[h_idx, 0], scaled_ptr, table_ptr, &c[0], &use[0], beg,
+                            &q[h_idx >> 1, 0], W, K, rate, exp_e, exp_s, lamin, has_zero,
+                            dist_ptr, se_ptr, ss_ptr,
+                            &S[t, 0], &F[t, 0], &g_thr[t, 0], &scale[t, 0], NULL,
+                            &resc_w[t, 0], &resc_inv[t, 0], &shift[t, 0], &tmp[t, 0],
+                            &G_tile[r, 0, 0], NULL, NULL, NULL, &v0,
+                        ) < 0
+                        or _runHaplotype(
+                            NULL, &Z[h_idx + 1, 0], scaled_ptr, table_ptr, &c[0], &use[0],
+                            beg, &q[h_idx >> 1, 0], W, K, rate, exp_e, exp_s, lamin,
+                            has_zero, dist_ptr, se_ptr, ss_ptr,
+                            &S[t, 0], &F[t, 0], &g_thr[t, 0], &scale[t, 0], NULL,
+                            &resc_w[t, 0], &resc_inv[t, 0], &shift[t, 0], &tmp[t, 0],
+                            &G_tile[r + 1, 0, 0], NULL, NULL, NULL, &v1,
+                        ) < 0
+                    ):
+                        bad |= 1
+                if bad:
+                    raise ValueError(
+                        "Nonfinite emissions or no supported HMM path for an observed haplotype"
+                    )
+                n_sub = min(nt, W)
+                for sb in prange(n_sub, nogil=True, schedule="static", num_threads=n_sub):
+                    w0 = (W * sb) // n_sub
+                    w1 = (W * (sb + 1)) // n_sub
+                    if w0 < w1:
+                        if hapla_scatter_votes(
+                            &ix[0, 0, 0], width, H_total, h_glob + h0, m,
+                            &ptr[0], &G_tile[0, 0, 0], W, K, K, 0, w0, w1, &votes[0, 0],
+                        ):
+                            bad_idx |= 1
+                if bad_idx:
+                    raise ValueError("Invalid cluster or matching index")
+                h_cur = h0 + m
+            if used_fb:
+                _trimKeys(work, _FB_KEYS)
+            return True
+        _dropKeys(work, _FULL_KEYS)
+        tile_cap = max(<Py_ssize_t>2 * nt, (8 * 1024 * 1024) // max(<Py_ssize_t>1, W_CHUNK * K_pad * 8))
+        T_h = (min(N, tile_cap) // 2) * 2
+        if T_h < 2:
+            T_h = 2
+        F_ckpt = _growBuf(work, "F_ckpt", (T_h, n_chk, K_pad))
+        S_ckpt = _growBuf(work, "S_ckpt", (T_h, n_chk))
+        CP_prev = _growBuf(work, "CP_prev", (T_h, n_chk))
+        RI_ckpt = _growBuf(work, "RI_ckpt", (T_h, n_chk))
+        B_state = _growBuf(work, "B_state", (T_h, K_pad))
+        pair_ok = _growBuf(work, "pair_ok", (T_h // 2,), np.uint8)
+        fail_map = _growBuf(work, "fail_map", (T_h // 2,), np.int64)
+        F_loc = _growBuf(work, "F_loc", (nt, 2 * W_CHUNK * K_pad))
+        G_chunk = _growBuf(work, "G_chunk", (T_h, G_wstride, K_pad))
+        for h0 in range(0, N, T_h):
+            m = T_h if h0 + T_h <= N else N - h0
+            m_pair = m >> 1
+            for s_idx in prange(m_pair, nogil=True, schedule="static", num_threads=min(m_pair, nt)):
+                r = 2 * s_idx
+                h_idx = h0 + r
+                rc = -1
+                v0 = 0.0
+                v1 = 0.0
+                if _pairEligible(&q[h_idx >> 1, 0], K, lamin):
+                    rc = hapla_fb_pair_fwd(
+                        var_mode, &Z[h_idx, 0], &Z[h_idx + 1, 0], scaled_ptr, &c[0], &use[0], beg,
+                        &q[h_idx >> 1, 0], W, K, K_pad, pair_se, pair_ss,
+                        &F_ckpt[r, 0, 0], &F_ckpt[r + 1, 0, 0],
+                        &S_ckpt[r, 0], &S_ckpt[r + 1, 0],
+                        &CP_prev[r, 0], &CP_prev[r + 1, 0],
+                        &RI_ckpt[r, 0], &RI_ckpt[r + 1, 0],
+                        &B_state[r, 0], &B_state[r + 1, 0], &v0, &v1,
+                    )
+                pair_ok[s_idx] = 1 if rc == 0 else 0
+            n_fail = 0
+            for s_idx in range(m_pair):
+                if pair_ok[s_idx] == 0:
+                    fail_map[s_idx] = n_fail
+                    n_fail += 1
+                else:
+                    fail_map[s_idx] = -1
+            if n_fail:
+                used_fb = True
+                F = _growBuf(work, "F", (nt, W * K + 3))
+                S = _growBuf(work, "S", (nt, W * K))
+                g_thr = _growBuf(work, "g", (nt, W * K))
+                scale = _growBuf(work, "scale", (nt, W))
+                resc_w = _growBuf(work, "rescw", (nt, W), np.int64)
+                resc_inv = _growBuf(work, "rescinv", (nt, W))
+                shift = _growBuf(work, "shift", (nt, W))
+                tmp = _growBuf(work, "tmp", (nt, 3 * K))
+                G_fb = _growBuf(work, "G_fb", (n_fail * 2, W, K))
+                for s_idx in prange(
+                    m_pair, nogil=True, schedule="static", num_threads=min(m_pair, nt)
+                ):
+                    if pair_ok[s_idx] == 0:
+                        t = threadid()
+                        h_idx = h0 + 2 * s_idx
+                        fi = 2 * fail_map[s_idx]
+                        v0 = 0.0
+                        v1 = 0.0
+                        if (
+                            _runHaplotype(
+                                NULL, &Z[h_idx, 0], scaled_ptr, table_ptr, &c[0], &use[0], beg,
+                                &q[h_idx >> 1, 0], W, K, rate, exp_e, exp_s, lamin, has_zero,
+                                dist_ptr, se_ptr, ss_ptr,
+                                &S[t, 0], &F[t, 0], &g_thr[t, 0], &scale[t, 0], NULL,
+                                &resc_w[t, 0], &resc_inv[t, 0], &shift[t, 0], &tmp[t, 0],
+                                &G_fb[fi, 0, 0], NULL, NULL, NULL, &v0,
+                            ) < 0
+                            or _runHaplotype(
+                                NULL, &Z[h_idx + 1, 0], scaled_ptr, table_ptr, &c[0], &use[0], beg,
+                                &q[h_idx >> 1, 0], W, K, rate, exp_e, exp_s, lamin, has_zero,
+                                dist_ptr, se_ptr, ss_ptr,
+                                &S[t, 0], &F[t, 0], &g_thr[t, 0], &scale[t, 0], NULL,
+                                &resc_w[t, 0], &resc_inv[t, 0], &shift[t, 0], &tmp[t, 0],
+                                &G_fb[fi + 1, 0, 0], NULL, NULL, NULL, &v1,
+                            ) < 0
+                        ):
+                            bad |= 1
+                if bad:
+                    raise ValueError(
+                        "Nonfinite emissions or no supported HMM path for an observed haplotype"
+                    )
+            with nogil:
+                rc = hapla_match_collect_bwd_scatter(
+                    var_mode, &Z[0, 0], W_full, scaled_ptr, &c[0], &use[0], beg, W,
+                    &q[0, 0], K, K_pad, pair_se, pair_ss, h_glob, h0, m, n_chk,
+                    W_CHUNK, G_wstride, nt,
+                    &F_ckpt[0, 0, 0], &S_ckpt[0, 0], &CP_prev[0, 0], &RI_ckpt[0, 0],
+                    &B_state[0, 0], &F_loc[0, 0], &G_chunk[0, 0, 0],
+                    &G_fb[0, 0, 0] if G_fb is not None and G_fb.shape[0] else NULL,
+                    &pair_ok[0], &fail_map[0],
+                    &ix[0, 0, 0], width, H_total,
+                    &ptr[0], &votes[0, 0],
+                )
+            if rc < 0:
+                raise ValueError("Invalid cluster or matching index")
+            if rc:
+                if used_fb:
+                    _trimKeys(work, _FB_KEYS)
+                return False
+        if used_fb:
+            _trimKeys(work, _FB_KEYS)
+        return True
+
+    # Single-haplotype tiled fallback when K == 1 or scaled cache is absent
+    _dropKeys(work, _FULL_KEYS)
+    _dropKeys(work, _CKPT_KEYS)
+    tile_cap = max(<Py_ssize_t>2 * nt, (1024 * 1024) // max(<Py_ssize_t>1, W * K))
+    T_h = (min(N, tile_cap) // 2) * 2
+    if T_h < 2:
+        T_h = 2
+    F = _growBuf(work, "F", (nt, W * K + 3))
+    S = _growBuf(work, "S", (nt, W * K))
+    g_thr = _growBuf(work, "g", (nt, W * K))
+    scale = _growBuf(work, "scale", (nt, W))
+    resc_w = _growBuf(work, "rescw", (nt, W), np.int64)
+    resc_inv = _growBuf(work, "rescinv", (nt, W))
+    shift = _growBuf(work, "shift", (nt, W))
+    tmp = _growBuf(work, "tmp", (nt, 3 * K))
+    G_tile = _growBuf(work, "G_tile", (T_h, W, K))
+    n_wblk = (W + 63) // 64
+    for h0 in range(0, N, T_h):
+        m = T_h if h0 + T_h <= N else N - h0
+        for r in prange(m, nogil=True, schedule="static", num_threads=min(m, nt)):
+            t = threadid()
+            h_idx = h0 + r
+            v0 = 0.0
+            if _runHaplotype(
+                NULL, &Z[h_idx, 0], scaled_ptr, table_ptr, &c[0], &use[0], beg,
+                &q[h_idx >> 1, 0], W, K, rate, exp_e, exp_s, lamin, has_zero,
+                dist_ptr, se_ptr, ss_ptr,
+                &S[t, 0], &F[t, 0], &g_thr[t, 0], &scale[t, 0], NULL,
+                &resc_w[t, 0], &resc_inv[t, 0], &shift[t, 0], &tmp[t, 0],
+                &G_tile[r, 0, 0], NULL, NULL, NULL, &v0,
+            ) < 0:
+                bad |= 1
+        if bad:
+            raise ValueError("Nonfinite emissions or no supported HMM path for an observed haplotype")
+        for wb in prange(n_wblk, nogil=True, schedule="static", num_threads=nt):
+            w0 = wb * 64
+            w1 = W if w0 + 64 > W else w0 + 64
+            if hapla_scatter_votes(
+                &ix[0, 0, 0], width, H_total, h_glob + h0, m,
+                &ptr[0], &G_tile[0, 0, 0], W, K, K, 0, w0, w1, &votes[0, 0],
+            ):
+                bad_idx |= 1
+        if bad_idx:
+            raise ValueError("Invalid cluster or matching index")
+    return True
+
+
+### Window-blocked three-window matching in-place on G followed by paired HMM decode
+def matchDecodeRegion(
+    const u8[:, ::1] Z,
+    const f64[::1] p,
+    const f64[::1] table,
+    scaled_arr,
+    const f64[:, ::1] prior_tab,
+    const f64[::1] x,
+    f64 ew,
+    Q_fit,
+    Q_sub,
+    const i64[::1] c,
+    const u8[::1] use,
+    Py_ssize_t beg,
+    Py_ssize_t end,
+    alpha,
+    dist,
+    Py_ssize_t h_glob,
+    idx,
+    const i64[::1] ptr,
+    const f64[:, ::1] votes,
+    u8[:, ::1] D,
+    f64[:, ::1] P_out,
+    work,
+    f64[:, :, ::1] G,
+    bint emit_only = False,
+):
+    cdef:
+        const u8[:, :, ::1] ix = _indexView(idx)
+        int width = ix.shape[2]
+        Py_ssize_t N = Z.shape[0], W_full = Z.shape[1], W = end - beg
+        Py_ssize_t n_samp = N // 2, K = Q_sub.shape[1], H_total = ix.shape[1]
+    if (
+        N < 2 or N % 2 or h_glob < 0 or h_glob % 2 or h_glob > H_total - N
+        or not 0 <= beg < end <= W_full or not 1 <= K <= 255
+        or c.shape[0] != W_full + 1 or use.shape[0] != W_full or not _offsetsValid(c)
+        or p.shape[0] != table.shape[0] or table.shape[0] != c[W_full] * K
+        or prior_tab.shape[0] != c[W_full] or prior_tab.shape[1] != K + 1
+        or x.shape[0] != K
+        or ix.shape[0] != W or ptr.shape[0] != W + 1 or not _offsetsValid(ptr)
+        or ptr[W] != votes.shape[0] or votes.shape[1] != K
+        or D is None or D.shape[0] != N or D.shape[1] != W_full
+        or G is None or G.shape[0] != N or G.shape[1] != W or G.shape[2] != K
+    ):
+        raise ValueError("Invalid matched decode dimensions")
+    if P_out is not None and (P_out.shape[0] != N or P_out.shape[1] != W_full):
+        raise ValueError("Invalid decode posterior dimensions")
+    if not isfinite(ew) or ew <= 0.0:
+        raise ValueError("Emission weight must be finite and positive")
+    Q_fit_norm, _ = _checkQA(Q_fit, n_samp, K, alpha)
+    Q_norm, rate_val = _checkQA(Q_sub, n_samp, K, alpha)
+    d_arr, se_arr, ss_arr, has_zero_flag, amin_val = _stepProb(dist, rate_val, W)
+    cdef:
+        const f64[:, ::1] q_fit = Q_fit_norm
+        const f64[:, ::1] q = Q_norm
+        f64 rate = rate_val
+        Py_ssize_t nt = min(N, omp.omp_get_max_threads())
+        Py_ssize_t nt_pair = min(n_samp, nt)
+        const f64[::1] dist_v = d_arr
+        const f64[::1] step_e = se_arr
+        const f64[::1] step_s = ss_arr
+        const f64* dist_ptr = &dist_v[0] if d_arr is not None else NULL
+        const f64* se_ptr = &step_e[0] if se_arr is not None else NULL
+        const f64* ss_ptr = &step_s[0] if ss_arr is not None else NULL
+        const f64[:, ::1] scaled = scaled_arr
+        Py_ssize_t K_pad = (K + 3) & ~3
+    if scaled_arr is not None:
+        if scaled.shape[1] != K_pad + 2 or scaled.shape[0] != c[W_full]:
+            raise ValueError("Invalid scaled emission cache dimensions")
+    cdef:
+        bint has_zero = has_zero_flag
+        f64 amin = amin_val
+        f64 lamin = log(-expm1(-amin))
+        f64 exp_e = exp(-rate)
+        f64 exp_s = -expm1(-rate)
+        const f64* scaled_ptr = (
+            &scaled[0, 0] if scaled_arr is not None and scaled.shape[0] else NULL
+        )
+        const f64* table_ptr = &table[0] if table.shape[0] else NULL
+        const f64* p_ptr = &p[0] if p.shape[0] else NULL
+        const f64* pr_ptr = &prior_tab[0, 0] if prior_tab.shape[0] else NULL
+        int var_mode = 1 if se_ptr != NULL else 0
+        const f64* pair_se = se_ptr if var_mode else &exp_e
+        const f64* pair_ss = ss_ptr if var_mode else &exp_s
+        Py_ssize_t W_CHUNK = min(W, 512), n_chk = (W + 511) // 512
+        Py_ssize_t s_idx, h_idx, t, k, wb, n_wb, w0, w1, u_i, u_beg, u_len, u_pos
+        Py_ssize_t n_fail, fi, nt_fb, fb_need
+        f64[255] lx
+        f64[255] lx2
+        f64[255] inv_x
+        f64 qm, v0, v1, sp
+        int bad_idx = 0, bad_hmm = 0, rc, all_x_pos = 1, can_sqrt_x = 1, sqrt_bad = 0
+        bint can_scaled = K >= 2 and scaled_ptr != NULL and not emit_only
+        u8[::1] pair_mode = _growBuf(work, "pmode", (n_samp,), np.uint8)
+        u8[::1] need_retry = _growBuf(work, "pretry", (n_samp,), np.uint8, zero=True)
+        f64[::1] pair_span = _growBuf(work, "pspan", (n_samp,))
+        f64[::1] pair_thresh = _growBuf(work, "pthresh", (n_samp,))
+        u8[::1] dec_ok = _growBuf(work, "dec_ok", (n_samp,), np.uint8)
+        i64[::1] fail_map = None
+        f64[:, ::1] F_ck_d = None
+        f64[:, ::1] S_ck_d = None
+        f64[:, ::1] RI_ck_d = None
+        f64[:, ::1] F_loc_d = None
+        i32[:, ::1] rw_full_d = None
+        f64[:, ::1] ri_full_d = None
+        int use_full_F = 1 if (
+            W * K_pad <= 131072
+            and nt_pair * (16 * W * K_pad + 24 * W) <= 32 * 1024 * 1024
+            and _fullFAvail(
+                work,
+                {
+                    "F_full_d": nt_pair * 16 * W * K_pad,
+                    "rw_full_d": nt_pair * 8 * W,
+                    "ri_full_d": nt_pair * 16 * W,
+                },
+                0,
+            ) >= 0
+        ) else 0
+        Py_ssize_t F_w_len = W if use_full_F else W_CHUNK
+        f64* g0_p
+        f64* g1_p
+    for k in range(K):
+        if x[k] > 0.0:
+            lx[k] = log(x[k])
+            lx2[k] = lx[k] * 1.44269504088896340736
+            inv_x[k] = 1.0 / x[k]
+            if x[k] < 1e-100:
+                can_sqrt_x = 0
+        else:
+            lx[k] = 0.0
+            lx2[k] = 0.0
+            inv_x[k] = 0.0
+            all_x_pos = 0
+            can_sqrt_x = 0
+    if can_sqrt_x and ew == 1.0 and can_scaled:
+        u_beg = c[beg]
+        u_len = c[end] - u_beg
+        sqrt_bad = 0
+        for u_i in prange(u_len, nogil=True, schedule="static", use_threads_if=u_len * K >= 32768):
+            u_pos = u_beg + u_i
+            if isfinite(scaled[u_pos, K_pad]) and scaled[u_pos, K_pad + 1] <= 200.0:
+                for k in range(K):
+                    if (scaled[u_pos, k] > 0.0) != (p[u_pos * K + k] > 0.0):
+                        sqrt_bad |= 1
+                        break
+        if sqrt_bad:
+            can_sqrt_x = 0
+    with nogil:
+        for s_idx in range(n_samp):
+            if can_scaled and _pairEligible(&q[s_idx, 0], K, lamin):
+                qm = q[s_idx, 0]
+                for k in range(1, K):
+                    if q[s_idx, k] < qm:
+                        qm = q[s_idx, k]
+                pair_mode[s_idx] = 1
+                sp = log(qm) + lamin + 300.0
+                pair_span[s_idx] = sp
+                pair_thresh[s_idx] = exp(-sp) if has_zero and sp <= 700.0 else 0.0
+            else:
+                pair_mode[s_idx] = 0
+                pair_span[s_idx] = 0.0
+                pair_thresh[s_idx] = 0.0
+
+    # Window-blocked matched emissions keep votes and idx resident in L1/L2
+    n_wb = (W + 15) // 16
+    for wb in prange(n_wb, nogil=True, schedule="static", num_threads=nt):
+        w0 = wb * 16
+        w1 = W if w0 + 16 > W else w0 + 16
+        if hapla_match_emit_block(
+            &Z[0, 0], W_full, beg, W, w0, w1, n_samp, h_glob, &c[0], &use[0],
+            p_ptr, table_ptr, scaled_ptr, pr_ptr, &x[0], &lx[0], &lx2[0], &inv_x[0],
+            all_x_pos, can_sqrt_x, ew, K, K_pad, &ix[0, 0, 0], width, H_total,
+            &ptr[0], &votes[0, 0], &pair_mode[0], &pair_span[0], &pair_thresh[0],
+            &need_retry[0], &G[0, 0, 0], has_zero,
+        ) < 0:
+            bad_idx |= 1
+    if bad_idx:
+        raise ValueError("Invalid cluster or matching index")
+    if emit_only:
+        return
+
+    if can_scaled:
+        if use_full_F:
+            _dropKeys(work, _CKPT_KEYS)
+            _dropKeys(work, _FB_KEYS)
+            _dropKeys(work, ("F_full", "CP_full", "RW_full", "RI_full", "G_tile"))
+            F_loc_d = _growBuf(work, "F_full_d", (nt_pair, 2 * W * K_pad))
+            rw_full_d = _growBuf(work, "rw_full_d", (nt_pair, 2 * W), np.int32)
+            ri_full_d = _growBuf(work, "ri_full_d", (nt_pair, 2 * W))
+        else:
+            _dropKeys(work, _FULL_KEYS)
+            F_ck_d = _growBuf(work, "F_ck_d", (nt_pair, 2 * n_chk * K_pad))
+            S_ck_d = _growBuf(work, "S_ck_d", (nt_pair, 2 * n_chk))
+            RI_ck_d = _growBuf(work, "RI_ck_d", (nt_pair, 2 * n_chk))
+            F_loc_d = _growBuf(work, "F_loc_d", (nt_pair, 2 * W_CHUNK * K_pad))
+        for s_idx in prange(n_samp, nogil=True, schedule="static", num_threads=nt_pair):
+            if pair_mode[s_idx] and not need_retry[s_idx]:
+                t = threadid()
+                h_idx = 2 * s_idx
+                rc = hapla_fb_pair_S_decode(
+                    var_mode, use_full_F, &G[h_idx, 0, 0], &G[h_idx + 1, 0, 0],
+                    &q[s_idx, 0], W, K, K_pad, pair_se, pair_ss,
+                    &F_ck_d[t, 0] if not use_full_F else NULL,
+                    &F_ck_d[t, n_chk * K_pad] if not use_full_F else NULL,
+                    &S_ck_d[t, 0] if not use_full_F else NULL,
+                    &S_ck_d[t, n_chk] if not use_full_F else NULL,
+                    &RI_ck_d[t, 0] if not use_full_F else NULL,
+                    &RI_ck_d[t, n_chk] if not use_full_F else NULL,
+                    &F_loc_d[t, 0], &F_loc_d[t, F_w_len * K_pad],
+                    &rw_full_d[t, 0] if use_full_F else NULL,
+                    &rw_full_d[t, W] if use_full_F else NULL,
+                    &ri_full_d[t, 0] if use_full_F else NULL,
+                    &ri_full_d[t, W] if use_full_F else NULL,
+                    &D[h_idx, beg], &D[h_idx + 1, beg],
+                    &P_out[h_idx, beg] if P_out is not None else NULL,
+                    &P_out[h_idx + 1, beg] if P_out is not None else NULL,
+                )
+                if rc == 0:
+                    dec_ok[s_idx] = 1
+                else:
+                    need_retry[s_idx] = 1
+                    dec_ok[s_idx] = 0
+            else:
+                dec_ok[s_idx] = 0
+        if memchr(&dec_ok[0], 0, n_samp) == NULL:
+            return
+    else:
+        with nogil:
+            memset(&dec_ok[0], 0, n_samp)
+
+    # Rare fallback pairs (zero-prior, extreme span, K == 1, or no cache)
+    n_fail = 0
+    for s_idx in range(n_samp):
+        if dec_ok[s_idx] == 0:
+            n_fail += 1
+    fail_map = _growBuf(work, "fail_map", (n_fail,), np.int64)
+    fi = 0
+    for s_idx in range(n_samp):
+        if dec_ok[s_idx] == 0:
+            fail_map[fi] = s_idx
+            fi += 1
+    nt_fb = min(n_fail, nt_pair)
+    fb_need = nt_fb * ((3 * W * K + 4 * W + 3 * K + 3) * 8)
+    _dropIfOver(work, fb_need, _FULL_KEYS + _CKPT_KEYS)
+    cdef:
+        f64[:, ::1] F = _growBuf(work, "F", (nt_fb, W * K + 3))
+        f64[:, ::1] S = _growBuf(work, "S", (nt_fb, W * K))
+        f64[:, ::1] g_thr = _growBuf(work, "g", (nt_fb, W * K))
+        f64[:, ::1] scale = _growBuf(work, "scale", (nt_fb, W))
+        i64[:, ::1] resc_w = _growBuf(work, "rescw", (nt_fb, W), np.int64)
+        f64[:, ::1] resc_inv = _growBuf(work, "rescinv", (nt_fb, W))
+        f64[:, ::1] shift = _growBuf(work, "shift", (nt_fb, W))
+        f64[:, ::1] tmp = _growBuf(work, "tmp", (nt_fb, 3 * K))
+    for fi in prange(n_fail, nogil=True, schedule="static", num_threads=nt_fb):
+        t = threadid()
+        s_idx = fail_map[fi]
+        h_idx = 2 * s_idx
+        g0_p = &G[h_idx, 0, 0]
+        g1_p = &G[h_idx + 1, 0, 0]
+        if need_retry[s_idx]:
+            v0 = 0.0
+            v1 = 0.0
+            if (
+                _runHaplotype(
+                    NULL, &Z[h_idx, 0], scaled_ptr, table_ptr, &c[0], &use[0], beg,
+                    &q_fit[s_idx, 0], W, K, rate, exp_e, exp_s, lamin, has_zero,
+                    dist_ptr, se_ptr, ss_ptr,
+                    &S[t, 0], &F[t, 0], &g_thr[t, 0], &scale[t, 0], NULL,
+                    &resc_w[t, 0], &resc_inv[t, 0], &shift[t, 0], &tmp[t, 0],
+                    g0_p, NULL, NULL, NULL, &v0,
+                ) < 0
+                or _runHaplotype(
+                    NULL, &Z[h_idx + 1, 0], scaled_ptr, table_ptr, &c[0], &use[0], beg,
+                    &q_fit[s_idx, 0], W, K, rate, exp_e, exp_s, lamin, has_zero,
+                    dist_ptr, se_ptr, ss_ptr,
+                    &S[t, 0], &F[t, 0], &g_thr[t, 0], &scale[t, 0], NULL,
+                    &resc_w[t, 0], &resc_inv[t, 0], &shift[t, 0], &tmp[t, 0],
+                    g1_p, NULL, NULL, NULL, &v1,
+                ) < 0
+            ):
+                bad_hmm |= 1
+                continue
+            rc = hapla_match_pair_emit(
+                &Z[h_idx, beg], &Z[h_idx + 1, beg], &c[beg], &use[beg],
+                p_ptr, table_ptr, NULL, pr_ptr, &x[0], &lx[0], &lx2[0], &inv_x[0],
+                all_x_pos, can_sqrt_x, ew, K, K_pad,
+                &ix[0, h_glob + h_idx, 0], &ix[0, h_glob + h_idx + 1, 0],
+                width, H_total, &ptr[0], &votes[0, 0], g0_p, g1_p,
+                W, 0, 0.0,
+            )
+            if rc < 0:
+                bad_idx |= 1
+                continue
+        v0 = 0.0
+        v1 = 0.0
+        if (
+            _runHaplotype(
+                g0_p, &Z[h_idx, 0], NULL, table_ptr, &c[0], &use[0], beg,
+                &q[s_idx, 0], W, K, rate, exp_e, exp_s, lamin, has_zero,
+                dist_ptr, se_ptr, ss_ptr,
+                &S[t, 0], &F[t, 0], &g_thr[t, 0], &scale[t, 0], NULL,
+                &resc_w[t, 0], &resc_inv[t, 0], &shift[t, 0], &tmp[t, 0],
+                NULL, NULL, &D[h_idx, beg],
+                &P_out[h_idx, beg] if P_out is not None else NULL, &v0,
+            ) < 0
+            or _runHaplotype(
+                g1_p, &Z[h_idx + 1, 0], NULL, table_ptr, &c[0], &use[0], beg,
+                &q[s_idx, 0], W, K, rate, exp_e, exp_s, lamin, has_zero,
+                dist_ptr, se_ptr, ss_ptr,
+                &S[t, 0], &F[t, 0], &g_thr[t, 0], &scale[t, 0], NULL,
+                &resc_w[t, 0], &resc_inv[t, 0], &shift[t, 0], &tmp[t, 0],
+                NULL, NULL, &D[h_idx + 1, beg],
+                &P_out[h_idx + 1, beg] if P_out is not None else NULL, &v1,
+            ) < 0
+        ):
+            bad_hmm |= 1
+    _trimKeys(work, _FB_KEYS)
+    if bad_idx:
+        raise ValueError("Invalid cluster or matching index")
+    if bad_hmm:
+        raise ValueError("Nonfinite emissions or no supported HMM path for an observed haplotype")
+
+
+### Decode cluster labels or retain the first-pass posteriors for matching
 def decodeRegion(
     const u8[:, ::1] Z,
     const f64[::1] table,
@@ -8838,11 +15679,11 @@ def decodeRegion(
     Py_ssize_t end,
     alpha,
     dist,
-    bint use_viterbi,
     u8[:, ::1] D,
     f64[:, ::1] P_out,
     f64[::1] ll_sub,
-    dict work = None,
+    work = None,
+    f64[:, :, ::1] G = None,
 ):
     cdef:
         Py_ssize_t N = Z.shape[0], W_full = Z.shape[1], W = end - beg
@@ -8851,13 +15692,15 @@ def decodeRegion(
         N < 2 or N % 2 or not 0 <= beg < end <= W_full or not 1 <= K <= 255
         or c.shape[0] != W_full + 1 or use.shape[0] != W_full or not _offsetsValid(c)
         or table.shape[0] != c[W_full] * K
-        or D.shape[0] != N or D.shape[1] != W_full
+        or (G is None and (D is None or D.shape[0] != N or D.shape[1] != W_full))
     ):
         raise ValueError("Invalid HMM decode region dimensions")
     if P_out is not None and (P_out.shape[0] != N or P_out.shape[1] != W_full):
         raise ValueError("Invalid decode posterior dimensions")
-    if not use_viterbi and (ll_sub is None or ll_sub.shape[0] != N):
+    if ll_sub is not None and ll_sub.shape[0] != N:
         raise ValueError("Invalid decode likelihood dimensions")
+    if G is not None and (G.shape[0] != N or G.shape[1] != W or G.shape[2] != K):
+        raise ValueError("Invalid matching posterior dimensions")
     Q_norm, rate_val = _checkQA(Q_sub, n_samp, K, alpha)
     cdef:
         const f64[:, ::1] q = Q_norm
@@ -8865,64 +15708,6 @@ def decodeRegion(
         Py_ssize_t nt = min(N, omp.omp_get_max_threads()), i, t, s_idx, h_idx
         const f64* table_ptr = &table[0] if table.shape[0] else NULL
         int bad = 0, rc
-        u8[:, ::1] I
-        const f64[::1] step_a
-        const f64[::1] step_ls
-        const f64* sa_ptr = NULL
-        const f64* sls_ptr = NULL
-
-    if use_viterbi:
-        sa_arr, sls_arr = _stepLog(dist, rate, W)
-        if sa_arr is not None:
-            step_a = sa_arr
-            step_ls = sls_arr
-            sa_ptr = &step_a[0]
-            sls_ptr = &step_ls[0]
-        if sa_ptr != NULL and 2 <= K <= 8:
-            I = _growBuf(work, "I", (min(n_samp, nt), max(4 * W, W * K)), np.uint8)
-            for s_idx in prange(
-                n_samp, nogil=True, schedule="static", num_threads=min(n_samp, nt)
-            ):
-                t = threadid()
-                h_idx = 2 * s_idx
-                rc = hapla_viterbi_pair_dispatch(
-                    &Z[h_idx, 0], &Z[h_idx + 1, 0], table_ptr, &c[0], &use[0], beg,
-                    &q[s_idx, 0], &D[h_idx, beg], &D[h_idx + 1, beg],
-                    &I[t, 0], &I[t, 2 * W], W, K, sa_ptr, sls_ptr,
-                )
-                if rc == -2:
-                    if (
-                        hapla_viterbi_dispatch(
-                            NULL, &Z[h_idx, 0], table_ptr, &c[0], &use[0], beg,
-                            &q[s_idx, 0], &D[h_idx, beg], &I[t, 0], W, K,
-                            rate, sa_ptr, sls_ptr,
-                        ) < 0
-                        or hapla_viterbi_dispatch(
-                            NULL, &Z[h_idx + 1, 0], table_ptr, &c[0], &use[0], beg,
-                            &q[s_idx, 0], &D[h_idx + 1, beg], &I[t, 0], W, K,
-                            rate, sa_ptr, sls_ptr,
-                        ) < 0
-                    ):
-                        bad |= 1
-                elif rc < 0:
-                    bad |= 1
-        else:
-            I = _growBuf(work, "I", (nt, W * K), np.uint8)
-            for i in prange(N, nogil=True, schedule="static", num_threads=nt):
-                t = threadid()
-                if hapla_viterbi_dispatch(
-                    NULL, &Z[i, 0], table_ptr, &c[0], &use[0], beg,
-                    &q[i >> 1, 0], &D[i, beg], &I[t, 0], W, K,
-                    rate, sa_ptr, sls_ptr,
-                ) < 0:
-                    bad |= 1
-        if bad:
-            if work is not None:
-                work.clear()
-            raise ValueError("No supported HMM path for an observed haplotype")
-        return
-
-    cdef:
         const f64[:, ::1] scaled = scaled_arr
         Py_ssize_t K_pad = (K + 3) & ~3
     if scaled_arr is not None:
@@ -8944,13 +15729,12 @@ def decodeRegion(
         const f64* scaled_ptr = (
             &scaled[0, 0] if scaled_arr is not None and scaled.shape[0] else NULL
         )
-        bint use_pair = K >= 2 and scaled_ptr != NULL
         int var_mode = 1 if se_ptr != NULL else 0
         const f64* pair_se = se_ptr if var_mode else &exp_e
         const f64* pair_ss = ss_ptr if var_mode else &exp_s
         Py_ssize_t nt_pair = min(n_samp, nt), W_CHUNK = min(W, 512)
-        Py_ssize_t n_chk = (W + 511) // 512, n_fail
-        f64 v0, v1
+        Py_ssize_t n_chk = (W + 511) // 512, n_fail, fi, nt_fb, fb_need
+        f64 v0
         f64[:, ::1] F
         f64[:, ::1] S
         f64[:, ::1] g_thr
@@ -8964,78 +15748,151 @@ def decodeRegion(
         f64[:, ::1] CP_ck_d
         f64[:, ::1] RI_ck_d
         f64[:, ::1] F_loc_d
-        u8[::1] dec_ok
-    if use_pair:
-        F_ck_d = _growBuf(work, "F_ck_d", (nt_pair, 2 * n_chk * K_pad))
-        S_ck_d = _growBuf(work, "S_ck_d", (nt_pair, 2 * n_chk))
-        CP_ck_d = _growBuf(work, "CP_ck_d", (nt_pair, 2 * n_chk))
-        RI_ck_d = _growBuf(work, "RI_ck_d", (nt_pair, 2 * n_chk))
-        F_loc_d = _growBuf(work, "F_loc_d", (nt_pair, 2 * W_CHUNK * K_pad))
+        i32[:, ::1] rw_full_d = None
+        f64[:, ::1] ri_full_d = None
+        f64[:, ::1] G_loc_d = None
+        u8[::1] dec_ok = None
+        i64[::1] fail_map = None
+        int use_full_F = 0
+    if K >= 2 and scaled_ptr != NULL:
+        if (
+            W * K_pad <= 131072
+            and nt_pair * (16 * W * K_pad + 24 * W) <= 32 * 1024 * 1024
+            and _fullFAvail(
+                work,
+                {
+                    "F_full_d": nt_pair * 16 * W * K_pad,
+                    "rw_full_d": nt_pair * 8 * W,
+                    "ri_full_d": nt_pair * 16 * W,
+                    "dec_ok": n_samp,
+                },
+                0,
+            ) >= 0
+        ):
+            use_full_F = 1
         dec_ok = _growBuf(work, "dec_ok", (n_samp,), np.uint8)
-        for s_idx in prange(n_samp, nogil=True, schedule="static", num_threads=nt_pair):
-            t = threadid()
-            h_idx = 2 * s_idx
-            rc = -1
-            if _pairEligible(&q[s_idx, 0], K, lamin):
-                rc = hapla_fb_pair_decode(
-                    var_mode, &Z[h_idx, 0], &Z[h_idx + 1, 0], scaled_ptr, &c[0], &use[0], beg,
-                    &q[s_idx, 0], W, K, K_pad, pair_se, pair_ss,
-                    &F_ck_d[t, 0], &F_ck_d[t, n_chk * K_pad],
-                    &S_ck_d[t, 0], &S_ck_d[t, n_chk],
-                    &CP_ck_d[t, 0], &CP_ck_d[t, n_chk],
-                    &RI_ck_d[t, 0], &RI_ck_d[t, n_chk],
-                    &F_loc_d[t, 0], &F_loc_d[t, W_CHUNK * K_pad],
-                    &D[h_idx, beg], &D[h_idx + 1, beg],
-                    &P_out[h_idx, beg] if P_out is not None else NULL,
-                    &P_out[h_idx + 1, beg] if P_out is not None else NULL,
-                    &ll_sub[h_idx], &ll_sub[h_idx + 1],
-                )
-            dec_ok[s_idx] = 1 if rc == 0 else 0
+        if use_full_F:
+            _dropKeys(work, _CKPT_KEYS)
+            _dropKeys(work, _FB_KEYS)
+            _dropKeys(work, ("F_full", "CP_full", "RW_full", "RI_full", "G_tile"))
+            F_loc_d = _growBuf(work, "F_full_d", (nt_pair, 2 * W * K_pad))
+            rw_full_d = _growBuf(work, "rw_full_d", (nt_pair, 2 * W), np.int32)
+            ri_full_d = _growBuf(work, "ri_full_d", (nt_pair, 2 * W))
+            for s_idx in prange(n_samp, nogil=True, schedule="static", num_threads=nt_pair):
+                t = threadid()
+                h_idx = 2 * s_idx
+                rc = -1
+                if _pairEligible(&q[s_idx, 0], K, lamin):
+                    rc = hapla_fb_pair_full(
+                        var_mode, &Z[h_idx, 0], &Z[h_idx + 1, 0], scaled_ptr, &c[0], &use[0], beg,
+                        &q[s_idx, 0], W, K, K_pad, pair_se, pair_ss,
+                        &F_loc_d[t, 0], &F_loc_d[t, W * K_pad],
+                        NULL, NULL,
+                        &rw_full_d[t, 0], &rw_full_d[t, W],
+                        &ri_full_d[t, 0], &ri_full_d[t, W],
+                        &G[h_idx, 0, 0] if G is not None else NULL,
+                        &G[h_idx + 1, 0, 0] if G is not None else NULL,
+                        NULL,
+                        &D[h_idx, beg] if G is None else NULL,
+                        &D[h_idx + 1, beg] if G is None else NULL,
+                        &P_out[h_idx, beg] if P_out is not None else NULL,
+                        &P_out[h_idx + 1, beg] if P_out is not None else NULL,
+                        &ll_sub[h_idx] if ll_sub is not None else NULL,
+                        &ll_sub[h_idx + 1] if ll_sub is not None else NULL,
+                    )
+                dec_ok[s_idx] = rc == 0
+        else:
+            _dropKeys(work, _FULL_KEYS)
+            F_ck_d = _growBuf(work, "F_ck_d", (nt_pair, 2 * n_chk * K_pad))
+            S_ck_d = _growBuf(work, "S_ck_d", (nt_pair, 2 * n_chk))
+            CP_ck_d = _growBuf(work, "CP_ck_d", (nt_pair, 2 * n_chk))
+            RI_ck_d = _growBuf(work, "RI_ck_d", (nt_pair, 2 * n_chk))
+            F_loc_d = _growBuf(work, "F_loc_d", (nt_pair, 2 * W_CHUNK * K_pad))
+            if G is not None and K != K_pad:
+                G_loc_d = _growBuf(work, "G_loc_d", (nt_pair, 2 * W_CHUNK * K_pad))
+            for s_idx in prange(n_samp, nogil=True, schedule="static", num_threads=nt_pair):
+                t = threadid()
+                h_idx = 2 * s_idx
+                rc = -1
+                if _pairEligible(&q[s_idx, 0], K, lamin):
+                    if G is None:
+                        rc = hapla_fb_pair_decode(
+                            var_mode, &Z[h_idx, 0], &Z[h_idx + 1, 0], scaled_ptr, &c[0], &use[0], beg,
+                            &q[s_idx, 0], W, K, K_pad, pair_se, pair_ss,
+                            &F_ck_d[t, 0], &F_ck_d[t, n_chk * K_pad],
+                            &S_ck_d[t, 0], &S_ck_d[t, n_chk],
+                            &CP_ck_d[t, 0], &CP_ck_d[t, n_chk],
+                            &RI_ck_d[t, 0], &RI_ck_d[t, n_chk],
+                            &F_loc_d[t, 0], &F_loc_d[t, W_CHUNK * K_pad],
+                            &D[h_idx, beg], &D[h_idx + 1, beg],
+                            &P_out[h_idx, beg] if P_out is not None else NULL,
+                            &P_out[h_idx + 1, beg] if P_out is not None else NULL,
+                            &ll_sub[h_idx] if ll_sub is not None else NULL,
+                            &ll_sub[h_idx + 1] if ll_sub is not None else NULL,
+                        )
+                    else:
+                        rc = hapla_fb_pair_posteriors(
+                            var_mode, &Z[h_idx, 0], &Z[h_idx + 1, 0], scaled_ptr, &c[0], &use[0], beg,
+                            &q[s_idx, 0], W, K, K_pad, pair_se, pair_ss,
+                            &F_ck_d[t, 0], &F_ck_d[t, n_chk * K_pad],
+                            &S_ck_d[t, 0], &S_ck_d[t, n_chk],
+                            &CP_ck_d[t, 0], &CP_ck_d[t, n_chk],
+                            &RI_ck_d[t, 0], &RI_ck_d[t, n_chk],
+                            &F_loc_d[t, 0], &F_loc_d[t, W_CHUNK * K_pad],
+                            &G_loc_d[t, 0] if G_loc_d is not None else NULL,
+                            &G_loc_d[t, W_CHUNK * K_pad] if G_loc_d is not None else NULL,
+                            &G[h_idx, 0, 0], &G[h_idx + 1, 0, 0], K,
+                            &ll_sub[h_idx] if ll_sub is not None else NULL,
+                            &ll_sub[h_idx + 1] if ll_sub is not None else NULL,
+                        )
+                dec_ok[s_idx] = rc == 0
+        if memchr(&dec_ok[0], 0, n_samp) == NULL:
+            return
+
+    # Decode single haplotypes and retry pairs that need the full recursion
+    if dec_ok is not None:
         n_fail = 0
         for s_idx in range(n_samp):
             if dec_ok[s_idx] == 0:
                 n_fail += 1
-        if n_fail:
-            F = _growBuf(work, "F", (nt, _lazyFSize(W, K)))
-            S = _growBuf(work, "S", (nt, W * K))
-            g_thr = _growBuf(work, "g", (nt, W * K))
-            scale = _growBuf(work, "scale", (nt, W))
-            resc_w = _growBuf(work, "rescw", (nt, W), np.int64)
-            resc_inv = _growBuf(work, "rescinv", (nt, W))
-            shift = _growBuf(work, "shift", (nt, W))
-            tmp = _growBuf(work, "tmp", (nt, 3 * K))
-            for s_idx in prange(n_samp, nogil=True, schedule="static", num_threads=nt_pair):
-                if dec_ok[s_idx] == 0:
-                    t = threadid()
-                    h_idx = 2 * s_idx
-                    v0 = 0.0
-                    v1 = 0.0
-                    if (
-                        _runHaplotype(
-                            NULL, &Z[h_idx, 0], scaled_ptr, table_ptr, &c[0], &use[0], beg,
-                            &q[s_idx, 0], W, K, rate, exp_e, exp_s, lamin, has_zero,
-                            dist_ptr, se_ptr, ss_ptr,
-                            &S[t, 0], &F[t, 0], &g_thr[t, 0], &scale[t, 0], NULL,
-                            &resc_w[t, 0], &resc_inv[t, 0], &shift[t, 0], &tmp[t, 0],
-                            NULL, NULL, &D[h_idx, beg],
-                            &P_out[h_idx, beg] if P_out is not None else NULL, &v0,
-                        ) < 0
-                        or _runHaplotype(
-                            NULL, &Z[h_idx + 1, 0], scaled_ptr, table_ptr, &c[0], &use[0], beg,
-                            &q[s_idx, 0], W, K, rate, exp_e, exp_s, lamin, has_zero,
-                            dist_ptr, se_ptr, ss_ptr,
-                            &S[t, 0], &F[t, 0], &g_thr[t, 0], &scale[t, 0], NULL,
-                            &resc_w[t, 0], &resc_inv[t, 0], &shift[t, 0], &tmp[t, 0],
-                            NULL, NULL, &D[h_idx + 1, beg],
-                            &P_out[h_idx + 1, beg] if P_out is not None else NULL, &v1,
-                        ) < 0
-                    ):
-                        bad |= 1
-                    else:
-                        ll_sub[h_idx] += v0
-                        ll_sub[h_idx + 1] += v1
+        fail_map = _growBuf(work, "fail_map", (n_fail,), np.int64)
+        fi = 0
+        for s_idx in range(n_samp):
+            if dec_ok[s_idx] == 0:
+                fail_map[fi] = s_idx
+                fi += 1
+        nt_fb = min(2 * n_fail, nt)
+        fb_need = nt_fb * ((3 * W * K + 4 * W + 3 * K + 3) * 8)
+        _dropIfOver(work, fb_need, _FULL_KEYS + _CKPT_KEYS)
+        F = _growBuf(work, "F", (nt_fb, W * K + 3))
+        S = _growBuf(work, "S", (nt_fb, W * K))
+        g_thr = _growBuf(work, "g", (nt_fb, W * K))
+        scale = _growBuf(work, "scale", (nt_fb, W))
+        resc_w = _growBuf(work, "rescw", (nt_fb, W), np.int64)
+        resc_inv = _growBuf(work, "rescinv", (nt_fb, W))
+        shift = _growBuf(work, "shift", (nt_fb, W))
+        tmp = _growBuf(work, "tmp", (nt_fb, 3 * K))
+        for fi in prange(2 * n_fail, nogil=True, schedule="static", num_threads=nt_fb):
+            t = threadid()
+            i = (fail_map[fi >> 1] << 1) | (fi & 1)
+            v0 = 0.0
+            if _runHaplotype(
+                NULL, &Z[i, 0], scaled_ptr, table_ptr, &c[0], &use[0], beg,
+                &q[i >> 1, 0], W, K, rate, exp_e, exp_s, lamin, has_zero,
+                dist_ptr, se_ptr, ss_ptr,
+                &S[t, 0], &F[t, 0], &g_thr[t, 0], &scale[t, 0], NULL, &resc_w[t, 0],
+                &resc_inv[t, 0], &shift[t, 0], &tmp[t, 0],
+                &G[i, 0, 0] if G is not None else NULL, NULL, &D[i, beg] if G is None else NULL,
+                &P_out[i, beg] if P_out is not None else NULL, &v0,
+            ) < 0:
+                bad |= 1
+            elif ll_sub is not None:
+                ll_sub[i] += v0
+        _trimKeys(work, _FB_KEYS)
     else:
-        F = _growBuf(work, "F", (nt, _lazyFSize(W, K)))
+        _dropKeys(work, _FULL_KEYS)
+        _dropKeys(work, _CKPT_KEYS)
+        F = _growBuf(work, "F", (nt, W * K + 3))
         S = _growBuf(work, "S", (nt, W * K))
         g_thr = _growBuf(work, "g", (nt, W * K))
         scale = _growBuf(work, "scale", (nt, W))
@@ -9052,43 +15909,15 @@ def decodeRegion(
                 dist_ptr, se_ptr, ss_ptr,
                 &S[t, 0], &F[t, 0], &g_thr[t, 0], &scale[t, 0], NULL, &resc_w[t, 0],
                 &resc_inv[t, 0], &shift[t, 0], &tmp[t, 0],
-                NULL, NULL, &D[i, beg],
+                &G[i, 0, 0] if G is not None else NULL, NULL, &D[i, beg] if G is None else NULL,
                 &P_out[i, beg] if P_out is not None else NULL, &v0,
             ) < 0:
                 bad |= 1
-            else:
+            elif ll_sub is not None:
                 ll_sub[i] += v0
+        _trimKeys(work, _FB_KEYS)
     if bad:
         raise ValueError("Nonfinite emissions or no supported HMM path for an observed haplotype")
-
-
-### Decode exact Viterbi paths for one transition rate
-def viterbi(const f64[:, :, ::1] E, Q, alpha, dist=None):
-    Q, rate_val = _arguments(np.asarray(E), Q, alpha)
-    sa_arr, sls_arr = _stepLog(dist, rate_val, E.shape[1])
-    cdef:
-        const f64[:, ::1] q = Q
-        f64 rate = rate_val
-        Py_ssize_t N = E.shape[0], W = E.shape[1], K = E.shape[2]
-        Py_ssize_t nt = min(N, omp.omp_get_max_threads()), i, t
-        const f64[::1] step_a = sa_arr
-        const f64[::1] step_ls = sls_arr
-        const f64* sa_ptr = &step_a[0] if sa_arr is not None else NULL
-        const f64* sls_ptr = &step_ls[0] if sls_arr is not None else NULL
-        int bad = 0
-        u8[:, ::1] D = np.empty((N, W), np.uint8)
-        u8[:, ::1] I = np.empty((nt, W * K), np.uint8)
-    for i in prange(N, nogil=True, schedule="static", num_threads=nt):
-        t = threadid()
-        if hapla_viterbi_dispatch(
-            &E[i, 0, 0], NULL, NULL, NULL, NULL, 0,
-            &q[i, 0], &D[i, 0], &I[t, 0], W, K,
-            rate, sa_ptr, sls_ptr,
-        ) < 0:
-            bad |= 1
-    if bad:
-        raise ValueError("No supported HMM path for an observed haplotype")
-    return np.asarray(D)
 
 
 ### Score labels in log space using precomputed log(P) and per-window step tables
@@ -9262,7 +16091,7 @@ def mapScore(
             se[w] = exp(-aw)
             sv = -expm1(-aw)
             ss[w] = sv
-            # Zero steps have inline live-state underflow guards; keep log space only for tiny positive steps
+            # Zero steps have inline live-state underflow guards, keeping log space only for tiny positive steps
             if sv > 0.0 and sv < 1e-30:
                 safe_s = False
     if bad:
@@ -9347,6 +16176,9 @@ def mapScoreBatch(
     const f64[::1] dist,
     times,
     int safe_p_flag = -1,
+    work_buf = None,
+    bint q_checked = False,
+    dist_stats = None,
 ):
     cdef:
         Py_ssize_t N = Z.shape[0], W = Z.shape[1], K = Q_ind.shape[1]
@@ -9362,12 +16194,13 @@ def mapScoreBatch(
         raise ValueError("Invalid ancestry count for dating")
     if W < 1 or N < 1 or c.shape[0] != W + 1 or use.shape[0] != W or dist.shape[0] != W:
         raise ValueError("Invalid date window dimensions")
-    Q_norm, _ = _checkQA(np.asarray(Q_ind), Q_ind.shape[0], K, 1.0)
+    if not q_checked:
+        Q_norm, _ = _checkQA(np.asarray(Q_ind), Q_ind.shape[0], K, 1.0)
+    else:
+        Q_norm = Q_ind
     cdef const f64[:, ::1] q_ind = Q_norm
     if not _offsetsValid(c) or c[W] * K != P.shape[0]:
         raise ValueError("Invalid date frequency dimensions")
-    if not isfinite(dist[0]) or dist[0] < 0.0:
-        raise ValueError("Genetic distances must be finite, nonnegative, and match the windows")
     cdef bint safe_p = checkMapP(P) if safe_p_flag < 0 else (safe_p_flag > 0)
     cdef:
         const f64[::1] ts = t_arr
@@ -9376,16 +16209,10 @@ def mapScoreBatch(
         int bad = 0
         i64[::1] safe_idx = np.empty(A, np.int64)
         i64[::1] unsafe_idx = np.empty(A, np.int64)
-    with nogil:
-        for w in range(1, W):
-            if not isfinite(dist[w]) or dist[w] < 0.0:
-                bad = 2
-                break
-            if dist[w] > d_max:
-                d_max = dist[w]
-            if dist[w] > 0.0 and dist[w] < d_min_pos:
-                d_min_pos = dist[w]
-        if bad == 0:
+    if dist_stats is not None:
+        d_max = float(dist_stats[0])
+        d_min_pos = float(dist_stats[1])
+        with nogil:
             for j in range(A):
                 if not isfinite(d_max * ts[j]):
                     bad = 1
@@ -9396,6 +16223,29 @@ def mapScoreBatch(
                 else:
                     unsafe_idx[n_unsafe] = j
                     n_unsafe += 1
+    else:
+        if not isfinite(dist[0]) or dist[0] < 0.0:
+            raise ValueError("Genetic distances must be finite, nonnegative, and match the windows")
+        with nogil:
+            for w in range(1, W):
+                if not isfinite(dist[w]) or dist[w] < 0.0:
+                    bad = 2
+                    break
+                if dist[w] > d_max:
+                    d_max = dist[w]
+                if dist[w] > 0.0 and dist[w] < d_min_pos:
+                    d_min_pos = dist[w]
+            if bad == 0:
+                for j in range(A):
+                    if not isfinite(d_max * ts[j]):
+                        bad = 1
+                        break
+                    if safe_p and (d_min_pos == INFINITY or -expm1(-d_min_pos * ts[j]) >= 1e-30):
+                        safe_idx[n_safe] = j
+                        n_safe += 1
+                    else:
+                        unsafe_idx[n_unsafe] = j
+                        n_unsafe += 1
     if bad == 2:
         raise ValueError("Genetic distances must be finite, nonnegative, and match the windows")
     if bad == 1:
@@ -9403,11 +16253,11 @@ def mapScoreBatch(
     nt = min(N, omp.omp_get_max_threads())
     max_b = 16 if K <= 32 else (8 if K <= 64 else 4)
     cdef:
-        f64[:, ::1] work = np.empty((nt, 2 * K))
-        f64[:, ::1] ll_blk = np.empty((N, min(max(1, n_safe), max_b)))
+        f64[:, ::1] work = _growBuf(work_buf, "mb_work", (nt, 2 * K))
+        f64[:, ::1] ll_blk = _growBuf(work_buf, "mb_ll", (N, min(max(1, n_safe), max_b)))
         f64[::1] out = np.zeros(A)
-        f64[::1] se_flat = np.empty(W * min(n_safe, max_b)) if n_safe > 0 else None
-        f64[::1] ss_flat = np.empty(W * min(n_safe, max_b)) if n_safe > 0 else None
+        f64[::1] se_flat = _growBuf(work_buf, "mb_se", (W * max_b,)) if n_safe > 0 else None
+        f64[::1] ss_flat = _growBuf(work_buf, "mb_ss", (W * max_b,)) if n_safe > 0 else None
         f64[:, ::1] se_blk = None
         f64[:, ::1] ss_blk = None
         f64[::1] b_ts = np.empty(max_b)
@@ -9416,31 +16266,24 @@ def mapScoreBatch(
         f64[::1] step_a = None
         f64[::1] step_ls = None
         f64 v0, v1, acc
-        Py_ssize_t n_pairs = N // 2, q_idx, p_len = P.shape[0]
+        Py_ssize_t n_pairs = N // 2, q_idx, p_len = P.shape[0], BM
         int rc
 
-    # Evaluate underflow-safe dates in SIMD lockstep blocks (16/8/4/3/2/1)
+    # Keep the 16/8/4/3/2/1 score order and pad the short SIMD blocks
     a0 = 0
     while a0 < n_safe:
-        if n_safe - a0 >= 16 and max_b >= 16:
-            B = 16
-        elif n_safe - a0 >= 8 and max_b >= 8:
-            B = 8
-        elif n_safe - a0 >= 4:
-            B = 4
-        elif n_safe - a0 == 3:
-            B = 3
-        elif n_safe - a0 == 2:
-            B = 2
-        else:
-            B = 1
-        se_blk = np.asarray(se_flat)[: W * B].reshape(W, B)
-        ss_blk = np.asarray(ss_flat)[: W * B].reshape(W, B)
+        B = min(n_safe - a0, max_b)
+        if 4 < B < 16:
+            B = 8 if B >= 8 else 4
+        BM = 4 if 1 < B < 4 else B
+        se_blk = np.asarray(se_flat)[: W * BM].reshape(W, BM)
+        ss_blk = np.asarray(ss_flat)[: W * BM].reshape(W, BM)
         for j in range(B):
             b_ts[j] = ts[safe_idx[a0 + j]]
+        for j in range(BM):
             se_blk[0, j] = 1.0
             ss_blk[0, j] = 0.0
-        for w in prange(1, W, nogil=True, schedule="static", use_threads_if=W * B >= 32768):
+        for w in prange(1, W, nogil=True, schedule="static", use_threads_if=W * BM >= 32768):
             for j in range(B):
                 aw = dist[w] * b_ts[j]
                 if aw <= 0.02:
@@ -9450,6 +16293,9 @@ def mapScoreBatch(
                 else:
                     se_blk[w, j] = exp(-aw)
                     ss_blk[w, j] = -expm1(-aw)
+            for j in range(B, BM):
+                se_blk[w, j] = se_blk[w, 0]
+                ss_blk[w, j] = ss_blk[w, 0]
         if B == 1 and diploid and K >= 2:
             for i in prange(n_pairs, nogil=True, schedule="static", num_threads=nt):
                 t = threadid()
@@ -9477,6 +16323,35 @@ def mapScoreBatch(
                     ll_blk[2 * i + 1, 0] = v1
                     if not isfinite(v0) or not isfinite(v1):
                         bad |= 1
+        elif 2 <= B <= 16 and diploid:
+            for i in prange(n_pairs, nogil=True, schedule="static", num_threads=nt):
+                t = threadid()
+                rc = -1
+                if _qSafe(&q_ind[i, 0], K):
+                    rc = hapla_map_fwd_batch_pair_dispatch(
+                        <int>B, &Z[2 * i, 0], &Z[2 * i + 1, 0], p, &c[0], &use[0],
+                        &q_ind[i, 0], &se_blk[0, 0], &ss_blk[0, 0], BM, W, K,
+                        &ll_blk[2 * i, 0], &ll_blk[2 * i + 1, 0],
+                    )
+                if rc == 0:
+                    for j in range(B):
+                        if not isfinite(ll_blk[2 * i, j]) or not isfinite(ll_blk[2 * i + 1, j]):
+                            rc = -1
+                            break
+                if rc != 0:
+                    for j in range(B):
+                        v0 = _mapForwardLogDist(
+                            &Z[2 * i, 0], p, &c[0], &use[0], &q_ind[i, 0], &dist[0], b_ts[j],
+                            &work[t, 0], W, K,
+                        )
+                        v1 = _mapForwardLogDist(
+                            &Z[2 * i + 1, 0], p, &c[0], &use[0], &q_ind[i, 0], &dist[0], b_ts[j],
+                            &work[t, 0], W, K,
+                        )
+                        ll_blk[2 * i, j] = v0
+                        ll_blk[2 * i + 1, j] = v1
+                        if not isfinite(v0) or not isfinite(v1):
+                            bad |= 1
         else:
             for i in prange(N, nogil=True, schedule="static", num_threads=nt):
                 t = threadid()
@@ -9485,7 +16360,7 @@ def mapScoreBatch(
                 if _qSafe(&q_ind[q_idx, 0], K):
                     rc = hapla_map_fwd_batch_dispatch(
                         <int>B, &Z[i, 0], p, &c[0], &use[0], &q_ind[q_idx, 0],
-                        &se_blk[0, 0], &ss_blk[0, 0], B, W, K, &ll_blk[i, 0],
+                        &se_blk[0, 0], &ss_blk[0, 0], BM, W, K, &ll_blk[i, 0],
                     )
                 if rc == 0:
                     for j in range(B):
@@ -9678,9 +16553,10 @@ cdef inline void _refinePWin(
     cdef:
         f64[256] tot_a
         f64[256] inv_a
+        f64[256] sc_a
         u8[256] mode_a
         Py_ssize_t a, k, off
-        f64 denom
+        f64 denom, sc, inv_s, tot_s
     for k in range(K):
         tot_a[k] = 0.0
     for a in range(a0, a1):
@@ -9690,14 +16566,29 @@ cdef inline void _refinePWin(
     for k in range(K):
         if tot_a[k] > 0.0:
             denom = tot_a[k] + mass
-            if denom >= 1e-300:
+            if not isfinite(denom) or tot_a[k] > 1e300 or mass > 1e300:
+                sc = mass
+                for a in range(a0, a1):
+                    if counts[a * K + k] > sc:
+                        sc = counts[a * K + k]
+                inv_s = 1.0 / sc
+                tot_s = 0.0
+                for a in range(a0, a1):
+                    tot_s += counts[a * K + k] * inv_s
+                sc_a[k] = inv_s
+                inv_a[k] = 1.0 / (tot_s + mass * inv_s)
+                mode_a[k] = 3
+            elif denom >= 1e-300:
                 inv_a[k] = 1.0 / denom
+                sc_a[k] = 1.0
                 mode_a[k] = 1
             else:
                 inv_a[k] = denom
+                sc_a[k] = 1.0
                 mode_a[k] = 2
         else:
             inv_a[k] = 0.0
+            sc_a[k] = 1.0
             mode_a[k] = 0
     if mass > 0.0:
         for a in range(a0, a1):
@@ -9707,6 +16598,8 @@ cdef inline void _refinePWin(
                     P[off + k] = (counts[off + k] + mass * base[off + k]) * inv_a[k]
                 elif mode_a[k] == 2:
                     P[off + k] = (counts[off + k] + mass * base[off + k]) / inv_a[k]
+                elif mode_a[k] == 3:
+                    P[off + k] = (counts[off + k] * sc_a[k] + (mass * sc_a[k]) * base[off + k]) * inv_a[k]
                 else:
                     P[off + k] = base[off + k]
     else:
@@ -9717,6 +16610,8 @@ cdef inline void _refinePWin(
                     P[off + k] = counts[off + k] * inv_a[k]
                 elif mode_a[k] == 2:
                     P[off + k] = counts[off + k] / inv_a[k]
+                elif mode_a[k] == 3:
+                    P[off + k] = (counts[off + k] * sc_a[k]) * inv_a[k]
                 else:
                     P[off + k] = base[off + k]
 
@@ -9732,7 +16627,7 @@ def refineP(
 ):
     cdef:
         Py_ssize_t W = c.shape[0] - 1, w, k, a
-        f64 total, denom, inv
+        f64 total, denom, inv, sc, inv_s, ms
         f64[::1] P
     if (
         not _offsetsValid(c)
@@ -9761,7 +16656,24 @@ def refineP(
                     total = total + counts[a * K + k]
                 if total > 0:
                     denom = total + mass
-                    if denom >= 1e-300:
+                    if not isfinite(denom) or total > 1e300 or mass > 1e300:
+                        sc = mass
+                        for a in range(c[w], c[w + 1]):
+                            if counts[a * K + k] > sc:
+                                sc = counts[a * K + k]
+                        inv_s = 1.0 / sc
+                        total = 0.0
+                        for a in range(c[w], c[w + 1]):
+                            total = total + counts[a * K + k] * inv_s
+                        ms = mass * inv_s
+                        inv = 1.0 / (total + ms)
+                        if mass > 0:
+                            for a in range(c[w], c[w + 1]):
+                                P[a * K + k] = (counts[a * K + k] * inv_s + ms * base[a * K + k]) * inv
+                        else:
+                            for a in range(c[w], c[w + 1]):
+                                P[a * K + k] = (counts[a * K + k] * inv_s) * inv
+                    elif denom >= 1e-300:
                         inv = 1.0 / denom
                         if mass > 0:
                             for a in range(c[w], c[w + 1]):
@@ -9781,51 +16693,20 @@ def refineP(
     return np.asarray(P)
 
 
-### Correct reciprocal phase switches in pairs of haplotypes
-def phaseCorrect(
-    u8[:, ::1] D,
-    Py_ssize_t dist,
-    f64[:, ::1] L = None,
-    Py_ssize_t beg = 0,
-    Py_ssize_t end = -1,
-):
-    cdef:
-        Py_ssize_t N = D.shape[0] // 2
-        Py_ssize_t W = D.shape[1]
-        Py_ssize_t i, j
-        i64 n_fix = 0
-    if end == -1:
-        end = W
-    if dist < 0:
-        raise ValueError("Phase correction distance must be nonnegative")
-    if D.shape[0] % 2 or W < 1 or not 0 <= beg < end <= W:
-        raise ValueError("Phase correction requires paired haplotypes and nonempty windows")
-    if L is not None and (L.shape[0] != D.shape[0] or L.shape[1] != W):
-        raise ValueError("Phase confidence and path dimensions differ")
-    cdef:
-        f64* l_ptr = &L[0, 0] if (L is not None and N > 0) else NULL
-    for i in prange(N, nogil=True, schedule="static"):
-        j = 2 * i
-        n_fix += hapla_phase_correct_pair(
-            &D[j, 0], &D[j + 1, 0],
-            l_ptr + j * W if l_ptr != NULL else NULL,
-            l_ptr + (j + 1) * W if l_ptr != NULL else NULL,
-            beg, end, dist,
-        )
-    return n_fix
-
-
 ### Format text output in parallel bounded buffers without Python objects per value
-def writeRows(int fd, const u8[:, ::1] D = None, const f64[:, ::1] P = None, dict work = None):
+def writeRows(int fd, const u8[:, ::1] D = None, const f64[:, ::1] P = None, work = None):
     cdef:
         Py_ssize_t N, W, i, w, nt, rows_per_thr, stride, r0, active, t, rb, re
         Py_ssize_t max_val, row_cap, buf_bytes, w_chunk, w_base, wb, we
+        Py_ssize_t cap = 16 * 1024 * 1024, per_thr, nt_col
         size_t n = 0, size = 1024 * 1024
         int copy, error = 0, t_err
         FILE* out
     if (D is None) == (P is None):
         raise ValueError("Provide either paths or posterior confidence for output")
     N, W = (D.shape[0], D.shape[1]) if D is not None else (P.shape[0], P.shape[1])
+    if work is not None and hasattr(work, "budget"):
+        cap = min(cap, max(<Py_ssize_t>4096, <Py_ssize_t>work.budget))
     copy = dup(fd)
     if copy < 0:
         raise OSError("Cannot duplicate local ancestry output handle")
@@ -9836,6 +16717,7 @@ def writeRows(int fd, const u8[:, ::1] D = None, const f64[:, ::1] P = None, dic
     nt = omp.omp_get_max_threads() if N > 0 else 1
     max_val = 4 if D is not None else 20
     row_cap = W * max_val + 4
+    nt_col = min(nt, cap // (256 * 1024))
     cdef:
         u8[::1] stream_buf
         u8[:, ::1] tbufs
@@ -9846,9 +16728,11 @@ def writeRows(int fd, const u8[:, ::1] D = None, const f64[:, ::1] P = None, dic
         size_t out_len = 0
         unsigned int val
     try:
-        if W > 0 and N * W >= 65536 and row_cap <= 4 * 1024 * 1024:
-            nt = min(N, nt)
-            rows_per_thr = max(1, min(128, (4 * 1024 * 1024) // row_cap))
+        if W > 0 and N * W >= 65536 and row_cap <= 4 * 1024 * 1024 and row_cap + 32 <= cap:
+            nt = min(N, nt, cap // (row_cap + 32))
+            rows_per_thr = max(
+                1, min(128, min(4 * 1024 * 1024, cap // nt - 32) // row_cap)
+            )
             buf_bytes = rows_per_thr * row_cap + 32
             tbufs = _growBuf(work, "wbuf", (nt, buf_bytes), np.uint8)
             tlens = np.empty(nt, np.intp)
@@ -9893,8 +16777,13 @@ def writeRows(int fd, const u8[:, ::1] D = None, const f64[:, ::1] P = None, dic
                             break
                 if error:
                     break
-        elif W > 0 and N > 0 and row_cap > 4 * 1024 * 1024 and nt > 1:
-            w_chunk = max(1, (4 * 1024 * 1024 - 64) // max_val)
+        elif (
+            W > 0 and N > 0 and nt_col > 1
+            and (row_cap > 4 * 1024 * 1024 or row_cap + 32 > cap)
+        ):
+            nt = nt_col
+            per_thr = min(4 * 1024 * 1024, cap // nt)
+            w_chunk = max(1, (per_thr - 64) // max_val)
             buf_bytes = w_chunk * max_val + 64
             tbufs = _growBuf(work, "wbuf", (nt, buf_bytes), np.uint8)
             tlens = np.empty(nt, np.intp)
@@ -9952,6 +16841,7 @@ def writeRows(int fd, const u8[:, ::1] D = None, const f64[:, ::1] P = None, dic
                 if error:
                     break
         else:
+            size = <size_t>min(<Py_ssize_t>size, cap)
             stream_buf = _growBuf(work, "sbuf", (size,), np.uint8)
             with nogil:
                 for i in range(N):
@@ -9976,7 +16866,8 @@ def writeRows(int fd, const u8[:, ::1] D = None, const f64[:, ::1] P = None, dic
                                 stream_buf[n + 2] = <u8>(48 + val % 10)
                                 n += 3
                         else:
-                            if hapla_fmt_f64_val(P[i, w], &stream_buf[0], &n) != 0:
+                            n = hapla_fmt_f64_val(P[i, w], &stream_buf[0], n)
+                            if n == <size_t>-1:
                                 error = 1
                                 break
                         stream_buf[n] = 10 if w + 1 == W else 32
@@ -10017,18 +16908,18 @@ def tauRegion(
         int bad = 0, any_run = 0
         i64 total_runs = 0, r
         u8 cur
-    if K > 255:
+    if not 1 <= K <= 255:
         raise ValueError("Invalid ancestry count for autocovariance")
-    if K < 2 or L < 1 or W < 3 * L or H < 1:
-        return 0
     if (
         D.shape[0] != H or D.shape[1] != W_full
-        or not 0 <= beg < end <= W_full
+        or not 0 <= beg <= end <= W_full
         or c.shape[0] != W_full + 1 or use.shape[0] != W_full or not _offsetsValid(c)
         or table.shape[0] != c[W_full] * K
-        or num.shape[0] != L + 1 or den.shape[0] != L + 1
+        or L < 0 or num.shape[0] != L + 1 or den.shape[0] != L + 1
     ):
         raise ValueError("Invalid autocovariance region dimensions")
+    if K < 2 or L < 1 or W < 3 * L or H < 1:
+        return 0
     cdef const f64* tbl_ptr = &table[0] if table.shape[0] else NULL
     nt = max(1, min(H, min(threads, omp.omp_get_max_threads())))
     min_len = 3 * L
@@ -10045,7 +16936,7 @@ def tauRegion(
             s = e
     if not any_run:
         return 0
-    if L > 128:
+    if L > 64:
         fft_len = 1
         while fft_len < W + L:
             fft_len <<= 1
@@ -10065,11 +16956,23 @@ def tauRegion(
         f64* im_base = &fft_im[0, 0] if fft_len else NULL
         const f64* tw_re_ptr = NULL
         const f64* tw_im_ptr = NULL
-        Py_ssize_t t, cur_h
+        Py_ssize_t t, cur_h, half, h_tw
     if fft_len:
-        ang = -2.0 * np.pi / fft_len * np.arange(fft_len // 2, dtype=np.float64)
-        tw_re = np.ascontiguousarray(np.cos(ang), dtype=np.float64)
-        tw_im = np.ascontiguousarray(np.sin(ang), dtype=np.float64)
+        half = fft_len >> 1
+        ang = -2.0 * np.pi / fft_len * np.arange(half, dtype=np.float64)
+        tw_re_arr = np.empty(fft_len, dtype=np.float64)
+        tw_im_arr = np.empty(fft_len, dtype=np.float64)
+        tw_re_arr[0] = 1.0
+        tw_im_arr[0] = 0.0
+        tw_re_arr[half:] = np.cos(ang)
+        tw_im_arr[half:] = np.sin(ang)
+        h_tw = half >> 1
+        while h_tw >= 1:
+            tw_re_arr[h_tw : 2 * h_tw] = tw_re_arr[2 * h_tw : 4 * h_tw : 2]
+            tw_im_arr[h_tw : 2 * h_tw] = tw_im_arr[2 * h_tw : 4 * h_tw : 2]
+            h_tw >>= 1
+        tw_re = tw_re_arr
+        tw_im = tw_im_arr
         tw_re_ptr = &tw_re[0]
         tw_im_ptr = &tw_im[0]
     for h0 in range(0, H, h_blk):
@@ -10085,7 +16988,7 @@ def tauRegion(
                 &x_buf[t, 0],
                 re_base + t * fft_len if fft_len else NULL,
                 im_base + t * fft_len if fft_len else NULL,
-                tw_re_ptr, tw_im_ptr, fft_len,
+                tw_re_ptr, tw_im_ptr,
                 &num_h[h, 0], &den_h[h, 0],
             )
             if r < 0:

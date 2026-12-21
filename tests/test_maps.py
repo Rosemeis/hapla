@@ -196,7 +196,7 @@ class GeneticHMM(unittest.TestCase):
                 z[0, 2] = 255
                 use = np.ones(4, np.uint8)
                 E = cy.emissions(z, cy.emissionTable(P.ravel(), c, K), c, use, K, 0, 4)
-                target, count, ll, states, scores = exact(E[0], q, 30 * np.array(dist))
+                target, count, ll, _, _ = exact(E[0], q, 30 * np.array(dist))
                 G, C, L = cy.posterior(E, q[None], 30, resets=True, dist=dist)
                 np.testing.assert_allclose(G[0], target, atol=2e-12)
                 np.testing.assert_allclose(C[0], count, atol=2e-12)
@@ -205,8 +205,6 @@ class GeneticHMM(unittest.TestCase):
                 np.testing.assert_array_equal(D, G.argmax(axis=2))
                 np.testing.assert_allclose(prob, G.max(axis=2), atol=2e-12)
                 np.testing.assert_allclose(score, L)
-                path = cy.viterbi(E, q[None], 30, dist=dist)[0]
-                self.assertAlmostEqual(scores[np.all(states == path, axis=1)][0], scores.max())
                 direct = cy.mapScore(z, P.ravel(), c, use, q[None], dist, 30)
                 np.testing.assert_allclose(direct, L, atol=2e-12)
 
@@ -240,7 +238,6 @@ class GeneticHMM(unittest.TestCase):
             cy.posterior(E, q, 30, resets=True, dist=d), cy.posterior(E, q, 0.03, resets=True)
         ):
             np.testing.assert_allclose(actual, expected, atol=1e-12)
-        np.testing.assert_array_equal(cy.viterbi(E, q, 30, dist=d), cy.viterbi(E, q, 0.03))
         d[3:6] = 0
         data = [(Z, c, use, [(0, W)], 4)]
         for reg in (False, True):
@@ -264,14 +261,23 @@ class GeneticHMM(unittest.TestCase):
                 )
 
     def test_date_bounds_and_nonidentifiability(self):
-        for batch_fn in (None, lambda xs: [-((x - np.log(27)) ** 2) for x in xs]):
-            t, _, status = maximize(lambda x: -((x - np.log(27)) ** 2), 1, 500, batch=batch_fn)
-            self.assertAlmostEqual(t, 27, delta=0.01)
+        # Include a peak exactly on the grid, one between points and one near a bound
+        times = np.array([np.sqrt(500), 27, 1.01])
+
+        def score(xs):
+            ll = -((xs[:, None] - np.log(times)) ** 2)
+            return np.column_stack((ll, -xs, xs, np.ones_like(xs)))
+
+        res = maximize(score, 1, 500)
+        for (t, ll, status), target in zip(res[:3], times):
+            self.assertAlmostEqual(t, target, delta=0.01)
+            self.assertAlmostEqual(ll, -(np.log(t / target) ** 2))
             self.assertEqual(status, "converged")
-        for fun, stop in ((lambda x: x, "upper_bound"), (lambda x: -x, "lower_bound")):
-            self.assertEqual(maximize(fun, 1, 500)[2], stop)
-            self.assertEqual(maximize(fun, 1, 500, batch=lambda xs: [fun(x) for x in xs])[2], stop)
-        self.assertEqual(maximize(lambda x: 1, 1, 500), (None, 1, "flat"))
+        self.assertEqual(res[3], (1, 0, "lower_bound"))
+        self.assertEqual(res[4], (500, np.log(500), "upper_bound"))
+        self.assertEqual(res[5], (None, 1, "flat"))
+        with self.assertRaisesRegex(ValueError, "not finite"):
+            maximize(lambda xs: np.full((len(xs), 1), np.nan), 1, 500)
 
     def test_map_score_batch_and_paired_region_equivalence(self):
         rng = np.random.default_rng(202612)
@@ -291,6 +297,11 @@ class GeneticHMM(unittest.TestCase):
                 got = cy.mapScoreBatch(Z, P, c, use, Q, d, ts)
                 ref = np.array([cy.mapScore(Z, P, c, use, q, d, float(t)).sum() for t in ts])
                 np.testing.assert_allclose(got, ref, rtol=1e-12, atol=1e-10)
+            # Partial date grids keep the same score order as complete blocks
+            ts = np.geomspace(1.0, 500.0, 13)
+            args = Z, P, c, use, Q, d
+            blocks = [cy.mapScoreBatch(*args, t) for t in (ts[:8], ts[8:12], ts[12:])]
+            np.testing.assert_array_equal(cy.mapScoreBatch(*args, ts), np.concatenate(blocks))
             # Isolated flat map steps agree with the log-space recursion
             flat = d.copy()
             flat[1::3] = 0
@@ -328,11 +339,9 @@ class GeneticHMM(unittest.TestCase):
                 D1, P1, ld1 = np.zeros((N, W), np.uint8), np.zeros((N, W)), np.zeros(N)
                 D2, P2, ld2 = np.zeros((N, W), np.uint8), np.zeros((N, W)), np.zeros(N)
                 cy.decodeRegion(
-                    Z, table, scaled, Q, c, use, beg, end, rate, dist_in, False, D1, P1, ld1, {}
+                    Z, table, scaled, Q, c, use, beg, end, rate, dist_in, D1, P1, ld1, {}
                 )
-                cy.decodeRegion(
-                    Z, table, None, Q, c, use, beg, end, rate, dist_in, False, D2, P2, ld2, {}
-                )
+                cy.decodeRegion(Z, table, None, Q, c, use, beg, end, rate, dist_in, D2, P2, ld2, {})
                 np.testing.assert_array_equal(D1[:, beg:end], D2[:, beg:end])
                 np.testing.assert_allclose(P1[:, beg:end], P2[:, beg:end], rtol=1e-12, atol=1e-12)
                 np.testing.assert_allclose(ld1, ld2, rtol=1e-12, atol=1e-11)
@@ -374,7 +383,7 @@ class GeneticHMM(unittest.TestCase):
     def test_variable_step_kernels(self):
         rng = np.random.default_rng(202611)
 
-        # Verify lazy variable-step FB, compaction, zero plateaus, and Viterbi
+        # Verify lazy variable-step FB, compaction, and zero plateaus
         for K in (1, 2, 5, 8, 12):
             W, N = 97, 6
             c = np.arange(0, 3 * W + 1, 3, dtype=np.int64)
@@ -408,9 +417,7 @@ class GeneticHMM(unittest.TestCase):
                     Dr = np.empty((N, W), np.uint8)
                     Pr_r = np.empty((N, W))
                     ll_r = np.zeros(N)
-                    cy.decodeRegion(
-                        Z, table, cache, Q, c, use, 0, W, rate, d, False, Dr, Pr_r, ll_r
-                    )
+                    cy.decodeRegion(Z, table, cache, Q, c, use, 0, W, rate, d, Dr, Pr_r, ll_r)
                     np.testing.assert_array_equal(Dr, D)
                     np.testing.assert_allclose(Pr_r, Pr, atol=1e-14)
                     np.testing.assert_allclose(ll_r, L, rtol=1e-13, atol=1e-11)
@@ -431,12 +438,6 @@ class GeneticHMM(unittest.TestCase):
                     np.testing.assert_allclose(cp, cp_ref.ravel(), atol=1e-12)
                     np.testing.assert_allclose(cq, C.reshape(-1, 2, K).sum(axis=1), atol=1e-11)
                     np.testing.assert_allclose(ll_ref, L, rtol=1e-13, atol=1e-11)
-
-                    # Verify variable-step Viterbi matches dense reference
-                    v_ref = cy.viterbi(E, q, rate, dist=d)
-                    Dv = np.empty((N, W), np.uint8)
-                    cy.decodeRegion(Z, table, None, Q, c, use, 0, W, rate, d, True, Dv, None, None)
-                    np.testing.assert_array_equal(Dv, v_ref)
 
         # Verify zero-distance underflow restarts cleanly in log space
         Eu = np.array([[0.0, -250], [0, -250], [0, -250], [-1000, 0], [-1000, 0]])
@@ -462,9 +463,6 @@ class GeneticHMM(unittest.TestCase):
             cy.posterior(E_u, q_u, 0.01, resets=True),
         ):
             np.testing.assert_allclose(actual, expected, atol=1e-12)
-        np.testing.assert_array_equal(
-            cy.viterbi(E_u, q_u, 10.0, dist=d_u), cy.viterbi(E_u, q_u, 0.01)
-        )
 
 
 ### Exercise complete map-based analyses and simulated date recovery
@@ -664,17 +662,6 @@ class GeneticPipeline(TemporaryTests):
         np.testing.assert_array_equal(np.loadtxt(f"{out_map}.path"), np.hstack(exp_p))
         np.testing.assert_allclose(np.loadtxt(f"{out_map}.prob"), np.hstack(exp_pr), atol=5e-9)
 
-        # Genetic map with fixed --time Viterbi decoding
-        out_vit = self.root / "map-vit"
-        command("local", *opts, "--map", g, "--time", 25, "--viterbi", "--out", out_vit)
-        exp_v = [
-            cy.viterbi(
-                cy.emissions(Z.T.copy(), table, c, use, 3, beg, end), q, [25.0], dist=d_gen[beg:end]
-            )
-            for beg, end in regions
-        ]
-        np.testing.assert_array_equal(np.loadtxt(f"{out_vit}.path"), np.hstack(exp_v))
-
         # Fixed --time without --map uses 1 cM/Mb physical midpoint distances
         out_t = self.root / "phys-time"
         command("local", *opts, "--time", 25, "--save-posteriors", "--out", out_t)
@@ -734,7 +721,7 @@ class GeneticPipeline(TemporaryTests):
         self.assertIn("not identifiable", res.stderr)
         self.assertEqual(before, Path(f"{out}.path").read_bytes())
 
-    def test_zero_distance_coldspot_backward_overflow_and_mixed_viterbi(self):
+    def test_zero_distance_coldspot_backward_overflow(self):
         # 80-window chain with a 39-window zero-cM coldspot where state 1 is zeroed at w=0
         W, K = 80, 2
         P = np.zeros((W, 2, K), dtype=np.float64)
@@ -811,43 +798,15 @@ class GeneticPipeline(TemporaryTests):
             D_reg = np.empty((2, W), np.uint8)
             P_reg = np.empty((2, W))
             ll_reg = np.zeros(2)
-            cy.decodeRegion(
-                Z, table, cache, Q, c, use, 0, W, rate, dist, False, D_reg, P_reg, ll_reg
-            )
+            cy.decodeRegion(Z, table, cache, Q, c, use, 0, W, rate, dist, D_reg, P_reg, ll_reg)
             np.testing.assert_array_equal(D_reg[0], ref_G.argmax(axis=1))
             np.testing.assert_allclose(P_reg[0], ref_G.max(axis=1), atol=1e-12)
-
-        # Mixed step sizes (0, <=0.02, 0.02..0.5, >0.5) in variable-step Viterbi match dense DP
-        rng = np.random.default_rng(909)
-        E_m = np.log(rng.uniform(0.05, 0.9, (4, 30, 4)))
-        q_m = rng.dirichlet(np.ones(4), 4)
-        d_m = np.array([0.0] + [0.0, 1e-4, 0.002, 0.01, 0.05, 0.2] * 4 + [0.003] * 5)
-        for r in (0.01, 1.0, 100.0):
-            got = cy.viterbi(E_m, q_m, r, dist=d_m)
-            for i in range(4):
-                lq = np.log(q_m[i])
-                f = E_m[i, 0] + lq
-                prev = np.empty((30, 4), int)
-                for w in range(1, 30):
-                    aw = r * d_m[w]
-                    s = -np.expm1(-aw)
-                    T = np.exp(-aw) * np.eye(4) + s * q_m[i][:, None]
-                    with np.errstate(divide="ignore"):
-                        sc = np.log(T) + f
-                    prev[w] = sc.argmax(axis=1)
-                    f = E_m[i, w] + sc.max(axis=1)
-                    f -= f.max()
-                path = np.empty(30, np.uint8)
-                path[-1] = f.argmax()
-                for w in range(28, -1, -1):
-                    path[w] = prev[w + 1, path[w + 1]]
-                np.testing.assert_array_equal(got[i], path)
 
     def test_dating_uses_single_backing_file_across_many_regions(self):
         from hapla.dating import fit
 
         rng = np.random.default_rng(111)
-        n_reg, w_reg, N, K = 20, 40, 6, 3
+        n_reg, w_reg, N, K = 29, 40, 6, 3
         W = n_reg * w_reg
         Z = rng.integers(0, K, (W, 2 * N), dtype=np.uint8)
         c = np.arange(0, (W + 1) * K, K, dtype=np.int64)
@@ -863,7 +822,8 @@ class GeneticPipeline(TemporaryTests):
         args = Namespace(date_samples=None, date_jackknife=False, date_min=1.0, date_max=200.0)
         tmp = self.root / "date-tmp"
         tmp.mkdir()
-        fit([(Z, c, use, regions, 4)], P, Q, chroms, ids, [d], args, tmp)
+        info = fit([(Z, c, use, regions, 4)], P, Q, chroms, ids, [d], args, tmp)
+        self.assertEqual(info["chromosomes"], n_reg)
         self.assertEqual([p.name for p in tmp.iterdir()], ["labels"])
 
         # CR-only genetic map falling back to Python line parsing must split on \r
