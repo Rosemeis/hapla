@@ -3,12 +3,13 @@
 __author__ = "Jonas Meisner"
 
 from contextlib import ExitStack
-from math import isfinite
+from math import exp, expm1, isfinite
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import perf_counter
 
 from hapla.runtime import (
+    blasThreads,
     commitOutputs,
     configureThreads,
     printDone,
@@ -21,59 +22,48 @@ from hapla.runtime import (
 )
 
 
-### Default to the estimated weight, dating and regularized refinement. Constant alphas and
-### ensembles keep the weight at one, and --medians also keeps the time fixed
+### Default to estimated weight, dating and regularized refinement
 def resolveDefaults(args):
-    grid = [getattr(args, f"{x}_{y}") for x in ("alpha", "time") for y in ("min", "max", "num")]
-    rates = args.alpha is not None or args.alpha_ensemble or any(v is not None for v in grid)
+    has_alpha = args.alpha is not None
+    if args.medians and getattr(args, "regularized", None) is None:
+        args.fixed_model = True
     if getattr(args, "dating", None) is None:
-        args.dating = not (rates or args.time is not None or args.medians)
+        args.dating = not (has_alpha or args.time is not None or args.medians)
     if getattr(args, "emission_weight", None) is None:
-        args.emission_weight = 1.0 if rates or args.medians else "auto"
+        args.emission_weight = 1.0 if has_alpha or args.medians else "auto"
     if getattr(args, "regularized", None) is None:
         args.regularized = not args.fixed_model
 
 
-### Resolve distance-scaled vs constant-alpha transition mode and validate options
+### Resolve distance-scaled single-time vs constant-alpha transition mode and validate options
 def transitionArgs(args):
-    has_alpha_grid = any(v is not None for v in (args.alpha_min, args.alpha_max, args.alpha_num))
-    has_time_grid = any(v is not None for v in (args.time_min, args.time_max, args.time_num))
     if args.map == "":
         raise ValueError("Genetic map path must not be empty")
-    want_alpha = args.alpha is not None or args.alpha_ensemble or has_alpha_grid
-    want_dist = args.map is not None or args.time is not None or args.dating or has_time_grid
+    want_alpha = args.alpha is not None
+    want_dist = args.map is not None or args.time is not None or args.dating
     if want_alpha and want_dist:
         raise ValueError(
-            "Cannot combine distance-scaled options (--map/--time/--dating) "
-            "with constant-alpha options (--alpha/--alpha-ensemble)"
+            "Cannot combine distance-scaled options (--map/--time/--dating) with --alpha"
         )
-    if args.alpha is not None and (args.alpha_ensemble or has_alpha_grid):
-        raise ValueError("Choose either --alpha or --alpha-ensemble")
     if args.dating and args.time is not None:
         raise ValueError("Cannot combine --dating with --time")
-    if (args.time is not None or args.dating) and has_time_grid:
-        raise ValueError("Cannot combine --time or --dating with --time-min/--time-max/--time-num")
     if args.alpha is not None and (not isfinite(args.alpha) or args.alpha <= 0):
         raise ValueError("Alpha must be finite and positive")
     if args.time is not None and (not isfinite(args.time) or args.time <= 0):
         raise ValueError("Time must be finite and positive")
     if want_alpha:
-        a_min = 4 if args.alpha_min is None else args.alpha_min
-        a_max = 9 if args.alpha_max is None else args.alpha_max
-        a_num = 5 if args.alpha_num is None else args.alpha_num
-        if a_min >= a_max or not 1 <= a_num <= 100000:
-            raise ValueError("Use increasing alpha exponents and 1..100000 alpha values")
-        return True, (a_min, a_max, a_num)
-    t_min = 0.01 if args.time_min is None else args.time_min
-    t_max = 100.0 if args.time_max is None else args.time_max
-    t_num = 5 if args.time_num is None else args.time_num
-    if (
-        not all(isfinite(v) and v > 0 for v in (t_min, t_max))
-        or t_min >= t_max
-        or not 1 <= t_num <= 100000
-    ):
-        raise ValueError("Use finite, positive, increasing time bounds and 1..100000 values")
-    return False, (t_min, t_max, t_num)
+        return True
+    if not args.dating and args.time is None:
+        if args.map is not None:
+            raise ValueError(
+                "--medians with --map requires --time"
+                if args.medians
+                else "Provide --dating or --time with --map"
+            )
+        if args.medians:
+            raise ValueError("--medians requires --time or --alpha")
+        raise ValueError("Provide --dating, --time, or --alpha")
+    return False
 
 
 ### Reject invalid combinations before reading data or opening outputs
@@ -89,10 +79,16 @@ def checkArgs(args):
     if args.viterbi and args.save_posteriors:
         raise ValueError("--save-posteriors requires posterior decoding")
     resolveDefaults(args)
-    transitionArgs(args)
     auto = args.emission_weight == "auto"
     if args.dating and args.medians:
         raise ValueError("Dating uses hard cluster emissions, not --medians")
+    if auto and args.medians:
+        raise ValueError("--emission-weight auto uses hard cluster emissions, not --medians")
+    if args.regularized and args.fixed_model:
+        raise ValueError("--regularized requires P/Q refinement, not --fixed-model")
+    if not args.fixed_model and args.medians:
+        raise ValueError("HMM fitting requires hard cluster emissions, not --medians")
+    transitionArgs(args)
     if (
         not all(isfinite(v) and v > 0 for v in (args.date_min, args.date_max))
         or args.date_min >= args.date_max
@@ -106,24 +102,20 @@ def checkArgs(args):
         or args.date_min != 1
         or args.date_max != 500
     ):
-        raise ValueError(
-            "Date options require dating, which --time, --alpha and ensembles turn off"
-        )
-    if args.regularized and args.fixed_model:
-        raise ValueError("--regularized requires P/Q refinement, not --fixed-model")
+        raise ValueError("Date options require dating, which --time and --alpha turn off")
     w = args.emission_weight
-    if auto and args.medians:
-        raise ValueError("--emission-weight auto uses hard cluster emissions, not --medians")
-    if not auto and (not isinstance(w, float) or not isfinite(w) or not 0 < w <= 1):
+    if not auto and (
+        isinstance(w, bool) or not isinstance(w, (int, float)) or not isfinite(w) or not 0 < w <= 1
+    ):
         raise ValueError("--emission-weight must be in (0, 1] or auto")
+    if not auto:
+        args.emission_weight = float(w)
     if args.iter < 1 or not all(
         isfinite(v) and v >= 0 for v in (args.tole, args.p_prior, args.q_prior)
     ):
         raise ValueError("Use positive HMM iterations and finite nonnegative tolerance and priors")
-    if not (args.fixed_model or args.dating) and args.medians:
-        raise ValueError(
-            "HMM fitting requires hard cluster emissions. Use --fixed-model for --medians"
-        )
+    if args.regularized and not auto and not isfinite(args.p_prior / args.emission_weight):
+        raise ValueError("Effective P prior mass (--p-prior / --emission-weight) must be finite")
     for value in (args.min_length, args.max_length):
         if value is not None and value < 1:
             raise ValueError("Window length bounds must be positive")
@@ -137,7 +129,7 @@ def checkArgs(args):
         raise ValueError("Window length quantile must lie strictly between zero and one")
     if args.quantile is not None and (args.min_length is not None or args.max_length is not None):
         raise ValueError("Choose either a quantile or explicit window length bounds")
-    if not args.prefix or any(x in args.prefix for x in ("/", "\\")):
+    if not args.prefix or "/" in args.prefix:
         raise ValueError("Output chromosome prefix must be a filename component")
 
 
@@ -182,11 +174,13 @@ def readWindows(rows, counts, args):
 def readP(pth, c, K):
     import numpy as np
 
+    from hapla.formats import readMatrix
+
     if c[-1] == 0:
-        if Path(pth).read_text(encoding="utf-8").strip():
+        if readMatrix(pth, ndmin=2).size:
             raise ValueError("A file with no cluster alleles requires an empty P file")
         return np.empty(0)
-    P = np.loadtxt(pth, ndmin=2)
+    P = readMatrix(pth, ndmin=2)
     if P.shape != (c[-1], K) or not np.all(np.isfinite(P)) or np.any(P < 0):
         raise ValueError("P dimensions or finite nonnegative cluster probabilities do not match")
     from hapla import local_cy as cy
@@ -195,44 +189,40 @@ def readP(pth, c, K):
     return P.ravel()
 
 
-### Budget emissions, per-thread scratch, and paired output rows
-def batchSize(N, W, regions, K, A, args, decode=False):
-    Bs = [end - beg for beg, end in regions]
-    B = max(Bs)
+### Budget paired rows, checkpoints and per-thread fallback scratch
+def batchSize(N, W, regions, K, args, decode=False, fallback=False):
+    B = max(end - beg for beg, end in regions)
     viterbi = args.viterbi and (decode or args.fixed_model)
-    stream = decode and not viterbi
-    row = W * (2 + 8 * args.save_posteriors) if decode else W + B * 8 * K
-    row += 8 * (3 * K + A)
-
-    # Account for per-region lockstep scratch (smaller regions can widen b_max)
-    scratch = 0
-    for Br in Bs:
-        if Br * K > 262144:
-            b_max = 1
-        elif A == 5:
-            b_max = 5
-        elif A >= 4:
-            b_max = 4
-        elif A >= 2:
-            b_max = 2
-        else:
-            b_max = 1
-        if viterbi:
-            votes = 0 if A == 1 or b_max == A else (1 if A <= 255 else 4)
-            state = b_max + votes
-            win_scratch = 1
-        elif stream:
-            state = 8 * (b_max + 2)
-            win_scratch = 8 * (b_max + 3)
-        else:
-            state = 8 * (b_max + 2)
-            win_scratch = 8 * (2 * b_max + 3)
-        scratch = max(scratch, Br * K * state + Br * win_scratch + K * 40)
     budget = args.buffer_mb * 1024**2
     nt = min(N, args.threads)
-    n = (budget - nt * scratch) // row
-    if n < nt:
-        n = budget // (row + scratch)
+    row = W + 8 * (3 * K + 1)
+    cap = tile = 0
+    if decode:
+        row += W * (1 + 8 * args.save_posteriors)
+    if viterbi:
+        scratch = B * K + K * 40
+    else:
+        pad = (K + 3) & ~3
+        chunk = min(B, 512) * pad
+        checkpoints = ((B + 511) // 512) * (pad + 3)
+        scratch = 16 * chunk
+        if decode or fallback:
+            scratch += 8 * (max(B * K, chunk + checkpoints) + B * (2 * K + 5) + 3 * K)
+        if decode:
+            scratch += 16 * checkpoints
+        else:
+            # Short chains can keep more rows of state than the longest chain
+            state = checkpoints + 3 * pad + 2
+            if len(regions) > 1:
+                row += 8 * state
+                state = 0
+            tile = 8 * (chunk + state + (B * K if fallback else 0))
+            cap = N if fallback else min(N, max(2 * nt, 1024**2 // chunk))
+    available = budget - nt * scratch
+    # Scratch saturates at nt rows and the tile at cap rows
+    n = max(
+        budget // (row + tile + scratch), available // (row + tile), (available - cap * tile) // row
+    )
     n = min(N, n) // 2 * 2
     if n < 2:
         raise ValueError("The HMM workspace cannot hold two haplotypes. Increase --buffer-mb")
@@ -243,16 +233,10 @@ def batchSize(N, W, regions, K, A, args, decode=False):
 
 
 ### Transpose bounded batches while keeping each sample's haplotypes together
-def haplotypes(Z, size, buf=None):
-    import numpy as np
-
+def haplotypes(Z, buf):
     from hapla import local_cy as cy
 
-    n_cols, W = Z.shape[1], Z.shape[0]
-    if n_cols == 0:
-        return
-    if buf is None:
-        buf = np.empty((min(size, n_cols), W), np.uint8)
+    n_cols, size = Z.shape[1], len(buf)
     for beg in range(0, n_cols, size):
         end = min(n_cols, beg + size)
         z = buf[: end - beg]
@@ -260,8 +244,11 @@ def haplotypes(Z, size, buf=None):
         yield beg, end, z
 
 
+_NO_MISSING = None
+
+
 ### Fit window frequencies and one individual Q across all chromosome chains
-def refine(data, P, Q, rates, args, dist=None, ew=None, iters=None):
+def refine(data, P, Q, rate, args, dist=None, ew=None, iters=None):
     import numpy as np
 
     from hapla import local_cy as cy
@@ -275,36 +262,90 @@ def refine(data, P, Q, rates, args, dist=None, ew=None, iters=None):
     iters = args.iter if iters is None else iters
     baseP, baseQ = P, Q
     obs = np.zeros(len(Q), np.int64)
-    for Z, _, use, _, _ in data:
-        obs += cy.observations(Z, use)
+    no_miss = _NO_MISSING if (_NO_MISSING is not None and len(_NO_MISSING) == len(data)) else None
+    for f, (Z, _, use, _, _) in enumerate(data):
+        if no_miss is not None and no_miss[f]:
+            obs += 2 * int(use.sum())
+        else:
+            obs += cy.observations(Z, use)
     n = int(obs.sum())
     history, prev = [], None
     lap = tick
     label = "Objective" if args.regularized else "Log-like"
     stop = "no_observations" if n == 0 else "iteration_limit"
-    z_pool = np.empty(0, np.uint8)
     work = {}
+    # Match the paired kernel's eligibility bound using positive distances only
+    alpha = float(np.atleast_1d(rate)[0])
+    reset = [-expm1(-alpha)] * len(data)
+    if dist is not None:
+        for f, (_, _, _, regions, _) in enumerate(data):
+            pos = [
+                d_reg[d_reg > 0] for i, j in regions if j > i + 1 for d_reg in (dist[f][i + 1 : j],)
+            ]
+            pos = [float(a.min()) for a in pos if len(a)]
+            step = min(pos) if pos else 1.0
+            reset[f] = -expm1(-alpha * step)
+    baseQ_ent = cy.baseEntropy(baseQ.ravel()) if tq > 0 else None
+    baseP_ent = [cy.baseEntropy(b) for b in baseP] if tp > 0 else None
+    K_pad = (K + 3) & ~3
+    max_p = max((len(b) for b in baseP), default=0)
+    table_pool = np.empty(max_p) if max_p else None
+    cache_pool = np.empty((max_p // K, K_pad + 2)) if max_p else None
+    countP_pool = np.empty(max_p) if (max_p and iters > 0) else None
+    p_rings = [[None, None, None] for _ in data]
+    z_pool = None
+    z_cache = None
+    budget = getattr(args, "buffer_mb", 0) * 1024**2
+    if n and iters > 0 and budget > 0:
+        total_z = sum(Z.shape[0] * Z.shape[1] for Z, _, _, _, _ in data)
+        if total_z <= budget // 4 and all(size >= Z.shape[1] for Z, _, _, _, size in data):
+            z_cache = []
+            for Z, _, _, _, _ in data:
+                zc = np.empty((Z.shape[1], Z.shape[0]), np.uint8)
+                cy.transposeBatch(Z, 0, Z.shape[1], zc)
+                z_cache.append(zc)
     for it in range(iters + 1 if n else 0):
         finish = it == iters
         nextP = []
         countQ = None if finish else np.zeros_like(Q)
-        ll, prior = 0.0, 0.0 if Q is baseQ else cy.penalty(baseQ.ravel(), Q.ravel(), tq)
+        ll = 0.0
+        prior = 0.0 if Q is baseQ else cy.penalty(baseQ.ravel(), Q.ravel(), tq, base_ent=baseQ_ent)
+        q_min = Q.min()
+        slot = it % 3
         for f, ((Z, c, use, regions, size), p, base) in enumerate(zip(data, P, baseP)):
             d = dist[f] if dist is not None else None
-            table = cy.emissionTable(p, c, K)
-            if p is not base:
-                prior += cy.penalty(base, p, tp, table)
-            if ew != 1.0:
-                table *= ew
-            cache = cy.scaleTable(table, c, Q)
-            countP = None if finish else np.zeros_like(p)
+            plen = len(p)
+            tbl_out = table_pool[:plen] if plen else None
+            if p is not base and tp > 0:
+                table = cy.emissionTable(p, c, K, out=tbl_out)
+                prior += cy.penalty(base, p, tp, table, base_ent=baseP_ent[f])
+                if ew != 1.0:
+                    cy.scaleValues(table, ew)
+            else:
+                table = cy.emissionTable(p, c, K, out=tbl_out, ew=ew)
+            cache_out = cache_pool[: plen // K] if plen else None
+            cache = cy.scaleTable(table, c, Q, out=cache_out, P=p if ew == 1.0 else None)
+            fallback = cache is None or K == 1 or q_min * reset[f] <= exp(-160)
+            if fallback and hasattr(args, "buffer_mb"):
+                size = min(size, batchSize(Z.shape[1], len(Z), regions, K, args, fallback=True))
+            if finish:
+                countP = None
+            elif plen:
+                countP = countP_pool[:plen]
+                countP.fill(0.0)
+            else:
+                countP = np.zeros_like(p)
             llf = np.zeros(Z.shape[1])
-            batch_rows = min(size, Z.shape[1])
-            need = batch_rows * Z.shape[0]
-            if z_pool.size < need:
-                z_pool = np.empty(need, np.uint8)
-            z_buf = z_pool[:need].reshape(batch_rows, Z.shape[0])
-            for i, j, z in haplotypes(Z, size, z_buf):
+            rows = min(size, Z.shape[1])
+            if z_cache is not None and rows == Z.shape[1]:
+                batches = ((0, rows, z_cache[f]),)
+            else:
+                need = rows * len(Z)
+                if z_pool is None or z_pool.size < need:
+                    z_pool = np.empty(need, np.uint8)
+                z_buf = z_pool[:need].reshape(rows, len(Z))
+                batches = haplotypes(Z, z_buf)
+            for i, j, z in batches:
                 q_sub = Q[i // 2 : j // 2]
                 cq_sub = None if finish else countQ[i // 2 : j // 2]
                 ll_sub = llf[i:j]
@@ -319,7 +360,7 @@ def refine(data, P, Q, rates, args, dist=None, ew=None, iters=None):
                         use,
                         beg,
                         end,
-                        rates,
+                        rate,
                         step,
                         finish,
                         countP,
@@ -327,11 +368,16 @@ def refine(data, P, Q, rates, args, dist=None, ew=None, iters=None):
                         ll_sub,
                         work,
                     )
+            del batches, z
 
             # Reduce haplotypes once per file, independent of batch and thread budgets
             ll += float(llf.sum())
             if not finish:
-                nextP.append(cy.refineP(base, countP, c, K, tp / ew))
+                p_out = p_rings[f][slot]
+                if p_out is None:
+                    p_out = np.empty(plen)
+                    p_rings[f][slot] = p_out
+                nextP.append(cy.refineP(base, countP, c, K, tp / ew, out=p_out))
             del table, cache
         obj = ll + prior
         gain = obj - history[-1]["objective"] if history else None
@@ -396,23 +442,23 @@ def refine(data, P, Q, rates, args, dist=None, ew=None, iters=None):
 
 
 ### Decode batches and write haplotypes in sample order without a full posterior cube
-def decode(Z, table, Q, c, use, regions, size, rates, args, path, prob, dist=None):
+def decode(Z, table, Q, c, use, regions, size, rate, args, path, prob, dist=None, P=None):
     import numpy as np
 
     from hapla import local_cy as cy
 
     n_fix = 0
-    cache = None if args.viterbi else cy.scaleTable(table, c, Q)
+    cache = None if args.viterbi else cy.scaleTable(table, c, Q, P=P)
     ll = None if args.viterbi else np.zeros(Z.shape[1])
-    batch_rows = min(size, Z.shape[1])
-    z_buf = np.empty((batch_rows, Z.shape[0]), np.uint8)
-    D_buf = np.empty((batch_rows, Z.shape[0]), np.uint8)
-    P_buf = np.empty((batch_rows, Z.shape[0])) if prob else None
+    shape = min(size, Z.shape[1]), len(Z)
+    z_buf = np.empty(shape, np.uint8)
+    D_buf = np.empty(shape, np.uint8)
+    P_buf = np.empty(shape) if prob else None
     work = {}
     with ExitStack() as stack:
         dst = stack.enter_context(Path(path).open("w", buffering=1024**2))
         conf = stack.enter_context(Path(prob).open("w", buffering=1024**2)) if prob else None
-        for i, j, z in haplotypes(Z, size, z_buf):
+        for i, j, z in haplotypes(Z, z_buf):
             D = D_buf[: j - i]
             probs = P_buf[: j - i] if conf else None
             q_sub = Q[i // 2 : j // 2]
@@ -428,7 +474,7 @@ def decode(Z, table, Q, c, use, regions, size, rates, args, path, prob, dist=Non
                     use,
                     beg,
                     end,
-                    rates,
+                    rate,
                     step,
                     args.viterbi,
                     D,
@@ -438,39 +484,44 @@ def decode(Z, table, Q, c, use, regions, size, rates, args, path, prob, dist=Non
                 )
                 if args.phase_correct is not None:
                     n_fix += cy.phaseCorrect(D, args.phase_correct, probs, beg, end)
-            cy.writeRows(dst.fileno(), D=D)
+            cy.writeRows(dst.fileno(), D=D, work=work)
             if conf:
-                cy.writeRows(conf.fileno(), P=probs)
-    key = "log_likelihood" if len(rates) == 1 else "mean_log_likelihood"
-    return dict(phase_corrections=n_fix, **{key: None if args.viterbi else float(ll.sum())})
+                cy.writeRows(conf.fileno(), P=probs, work=work)
+    return dict(phase_corrections=n_fix, log_likelihood=None if args.viterbi else float(ll.sum()))
 
 
 ### Restrict the data to m individuals spread evenly over the input order
-def subset(data, Q, ids, m, A, args):
+def subset(data, Q, ids, m, args):
     import numpy as np
 
+    from hapla import local_cy as cy
     from hapla.weight import spread
 
     pick = spread(len(ids), m)
-    cols = (2 * pick[:, None] + [0, 1]).ravel()
-    part = [
-        (
-            np.ascontiguousarray(Z[:, cols]),
-            c,
-            use,
-            regions,
-            batchSize(len(cols), len(Z), regions, len(Q[0]), A, args),
+    cols = np.ascontiguousarray((2 * pick[:, None] + [0, 1]).ravel(), dtype=np.int64)
+    part = []
+    for Z, c, use, regions, _ in data:
+        z_sub = np.empty((len(Z), len(cols)), np.uint8)
+        cy.gatherCols(Z, cols, z_sub)
+        part.append(
+            (
+                z_sub,
+                c,
+                use,
+                regions,
+                batchSize(len(cols), len(Z), regions, len(Q[0]), args, decode=args.fixed_model),
+            )
         )
-        for Z, c, use, regions, _ in data
-    ]
     return part, np.ascontiguousarray(Q[pick]), [ids[i] for i in pick]
 
 
 ### Validate inputs, estimate priors, and publish the complete result set atomically
 def main(args):
-    checkArgs(args)
     configureThreads(args.threads, blas=1)
+    checkArgs(args)
     import numpy as np
+
+    blasThreads(1)
 
     from hapla import local_cy as cy
     from hapla.formats import (
@@ -480,6 +531,7 @@ def main(args):
         readMetadata,
         readPaths,
         readQ,
+        sampleIndices,
         writeMatrix,
     )
     from hapla.struct import readData
@@ -499,26 +551,19 @@ def main(args):
     K, N = Q.shape[1], 2 * len(Q)
     from hapla import weight
 
-    if K == 1 and args.dating:  # one ancestry never switches, so there is no time to date
-        print("One ancestry: dating skipped.", flush=True)
-        args.dating, args.time = False, weight.PILOT
+    if K == 1:  # one ancestry never switches, so dating and emission weighting do not apply
+        if args.dating:
+            print("One ancestry: dating skipped.", flush=True)
+            args.dating, args.time = False, weight.PILOT
+        if args.emission_weight == "auto":
+            args.emission_weight = 1.0
     auto = args.emission_weight == "auto"
     ew = 1.0 if auto else args.emission_weight
+    if args.dating and args.date_samples:
+        sampleIndices(ids, args.date_samples, ordered=True)
     fixed = args.fixed_model
-    use_alpha, grid = transitionArgs(args)
-    if use_alpha:
-        if args.alpha is not None:
-            rates = np.array([args.alpha])
-        else:
-            with np.errstate(over="ignore", under="ignore"):
-                rates = np.logspace(-grid[1], -grid[0], grid[2])
-    elif args.time is not None or args.dating:
-        rates = np.array([args.time if args.time is not None else 1.0])
-    else:
-        with np.errstate(over="ignore", under="ignore"):
-            rates = np.geomspace(grid[0], grid[1], grid[2])
-    if not np.all(np.isfinite(rates)) or np.any(rates <= 0):
-        raise ValueError("Transition rates must be finite and positive")
+    use_alpha = transitionArgs(args)
+    rate = float(args.alpha) if use_alpha else float(args.time if args.time is not None else 1.0)
     stems = [f".{args.prefix}{i + 1}" if len(paths) > 1 else "" for i in range(len(paths))]
     sfxs = [".log", ".Q", ".ids"] + [f"{s}{x}" for s in stems for x in (".path", ".P")]
     if len(paths) > 1:
@@ -531,6 +576,8 @@ def main(args):
         sfxs.append(".date")
     if len(paths) == 1:
         stale.append(".plist")
+    else:
+        stale.extend((".path", ".P", ".prob"))
     inputs = [
         args.filelist,
         args.pfilelist,
@@ -550,16 +597,13 @@ def main(args):
         ancestries=K,
         threads=args.threads,
         decoding="Viterbi" if args.viterbi else "posterior",
-        ensemble=("Viterbi plurality" if args.viterbi else "mean posterior")
-        if len(rates) > 1
-        else None,
         emission_weight=ew,
     )
     print(f"Data size: {len(ids):,} samples, {len(counts):,} windows, {K:,} ancestries", flush=True)
     offset, data, P, chroms, spacing = 0, [], [], [], []
     dist, gmap = None, None
     if use_alpha:
-        stats["alpha"] = rates.tolist()
+        stats["alpha"] = rate
         print("Transitions: constant per window", flush=True)
     elif args.map is not None:
         from hapla.maps import distances, readMap
@@ -595,7 +639,7 @@ def main(args):
                     if gmap is not None
                     else physicalDistances(rows, regions)
                 )
-            size = batchSize(N, W, regions, K, len(rates), args, decode=fixed)
+            size = batchSize(N, W, regions, K, args, decode=fixed)
             data.append((Z, c, use, regions, size))
             P.append(readP(pfile, c, K))
             stats["files"].append(
@@ -609,71 +653,94 @@ def main(args):
                 )
             )
         del gmap, rows, meta, mapped, obs
+        if args.dating and args.date_jackknife:
+            from hapla.maps import chromosome
+
+            if len({chromosome(c) for cs in chroms for c in cs}) < 3:
+                raise ValueError("Date jackknife requires at least three chromosomes")
+        global _NO_MISSING
+        prev_no_miss = _NO_MISSING
+        _NO_MISSING = [row["missing_assignments"] == 0 for row in stats["files"]]
         printMissing(sum(row["missing_assignments"] for row in stats["files"]), N * len(counts))
         last = None  # latest weight fit, reused for dating
-        # Fits before dating use a pilot time; otherwise the requested transitions
-        rate0 = np.array([weight.PILOT]) if args.dating else rates
-        # Large samples fit the weight and the date on an even spread of individuals
-        big = (auto or args.dating) and not args.date_samples and len(ids) > weight.SUBSET
-        dataW, QW, idsW = data, Q, ids
-        if big:
-            dataW, QW, idsW = subset(data, Q, ids, weight.SUBSET, len(rate0), args)
-            stats["subset_samples"] = len(idsW)
-            print(f"Weight and date from {len(idsW):,} of {len(ids):,} samples.", flush=True)
-        if auto:
+        # Use a pilot time for fits before dating
+        rate0 = weight.PILOT if args.dating else rate
+        # Large cohorts fit the weight and/or date on an even spread of individuals
+        sub_w = auto and len(ids) > weight.SUBSET
+        sub_d = args.dating and not args.date_samples and len(ids) > weight.SUBSET
+        dataS, QS, idsS = data, Q, ids
+        try:
+            if sub_w or sub_d:
+                dataS, QS, idsS = subset(data, Q, ids, weight.SUBSET, args)
+                stats["subset_samples"] = len(idsS)
+                kind = (
+                    "Weight and date"
+                    if (sub_w and sub_d)
+                    else ("Emission weight" if sub_w else "Date")
+                )
+                print(f"{kind} from {len(idsS):,} of {len(ids):,} samples.", flush=True)
+            dataW, QW = (dataS, QS) if sub_w else (data, Q)
+            dataD, QD_in, idsD = (dataS, QS, idsS) if sub_d else (data, Q, ids)
+            if auto:
 
-            def fitted(w, iters):
-                return (P, QW) if fixed else refine(dataW, P, QW, rate0, args, dist, w, iters)[:2]
+                def fitted(w, iters):
+                    return (
+                        (P, QW) if fixed else refine(dataW, P, QW, rate0, args, dist, w, iters)[:2]
+                    )
 
-            L = weight.horizon(spacing)
-            ew, stats["weight_estimate"], last = weight.estimate(
-                dataW, P, QW, rate0, dist, args, L, fitted
+                L = weight.horizon(spacing)
+                ew, stats["weight_estimate"], last = weight.estimate(
+                    dataW, QW, rate0, dist, args, L, fitted
+                )
+                if not stats["weight_estimate"]["converged"] or sub_w != sub_d:
+                    last = None
+                stats["emission_weight"] = ew
+            if args.dating:
+                from hapla.dating import fit, writeDate
+
+                # Reuse converged weight fit at the pilot time when available on the same sample set
+                if not fixed:
+                    stats["pilot_generations"] = weight.PILOT
+                if fixed:
+                    PD, QD = P, QD_in
+                elif last is not None:
+                    PD, QD = last
+                else:
+                    mode = "Regularized Baum-Welch" if args.regularized else "Baum-Welch"
+                    print(f"\n{mode} before dating:", flush=True)
+                    PD, QD, _ = refine(dataD, P, QD_in, rate0, args, dist, ew)
+                print(f"\nDating with {'supplied' if fixed else 'refined'} P/Q:", flush=True)
+                with TemporaryDirectory(prefix="hapla-date-") as tmp:
+                    PW = PD if ew == 1.0 else [p**ew for p in PD]
+                    stats["dating"] = fit(dataD, PW, QD, chroms, idsD, dist, args, tmp)
+                del PD, QD, PW
+                rate = float(stats["dating"]["generations"])
+                writeDate(out[".date"], stats["dating"])
+            dataS = QS = idsS = dataW = QW = dataD = QD_in = idsD = last = (
+                None  # release before refit
             )
-            if not stats["weight_estimate"]["converged"]:
-                last = None
-            stats["emission_weight"] = ew
-        if args.dating:
-            from hapla.dating import fit, writeDate
-
-            # A converged weight's last fit is at the pilot time and within tolerance of the weight
-            if not fixed:
-                stats["pilot_generations"] = weight.PILOT
+            if not use_alpha:
+                stats["generations"] = rate
             if fixed:
-                PD, QD = P, QW
-            elif last is not None:
-                PD, QD = last
+                stats["fit"] = dict(mode="fixed", iterations=0, stop="fixed_model")
+                print("\nFixed model.", flush=True)
             else:
                 mode = "Regularized Baum-Welch" if args.regularized else "Baum-Welch"
-                print(f"\n{mode} before dating:", flush=True)
-                PD, QD, _ = refine(dataW, P, QW, rate0, args, dist, ew)
-            print(f"\nDating with {'supplied' if fixed else 'refined'} P/Q:", flush=True)
-            with TemporaryDirectory(prefix="hapla-date-") as tmp:
-                PW = PD if ew == 1.0 else [p**ew for p in PD]
-                stats["dating"] = fit(dataW, PW, QD, chroms, idsW, dist, args, tmp)
-            del PD, QD, PW
-            rates = np.array([stats["dating"]["generations"]])
-            writeDate(out[".date"], stats["dating"])
-        dataW = QW = idsW = None  # release the subset before the final fit
-        if not use_alpha:
-            stats["generations"] = float(rates[0]) if len(rates) == 1 else rates.tolist()
-        if fixed:
-            stats["fit"] = dict(mode="fixed", iterations=0, stop="fixed_model")
-            print("\nFixed model.", flush=True)
-        else:
-            mode = "Regularized Baum-Welch" if args.regularized else "Baum-Welch"
-            print(f"\n{mode}:", flush=True)
-            P, Q, stats["fit"] = refine(data, P, Q, rates, args, dist, ew)
+                print(f"\n{mode}:", flush=True)
+                P, Q, stats["fit"] = refine(data, P, Q, rate, args, dist, ew)
+        finally:
+            _NO_MISSING = prev_no_miss
         writeMatrix(out[".Q"], Q)
         out[".ids"].write_text("".join(f"{x}\n" for x in ids), encoding="utf-8")
         if len(paths) > 1:
             pfx = resolveOutput(args.out)
             out[".plist"].write_text("".join(f"{pfx}{s}.P\n" for s in stems), encoding="utf-8")
-        mode = "Viterbi" if args.viterbi else ("Mean posterior" if len(rates) > 1 else "Posterior")
+        mode = "Viterbi" if args.viterbi else "Posterior"
         print(f"\n{mode} decoding:", flush=True)
         for index, (pfx, stem, (Z, c, use, regions, _), p) in enumerate(zip(paths, stems, data, P)):
             start = perf_counter()
             row = stats["files"][index]
-            size = batchSize(N, len(Z), regions, K, len(rates), args, decode=True)
+            size = batchSize(N, len(Z), regions, K, args, decode=True)
             row["batch_haplotypes"] = size
             likes = None
             if args.medians:
@@ -688,9 +755,7 @@ def main(args):
                     if length
                     else np.empty(0, np.float32)
                 )
-            table = cy.emissionTable(p, c, K, likes)
-            if ew != 1.0:
-                table *= ew
+            table = cy.emissionTable(p, c, K, likes, ew=ew)
             writeMatrix(out[f"{stem}.P"], p.reshape(-1, K))
             row.update(
                 decode(
@@ -701,11 +766,12 @@ def main(args):
                     use,
                     regions,
                     size,
-                    rates,
+                    rate,
                     args,
                     out[f"{stem}.path"],
                     out.get(f"{stem}.prob"),
                     dist[index] if dist is not None else None,
+                    P=p if (ew == 1.0 and likes is None) else None,
                 )
             )
             row["seconds"] = perf_counter() - start

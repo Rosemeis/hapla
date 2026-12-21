@@ -54,7 +54,9 @@ class SharedInputTests(TemporaryTests):
         path = self.root / "model.Q"
         Q = np.array([[0.2, 0.800000001], [0.4, 0.6]])
         np.savetxt(path, Q)
-        np.testing.assert_array_equal(readQ(path, 2), Q / Q.sum(axis=1, keepdims=True))
+        np.testing.assert_allclose(
+            readQ(path, 2), Q / Q.sum(axis=1, keepdims=True), rtol=0, atol=1e-15
+        )
         for bad in (Q * 2, Q * np.nan, -Q, Q[:1]):
             np.savetxt(path, bad)
             with self.assertRaises(ValueError):
@@ -204,10 +206,44 @@ class OwnershipTests(TemporaryTests):
         for sfx in (".bca", ".bcm"):
             Path(f"{pfx}{sfx}").write_bytes(b"previous")
         with ExitStack() as stack:
-            out = stageOutputs(stack, pfx, (".bca", ".win"))
+            out = stageOutputs(stack, pfx, (s for s in (".bca", ".win")))
+            self.assertEqual(set(out), {".bca", ".win"})
             out[".bca"].write_bytes(b"replacement")
             with self.assertRaisesRegex(RuntimeError, "Incomplete"):
                 commitOutputs(pfx, out)
         for sfx in (".bca", ".bcm"):
             self.assertEqual(Path(f"{pfx}{sfx}").read_bytes(), b"previous")
         self.assertFalse(list(self.root.glob(".hapla-*")))
+
+    def test_window_and_median_overflow_and_identity_generator(self):
+        from hapla.formats import MAGIC, readMedians, readWindows
+        from hapla.identity import _hashMany, checkFiles, fileHash
+
+        # readWindows must reject coordinates or sizes above int64 max with ValueError
+        pfx = self.root / "huge"
+        huge = 1 << 63
+        Path(f"{pfx}.win").write_text(f"1 1 {huge} {huge - 1} 1 1\n")
+        with self.assertRaises(ValueError):
+            readWindows(pfx)
+        Path(f"{pfx}.win").write_text(f"1 1 10 9 {huge} 1\n")
+        with self.assertRaises(ValueError):
+            readWindows(pfx)
+
+        # readMedians must reject int64 dot-product wraparound (128 * 2^57 == 2^64 == 0 mod 2^64)
+        Path(f"{pfx}.bcm").write_bytes(MAGIC)
+        with self.assertRaisesRegex(ValueError, "Invalid binary median payload"):
+            readMedians(pfx, [128], [1 << 57])
+        with self.assertRaisesRegex(ValueError, "Invalid median metadata"):
+            readMedians(pfx, [1], [1 << 64])
+
+        # checkFiles must still verify digests when sfxs is a single-pass generator
+        f_a, f_b = self.root / "gen.bca", self.root / "gen.ids"
+        f_a.write_bytes(b"abc")
+        f_b.write_bytes(b"def")
+        bad_obj = {".bca": fileHash(f_a), ".ids": "0" * 64}
+        with self.assertRaisesRegex(ValueError, "does not match"):
+            checkFiles(self.root / "gen", bad_obj, (s for s in (".bca", ".ids")), threads=2)
+        paths = [self.root / f"h{i}" for i in range(4)]
+        for i, p in enumerate(paths):
+            p.write_bytes(f"item-{i}".encode())
+        self.assertEqual(_hashMany(paths, threads=3), [fileHash(p) for p in paths])

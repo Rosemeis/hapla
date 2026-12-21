@@ -277,3 +277,30 @@ class ClusterInputTests(TemporaryTests):
             success=False,
         )
         self.assertIn("must not be empty", res_map.stderr)
+
+        # Fast VCF parser must reject embedded NUL, trailing colons, and duplicate FORMAT tags
+        hdr = (
+            b"##fileformat=VCFv4.2\n"
+            b"##contig=<ID=1>\n"
+            b'##FORMAT=<ID=GT,Number=1,Type=String,Description="Genotype">\n'
+            b'##FORMAT=<ID=DP,Number=1,Type=Integer,Description="Depth">\n'
+            b"#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\ts0\n"
+        )
+        for name, body in (
+            ("nul_chr.vcf", b"1\x00junk\t10\t.\tA\tG\t.\tPASS\t.\tGT\t0|1\n"),
+            ("nul_fmt.vcf", b"1\t10\t.\tA\tG\t.\tPASS\t.\tGT:DP\x00x\t0|1:5\n"),
+            ("trail_fmt1.vcf", b"1\t10\t.\tA\tG\t.\tPASS\t.\tGT:\t0|1\n"),
+            ("trail_fmt2.vcf", b"1\t10\t.\tA\tG\t.\tPASS\t.\tGT:DP:\t0|1:5\n"),
+            ("dup_fmt1.vcf", b"1\t10\t.\tA\tG\t.\tPASS\t.\tGT:GT\t0|1:0|1\n"),
+            ("dup_fmt2.vcf", b"1\t10\t.\tA\tG\t.\tPASS\t.\tGT:DP:DP\t0|1:5:6\n"),
+        ):
+            bad_vcf = self.root / name
+            bad_vcf.write_bytes(hdr + body)
+            with vcf_cy.Reader(bad_vcf) as reader:
+                with self.assertRaises((OSError, ValueError)):
+                    reader.readInto(
+                        np.empty((2, 2), np.uint8),
+                        np.empty(2, np.int64),
+                        np.empty(2, np.int32),
+                        np.empty(2, np.uint8),
+                    )

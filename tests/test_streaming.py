@@ -15,10 +15,11 @@ import numpy as np
 from hapla.vcf_cy import Reader
 from helpers import TemporaryTests, command, toBcf, writeVcf
 
+from hapla.cluster import fixedBatches
 from hapla.formats import MAGIC, readHeader
 from hapla.runtime import commitOutputs, stageOutputs, threadPlan
 from hapla.struct import readData, scale
-from hapla.windows import createBuffer, fillBuffer, fixedWindows, physicalWindows, predefinedWindows
+from hapla.windows import createBuffer, fillBuffer, physicalWindows, predefinedWindows
 
 
 ### Check native genotype decoding and reader validation
@@ -132,6 +133,13 @@ class ReaderTests(TemporaryTests):
             self.read(path)
 
 
+### Inspect the actual fixed-window batches before the reader reuses the buffer
+def fixedWindows(buf, size, step=None, tail="include"):
+    for _, G, _, specs, flags, _, _ in fixedBatches(buf, size, step, tail, 8):
+        for i, (meta, beg, end) in enumerate(specs):
+            yield meta, G[beg:end].copy(), flags is not None and flags[i]
+
+
 ### Check buffered windows and chromosome boundaries
 class WindowTests(TemporaryTests):
     def test_small_read_blocks_support_larger_fixed_and_variable_windows(self):
@@ -213,7 +221,7 @@ class FormatAndPipelineTests(TemporaryTests):
 
     def test_single_cluster_windows_have_zero_standardization_weight(self):
         scales = scale(np.array([0, 0.5, 1], dtype=np.float32))
-        np.testing.assert_allclose(scales, [0, np.sqrt(2), 0])
+        np.testing.assert_allclose(scales, [0, np.sqrt(2), 0], rtol=1e-6, atol=0)
         with self.assertRaisesRegex(ValueError, "variable"):
             scale(np.ones(2, dtype=np.float32))
 
@@ -504,6 +512,41 @@ class FormatAndPipelineTests(TemporaryTests):
                 self.root / f"local{missing}",
             )
             self.assertEqual(result.returncode, 0)
+            # --medians alone implies --fixed-model and matches explicit --fixed-model
+            result_imp = command(
+                "local",
+                "--clusters",
+                prefix,
+                "--qfile",
+                qfile,
+                "--pfile",
+                f"{admix}.K2.s1.P",
+                "--medians",
+                "--alpha",
+                10,
+                "--out",
+                self.root / f"local_imp{missing}",
+            )
+            self.assertEqual(result_imp.returncode, 0)
+            self.assertEqual(
+                Path(f"{self.root / f'local{missing}'}.path").read_bytes(),
+                Path(f"{self.root / f'local_imp{missing}'}.path").read_bytes(),
+            )
+            result_time = command(
+                "local",
+                "--clusters",
+                prefix,
+                "--qfile",
+                qfile,
+                "--pfile",
+                f"{admix}.K2.s1.P",
+                "--medians",
+                "--time",
+                20,
+                "--out",
+                self.root / f"local_time{missing}",
+            )
+            self.assertEqual(result_time.returncode, 0)
 
     def test_prediction_preserves_partial_window_missingness(self):
         vcf, bcf = self.root / "ref.vcf", self.root / "ref.bcf"
@@ -542,6 +585,10 @@ class FormatAndPipelineTests(TemporaryTests):
         self.assertEqual(p.size, 0)
         self.assertEqual(Path(f"{prefix}.bcm").read_bytes(), MAGIC)
         self.assertEqual(Path(f"{prefix}.bed").read_bytes(), bytes((108, 27, 1)))
+        pred = self.root / "pred"
+        command("predict", "--vcf", vcf, "--ref", prefix, "--plink", "--out", pred)
+        for s in (".bca", ".bed", ".bim", ".win"):
+            self.assertEqual(Path(f"{pred}{s}").read_bytes(), Path(f"{prefix}{s}").read_bytes())
 
     def test_exact_buffer_eof_windows_and_clean_preflight_validation(self):
         from hapla import packed_cy

@@ -33,7 +33,7 @@ def scale(p):
 
 
 ### Map assignments and count frequencies without expanding dosages
-def readData(paths, k, sizes, N, *, freq=True, levels=None):
+def readData(paths, k, sizes, N, *, freq=True, levels=None, var=None):
     import numpy as np
 
     from hapla import struct_cy as cy
@@ -45,8 +45,11 @@ def readData(paths, k, sizes, N, *, freq=True, levels=None):
         raise ValueError("Assignment file and window counts differ")
     if levels is not None and (levels.shape != k.shape or levels.dtype != np.uint8):
         raise ValueError("Observed category counts must be uint8, one per window")
+    M = int(k.sum(dtype=np.int64))
+    if var is not None and (not freq or var.shape != (M,) or var.dtype != np.float64):
+        raise ValueError("Invalid dosage variation dimensions")
     data, beg, off = [], 0, 0
-    p = np.empty(int(k.sum(dtype=np.int64))) if freq else None
+    p = np.empty(M) if freq else None
     for pfx, W in zip(paths, sizes):
         W = int(W)
         Z = mapLabels(pfx, W, N)
@@ -59,6 +62,7 @@ def readData(paths, k, sizes, N, *, freq=True, levels=None):
             p[off:end] if freq else None,
             obs,
             levels[beg : beg + W] if levels is not None else None,
+            var[off:end] if var is not None else None,
         )
         data.append((Z, c, obs if np.any(obs != 2 * N) else None))
         beg += W
@@ -102,7 +106,7 @@ def blocks(data, chunk):
 
 
 ### Apply X' to a random sketch or to X Q, keeping only one block in memory
-def product(data, p, a, L, chunk, *, Q=None, rng=None):
+def product(data, p, a, L, chunk, *, Q=None, rng=None, check=True):
     import numpy as np
 
     from hapla import struct_cy as cy
@@ -118,20 +122,20 @@ def product(data, p, a, L, chunk, *, Q=None, rng=None):
             A *= a[s, None]
             shift += 2.0 * (p[s] @ A)
         else:
-            cy.leftProduct(Z, c, p[s], a[s], Q, sums, A, obs, True, shift)
-        cy.rightProduct(Z, c, A, H, p[s], obs)
+            cy.leftProduct(Z, c, p[s], a[s], Q, sums, A, obs, True, shift, check)
+        cy.rightProduct(Z, c, A, H, p[s], obs, check)
     H -= shift
     return H
 
 
 ### Build a shared randomized subspace for PCA and ancestry initialization
-def subspace(data, p, a, L, chunk, power, rng):
+def subspace(data, p, a, L, chunk, power, rng, *, check=True):
     import numpy as np
 
-    Q, _ = np.linalg.qr(product(data, p, a, L, chunk, rng=rng), mode="reduced")
+    Q, _ = np.linalg.qr(product(data, p, a, L, chunk, rng=rng, check=check), mode="reduced")
     shift = 0.0
     for _ in range(power):
-        H = product(data, p, a, L, chunk, Q=np.ascontiguousarray(Q))
+        H = product(data, p, a, L, chunk, Q=np.ascontiguousarray(Q), check=False)
         H -= shift * Q
         Q, R = np.linalg.qr(H, mode="reduced")
         low = np.linalg.svd(R, compute_uv=False)[-1]
@@ -141,13 +145,15 @@ def subspace(data, p, a, L, chunk, power, rng):
 
 
 ### Solve the small final PCA problem within the estimated subspace
-def pca(data, p, K, chunk, power, seed, v=None):
+def pca(data, p, K, chunk, power, seed, v=None, *, check=True):
     import numpy as np
 
     from hapla import struct_cy as cy
 
     a = scale(p)
-    v = variation(data, p) if v is None else v
+    if v is None:
+        v = variation(data, p)
+        check = False
     a[v == 0] = 0
     energy = float(np.dot(v, a * a))
     if energy <= 0:
@@ -158,14 +164,14 @@ def pca(data, p, K, chunk, power, seed, v=None):
         raise ValueError(
             "PCA components must fit the centered sample and variable-cluster dimensions"
         )
-    Q = subspace(data, p, a, L, chunk, power, np.random.default_rng(seed))
+    Q = subspace(data, p, a, L, chunk, power, np.random.default_rng(seed), check=check)
 
     # Accumulate (X Q)' (X Q) without storing all cluster loadings
     T, sums = np.zeros((L, L)), Q.sum(axis=0)
     buf = np.empty((min(M, max(chunk, 255)), L))
     for Z, c, s, obs in blocks(data, chunk):
         A = buf[: c[-1]]
-        cy.leftProduct(Z, c, p[s], a[s], Q, sums, A, obs)
+        cy.leftProduct(Z, c, p[s], a[s], Q, sums, A, obs, check=False)
         T += A.T @ A
     vals, R = np.linalg.eigh(T)
     vals, R = vals[::-1], R[:, ::-1]
@@ -181,7 +187,7 @@ def pca(data, p, K, chunk, power, seed, v=None):
 
 
 ### Project standardized labels using fixed reference loadings
-def project(data, p, U, vals, chunk):
+def project(data, p, U, vals, chunk, *, check=True):
     import numpy as np
 
     from hapla import struct_cy as cy
@@ -198,14 +204,14 @@ def project(data, p, U, vals, chunk):
     a = scale(p)
     V = np.zeros((data[0][0].shape[1] // 2, K))
     shift = np.zeros(K)
-    den = np.sqrt(vals * M)
+    inv = 1.0 / np.sqrt(vals * M)
     buf = np.empty((min(M, max(chunk, 255)), K))
     for Z, c, s, obs in blocks(data, chunk):
         A = buf[: c[-1]]
-        np.divide(a[s, None], den, out=A)
+        np.multiply(a[s, None], inv, out=A)
         A *= U[s]
         shift += 2.0 * (p[s] @ A)
-        cy.rightProduct(Z, c, A, V, p[s], obs)
+        cy.rightProduct(Z, c, A, V, p[s], obs, check)
     V -= shift
     return V
 
@@ -221,12 +227,15 @@ def grm(data, p, chunk, center=True, tile=None, info=None, threads=1):
     if den <= 0:
         raise ValueError("GRM estimation requires variable cluster alleles")
     G = np.zeros(N * (N + 1) // 2)
+    M_acc = np.zeros(N, dtype=np.float64)
+    P2_acc = np.zeros(1, dtype=np.float64)
     off = 0
     for Z, c, obs in data:
         end = off + c[-1]
-        cy.gram(Z, c, p[off:end], G, threads, obs)
+        cy.gram(Z, c, p[off:end], G, threads, obs, M_acc, P2_acc)
         off = end
-    scale = cy.normalizeGram(G, den, N, center)
+    cy.addGramRank1(G, M_acc, float(P2_acc[0]), threads)
+    scale = cy.normalizeGram(G, den, N, center, threads)
     if info is not None:
         info.update(
             frequency_sum=den,
@@ -238,7 +247,7 @@ def grm(data, p, chunk, center=True, tile=None, info=None, threads=1):
 
 
 ### Stream optional loadings from the final sample vectors
-def writeLoadings(pth, data, p, a, V, S, chunk):
+def writeLoadings(pth, data, p, a, V, S, chunk, *, hasher=None, check=True):
     import numpy as np
 
     from hapla import struct_cy as cy
@@ -248,9 +257,12 @@ def writeLoadings(pth, data, p, a, V, S, chunk):
     with Path(pth).open("wb", buffering=1024**2) as dst:
         for Z, c, s, obs in blocks(data, chunk):
             A = buf[: c[-1]]
-            cy.leftProduct(Z, c, p[s], a[s], V, sums, A, obs)
+            cy.leftProduct(Z, c, p[s], a[s], V, sums, A, obs, check=check)
             A /= S
-            dst.write(cy.formatMatrix(A))
+            raw = cy.formatMatrix(A)
+            if hasher is not None:
+                hasher.update(raw)
+            dst.write(raw)
 
 
 ### Write numeric PC columns directly, with optional sample identifiers
@@ -324,13 +336,19 @@ def main(args):
         raise ValueError("Sharing groups must be between one and samples minus one")
     M = int(k.sum(dtype=np.int64))
     levels = np.empty(len(k), np.uint8) if args.grm or hsm else None
+    v = np.empty(M, dtype=np.float64) if args.pca is not None else None
     data, p = readData(
-        paths, k, sizes, len(ids), freq=args.grm or args.pca is not None, levels=levels
+        paths, k, sizes, len(ids), freq=args.grm or args.pca is not None, levels=levels, var=v
     )
-    keys = featureKeys(paths, k, sizes) if args.loadings or args.projection else None
+    keys = (
+        featureKeys(paths, k, sizes, threads=args.threads)
+        if args.loadings or args.projection
+        else None
+    )
     if args.projection:
-        checkModel(args.projection, keys)
-    v = variation(data, p) if args.pca is not None else None
+        checkModel(args.projection, keys, threads=args.threads)
+    if v is not None and not np.any(v > 0):
+        raise ValueError("Population structure requires positive empirical dosage variation")
     stats = dict(
         samples=len(ids),
         windows=len(k),
@@ -498,9 +516,7 @@ def main(args):
                 missingness="haplotype mean imputation",
                 count_is_pairwise_observed=False,
             )
-            G, den = grm(
-                data, p, args.chunk, not args.grm_no_center, info=info, threads=args.threads
-            )
+            G, _ = grm(data, p, args.chunk, not args.grm_no_center, info=info, threads=args.threads)
             fill = np.full(min(262144, len(G)), count, dtype="<f4")
             with out[".grm.bin"].open("wb") as dst, out[".grm.N.bin"].open("wb") as cnt:
                 for beg in range(0, len(G), 262144):
@@ -514,29 +530,35 @@ def main(args):
             printTiming("GRM complete.", stats["grm_seconds"])
             del G
         if args.pca is not None:
+            from hashlib import sha256
+
             tick = perf_counter()
             print(f"\nComputing {args.pca} principal components.", flush=True)
-            V, S, a = pca(data, p, args.pca, args.chunk, args.power, args.seed, v)
+            V, S, a = pca(data, p, args.pca, args.chunk, args.power, args.seed, v, check=False)
             writeVectors(out[".vec"], V, ids, args.raw, args.duplicate_fid)
-            writeMatrix(out[".val"], S * S / len(p))
+            h_val = sha256() if args.loadings else None
+            writeMatrix(out[".val"], S * S / len(p), hasher=h_val)
             if args.loadings:
-                writeLoadings(out[".load"], data, p, a, V, S, args.chunk)
-                writeMatrix(out[".freq"], p)
-                writeModel(out, keys)
+                h_load, h_freq = sha256(), sha256()
+                writeLoadings(
+                    out[".load"], data, p, a, V, S, args.chunk, hasher=h_load, check=False
+                )
+                writeMatrix(out[".freq"], p, hasher=h_freq)
+                writeModel(out, keys, hashes={".val": h_val, ".load": h_load, ".freq": h_freq})
             stats["pca_seconds"] = perf_counter() - tick
             printTiming("PCA complete.", stats["pca_seconds"])
             del V, S, a
         if args.projection is not None:
-            from hapla import struct_cy as cy
+            from hapla.formats import readMatrix
 
             tick = perf_counter()
             print("\nProjecting samples.", flush=True)
-            vals = cy.parseMatrix(np.fromfile(f"{args.projection}.val", dtype=np.uint8), 1)
-            U = cy.parseMatrix(np.fromfile(f"{args.projection}.load", dtype=np.uint8), 2)
-            freq = cy.parseMatrix(np.fromfile(f"{args.projection}.freq", dtype=np.uint8), 1)
+            vals = readMatrix(f"{args.projection}.val", ndmin=1)
+            U = readMatrix(f"{args.projection}.load", ndmin=2)
+            freq = readMatrix(f"{args.projection}.freq", ndmin=1)
             if len(freq) != M:
                 raise ValueError("Number of clusters does not match the reference")
-            V = project(data, freq, U, vals, args.chunk)
+            V = project(data, freq, U, vals, args.chunk, check=False)
             writeVectors(out[".proj.vec"], V, ids, args.raw, args.duplicate_fid)
             stats["projection_seconds"] = perf_counter() - tick
             printTiming("Projection complete.", stats["projection_seconds"])

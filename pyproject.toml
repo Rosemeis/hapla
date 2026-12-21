@@ -52,7 +52,7 @@ version = { attr = "hapla.__version__" }
 include = ["hapla*"]
 
 [tool.setuptools.package-data]
-hapla = ["*.pyx"]
+hapla = ["*.pyx", "*.pxd"]
 
 [tool.setuptools.exclude-package-data]
 hapla = ["*.c"]

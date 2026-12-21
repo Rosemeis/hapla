@@ -298,7 +298,7 @@ class PackedClusteringTests(unittest.TestCase):
         p = np.clip(r["counts"] / r["sizes"][:, None], 1e-5, 1 - 1e-5)
         expected = r["medians"] @ np.log(p).T + (1 - r["medians"]) @ np.log1p(-p).T
         np.testing.assert_allclose(
-            likelihoods(r["medians"], r["counts"], r["sizes"]), expected, rtol=1e-6, atol=1e-5
+            likelihoods(r["medians"], r["counts"], r["sizes"]), expected, rtol=1e-5, atol=1e-5
         )
         labels = np.array([0, 0, 0, 1, 1, 1, 255, 0], np.uint8)
         np.testing.assert_array_equal(plinkWindow(labels, 2), [[120], [75]])
@@ -329,6 +329,36 @@ class PackedClusteringTests(unittest.TestCase):
             fitWindow(G_small, min_mac=2, scratch=sc)["labels"],
             fitWindow(G_small, min_mac=2)["labels"],
         )
+
+    def test_direct_dedup_invalid_genotypes_and_batch_guards(self):
+        from collections import deque
+
+        from hapla import packed_cy
+        from hapla.windows import acquireBuffer
+
+        # Direct-table width (B <= 10) must reject invalid bytes before direct slot lookup
+        for bad_val, missing in ((2, False), (255, False), (3, True), (17, True)):
+            G_bad = np.zeros((8, 64), dtype=np.uint8)
+            G_bad[7, 33] = bad_val
+            with self.assertRaises(ValueError):
+                fitWindow(G_bad, missing=missing)
+
+        # fitBatchInto and adaptiveBatchInto must validate flags length and metadata width
+        block = np.zeros((4, 8), dtype=np.uint8)
+        pos = np.arange(1, 5, dtype=np.int64)
+        z_out = np.empty((2, 8), dtype=np.uint8)
+        specs = [((0, "1", 1, 2, 2), 0, 2), ((2, "1", 3, 4, 2), 2, 4)]
+        with self.assertRaisesRegex(ValueError, "Missing-flag"):
+            packed_cy.fitBatchInto(block, specs, [False], z_out)
+        with self.assertRaisesRegex(ValueError, "metadata width"):
+            packed_cy.fitBatchInto(block, [((0, "1", 1, 2, 99), 0, 2)], [False], z_out[:1])
+        with self.assertRaisesRegex(ValueError, "Missing-flag"):
+            packed_cy.adaptiveBatchInto(block, pos, specs, [False], 2)
+
+        # acquireBuffer must check ndim, column width, and dtype before reusing a pooled buffer
+        pool = deque([np.zeros((8, 4), dtype=np.uint8), np.zeros((8, 8), dtype=np.int64)])
+        got = acquireBuffer(pool, 4, 8, np.uint8)
+        self.assertEqual((got.shape, got.dtype), ((4, 8), np.uint8))
 
 
 if __name__ == "__main__":

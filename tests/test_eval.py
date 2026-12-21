@@ -319,3 +319,17 @@ class EvaluationPipeline(TemporaryTests):
 
         with self.assertRaises(ValueError):
             eval_cy.missingPattern(np.zeros(3, dtype=np.uint8))
+
+        # Off-diagonal tile (>64 samples) with zero-norm column must produce +0.0, never -0.0 or NaN
+        N_big = 70
+        C_big = np.full((N_big, N_big), -0.25, dtype=np.float64)
+        np.fill_diagonal(C_big, 1.0)
+        C_big[66, 66] = 0.0
+        C_big[67, 67] = -1e-20
+        R_big = correlation(C_big, 1.0)
+        self.assertTrue(np.all(np.isfinite(R_big)))
+        for idx in (66, 67):
+            np.testing.assert_array_equal(R_big[idx, :], 0.0)
+            np.testing.assert_array_equal(R_big[:, idx], 0.0)
+            self.assertFalse(np.any(np.signbit(R_big[idx, :])))
+            self.assertFalse(np.any(np.signbit(R_big[:, idx])))

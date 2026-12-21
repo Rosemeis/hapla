@@ -53,7 +53,7 @@ HTSLIB_PREFIX="$CONDA_PREFIX" python -m pip install --no-build-isolation .
 
 The [release workflow](https://github.com/Rosemeis/hapla/blob/main/.github/workflows/release.yml) bundles HTSlib, libdeflate, and OpenMP
 in Linux wheels, requiring only system glibc and zlib (e.g. RHEL/Rocky/AlmaLinux 8+
-or Ubuntu 20.04+). Source builds are portable by default; set `HAPLA_NATIVE=1`
+or Ubuntu 20.04+). Source builds are portable by default. Set `HAPLA_NATIVE=1`
 when build and compute CPUs match. Use `HTSLIB_PREFIX` (and `LIBOMP_PREFIX` on
 macOS) to point to custom installations. Verify with `hapla --version`.
 
@@ -79,7 +79,7 @@ hapla local --clusters chr{1..22} \
 
 - Pass multiple cluster prefixes via shell expansion (`--clusters chr{1..22}`) or
   `--filelist prefixes.txt` in genomic order. Sample IDs and order must match
-  across files; `P` lists must follow cluster order and `Q` rows must follow sample order.
+  across files. `P` lists must follow cluster order and `Q` rows must follow sample order.
 - Keep `.bca`, `.ids`, `.win`, and `.ref` together (plus `.bcm`, `.blk`, `.wix`,
   and `.sites` when `--medians` is used).
 - Outputs are staged atomically so failed runs preserve previous files. Every
@@ -97,37 +97,37 @@ that window by default (`--missing window`), or fail immediately with
 
 Choose one windowing scheme:
 
-- `--size INT`: fixed variant count per window; add `--step INT` for overlapping
+- `--size INT`: fixed variant count per window. Add `--step INT` for overlapping
   sliding windows and `--tail include|drop` (default `include`) for trailing
   incomplete windows.
 - `--length INT`: fixed physical span in bp.
 - `--windows FILE [FILE ...]`: custom window-start files, one per input in matching order.
-- `--adaptive`: selects variable-size windows by compression cost; tuned with
+- `--adaptive`: selects window sizes by compression cost. Set
   `--min-size` (8), `--max-size` (64), `--max-length` (100000 bp), and optional
   genetic span caps via `--map FILE --max-cm FLOAT` (0.1 cM).
 
 ### Clustering options and outputs
 
-- **Granularity**: `--lmbda` sets the Hamming-distance growth fraction (0 allows
-  any mismatch); `--min-freq` (0.001) and `--min-mac` (5) prune rare clusters;
-  `--max-clusters` caps clusters per window in `1..255` (255; byte 255 encodes
-  missing); `--max-iterations` (1000) bounds growth/pruning rounds.
-- **Extras & I/O**: `--medians` writes `.bcm`, `.blk`, `.wix`, and `.sites` for `predict`
-  and `local --medians`; `--plink` exports binary PLINK (`.bed`/`.bim`/`.fam`,
-  with optional `--duplicate-fid`); `--buffer-mb` (256), `--io-threads`, and
-  `--batch-windows` (32) tune streaming memory and worker granularity.
-- **Multi-file batching**: pass multiple inputs to process chromosomes sequentially
-  using all `--threads`. Supply paired `--out` prefixes, one shared `--out`
-  (producing `<out>.chr1`, `<out>.chr2`, ...; `--prefix` changes `chr`), or omit
-  `--out` to name outputs after each input stem in the current directory (single
-  input defaults to `hapla.cluster`). A shared `--map` may cover all chromosomes;
-  a failure stops the run while preserving completed files.
+- **Granularity**: `--lmbda` sets the Hamming-distance threshold (0 allows any
+  mismatch). `--min-freq` (0.001) and `--min-mac` (5) set minimum cluster support.
+  `--max-clusters` (1–255, default 255) caps clusters per window. Label 255
+  denotes missing data. `--max-iterations` (1000) limits growth and pruning.
+- **Outputs**: `--medians` writes `.bcm`, `.blk`, `.wix`, and `.sites` for `predict`
+  and `local --medians`. `--plink` writes `.bed`, `.bim`, and `.fam` with optional
+  `--duplicate-fid`.
+- **Streaming**: `--buffer-mb` (256), `--io-threads`, and `--batch-windows` (32)
+  control input memory, decompression, and batch size.
+- **Multiple files**: chromosomes run sequentially using all `--threads`. Supply
+  one `--out` per input or a shared prefix for `<out>.chr1`, `<out>.chr2`, etc.
+  Use `--prefix` to change `chr`. Without `--out`, outputs use each input stem
+  in the current directory (`hapla.cluster` for one input). One `--map` can
+  cover all chromosomes. A failure preserves completed files.
 
 ### Out-of-sample assignment (`predict`)
 
 `hapla predict --bcf FILE --ref PREFIX` assigns new phased samples to cluster
 medians saved by `cluster --medians`. Chromosome, position, REF, ALT, and variant
-order must match the reference `.sites` exactly; samples may differ. Supports
+order must match the reference `.sites` exactly. Samples may differ. Supports
 `--plink`, `--duplicate-fid`, `--buffer-mb`, `--io-threads`, and `--batch-windows`.
 
 ## `hapla struct`
@@ -168,10 +168,10 @@ hapla struct --clusters chr{1..22} --hsm-svd 20 --hsm-groups 5 --threads 8 --out
 - `--hsm-groups INT`: clusters samples in sharing-kernel space (`.hsm.grp`).
   Groups summarize sharing structure and need not represent discrete populations.
 - `--hsm`: exports the full centered sharing kernel in GCTA format
-  (`.hsm.grm.bin`, `.hsm.grm.id`; quadratic storage).
+  (`.hsm.grm.bin`, `.hsm.grm.id`). Storage is quadratic in sample size.
 - **Sharing weights & options**: `--hsm-sqrt` applies a square-root transform to
-  sharing profiles before centering; `--map FILE` weights runs in genetic Morgans
-  instead of Mb physical distance; `--hsm-matches` (32) caps tied maximal matches;
+  sharing profiles before centering. `--map FILE` weights runs in Morgans
+  instead of Mb. `--hsm-matches` (32) caps tied maximal matches.
   `--hsm-gap` (1000000 bp) breaks runs across large genomic gaps. Every HSM run
   writes per-sample sharing coverage to `.hsm.cov`. Matches are not verified IBD.
 
@@ -189,16 +189,16 @@ hapla admix --clusters chr{1..22} --K 5 --threads 8 --out fit
   - `--supervised FILE`: fixes known sample rows in `Q` using labels `1..K` (`0` for unknowns).
   - `--projection FILE`: estimates `Q` at fixed `P` (single `P` file or `.plist`).
   - `--snp-vcf` / `--bcf FILE`: hybrid cluster + per-window weighted SNP fit
-    (requires nonoverlapping windows; saves `.snp.P`). Hybrid projection requires
+    for nonoverlapping windows. Saves `.snp.P`. Hybrid projection requires
     the same SNP input and the companion `.snp.P` file.
 - **Initialization & convergence**: initialized via subsampled SVD/ALS
   (`--subsampling` 4, `--als-iter` 1000, `--als-tole` 1e-4, `--power` 11,
   `--chunk` 4096) followed by float64 mini-batch warm-up (`--batches` 16,
   skipped for `--projection` or small window counts), or `--random-init`.
   Control main optimization with `--iter` (1000), `--tole` (1e-9), and
-  `--seed` (42). Compare multiple seeds per `K`; component order can permute.
-- **Subsetting & outputs**: `--keep FILE` restricts analysis to listed sample IDs;
-  `--no-freqs` skips writing `P`; `--prefix` (`chr`) names per-file `P` outputs.
+  `--seed` (42). Compare multiple seeds per `K` as component order can vary.
+- **Subsetting & outputs**: `--keep FILE` restricts analysis to listed sample IDs.
+  `--no-freqs` skips writing `P`. `--prefix` (`chr`) names per-file `P` outputs.
   Files are named `<out>.K<K>.s<seed>` (or `<out>.proj.K<K>.s<seed>` for projection)
   with `.Q`, `.ids`, `.log`, and fitted `P` files (plus `.plist` for multiple inputs).
 
@@ -216,53 +216,47 @@ hapla local --clusters chr{1..22} \
 
 ### Transition parameterizations
 
-- **Dated admixture time (default)**: fits one admixture time in generations by
+- **Admixture dating (`--dating`, default)**: fits one admixture time in generations by
   maximum likelihood and writes `.date`. Distances are genetic Morgans with
   `--map FILE`, otherwise physical window midpoints at 1 cM/Mb. With more than
   5,000 samples, the emission weight and the date are fitted on 5,000 spread
-  evenly over the input order, and the final refit and decoding use everyone
-  (`--date-samples FILE` dates the listed samples instead and fits the weight on
-  all; `--date-min` 1, `--date-max` 500, and `--date-jackknife` for
-  leave-one-chromosome-out uncertainty).
+  evenly over the input order. The final refit and decoding use everyone.
+  `--date-samples FILE` overrides the dating subset only. Set bounds with
+  `--date-min` (1) and `--date-max` (500).
+  `--date-jackknife` estimates uncertainty by leaving out one chromosome at a time.
 - **Fixed time (`--time FLOAT`)**: single transition rate per Morgan instead of
   dating.
-- **Distance-scaled ensemble**: averages posteriors (or takes Viterbi plurality)
-  across log-spaced rates per Morgan when any of `--time-min` (0.01),
-  `--time-max` (100) or `--time-num` (5) is given.
-- **Constant per-window rates**: `--alpha-ensemble` uses a constant per-window
-  multi-alpha grid (`--alpha-min` 4, `--alpha-max` 9, `--alpha-num` 5 for
-  `10^-9..10^-4`); `--alpha FLOAT` sets a single per-window rate.
+- **Constant per-window rate (`--alpha FLOAT`)**: single transition rate per
+  window without distance scaling.
 
 Genetic maps provide chromosome, position in bp, and cumulative cM, and must cover
 all cluster windows.
 
 ### Model fitting, decoding, and filtering
 
-- **Emission weight**: neighbouring windows share linkage disequilibrium, so the
-  HMM would count the same evidence several times. By default (`--emission-weight
-  auto`) window emissions are raised to the power `1/beta`, where `beta` is the
-  integrated autocorrelation time of the per-window evidence within called
-  ancestry tracts (200 evenly spread individuals). Fitting and estimation
-  alternate until the weight settles, at a pilot time of 20 generations when
-  dating. `--emission-weight FLOAT` in `(0, 1]` fixes the weight; it is 1 with
-  `--alpha`, the ensembles or `--medians`.
-- **Model updates**: default runs regularized Baum–Welch P/Q refinement with
-  Dirichlet priors toward input `P`/`Q` (`--p-prior` 10, `--q-prior` 10;
-  `--iter` 10, `--tole` 1e-5); `--no-regularized` drops the priors;
-  `--fixed-model` decodes supplied `P`/`Q` without refinement (required when using
-  `--medians` soft cluster likelihoods from `.blk`). `--alpha-ensemble` with the
-  other defaults is the published model.
-- **Decoding & post-processing**: posterior decoding is the default; add
-  `--save-posteriors` to write `.prob`, the posterior probability of each decoded
-  call (named call support in options such as `deconv --min-call-support`). With
-  the default estimated emission weight it was close to calibrated in simulations
-  (somewhat overconfident above 0.95); with an emission weight of one or a rate
-  ensemble it overstates certainty. `--viterbi` gives Viterbi paths. `--phase-correct [INT]`
-  corrects reciprocal phase switches within a window distance (default `0`).
-- **Window filtering & memory**: filter windows by physical length with
-  `--min-length`, `--max-length`, or `--quantile`; `--buffer-mb` (256) caps HMM
-  workspace memory; `--prefix` (`chr`) names multi-file outputs (`.path`, `.P`,
-  optional `.prob`, plus `.plist`, `.Q`, `.ids`, `.log`, and optional `.date`).
+- **Emission weight**: `--emission-weight auto` accounts for correlated windows
+  by raising emissions to the power `1/tau`. The integrated autocorrelation time
+  `tau` is estimated from run-mean-centred log-likelihood ratios within ancestry
+  tracts for up to 200 evenly spaced individuals. Fitting starts at weight 1 and
+  iterates `1/tau` to convergence (up to 6 rounds, tolerance 0.005). When dating,
+  these fits use 20 generations and the converged fit supplies the dating model.
+  `--emission-weight FLOAT` fixes the weight in `(0, 1]`. The default is 1
+  with `--alpha` or `--medians`.
+- **Refinement**: Baum–Welch (`--regularized` by default) uses Dirichlet priors toward the input
+  `P` and `Q` (`--p-prior` 10, `--q-prior` 10, `--iter` 10, `--tole` 1e-5).
+  `--no-regularized` removes the priors. `--fixed-model` skips refinement.
+  `--medians` uses soft cluster likelihoods from `.blk`, implies a fixed model,
+  and requires `--time` or `--alpha`.
+- **Decoding**: posterior decoding is the default. `--save-posteriors` writes
+  the probability of each call to `.prob`. In simulations, the estimated weight
+  gave slightly overconfident calls above 0.95. A weight of 1 overstated
+  certainty. `--viterbi` gives Viterbi paths. `--phase-correct [INT]` corrects
+  reciprocal phase switches within a window distance (default 0).
+- **Filtering and memory**: filter by physical window length with `--min-length`,
+  `--max-length`, or `--quantile`. `--buffer-mb` (256) budgets HMM batches and
+  scratch space. Model parameters and emission tables use additional memory.
+- **Outputs**: `--prefix` (`chr`) names per-file outputs (`.path`, `.P`, optional
+  `.prob`). Other files include `.plist`, `.Q`, `.ids`, `.log`, and optional `.date`.
 
 ## `hapla deconv`
 
@@ -275,17 +269,19 @@ hapla deconv --clusters chr{1..22} --path-filelist paths.txt --K 5 --threads 8 -
 ```
 
 - **Output formats**: `--format clusters` (default) writes per-file ancestry-expanded
-  cluster bundles (`.bca`, `.ids`, `.win`, `.ref`) and a `.filelist`; `--format bcf`
+  cluster bundles (`.bca`, `.ids`, `.win`, `.ref`) and a `.filelist`. `--format bcf`
   writes masked BCFs and `.bcfs` (requires `--bcf-filelist FILE` matching cluster
-  order, sample order, and coordinates); `--format both` writes both.
+  order, sample order, and coordinates). `--format both` writes both.
+  BCF INFO fields describe the input panel. Recompute allele counts and
+  frequencies from the output genotypes before using them for filtering.
 - **Filtering**: `--min-call-support FLOAT` masks calls whose posterior probability
   is below the threshold (requires `--support-filelist FILE`, the `.prob` files from
-  `local --save-posteriors`); `--min-tract-windows INT` or `--min-tract-bp INT` masks
-  ancestry tracts spanning fewer windows or base pairs; `--homozygous-only` retains a window only when both
-  haplotypes share the same ancestry; `--min-fraction` (0.05) drops copies with less
-  retained data.
-- **Extras**: `--include-original` prepends unmasked original samples before
-  ancestry copies; `--save-filtered-paths` writes filtered `.path` files and `.paths`.
+  `local --save-posteriors`). `--min-tract-windows INT` and `--min-tract-bp INT`
+  mask tracts shorter than the specified window count or length in bp.
+  `--homozygous-only` retains windows where both haplotypes share the same
+  ancestry. `--min-fraction` (0.05) drops copies with less retained data.
+- **Extras**: `--include-original` prepends the original samples.
+  `--save-filtered-paths` writes filtered `.path` files and `.paths`.
 
 ## `hapla eval`
 

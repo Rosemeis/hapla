@@ -77,10 +77,30 @@ def zalReset(ws):
 def sqpStepP(P, Q, Pn, ctx, ws, rows=None, score=False, norm=1.0):
     Z, k, c, _, _, _, wo, _, *tail = ctx
     weights = tail[0] if tail else None
-    q_out, _, q_out_f, _, h_f, _, _, _, p_wd, p_wi, p_wu, *_ = ws["buf"]
+    q_out, _, q_out_f, _, h_f, _, _, _, p_wd, p_wi, p_wu, _, _, _, _, *extra = ws["buf"]
+    batch_d, batch_f, batch_i = extra[:3] if len(extra) >= 3 else (None, None, None)
     like = ws["like"] if score else None
     ll = admix_cy.sqpP(
-        Z, P, Pn, Q, k, c, q_out, p_wd, p_wi, p_wu, like, rows, wo, weights, norm, q_out_f, h_f
+        Z,
+        P,
+        Pn,
+        Q,
+        k,
+        c,
+        q_out,
+        p_wd,
+        p_wi,
+        p_wu,
+        like,
+        rows,
+        wo,
+        weights,
+        norm,
+        q_out_f,
+        h_f,
+        batch_d,
+        batch_f,
+        batch_i,
     )
     return ll if score else None
 
@@ -89,7 +109,8 @@ def sqpStepP(P, Q, Pn, ctx, ws, rows=None, score=False, norm=1.0):
 def sqpStepQ(P, Q, Qn, ctx, ws, rows=None, score=False, norm=1.0):
     Z, k, c, _, _, _, wo, y, *tail = ctx
     weights = tail[0] if tail else None
-    _, p_out, _, p_out_f, _, hq_blk, gq, hq, _, _, _, q_wd, q_wi, q_wu, s_ll = ws["buf"]
+    _, p_out, _, p_out_f, _, hq_blk, gq, hq, _, _, _, q_wd, q_wi, q_wu, s_ll, *extra = ws["buf"]
+    slab_mem, p_scale = (extra[3], extra[4]) if len(extra) >= 5 else (None, None)
     ll = admix_cy.sqpQ(
         Z,
         P,
@@ -112,6 +133,8 @@ def sqpStepQ(P, Q, Qn, ctx, ws, rows=None, score=False, norm=1.0):
         norm if score else 0.0,
         p_out_f,
         hq_blk,
+        slab_mem,
+        p_scale,
     )
     return ll if score else None
 
@@ -157,31 +180,32 @@ def sqpQuasi(
 
     def commit(p, q, ready=False):
         if not fixed:
-            P[:] = p
+            admix_cy.copyF64(P, p)
             ws["p_ready"] = ready
-        Q[:] = q
+        admix_cy.copyF64(Q.ravel(), q.ravel())
 
-    # First SQP map: reuse pipelined P1 = sqpP(P, Q) when available
+    # First SQP map: reuse pipelined P1 = sqpP(P, Q) directly without copying
     if not fixed and ws["p_ready"]:
-        P1[:] = p_next
+        p1 = p_next
         ws["p_ready"] = False
-        sqpStepQ(P1, Q, Q1, ctx, ws)
+        sqpStepQ(p1, Q, Q1, ctx, ws)
     else:
-        sqpStep(P, Q, P1, Q1, ctx, ws)
+        p1 = P1
+        sqpStep(P, Q, p1, Q1, ctx, ws)
 
-    # Second SQP map: (P2, Q2) = F(P1, Q1), returning ll1 = log L(P1, Q1) for free
-    ll1 = sqpStep(P if fixed else P1, Q1, P2, Q2, ctx, ws, score=True, norm=norm)
+    # Second SQP map: (P2, Q2) = F(p1, Q1), returning ll1 = log L(p1, Q1) for free
+    ll1 = sqpStep(P if fixed else p1, Q1, P2, Q2, ctx, ws, score=True, norm=norm)
 
     # Update depth-3 ZAL ring buffer and form Gram matrix in fixed reduction order
     slot = ws["slot"]
     count = min(ws["count"] + 1, ws["depth"])
-    admix_cy.zalInsert(P, P1, P2, Q, Q1, Q2, ws["up"], ws["vp"], ws["uq"], ws["vq"], slot)
+    admix_cy.zalInsert(P, p1, P2, Q, Q1, Q2, ws["up"], ws["vp"], ws["uq"], ws["vq"], slot)
     ws["count"] = count
     ws["slot"] = (slot + 1) % ws["depth"]
     admix_cy.zalGram(ws["up"], ws["vp"], ws["uq"], ws["vq"], count, slot, ws["A"], ws["b"])
 
-    # Accept damped ZAL when it strictly improves over both current state and F(x);
-    # use the cheap likelihood scan for speculative candidates since sqpP solves coupled QPs
+    # Accept damped ZAL only if it improves on both the current state and F(x)
+    # Screen candidates by likelihood before solving the coupled QPs
     thresh = ll1 if np.isfinite(ll1) and ll1 > ll_cur else ll_cur
     coeff = _zalSolve(ws["A"], ws["b"], count)
     if coeff is not None:
@@ -191,7 +215,7 @@ def sqpQuasi(
         for _ in range(damp + 1):
             c_try = coeff if scale == 1.0 else np.ascontiguousarray(coeff * scale, dtype=np.float64)
             if not fixed:
-                admix_cy.zalApplyP(P1, Pz, ws["vp"], c_try, k, c, K)
+                admix_cy.zalApplyP(p1, Pz, ws["vp"], c_try, k, c, K)
             admix_cy.zalApplyQ(Q1, Qz, ws["vq"], c_try, y, q_obs, q_obs_w)
             ll_z = score(P if fixed else Pz, Qz)
             if np.isfinite(ll_z) and ll_z > thresh:
@@ -207,20 +231,25 @@ def sqpQuasi(
     # Score the second SQP map via sqpP (non-speculative pipelining) and accept best base step
     if fixed:
         ll2 = score(P, Q2)
+        p_pipe = None
     else:
-        ll2 = sqpStepP(P2, Q2, p_next, ctx, ws, score=True, norm=norm)
+        p_pipe = P1 if p1 is p_next else p_next
+        ll2 = sqpStepP(P2, Q2, p_pipe, ctx, ws, score=True, norm=norm)
     if np.isfinite(ll2) and (not np.isfinite(ll1) or ll2 >= ll1):
         best_p, best_q, best_ll = P2, Q2, ll2
         best_ready = not fixed
     else:
-        best_p, best_q, best_ll = P1, Q1, ll1
+        best_p, best_q, best_ll = p1, Q1, ll1
         best_ready = not fixed
-        if not fixed:
-            p_next[:] = P2
     if np.isfinite(best_ll) and best_ll >= ll_cur:
         if best_q is Q1:
             zalReset(ws)
         commit(best_p, best_q, ready=best_ready)
+        if not fixed:
+            if best_q is Q1:
+                admix_cy.copyF64(p_next, P2)
+            elif p_pipe is not p_next:
+                admix_cy.copyF64(p_next, p_pipe)
         return best_ll, False, False
 
     # Safeguard: reset ZAL and rescue from the current checkpoint with one EM step
@@ -249,57 +278,112 @@ def centerSVD(Z, p_vec, c_vec, W, K, chunk, power, rng, obs=None, weights=None):
     a = np.ones(M) if weights is None else np.sqrt(weights[:M])
     Q = struct.subspace(data, p, a, L, chunk, power, rng)
     A = np.empty((M, L))
-    sums = Q.sum(axis=0)
+    sums = admix_cy.colSums(Q)
     for z, c, s, o in struct.blocks(data, chunk):
         struct_cy.leftProduct(z, c, p[s], a[s], Q, sums, A[s], o)
+    # Thin Gram eigendecomposition with exact SVD fallback for near-rank-deficient inputs
+    vals, vecs = np.linalg.eigh(admix_cy.gramCol(A))
+    vals, vecs = vals[::-1], vecs[:, ::-1]
+    if np.isfinite(vals[0]) and vals[0] > 0.0 and vals[D - 1] > 1e-10 * vals[0]:
+        S = np.sqrt(vals[:D])
+        rank = np.count_nonzero(S > np.finfo(float).eps * max(M, N) * S[0])
+        if rank < D:
+            raise ValueError("Insufficient variation for SVD initialization. Use --random-init")
+        W_u = np.ascontiguousarray(vecs[:, :D] / S, dtype=np.float64)
+        R_T = np.ascontiguousarray(vecs[:, :D], dtype=np.float64)
+        U_f32 = admix_cy.matMulF32(A, W_u, None if weights is None else a)
+        return U_f32, S.astype(np.float32), admix_cy.matMulF32(Q, R_T)
     U, S, R = np.linalg.svd(A, full_matrices=False)
     rank = np.count_nonzero(S > np.finfo(float).eps * max(M, N) * S[0])
     if rank < D:
         raise ValueError("Insufficient variation for SVD initialization. Use --random-init")
-    U = U[:, :D]
+    U, S, R_T = U[:, :D], S[:D], np.ascontiguousarray(R[:D].T, dtype=np.float64)
     if weights is not None:
         U /= a[:, None]
     return (
         np.ascontiguousarray(U, dtype=np.float32),
-        S[:D].astype(np.float32),
-        np.ascontiguousarray(Q @ R[:D].T, dtype=np.float32),
+        S.astype(np.float32),
+        admix_cy.matMulF32(Q, R_T),
     )
 
 
 ### Update Q from P, or both parameters after initialization
-def alsStep(Y, V, p_vec, k_vec, c_vec, Q, P=None, weights=None):
+def alsStep(Y, V, p_vec, k_vec, c_vec, Q, P=None, weights=None, write_p=True):
+    Y32 = np.ascontiguousarray(Y, dtype=np.float32)
+    V32 = np.ascontiguousarray(V, dtype=np.float32)
+    p32 = np.ascontiguousarray(p_vec, dtype=np.float32)
+    w32 = None if weights is None else np.ascontiguousarray(weights, dtype=np.float32)
     if Q is not None:
-        pinv_q = np.linalg.pinv(np.dot(Q.T, Q))
-        P = np.dot(Y, np.dot(np.dot(V.T, Q), pinv_q), out=P)
-        admix_cy.projectP(P, k_vec, c_vec, p_vec, np.dot(np.sum(Q, axis=0), pinv_q))
-    W_P = P if weights is None else P * weights.astype(P.dtype, copy=False)[:, None]
-    pinv_p = np.linalg.pinv(np.dot(P.T, W_P))
-    Q = np.dot(V, np.dot(np.dot(Y.T, W_P), pinv_p))
-    Q *= 0.5
-    Q += np.dot(np.dot(p_vec.astype(W_P.dtype, copy=False), W_P), pinv_p)
-    admix_cy.projectQ(Q)
-    return P, Q
+        Q32 = np.ascontiguousarray(Q, dtype=np.float32)
+        QtQ, VtQ, q_sum = admix_cy.alsStatsQ(V32, Q32)
+        pinv_q = np.linalg.pinv(QtQ)
+        M1 = np.ascontiguousarray(np.dot(VtQ, pinv_q), dtype=np.float32)
+        M1 *= 0.5
+        shift = np.ascontiguousarray(np.dot(q_sum, pinv_q), dtype=np.float32)
+        if write_p and P is None:
+            P = np.empty((Y32.shape[0], Q32.shape[1]), dtype=np.float32)
+    else:
+        M1 = shift = None
+    PtP, YtP, pP = admix_cy.alsStepP(
+        Y32,
+        P if write_p or M1 is None else None,
+        k_vec,
+        c_vec,
+        p32,
+        M1,
+        shift,
+        w32,
+        write_p=write_p,
+    )
+    pinv_p = np.linalg.pinv(PtP)
+    W_q = np.ascontiguousarray(np.dot(YtP, pinv_p), dtype=np.float32)
+    W_q *= 0.5
+    bias_q = np.ascontiguousarray(np.dot(pP, pinv_p), dtype=np.float32)
+    Q_out = np.empty((V32.shape[0], PtP.shape[0]), dtype=np.float32)
+    admix_cy.alsUpdateQ(V32, W_q, bias_q, Q_out)
+    return P, Q_out
 
 
 ### Alternating least square (ALS) for initializing Q and P
-def factorALS(U, S, V, p_vec, k_vec, c_vec, iter, tole, rng, weights=None):
+def factorALS(U, S, V, p_vec, k_vec, c_vec, iter, tole, rng, weights=None, return_p=True):
     M, K = U.shape[0], len(S) + 1
-    Y = np.ascontiguousarray(U * S)
-    if weights is not None:
-        weights = np.asarray(weights, dtype=Y.dtype)
+    Y = np.ascontiguousarray(U * S, dtype=np.float32)
+    V32 = np.ascontiguousarray(V, dtype=np.float32)
+    p32 = np.ascontiguousarray(p_vec, dtype=np.float32)
+    w32 = None if weights is None else np.ascontiguousarray(weights, dtype=np.float32)
     P = rng.random(size=(M, K), dtype=np.float32)
     admix_cy.projectP(P, k_vec, c_vec)
-    P, Q = alsStep(Y, V, p_vec, k_vec, c_vec, None, P, weights)
-    Q0 = np.copy(Q)
+    PtP, YtP, pP = admix_cy.alsStepP(Y, P, k_vec, c_vec, p32, None, None, w32, write_p=False)
+    pinv_p = np.linalg.pinv(PtP)
+    W_q = np.ascontiguousarray(np.dot(YtP, pinv_p), dtype=np.float32)
+    W_q *= 0.5
+    bias_q = np.ascontiguousarray(np.dot(pP, pinv_p), dtype=np.float32)
+    Q = np.empty((V32.shape[0], K), dtype=np.float32)
+    admix_cy.alsUpdateQ(V32, W_q, bias_q, Q)
+    if not return_p:
+        P = None
+    Q_next = np.empty_like(Q)
+    M1_last = shift_last = None
 
-    # Perform ALS iterations
+    # Perform ALS iterations in L1 without rewriting P to DRAM on intermediate steps
     for _ in range(iter):
-        P, Q = alsStep(Y, V, p_vec, k_vec, c_vec, Q, P, weights)
-
-        # Check convergence
-        if admix_cy.rmseQ(Q, Q0) < tole:
+        QtQ, VtQ, q_sum = admix_cy.alsStatsQ(V32, Q)
+        pinv_q = np.linalg.pinv(QtQ)
+        M1 = np.ascontiguousarray(np.dot(VtQ, pinv_q), dtype=np.float32)
+        M1 *= 0.5
+        shift = np.ascontiguousarray(np.dot(q_sum, pinv_q), dtype=np.float32)
+        M1_last, shift_last = M1, shift
+        PtP, YtP, pP = admix_cy.alsStepP(Y, None, k_vec, c_vec, p32, M1, shift, w32, write_p=False)
+        pinv_p = np.linalg.pinv(PtP)
+        W_q = np.ascontiguousarray(np.dot(YtP, pinv_p), dtype=np.float32)
+        W_q *= 0.5
+        bias_q = np.ascontiguousarray(np.dot(pP, pinv_p), dtype=np.float32)
+        err = admix_cy.alsUpdateQ(V32, W_q, bias_q, Q_next, Q)
+        Q, Q_next = Q_next, Q
+        if err < tole:
             break
-        Q0[:] = Q
+    if return_p and M1_last is not None:
+        admix_cy.alsWriteP(Y, P, k_vec, c_vec, p32, M1_last, shift_last)
     return P, Q
 
 
@@ -311,7 +395,7 @@ def centerSub(Z, S, V, p_vec, c_vec, W_sub, chunk, obs=None):
     p = np.ascontiguousarray(p_vec[beg:], dtype=float)
     a = np.ones(len(p))
     Q = np.ascontiguousarray(V / S, dtype=float)
-    sums = Q.sum(axis=0)
+    sums = admix_cy.colSums(Q)
     U = np.empty((len(p), Q.shape[1]), dtype=np.float32)
     c = np.ascontiguousarray(c_vec[W_sub:] - beg, dtype=np.int64)
     o = None if obs is None else np.ascontiguousarray(obs[W_sub:], dtype=np.int64)

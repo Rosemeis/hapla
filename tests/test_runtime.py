@@ -16,7 +16,7 @@ from unittest.mock import patch
 from helpers import TemporaryTests, command, writeVcf
 
 import hapla
-from hapla.runtime import batches, batchSize, openReader, runBatches
+from hapla.runtime import batchSize, openReader, runBatches
 
 
 ### Check reader diagnostics and command output
@@ -142,8 +142,13 @@ class SchedulingTests(unittest.TestCase):
 import ctypes
 import json
 import os
-from hapla.runtime import configureThreads
-configureThreads(3, blas=1)
+import sys
+from hapla.main import main
+sys.argv = "hapla local --threads 3 --clusters a --qfile q --pfile p --min-length 0".split()
+try:
+    main()
+except SystemExit as err:
+    assert err.code == 2
 from hapla import local_cy
 lib = ctypes.CDLL(local_cy.__file__)
 print(json.dumps([
@@ -151,8 +156,11 @@ print(json.dumps([
     lib.omp_get_dynamic(), lib.omp_get_max_active_levels(),
     [os.environ[k] for k in ('OPENBLAS_NUM_THREADS', 'OPENBLAS_DEFAULT_NUM_THREADS',
      'BLIS_NUM_THREADS', 'GOTO_NUM_THREADS', 'MKL_NUM_THREADS', 'NUMEXPR_NUM_THREADS',
-     'NUMEXPR_MAX_THREADS', 'VECLIB_MAXIMUM_THREADS')],
-    'MKL_DOMAIN_NUM_THREADS' in os.environ,
+     'NUMEXPR_MAX_THREADS', 'VECLIB_MAXIMUM_THREADS', 'FLEXIBLAS_NUM_THREADS',
+     'AOCL_NUM_THREADS', 'NVPL_BLAS_NUM_THREADS')],
+    any(k in os.environ for k in ('MKL_DOMAIN_NUM_THREADS', 'OMP_NESTED',
+        'KMP_ALL_THREADS', 'KMP_DEVICE_THREAD_LIMIT', 'KMP_TEAMS_THREAD_LIMIT',
+        'BLIS_IC_NT', 'BLIS_JC_NT', 'BLIS_JR_NT', 'BLIS_IR_NT')),
 ]))
 """
         env = dict(
@@ -161,10 +169,17 @@ print(json.dumps([
             OMP_THREAD_LIMIT="1",
             OMP_DYNAMIC="TRUE",
             OMP_MAX_ACTIVE_LEVELS="8",
+            OMP_NESTED="TRUE",
+            KMP_ALL_THREADS="64",
+            KMP_DEVICE_THREAD_LIMIT="64",
+            KMP_TEAMS_THREAD_LIMIT="64",
             MKL_DOMAIN_NUM_THREADS="MKL_DOMAIN_ALL=99",
             BLIS_NUM_THREADS="99",
+            BLIS_IC_NT="64",
+            BLIS_JC_NT="64",
             GOTO_NUM_THREADS="99",
             OPENBLAS_DEFAULT_NUM_THREADS="99",
+            FLEXIBLAS_NUM_THREADS="99",
         )
         res = subprocess.run(
             [sys.executable, "-c", code],
@@ -174,7 +189,52 @@ print(json.dumps([
             check=True,
             timeout=30,
         )
-        self.assertEqual(json.loads(res.stdout), [3, 3, 0, 1, ["1"] * 8, False])
+        self.assertEqual(json.loads(res.stdout), [3, 3, 0, 1, ["1"] * 11, False])
+        self.assertIn("Window length bounds", res.stderr)
+        self.assertNotIn("OMP:", res.stderr)
+        self.assertNotIn("KMP:", res.stderr)
+
+    def test_configure_threads_updates_loaded_openmp_and_blas_runtimes(self):
+        code = """
+import ctypes
+import json
+import numpy as np
+from numpy.linalg import _umath_linalg
+from hapla import sharing_cy
+from hapla.runtime import configureThreads
+before = sharing_cy.maxThreads()
+configureThreads(2, blas=1)
+after = sharing_cy.maxThreads()
+lib = ctypes.CDLL(_umath_linalg.__file__)
+get = None
+for prefix in ('', 'scipy_'):
+    for suffix in ('', '64_'):
+        get = getattr(lib, prefix + 'openblas_get_num_threads' + suffix, None)
+        if get is not None:
+            break
+    if get is not None:
+        break
+print(json.dumps([before, after, None if get is None else get()]))
+"""
+        env = dict(
+            os.environ,
+            PYTHONPATH=str(Path(hapla.__file__).resolve().parent.parent),
+            OMP_NUM_THREADS="4",
+            OMP_THREAD_LIMIT="4",
+            OPENBLAS_NUM_THREADS="4",
+        )
+        res = subprocess.run(
+            [sys.executable, "-c", code],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=30,
+        )
+        before, after, blas = json.loads(res.stdout)
+        self.assertEqual(before, 4)
+        self.assertEqual(after, 2)
+        self.assertIn(blas, (None, 1))
 
     def test_blas_limit_preserves_native_threads(self):
         code = """
@@ -223,17 +283,16 @@ print(json.dumps([ctypes.CDLL(admix_cy.__file__).omp_get_max_threads(),
             with lock:
                 threads.add(threading.get_ident())
             ready.wait()
-            return batch
+            return batch[1]
 
-        items = list(range(count * workers * 2))
+        items = list(range(workers * 2))
         runBatches(
-            batches(iter(items), count),
+            ((count * window_bytes, i) for i in items),
             fit,
             output.append,
             workers=workers,
             par=True,
             b_buf=queue_bytes,
-            size_of=lambda batch: len(batch) * window_bytes,
         )
         self.assertEqual(len(threads), workers)
         self.assertEqual(output, items)
@@ -247,17 +306,9 @@ print(json.dumps([ctypes.CDLL(admix_cy.__file__).omp_get_max_threads(),
             for value in range(100):
                 produced += 1
                 peak = max(peak, produced - len(output))
-                yield [value]
+                yield 4096, value
 
-        runBatches(
-            inputs(),
-            lambda batch: batch,
-            output.append,
-            workers=4,
-            par=True,
-            b_buf=8192,
-            size_of=lambda batch: 4096,
-        )
+        runBatches(inputs(), lambda batch: batch[1], output.append, workers=4, par=True, b_buf=8192)
 
         # Two submitted batches and one producer batch may be retained
         self.assertLessEqual(peak, 3)

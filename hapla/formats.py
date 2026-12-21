@@ -2,6 +2,9 @@
 
 __author__ = "Jonas Meisner"
 
+import lzma
+import warnings
+import zlib
 from contextlib import nullcontext
 from hashlib import sha256
 from pathlib import Path
@@ -17,7 +20,8 @@ def readPaths(pth=None, values=None):
     if (pth is None) == (values is None):
         raise ValueError("Provide exactly one path list or filelist")
     if values is None:
-        paths = [s.strip() for s in Path(pth).read_text(encoding="utf-8").splitlines() if s.strip()]
+        text = Path(pth).read_text(encoding="utf-8-sig")
+        paths = [s.strip() for s in text.splitlines() if s.strip()]
     else:
         paths = [values] if isinstance(values, (str, Path)) else list(values)
     if not paths or any(not str(p).strip() for p in paths):
@@ -27,16 +31,39 @@ def readPaths(pth=None, values=None):
 
 ### Read one sample ID per line, preserving order
 def readIds(pth):
-    text = Path(pth).read_text(encoding="utf-8")
+    text = Path(pth).read_text(encoding="utf-8-sig")
     ids = text.splitlines()
     if not ids or text.split() != ids:
         raise ValueError("Sample file must contain one nonempty ID per line, without whitespace")
     return np.asarray(ids, dtype=np.str_)
 
 
+### Read a whitespace-delimited float64 matrix using the native parallel parser
+def readMatrix(pth, ndmin=2):
+    if ndmin not in (0, 1, 2):
+        raise ValueError(f"Illegal value of ndmin keyword: {ndmin}")
+    if hasattr(pth, "read") or str(pth).lower().endswith((".gz", ".bz2", ".xz", ".lzma")):
+        try:
+            with warnings.catch_warnings():
+                warnings.filterwarnings("ignore", message="loadtxt: input contained no data")
+                return np.loadtxt(pth, dtype=np.float64, ndmin=ndmin, encoding="utf-8-sig")
+        except (EOFError, zlib.error, lzma.LZMAError) as err:
+            raise OSError(f"Invalid or truncated compressed matrix: {pth}") from err
+    from hapla import struct_cy as cy
+
+    try:
+        raw = np.fromfile(pth, dtype=np.uint8)
+    except OSError:
+        with open(pth, "rb") as src:
+            raw = np.frombuffer(src.read(), dtype=np.uint8)
+    if raw.size >= 3 and raw[0] == 0xEF and raw[1] == 0xBB and raw[2] == 0xBF:
+        raw = raw[3:]
+    return cy.parseMatrix(raw, ndmin)
+
+
 ### Read and normalize one ancestry simplex per sample
 def readQ(pth, N, minimum=1, maximum=255):
-    Q = np.loadtxt(pth, ndmin=2)
+    Q = readMatrix(pth, ndmin=2)
     K = Q.shape[1]
     if (
         Q.shape[0] != N
@@ -54,7 +81,7 @@ def readQ(pth, N, minimum=1, maximum=255):
 
 
 ### Format numeric matrices in bounded blocks with the existing text precision
-def writeMatrix(path, X, fmt="%.10g"):
+def writeMatrix(path, X, fmt="%.10g", *, hasher=None):
     X = np.asarray(X)
     if X.ndim == 1:
         X = X[:, None]
@@ -67,14 +94,20 @@ def writeMatrix(path, X, fmt="%.10g"):
         with open(path, "wb", buffering=1024**2) as dst:
             for beg in range(0, len(X), chunk):
                 block = np.ascontiguousarray(X[beg : beg + chunk], dtype=np.float64)
-                dst.write(cy.formatMatrix(block))
+                raw = cy.formatMatrix(block)
+                if hasher is not None:
+                    hasher.update(raw)
+                dst.write(raw)
         return
     row = " ".join([fmt] * X.shape[1]) + "\n"
     chunk = max(1, 8192 // max(1, X.shape[1]))
     with nullcontext(path) if hasattr(path, "write") else open(path, "w", encoding="utf-8") as dst:
         for beg in range(0, len(X), chunk):
             block = X[beg : beg + chunk]
-            dst.write((row * len(block)) % tuple(block.flat))
+            text = (row * len(block)) % tuple(block.flat)
+            if hasher is not None:
+                hasher.update(text.encode("utf-8"))
+            dst.write(text)
 
 
 ### Check the sample sidecar when reading a saved Hapla Q matrix
@@ -91,7 +124,7 @@ def checkQIds(pth, ids):
 ### Read six exact window fields before passing counts to native kernels
 def readWindows(pfx):
     rows = []
-    with open(f"{pfx}.win", encoding="utf-8") as src:
+    with open(f"{pfx}.win", encoding="utf-8-sig") as src:
         for line in src:
             if not line.strip() or line.startswith("#"):
                 continue
@@ -99,7 +132,15 @@ def readWindows(pfx):
             if len(fields) != 6:
                 raise ValueError("Window metadata requires six fields per row")
             chrom, beg, end, length, size, count = fields[0], *map(int, fields[1:])
-            if beg < 1 or end < beg or length != end - beg or size < 1 or not 0 <= count <= 255:
+            max_i64 = (1 << 63) - 1
+            if (
+                beg < 1
+                or end < beg
+                or end > max_i64
+                or length != end - beg
+                or not 1 <= size <= max_i64
+                or not 0 <= count <= 255
+            ):
                 raise ValueError(
                     "Invalid window coordinates, size, or cluster count (expected 0..255)"
                 )
@@ -170,8 +211,11 @@ def mapLabels(pfx, W, N):
 
 ### Map reference medians for each prediction kernel to validate its slice
 def readMedians(prefix, K, sizes):
-    counts = np.asarray(K, dtype=np.int64).reshape(-1)
-    widths = np.asarray(sizes, dtype=np.int64).reshape(-1)
+    try:
+        counts = np.asarray(K, dtype=np.int64).reshape(-1)
+        widths = np.asarray(sizes, dtype=np.int64).reshape(-1)
+    except OverflowError as err:
+        raise ValueError("Invalid median metadata") from err
     path = Path(f"{prefix}.bcm")
     with path.open("rb") as handle:
         readHeader(handle)
@@ -179,7 +223,7 @@ def readMedians(prefix, K, sizes):
         raise ValueError("Invalid median metadata")
     if np.any(counts > MAX_CLUSTERS):
         raise ValueError("Cluster count exceeds the median format's limit")
-    size = sum(int(k) * int(b) for k, b in zip(counts, widths))
+    size = sum(int(k) * int(b) for k, b in zip(counts.tolist(), widths.tolist()))
     if path.stat().st_size != len(MAGIC) + size:
         raise ValueError("Invalid binary median payload dimensions")
     return (
@@ -254,20 +298,3 @@ def openOutputs(stack, out, ids, dup=False, *, hashes=None):
         files[".bed"].write(bytes((108, 27, 1)))
     files[".win"].write("#CHROM\tSTART\tEND\tLENGTH\tSIZE\tK\n")
     return files
-
-
-### Write one window and optional PLINK cluster dosages
-def writeWindow(files, meta, z, K, w, bed=None):
-    _, chrom, beg, end, B = meta
-    files[".bca"].write(z)
-    files[".win"].write(f"{chrom}\t{beg}\t{end}\t{end - beg}\t{B}\t{K}\n")
-    if ".bed" in files:
-        if bed is None:
-            from hapla import packed_cy
-
-            bed = packed_cy.plinkWindow(z, K)
-        files[".bed"].write(bed)
-        if K:
-            pre = f"{chrom}\t{chrom}_W{w}_K"
-            suf = f"_B{B}\t0\t{beg}\tK\t0\n"
-            files[".bim"].write("".join([f"{pre}{k}{suf}" for k in range(1, K + 1)]))

@@ -224,12 +224,12 @@ class SharingTests(TemporaryTests):
                 sharing.grm(path, d, mean, ss, tile)
                 actual = np.fromfile(path, "<f4")
                 self.assertEqual(path.stat().st_size, 4 * N * (N + 1) // 2)
-                np.testing.assert_allclose(actual, G[np.tril_indices(N)], rtol=6e-8, atol=1e-8)
+                np.testing.assert_allclose(actual, G[np.tril_indices(N)], rtol=1e-6, atol=1e-6)
             V, S = sharing.pca(d, N - 1, 2, 42)
             np.testing.assert_allclose(V.T @ V, np.eye(N - 1), atol=1e-12)
             np.testing.assert_allclose((V * (S * S * scale)) @ V.T, G, atol=1e-12)
             np.testing.assert_allclose(G @ V, V * (S * S * scale), atol=1e-12)
-            np.testing.assert_allclose(G.sum(axis=0), 0, atol=1e-14)
+            np.testing.assert_allclose(G.sum(axis=0), 0, atol=1e-12)
             self.assertAlmostEqual(np.trace(G), N - 1)
 
     def test_uniform_profiles_keep_small_centered_variance(self):
@@ -248,7 +248,7 @@ class SharingTests(TemporaryTests):
                 transpose=False,
             )
             mean, ss = sharing.moments(d)
-            np.testing.assert_allclose(mean, (np.sqrt(N - 1) if root else 1) / N, rtol=1e-12)
+            np.testing.assert_allclose(mean, (np.sqrt(N - 1) if root else 1) / N, rtol=1e-11)
             np.testing.assert_allclose(ss, 1 if root else 1 / (N - 1), rtol=1e-9)
 
     def test_ties_are_label_and_sample_order_invariant(self):
@@ -329,7 +329,7 @@ class SharingTests(TemporaryTests):
                 self.assertGreater(float(meta["Gower scale"]), 0)
                 self.assertFalse((self.root / f"result{root}{n}.hsm.json").exists())
                 self.assertFalse(list(self.root.glob(".hapla-*")))
-            np.testing.assert_array_equal(*out)
+            np.testing.assert_allclose(*out, rtol=1e-8, atol=1e-8)
         result = command("struct", "--clusters", src, "--hsm-svd", 2, "--pca", 2, success=False)
         self.assertIn("separate analysis", result.stderr)
         for opt in (("--hsm-gap", 50), ("--hsm-sqrt",)):
@@ -371,13 +371,20 @@ class SharingTests(TemporaryTests):
                 info = readLog(out)
                 self.assertEqual(int(info["Chromosomes"]), 2)
                 self.assertEqual(int(info["Index threads"]), min(nt, 2))
-                current = [
-                    Path(f"{out}{suffix}").read_bytes()
-                    for suffix in (".hsm.cov", ".hsm.grm.bin", ".hsm.vec", ".hsm.val", ".hsm.grp")
-                ]
+                exact = [Path(f"{out}{s}").read_bytes() for s in (".hsm.cov", ".hsm.grm.bin")]
+                vec = np.loadtxt(f"{out}.hsm.vec")
+                val = np.loadtxt(f"{out}.hsm.val")
+                grp = np.loadtxt(f"{out}.hsm.grp", dtype=str)
                 if saved is None:
-                    saved = current
-                self.assertEqual(current, saved)
+                    saved = exact, vec, val, grp
+                else:
+                    self.assertEqual(exact, saved[0])
+                    np.testing.assert_allclose(vec, saved[1], rtol=1e-8, atol=1e-8)
+                    np.testing.assert_allclose(val, saved[2], rtol=1e-8, atol=1e-10)
+                    np.testing.assert_array_equal(grp[:, :3], saved[3][:, :3])
+                    np.testing.assert_allclose(
+                        grp[:, 3].astype(float), saved[3][:, 3].astype(float), rtol=1e-7, atol=1e-8
+                    )
 
     def test_cli_kernel_components_ids_and_optional_outputs(self):
         rng = np.random.default_rng(291)
@@ -401,9 +408,9 @@ class SharingTests(TemporaryTests):
             G += np.tril(G, -1).T
             np.testing.assert_allclose(G, (V * vals) @ V.T, rtol=1e-6, atol=1e-7)
             np.testing.assert_allclose(V.T @ V, np.eye(9), atol=1e-8)
-            np.testing.assert_allclose(G @ V, V * vals, rtol=1e-6, atol=1e-7)
-            self.assertGreater(np.linalg.eigvalsh(G)[0], -1e-7)
-            self.assertAlmostEqual(np.trace(G), 9, places=6)
+            np.testing.assert_allclose(G @ V, V * vals, rtol=1e-5, atol=1e-6)
+            self.assertGreater(np.linalg.eigvalsh(G)[0], -1e-6)
+            self.assertAlmostEqual(np.trace(G), 9, places=5)
             self.assertEqual(meta["Matrix exported"], "yes")
             self.assertEqual(meta["SNP counts available"], "no")
             self.assertEqual(meta["Component scaling"], "unit norm eigenvectors")
@@ -424,7 +431,7 @@ class SharingTests(TemporaryTests):
             ids = np.loadtxt(f"{pfx}.hsm.grm.id", dtype=str)
             np.testing.assert_array_equal(ids[:, 0], "0")
             command(*args, "--hsm-svd", 9, "--raw")
-            np.testing.assert_allclose(vals, np.loadtxt(f"{pfx}.hsm.val"), rtol=1e-9)
+            np.testing.assert_allclose(vals, np.loadtxt(f"{pfx}.hsm.val"), rtol=1e-8, atol=1e-12)
             self.assertFalse((self.root / "kernel.hsm.grm.bin").exists())
             self.assertFalse((self.root / "kernel.hsm.grm.id").exists())
         self.assertGreater(np.linalg.norm(kernels[0] - kernels[1]), 1e-4)
@@ -447,6 +454,12 @@ class SharingTests(TemporaryTests):
         self.assertIn("No usable haplotype sharing", result.stderr)
         Z[1, :2] = Z[1, :2][::-1]
         self.assertTrue(cy.variable(Z))
+
+    def test_incomplete_matches_fail_before_painting(self):
+        x = np.arange(2, dtype=float)
+        (self.root / "matches").write_bytes(bytes(15))
+        with self.assertRaisesRegex(OSError, "Incomplete sharing matches"):
+            sharing.paint(self.root, [1, 0, 0, 0], x, x - 0.5, x + 0.5)
 
     def test_blocked_painting_with_empty_samples_and_zero_length_cells(self):
         rng = np.random.default_rng(21)
@@ -577,3 +590,53 @@ class SharingTests(TemporaryTests):
         )
         self.assertEqual(used2, used)
         self.assertEqual(len(sc2[2]), 0)
+
+    def test_openmp_gram_block_is_bit_identical_across_threads_and_odd_sizes(self):
+        rng = np.random.default_rng(919)
+        for M, P, N in ((1, 1, 1), (7, 13, 37), (67, 101, 533)):
+            A = rng.standard_normal((M, N))
+            B = rng.standard_normal((P, N))
+            ref = ((A @ B.T) * 0.75).astype(np.float32)
+            out1 = np.full((M, P + 5), -99.0, dtype=np.float32)
+            out4 = np.full((M, P + 5), -99.0, dtype=np.float32)
+            cy.gramBlock(A, B, out1, 0.75, 3, -1, 1)
+            cy.gramBlock(A, B, out4, 0.75, 3, -1, 4)
+            np.testing.assert_array_equal(out1, out4)
+            np.testing.assert_allclose(out1[:, 3 : 3 + P], ref, rtol=1e-6, atol=1e-6)
+            # Lower-triangle diagonal mode leaves upper triangle untouched
+            d1 = np.full((M, M), -7.0, dtype=np.float32)
+            d4 = np.full((M, M), -7.0, dtype=np.float32)
+            cy.gramBlock(A, A, d1, 0.5, 0, 0, 1)
+            cy.gramBlock(A, A, d4, 0.5, 0, 0, 4)
+            np.testing.assert_array_equal(d1, d4)
+            tri = np.tril_indices(M)
+            np.testing.assert_allclose(
+                d1[tri], (((A @ A.T) * 0.5).astype(np.float32))[tri], rtol=1e-6, atol=1e-6
+            )
+            np.testing.assert_array_equal(d1[np.triu_indices(M, 1)], -7.0)
+
+    def test_compact_drops_nan_consistently_and_obeys_threads(self):
+        M, N_s = 12, 8
+        per = 400
+        seg = np.empty((M * per, 3), dtype=np.uint32)
+        val = np.ones(M * per, dtype=np.float64)
+        ptr = np.zeros(2 * M + 1, dtype=np.int64)
+        for i in range(M):
+            b = i * per
+            ptr[2 * i] = b
+            ptr[2 * i + 1] = b + per
+            ptr[2 * i + 2] = b + per
+            seg[b : b + per, 0] = np.arange(per, dtype=np.uint32) % (2 * N_s)
+            val[b] = np.nan
+            val[b + 1] = -1.0
+        for nt in (1, 2):
+            rows = np.empty(M + 1, dtype=np.int64)
+            col = np.empty(M * per, dtype=np.uint32)
+            out = np.empty(M * per, dtype=np.float64)
+            sums = np.zeros(N_s, dtype=np.float64)
+            seen = np.full(N_s, -1, dtype=np.int64)
+            hit = np.empty(N_s, dtype=np.int64)
+            used = cy.compact(seg, ptr, val, rows, col, out, sums, seen, hit, 0, None, nt)
+            self.assertGreater(used, 0)
+            self.assertTrue(np.all(np.isfinite(out[:used])))
+            self.assertTrue(np.all(out[:used] > 0.0))

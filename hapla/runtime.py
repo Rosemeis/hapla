@@ -20,8 +20,9 @@ _OPTIONAL = (".bcm", ".blk", ".wix", ".sites", ".bed", ".bim", ".fam")
 
 ### Set numerical thread pools before importing NumPy or native kernels
 def configureThreads(n, blas=None):
+    n = max(1, int(n))
     os.environ["OMP_NUM_THREADS"] = os.environ["OMP_THREAD_LIMIT"] = str(n)
-    nt = str(n if blas is None else blas)
+    nt = str(n if blas is None else max(1, int(blas)))
     for key in (
         "MKL_NUM_THREADS",
         "OPENBLAS_NUM_THREADS",
@@ -31,30 +32,146 @@ def configureThreads(n, blas=None):
         "VECLIB_MAXIMUM_THREADS",
         "NUMEXPR_NUM_THREADS",
         "NUMEXPR_MAX_THREADS",
+        "FLEXIBLAS_NUM_THREADS",
+        "AOCL_NUM_THREADS",
+        "NVPL_BLAS_NUM_THREADS",
     ):
         os.environ[key] = nt
     os.environ["OMP_DYNAMIC"] = os.environ["MKL_DYNAMIC"] = "FALSE"
     os.environ["OMP_MAX_ACTIVE_LEVELS"] = "1"
-    os.environ.pop("MKL_DOMAIN_NUM_THREADS", None)
-
-
-### Limit OpenBLAS without changing the native OpenMP team
-def blasThreads(n):
-    from ctypes import CDLL, c_int
-
-    from numpy.linalg import _umath_linalg
-
-    lib = CDLL(_umath_linalg.__file__)
-    for name in (
-        "openblas_set_num_threads",
-        "openblas_set_num_threads64_",
-        "scipy_openblas_set_num_threads",
-        "scipy_openblas_set_num_threads64_",
+    for key in (
+        "MKL_DOMAIN_NUM_THREADS",
+        "KMP_ALL_THREADS",
+        "KMP_DEVICE_THREAD_LIMIT",
+        "KMP_TEAMS_THREAD_LIMIT",
+        "OMP_NESTED",
+        "BLIS_IC_NT",
+        "BLIS_JC_NT",
+        "BLIS_JR_NT",
+        "BLIS_IR_NT",
     ):
-        fn = getattr(lib, name, None)
+        os.environ.pop(key, None)
+    # Apply runtime setters if OpenMP or NumPy was already loaded in this process
+    _applyLoadedOmp(n)
+    if "numpy" in sys.modules:
+        blasThreads(int(nt))
+
+
+### Update already-loaded OpenMP runtimes without loading any library prematurely
+def _applyLoadedOmp(n):
+    from ctypes import CDLL, RTLD_LOCAL, c_int
+
+    libs = []
+    for name, mod in list(sys.modules.items()):
+        if name.startswith("hapla.") and name.endswith("_cy"):
+            path = getattr(mod, "__file__", None)
+            if path:
+                try:
+                    libs.append(CDLL(path))
+                except OSError:
+                    pass
+    try:
+        libs.append(CDLL(None))
+    except OSError:
+        pass
+    # Probe RTLD_LOCAL OpenMP runtimes already loaded by other extensions without loading new
+    noload = getattr(os, "RTLD_NOLOAD", 0)
+    if noload:
+        mode = RTLD_LOCAL | noload | getattr(os, "RTLD_NOW", 0)
+        names = (
+            ("libomp.dylib", "libiomp5.dylib")
+            if sys.platform == "darwin"
+            else ("libgomp.so.1", "libomp.so.5", "libomp.so", "libiomp5.so")
+        )
+        for soname in names:
+            try:
+                libs.append(CDLL(soname, mode=mode))
+            except OSError:
+                pass
+    for lib in libs:
+        fn = getattr(lib, "omp_set_num_threads", None)
+        if fn is None:
+            continue
+        get_lim = getattr(lib, "omp_get_thread_limit", None)
+        target = n
+        if get_lim is not None:
+            get_lim.argtypes, get_lim.restype = [], c_int
+            lim = get_lim()
+            if lim > 0 and target > lim:
+                target = lim
+        fn.argtypes, fn.restype = [c_int], None
+        fn(target)
+        dyn = getattr(lib, "omp_set_dynamic", None)
+        if dyn is not None:
+            dyn.argtypes, dyn.restype = [c_int], None
+            dyn(0)
+        lvl = getattr(lib, "omp_set_max_active_levels", None)
+        if lvl is not None:
+            lvl.argtypes, lvl.restype = [c_int], None
+            lvl(1)
+
+
+### Limit BLAS threads (OpenBLAS, MKL, FlexiBLAS, BLIS, Accelerate) without touching OpenMP
+def blasThreads(n):
+    from ctypes import CDLL, POINTER, byref, c_int, c_ssize_t
+
+    n = max(1, int(n))
+    libs = []
+    try:
+        from numpy.linalg import _umath_linalg
+
+        path = getattr(_umath_linalg, "__file__", None)
+        if path:
+            libs.append(CDLL(path))
+    except (ImportError, AttributeError, OSError, TypeError):
+        pass
+    try:
+        libs.append(CDLL(None))
+    except OSError:
+        pass
+    for lib in libs:
+        for name in (
+            "openblas_set_num_threads",
+            "openblas_set_num_threads64_",
+            "scipy_openblas_set_num_threads",
+            "scipy_openblas_set_num_threads64_",
+            "flexiblas_set_num_threads",
+        ):
+            fn = getattr(lib, name, None)
+            if fn is not None:
+                fn.argtypes, fn.restype = [c_int], None
+                fn(n)
+        fn = getattr(lib, "bli_thread_set_num_threads", None)
+        if fn is not None:
+            fn.argtypes, fn.restype = [c_ssize_t], None
+            fn(n)
+        fn = getattr(lib, "MKL_Set_Dynamic", None)
+        if fn is not None:
+            fn.argtypes, fn.restype = [c_int], None
+            fn(0)
+        else:
+            fn = getattr(lib, "mkl_set_dynamic", None)
+            if fn is not None:
+                fn.argtypes, fn.restype = [POINTER(c_int)], None
+                fn(byref(c_int(0)))
+        fn = getattr(lib, "MKL_Set_Num_Threads", None)
         if fn is not None:
             fn.argtypes, fn.restype = [c_int], None
             fn(n)
+        else:
+            fn = getattr(lib, "mkl_set_num_threads", None)
+            if fn is not None:
+                fn.argtypes, fn.restype = [POINTER(c_int)], None
+                fn(byref(c_int(n)))
+    if sys.platform == "darwin":
+        try:
+            acc = CDLL("/System/Library/Frameworks/Accelerate.framework/Accelerate")
+            fn = getattr(acc, "BLASSetThreading", None)
+            if fn is not None:
+                fn.argtypes, fn.restype = [c_int], c_int
+                fn(1 if n == 1 else 0)
+        except OSError:
+            pass
 
 
 ### Divide the CPU budget between input, decompression, and window workers
@@ -72,13 +189,12 @@ def threadPlan(threads, nio=None):
     # The caller reads input. Workers run GIL-free serial kernels. No nested OpenMP
     # BGZF adds a coordinator thread as well as the requested decompression pool
     workers = max(1, threads - nio - 1 - bool(nio))
-    configureThreads(1)
     return workers, nio
 
 
 ### Normalize an output prefix to match atomic staging and commit destinations
 def resolveOutput(pfx):
-    if os.fspath(pfx).split(os.sep)[-1] in ("", ".", ".."):
+    if os.fspath(pfx).split("/")[-1] in ("", ".", ".."):
         raise ValueError("Output prefix must include a filename")
     raw = Path(pfx)
     return raw.parent.resolve() / raw.name
@@ -101,6 +217,7 @@ def checkOutputs(pfx, sfxs, inputs=(), *, stale=_OPTIONAL):
 
 ### Stage all requested files beside their final destinations
 def stageOutputs(stack, pfx, sfxs, inputs=(), *, stale=_OPTIONAL):
+    sfxs = tuple(sfxs)
     pfx = checkOutputs(pfx, sfxs, inputs, stale=stale)
     pfx.parent.mkdir(parents=True, exist_ok=True)
     tmp = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix=".hapla-", dir=pfx.parent)))
@@ -344,25 +461,15 @@ def openReader(stack, path, threads):
             os.dup2(tmp.fileno(), 2)
             src = stack.enter_context(Reader(path, threads, save=True))
         finally:
-            os.dup2(fd, 2)
-            os.close(fd)
+            try:
+                os.dup2(fd, 2)
+            finally:
+                os.close(fd)
             tmp.seek(0)
             notes = headerNotes(tmp.read().decode("utf-8", errors="replace"))
             for line in notes:
                 print(line, file=sys.stderr, flush=True)
     return src, notes
-
-
-### Collect a bounded number of windows per task
-def batches(items, count):
-    batch = []
-    for item in items:
-        batch.append(item)
-        if len(batch) == count:
-            yield batch
-            batch = []
-    if batch:
-        yield batch
 
 
 ### Leave room for two tasks per worker within the input budget
@@ -371,11 +478,10 @@ def batchSize(b_win, n_req, b_in, b_buf, workers):
 
 
 ### Bound submitted inputs and write results in their original order
-def runBatches(batches, fit, write, *, workers, par, b_buf, size_of):
+def runBatches(batches, fit, write, *, workers, par, b_buf):
     if not par:
         for batch in batches:
-            for result in fit(batch):
-                write(result)
+            write(fit(batch))
         return
     pending = deque()
     queued = 0
@@ -383,23 +489,21 @@ def runBatches(batches, fit, write, *, workers, par, b_buf, size_of):
     with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="hapla") as pool:
         try:
             for batch in batches:
-                size = size_of(batch)
+                size = batch[0]
                 if size > b_buf:
                     raise ValueError("A task exceeds the input budget. Increase --buffer-mb")
                 while pending and (
                     pending[0][0].done() or len(pending) >= limit or queued + size > b_buf
                 ):
                     future, used = pending.popleft()
-                    for result in future.result():
-                        write(result)
+                    write(future.result())
                     queued -= used
                 pending.append((pool.submit(fit, batch), size))
                 queued += size
                 del batch
             while pending:
                 future, _ = pending.popleft()
-                for result in future.result():
-                    write(result)
+                write(future.result())
         except BaseException:
             for future, _ in pending:
                 future.cancel()

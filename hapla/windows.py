@@ -34,15 +34,37 @@ def createBuffer(read, ids, chroms, limit, *, sites=None, b_read=16 * 1024**2):
     )
 
 
-### Refill as needed and allow large windows to exceed the routine read block
-def fillBuffer(buf, n):
+### Reuse a worker buffer with enough space for this batch
+def acquireBuffer(pool, rows, cols, dtype):
+    want = np.dtype(dtype)
+    small = []
+    for _ in range(8):
+        try:
+            buf = pool.pop()
+        except IndexError:
+            break
+        if (
+            buf.dtype == want
+            and buf.shape[0] >= rows
+            and (buf.ndim == 1 if cols is None else (buf.ndim == 2 and buf.shape[1] == cols))
+        ):
+            for item in small:
+                pool.appendleft(item)
+            return buf
+        small.append(buf)
+    # Drop the smallest checked buffer so variable-size pools converge without churning
+    if small:
+        drop = min(range(len(small)), key=lambda i: small[i].shape[0])
+        for i, item in enumerate(small):
+            if i != drop:
+                pool.appendleft(item)
+    return np.empty(rows if cols is None else (rows, cols), dtype=dtype)
+
+
+### Move unread rows to the front, accounting for overlapping slices
+def shiftBuffer(buf, keys):
     beg, end = buf["beg"], buf["end"]
     left = end - beg
-    if n > len(buf["pos"]):
-        raise ValueError("A window exceeds the input buffer. Increase --buffer-mb")
-    if left >= n or (buf["eof"] and buf["peek"] is None):
-        return left
-    keys = ("G", "pos", "rid", "miss")
     if beg and left:
         for key in keys:
             arr = buf[key]
@@ -51,6 +73,18 @@ def fillBuffer(buf, n):
                 memmove(arr.ctypes.data, arr.ctypes.data + beg * step, left * step)
             else:
                 arr[:left] = arr[beg:end]
+    buf["beg"], buf["end"] = 0, left
+
+
+### Refill as needed and allow large windows to exceed the routine read block
+def fillBuffer(buf, n):
+    left = buf["end"] - buf["beg"]
+    if n > len(buf["pos"]):
+        raise ValueError("A window exceeds the input buffer. Increase --buffer-mb")
+    if left >= n or (buf["eof"] and buf["peek"] is None):
+        return left
+    keys = ("G", "pos", "rid", "miss")
+    shiftBuffer(buf, keys)
     if buf["peek"] is not None:
         for key, val in zip(keys, buf["peek"]):
             buf[key][left] = val[0]
@@ -93,6 +127,8 @@ def _probeFull(buf):
         if buf["sites"] is not None:
             buf["sites"](True)
         return None
+    if buf["sites"] is not None:
+        buf["sites"](False)
     buf["peek"] = peek
     return peek
 
@@ -113,8 +149,8 @@ def chromosomeEnd(buf):
     return int(np.searchsorted(rid, rid[0], side="right"))
 
 
-### Copy one job: ((index, chromosome, start, end, size), GT, missing)
-def takeWindow(buf, n):
+### Slice one job: ((index, chromosome, start, end, size), GT, missing)
+def takeWindow(buf, n, *, copy=True):
     beg, end = buf["beg"], buf["beg"] + n
     meta = (
         buf["idx"],
@@ -123,27 +159,12 @@ def takeWindow(buf, n):
         int(buf["pos"][end - 1]),
         n,
     )
-    return meta, buf["G"][beg:end].copy(), bool(np.any(buf["miss"][beg:end]))
-
-
-### Slide fixed SNP windows without crossing chromosome boundaries
-def fixedWindows(buf, size, step=None, tail="include"):
-    step = size if step is None else step
-    covered = 0
-    while fillBuffer(buf, size):
-        n = chromosomeEnd(buf)
-        if n >= size:
-            yield takeWindow(buf, size)
-            covered = buf["idx"] + size
-            advanceBuffer(buf, step)
-        else:
-            if tail == "include" and buf["idx"] + n > covered:
-                yield takeWindow(buf, n)
-            advanceBuffer(buf, n)
+    G = buf["G"][beg:end].copy() if copy else buf["G"][beg:end]
+    return meta, G, bool(np.any(buf["miss"][beg:end]))
 
 
 ### Extend each window through its physical endpoint
-def physicalWindows(buf, length):
+def physicalWindows(buf, length, *, copy=True):
     while fillBuffer(buf, 1):
         limit = int(buf["pos"][buf["beg"]]) + length
         while True:
@@ -160,40 +181,14 @@ def physicalWindows(buf, length):
                     break
                 raise ValueError("A window exceeds the input buffer. Increase --buffer-mb")
             fillBuffer(buf, buf["end"] - buf["beg"] + 1)
-        yield takeWindow(buf, n)
-        advanceBuffer(buf, n)
-
-
-### Bound adaptive search blocks by SNP count and physical or genetic span
-def adaptiveWindows(buf, size, length, data=None, cm=None):
-    from hapla.maps import chromosome
-
-    prev = None
-    while fillBuffer(buf, size):
-        beg = buf["beg"]
-        n = min(size, chromosomeEnd(buf))
-        pos = buf["pos"][beg : beg + n]
-        n = int(np.searchsorted(pos, int(pos[0]) + length, side="right"))
-        if data is not None:
-            chrom = chromosome(buf["chroms"][buf["rid"][beg]])
-            if chrom not in data:
-                raise ValueError(f"Chromosome {chrom} is absent from the genetic map")
-            if chrom != prev:
-                # Interpolation otherwise copies the entire strided map for every block
-                bp, cm_pos = (np.ascontiguousarray(data[chrom][:, i]) for i in (0, 1))
-                prev = chrom
-            if pos[0] < bp[0] or pos[n - 1] > bp[-1]:
-                raise ValueError(f"Variant coordinates on chromosome {chrom} exceed map coverage")
-            x = np.interp(pos[:n], bp, cm_pos)
-            n = int(np.searchsorted(x, x[0] + cm, side="right"))
-        yield (*takeWindow(buf, n), pos[:n].copy())
+        yield takeWindow(buf, n, copy=copy)
         advanceBuffer(buf, n)
 
 
 ### Read strictly increasing, zero-based window starts
 def readStarts(pth):
     idx = []
-    with open(pth) as src:
+    with open(pth, encoding="utf-8-sig") as src:
         for line in src:
             val = line.split("#", 1)[0].strip()
             if not val:
@@ -213,7 +208,7 @@ def readStarts(pth):
 
 
 ### Apply explicit boundaries and extend the final window to EOF
-def predefinedWindows(buf, idx):
+def predefinedWindows(buf, idx, *, copy=True):
     for i, beg in enumerate(idx):
         if not fillBuffer(buf, 1):
             if i == len(idx) - 1 and beg == buf["idx"]:
@@ -240,5 +235,5 @@ def predefinedWindows(buf, idx):
             n = buf["end"] - buf["beg"]
         if chromosomeEnd(buf) < n:
             raise ValueError("A predefined window crosses a chromosome boundary")
-        yield takeWindow(buf, n)
+        yield takeWindow(buf, n, copy=copy)
         advanceBuffer(buf, n)
