@@ -298,6 +298,7 @@ cdef extern from *:
         HAPLA_LEFT_INCOMPLETE_BODY
     }
 
+    #if !HAPLA_NEON
     static inline void hapla_right_tile_base(
         const uint8_t * HAPLA_RESTRICT Z,
         int64_t W,
@@ -314,6 +315,7 @@ cdef extern from *:
     ) {
         HAPLA_RIGHT_TILE_BODY
     }
+    #endif
 
     #if HAPLA_AVX512
     HAPLA_TARGET_AVX512

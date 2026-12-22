@@ -148,6 +148,7 @@ def subspace(data, p, a, L, chunk, power, rng, *, check=True):
 def pca(data, p, K, chunk, power, seed, v=None, *, check=True):
     import numpy as np
 
+    from hapla import admix_cy
     from hapla import struct_cy as cy
 
     a = scale(p)
@@ -172,7 +173,7 @@ def pca(data, p, K, chunk, power, seed, v=None, *, check=True):
     for Z, c, s, obs in blocks(data, chunk):
         A = buf[: c[-1]]
         cy.leftProduct(Z, c, p[s], a[s], Q, sums, A, obs, check=False)
-        T += A.T @ A
+        T += admix_cy.gramCol(A) if A.shape[1] <= 64 else A.T @ A
     vals, R = np.linalg.eigh(T)
     vals, R = vals[::-1], R[:, ::-1]
     tol = np.finfo(float).eps * max(M, N) * energy

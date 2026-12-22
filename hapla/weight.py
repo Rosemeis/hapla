@@ -41,8 +41,17 @@ def horizon(spacing):
     return min(MAX_LAG, max(MIN_LAG, int(round(SPAN / np.median(g)))))
 
 
+### Scratch dictionary carrying an optional byte budget for decodeRegion
+class _Work(dict):
+    __slots__ = ("budget",)
+
+    def __init__(self, budget=0):
+        super().__init__()
+        self.budget = budget
+
+
 ### Decode the sampled individuals in memory with the current model
-def calls(data, P, Q, rate, dist, ew, pick, zs=None):
+def calls(data, P, Q, rate, dist, ew, pick, zs=None, budget=0):
     cols = (
         None
         if zs is not None
@@ -57,7 +66,8 @@ def calls(data, P, Q, rate, dist, ew, pick, zs=None):
             cy.transposeSubset(Z, cols, z)
         table = cy.emissionTable(p, c, Q.shape[1], ew=ew)
         cache = cy.scaleTable(table, c, q, P=p if ew == 1.0 else None)
-        D, work = np.empty_like(z), {}
+        D = np.empty_like(z)
+        work = _Work(max(0, budget - z.nbytes - D.nbytes)) if budget > 0 else {}
         for h0 in range(0, len(z), size):
             h1 = min(len(z), h0 + size)
             z_sub, q_sub = z[h0:h1], q[h0 // 2 : h1 // 2]
@@ -165,7 +175,8 @@ def estimate(data, Q, rate, dist, args, L, fit, chroms=()):
             iters = FIRST if r == 0 and args.iter > FIRST else None
             print(f"\nEmission weight, round {r + 1} (weight {ew:.3f}):", flush=True)
             Pr, Qr, ready = fit(ew, iters)
-            decoded = calls(data, Pr, Qr, rate, dist, ew, pick, zs)
+            budget = getattr(args, "buffer_mb", 0) * 1024**2
+            decoded = calls(data, Pr, Qr, rate, dist, ew, pick, zs, budget)
             parts = names.copy() if multi else None
             lag = L
             while True:

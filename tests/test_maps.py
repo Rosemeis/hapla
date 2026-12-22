@@ -832,3 +832,307 @@ class GeneticPipeline(TemporaryTests):
         got = readMap(cr_map)
         self.assertIn("α", got)
         np.testing.assert_allclose(got["α"], [[100.0, 0.0], [200.0, 1.5]])
+
+    def test_phase_swap_kernel_and_validation(self):
+        W, K = 30, 2
+        c = np.arange(0, (W + 1) * K, K, dtype=np.int64)
+        use = np.ones(W, dtype=np.uint8)
+        use[5] = 0
+        P = np.tile([[0.95, 0.05], [0.05, 0.95]], (W, 1)).ravel()
+        d = np.full(W, 0.001, dtype=np.float64)
+        d[0] = 0.0
+        d[15] = 0.0  # recombination coldspot right at a switch must not double-flip
+
+        # Pair 0 has one switch at w=15 plus missing window, pair 1 is unadmixed
+        Z_true = np.array([[0] * W, [1] * W, [0] * W, [0] * W], dtype=np.uint8)
+        Z_true[0, 3] = 255
+        Z_sw = Z_true.copy()
+        Z_sw[0, 15:], Z_sw[1, 15:] = Z_true[1, 15:].copy(), Z_true[0, 15:].copy()
+        Q = np.array([[0.5, 0.5], [1.0, 0.0]], dtype=np.float64)
+
+        work = {}
+        z_a = Z_sw.copy()
+        n_a = cy.phaseSwap(z_a, P, c, use, Q, 5.0, d, 1000.0, work, 0)
+        self.assertEqual(n_a, 1)
+        np.testing.assert_array_equal(z_a, Z_true)
+
+        # Tight memory budget must cap threads cleanly and stay bit-identical
+        z_b = Z_sw.copy()
+        n_b = cy.phaseSwap(z_b, P, c, use, Q, 5.0, d, 1000.0, {}, 1)
+        self.assertEqual(n_b, n_a)
+        np.testing.assert_array_equal(z_b, z_a)
+
+        # Edge shapes and validation checks
+        self.assertEqual(cy.phaseSwap(Z_sw[:, :1].copy(), P[:4], c[:2], use[:1], Q, 5.0), 0)
+        self.assertEqual(
+            cy.phaseSwap(np.empty((0, W), np.uint8), P, c, use, np.empty((0, K)), 5.0), 0
+        )
+        with self.assertRaises(ValueError):
+            cy.phaseSwap(Z_sw.copy(), P, c, use, np.array([0.5, 0.5]), 5.0)
+        with self.assertRaises(ValueError):
+            cy.phaseSwap(Z_sw.copy(), P, c, use, Q, 5.0, d, 0.5)
+        bad_z = Z_sw.copy()
+        bad_z[0, 2] = 7
+        with self.assertRaises(ValueError):
+            cy.phaseSwap(bad_z, P, c, use, Q, 5.0, d, 1000.0)
+        # Unadmixed pair (Ka == 1) must still validate observed cluster bounds
+        bad_unadmixed = Z_sw.copy()
+        bad_unadmixed[2, 2] = 7
+        with self.assertRaises(ValueError):
+            cy.phaseSwap(bad_unadmixed, P, c, use, Q, 5.0, d, 1000.0)
+        # Corrupt P (NaN / negative) and malformed dist on W == 1 must raise ValueError
+        bad_p = P.copy()
+        bad_p[0] = np.nan
+        with self.assertRaises(ValueError):
+            cy.phaseSwap(Z_sw.copy(), bad_p, c, use, Q, 5.0, d, 1000.0)
+        bad_p[0] = -0.1
+        with self.assertRaises(ValueError):
+            cy.phaseSwap(Z_sw.copy(), bad_p, c, use, Q, 5.0, d, 1000.0)
+        with self.assertRaises(ValueError):
+            cy.phaseSwap(Z_sw[:, :1].copy(), P[:4], c[:2], use[:1], Q, 5.0, np.array([-1.0]))
+
+        # Long recombination coldspot (aa*bb underflow -> INFINITY) must still catch switches
+        Wc = 90
+        cc = np.arange(0, (Wc + 1) * K, K, dtype=np.int64)
+        usec = np.ones(Wc, dtype=np.uint8)
+        Pc = np.tile([[0.99, 0.01], [0.01, 0.99]], (Wc, 1)).ravel()
+        dc = np.zeros(Wc, dtype=np.float64)
+        Zc = np.array([[0] * 45 + [1] * 45, [1] * 45 + [0] * 45], dtype=np.uint8)
+        Qc = np.array([[0.5, 0.5]], dtype=np.float64)
+        z_cs = Zc.copy()
+        self.assertEqual(cy.phaseSwap(z_cs, Pc, cc, usec, Qc, 10.0, dc, 1000.0), 1)
+        np.testing.assert_array_equal(z_cs, np.array([[0] * Wc, [1] * Wc], dtype=np.uint8))
+        Ec = cy.emissions(Zc.copy(), cy.emissionTable(Pc, cc, K), cc, usec, K, 0, Wc)
+        Dc, _, nc = cy.phaseDecode(Ec, Qc, 10.0, dc, False)
+        self.assertEqual(nc, 1)
+        np.testing.assert_array_equal(Dc, Zc)
+
+        # threshold == 1.0 must not emit spurious flips on neutral chains
+        Z_neu = np.array([[0] * W, [1] * W], dtype=np.uint8)
+        self.assertEqual(cy.phaseSwap(Z_neu.copy(), P, c, use, Qc, 5.0, d, 1.0), 0)
+
+        # Subnormal denominators must not cause false-positive swaps or 0*inf NaN aborts
+        c2 = np.array([0, 2, 4], dtype=np.int64)
+        u2 = np.ones(2, dtype=np.uint8)
+        P_sub_fp = np.array([1e-310, 1.0, 1e-315, 1.0, 1.0, 0.0, 0.0, 1.0], dtype=np.float64)
+        Z_sub_fp = np.array([[0, 0], [1, 1]], dtype=np.uint8)
+        d2 = np.zeros(2, dtype=np.float64)
+        self.assertEqual(cy.phaseSwap(Z_sub_fp.copy(), P_sub_fp, c2, u2, Qc, 10.0, d2, 1000.0), 0)
+        E_sub_fp = cy.emissions(Z_sub_fp, cy.emissionTable(P_sub_fp, c2, 2), c2, u2, 2, 0, 2)
+        _, _, n_sub_fp = cy.phaseDecode(E_sub_fp, Qc, 10.0, d2, False)
+        self.assertEqual(n_sub_fp, 0)
+
+        # Subnormal aa with ba == 0 must not trigger NaN abort of an earlier real switch
+        c4 = np.arange(0, 10, 2, dtype=np.int64)
+        u4 = np.ones(4, dtype=np.uint8)
+        d4 = np.array([0.0, 1e-4, 1e-4, 0.0], dtype=np.float64)
+        Q3 = np.array([[1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0]], dtype=np.float64)
+        P_nan = np.array(
+            [
+                [1.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0],
+                [0.0, 1.0, 0.0],
+                [1.0, 0.0, 0.0],
+                [1e-314, 1.0, 0.0],
+                [0.0, 0.0, 1.0],
+                [1.0, 0.0, 0.0],
+                [0.0, 1.0, 1.0],
+            ],
+            dtype=np.float64,
+        ).ravel()
+        Z_nan = np.array([[0, 0, 0, 0], [1, 1, 1, 1]], dtype=np.uint8)
+        self.assertEqual(cy.phaseSwap(Z_nan.copy(), P_nan, c4, u4, Q3, 1.0, d4, 10.0), 1)
+        E_nan = cy.emissions(Z_nan, cy.emissionTable(P_nan, c4, 3), c4, u4, 3, 0, 4)
+        _, _, n_nan = cy.phaseDecode(E_nan, Q3, 1.0, d4, False)
+        self.assertEqual(n_nan, 1)
+
+        # Subnormal P rows and subnormal forward normalizers must not overflow 1/m or 1/u
+        P_tiny = P.copy()
+        P_tiny[0:2] = [1e-315, 0.0]
+        self.assertEqual(cy.phaseSwap(Z_sw.copy(), P_tiny, c, use, Q, 5.0, d, 1000.0), 1)
+        E_tiny = cy.emissions(Z_sw[:2], cy.emissionTable(P, c, K), c, use, K, 0, W)
+        E_tiny[0, 0] = [0.0, -np.inf]
+        E_tiny[0, 1] = [-725.0, 0.0]
+        d_tiny = d.copy()
+        d_tiny[1] = 0.0
+        _, _, n_tiny = cy.phaseDecode(E_tiny, Qc, 5.0, d_tiny, False)
+        self.assertGreaterEqual(n_tiny, 1)
+
+        # Zero-probability row before an out-of-range allele must still raise ValueError
+        P_zero = P.copy()
+        P_zero[0:2] = 0.0
+        Z_bad_after = Z_sw[:2].copy()
+        Z_bad_after[0, 0] = 0
+        Z_bad_after[1, 4] = 9
+        with self.assertRaises(ValueError):
+            cy.phaseSwap(Z_bad_after, P_zero, c, use, Qc, 5.0, d, 1000.0)
+        Q_sub3 = np.array([[0.5, 0.5, 0.0]], dtype=np.float64)
+        P_zero3 = np.zeros(c[-1] * 3, dtype=np.float64)
+        with self.assertRaises(ValueError):
+            cy.phaseSwap(Z_bad_after, P_zero3, c, use, Q_sub3, 5.0, d, 1000.0)
+
+    def test_dating_phase_correct_recovers_age_with_switches_and_threads(self):
+        rng = np.random.default_rng(2026)
+        N, C, w_chr, K = 48, 3, 250, 2
+        W = C * w_chr
+        step_M = 0.002  # 0.2 cM per window -> 0.5 M per chromosome
+        T_true, sw_rate = 4.0, 5.0
+        Q = np.full((N, K), 0.5, dtype=np.float64)
+        P_chr = np.zeros((W, K, K), dtype=np.float64)
+        P_chr[:, 0, 0] = P_chr[:, 1, 1] = 0.92
+        P_chr[:, 0, 1] = P_chr[:, 1, 0] = 0.08
+        P_mat = P_chr.reshape(-1, K)
+        c = np.arange(0, (W + 1) * K, K, dtype=np.int64)
+
+        H = 2 * N
+        S_clean = np.zeros((H, W), dtype=np.uint8)
+        e = np.exp(-T_true * step_M)
+        for ch in range(C):
+            a, b = ch * w_chr, (ch + 1) * w_chr
+            for h in range(H):
+                cur = int(rng.integers(0, K))
+                S_clean[h, a] = cur
+                u = rng.random(w_chr)
+                draws = rng.integers(0, K, size=w_chr)
+                for j in range(1, w_chr):
+                    if u[j] > e:
+                        cur = int(draws[j])
+                    S_clean[h, a + j] = cur
+
+        S_sw = S_clean.copy()
+        p_sw = -np.expm1(-sw_rate * step_M)
+        for ch in range(C):
+            a, b = ch * w_chr, (ch + 1) * w_chr
+            for i in range(N):
+                flips = rng.random(w_chr) < p_sw
+                flips[0] = False
+                par = np.cumsum(flips) & 1
+                x, y = S_sw[2 * i, a:b].copy(), S_sw[2 * i + 1, a:b].copy()
+                S_sw[2 * i, a:b] = np.where(par, y, x)
+                S_sw[2 * i + 1, a:b] = np.where(par, x, y)
+
+        def sample_z(S):
+            u = rng.random((W, H))
+            return np.where(u < 0.92, S.T, 1 - S.T).astype(np.uint8)
+
+        Z_sw = sample_z(S_sw)
+        Z_clean = sample_z(S_clean)
+
+        # Build 3-chromosome cluster prefix and matching 0.2 cM genetic map
+        gmap = self.root / "three.map"
+        map_lines = []
+        for ch in range(C):
+            map_lines.append(f"chr{ch + 1}\t1\t0.0000\n")
+            for j in range(w_chr):
+                bp = (j + 1) * 200_000
+                map_lines.append(f"chr{ch + 1}\t{bp}\t{(j + 1) * 0.2:.4f}\n")
+            map_lines.append(f"chr{ch + 1}\t{(w_chr + 1) * 200_000}\t{(w_chr + 1) * 0.2:.4f}\n")
+        gmap.write_text("".join(map_lines), encoding="utf-8")
+
+        def write_multichr(name, Z):
+            ref = writeClusters(self.root, name, Z, c)
+            win_lines = []
+            for ch in range(C):
+                for j in range(w_chr):
+                    bp = (j + 1) * 200_000
+                    win_lines.append(f"chr{ch + 1}\t{bp - 500}\t{bp + 500}\t1000\t16\t{K}\n")
+            Path(f"{ref}.win").write_text("".join(win_lines), encoding="utf-8")
+            np.savetxt(f"{ref}.P", P_mat)
+            np.savetxt(f"{ref}.Q", Q)
+            return ref
+
+        ref_sw = write_multichr("sw_date", Z_sw)
+        base_opts = [
+            "local",
+            "--clusters",
+            ref_sw,
+            "--pfile",
+            f"{ref_sw}.P",
+            "--qfile",
+            f"{ref_sw}.Q",
+            "--fixed-model",
+            "--emission-weight",
+            "1.0",
+            "--dating",
+            "--date-jackknife",
+            "--map",
+            gmap,
+        ]
+        out_raw = self.root / "date_raw"
+        out_pc1 = self.root / "date_pc1"
+        out_pc2 = self.root / "date_pc2"
+        command(*base_opts, "--threads", 1, "--out", out_raw)
+        command(*base_opts, "--phase-correct", "--threads", 1, "--out", out_pc1)
+        command(*base_opts, "--phase-correct", "--threads", 2, "--out", out_pc2)
+
+        def read_date(pfx):
+            lines = Path(f"{pfx}.date").read_text().splitlines()
+            return dict(zip(lines[0].split("\t"), lines[1].split("\t")))
+
+        raw_d = read_date(out_raw)
+        pc1_d = read_date(out_pc1)
+        self.assertGreater(float(raw_d["generations"]), 6.5)
+        self.assertLess(float(pc1_d["generations"]), 5.5)
+        self.assertGreater(float(pc1_d["generations"]), 2.5)
+        self.assertEqual(pc1_d["status"], "converged")
+        self.assertNotEqual(pc1_d["lower"], "NA")
+        self.assertEqual(Path(f"{out_pc1}.date").read_bytes(), Path(f"{out_pc2}.date").read_bytes())
+        self.assertEqual(Path(f"{out_pc1}.path").read_bytes(), Path(f"{out_pc2}.path").read_bytes())
+        self.assertIn("Phase corrections:", Path(f"{out_pc1}.log").read_text())
+
+        # Random clean data stays closely aligned without downward distortion
+        ref_clean = write_multichr("clean_date", Z_clean)
+        clean_opts = [
+            "local",
+            "--clusters",
+            ref_clean,
+            "--pfile",
+            f"{ref_clean}.P",
+            "--qfile",
+            f"{ref_clean}.Q",
+            "--fixed-model",
+            "--emission-weight",
+            "1.0",
+            "--dating",
+            "--map",
+            gmap,
+        ]
+        out_c0 = self.root / "clean_raw"
+        out_c1 = self.root / "clean_pc"
+        command(*clean_opts, "--out", out_c0)
+        command(*clean_opts, "--phase-correct", "--out", out_c1)
+        self.assertAlmostEqual(
+            float(read_date(out_c0)["generations"]),
+            float(read_date(out_c1)["generations"]),
+            delta=0.15,
+        )
+
+        # Deterministic non-coincident switches exercise the zero-switch fast path cleanly
+        S_sep = np.zeros((H, W), dtype=np.uint8)
+        for ch in range(C):
+            a, b = ch * w_chr, (ch + 1) * w_chr
+            S_sep[0::2, a + 60 : a + 180] = 1
+            S_sep[1::2, a + 120 : b] = 1
+        ref_sep = write_multichr("sep_date", S_sep.T.copy())
+        sep_opts = [
+            "local",
+            "--clusters",
+            ref_sep,
+            "--pfile",
+            f"{ref_sep}.P",
+            "--qfile",
+            f"{ref_sep}.Q",
+            "--fixed-model",
+            "--emission-weight",
+            "1.0",
+            "--dating",
+            "--map",
+            gmap,
+        ]
+        out_s0 = self.root / "sep_raw"
+        out_s1 = self.root / "sep_pc"
+        command(*sep_opts, "--out", out_s0)
+        command(*sep_opts, "--phase-correct", "--out", out_s1)
+        self.assertEqual(Path(f"{out_s0}.date").read_bytes(), Path(f"{out_s1}.date").read_bytes())
+        dating_block = Path(f"{out_s1}.log").read_text().split("Dating:", 1)[1].split("\n\n", 1)[0]
+        self.assertNotIn("Phase corrections:", dating_block)

@@ -355,8 +355,15 @@ def refine(data, P, Q, rate, args, dist=None, ew=None, iters=None, obs=None):
                 countP = np.zeros_like(p)
             llf = np.zeros(Z.shape[1])
             rows = min(size, Z.shape[1])
-            if z_cache is not None and rows == Z.shape[1]:
-                batches = ((0, rows, z_cache[f]),)
+            if z_cache is not None:
+                batches = (
+                    (
+                        beg,
+                        min(Z.shape[1], beg + rows),
+                        z_cache[f][beg : min(Z.shape[1], beg + rows)],
+                    )
+                    for beg in range(0, Z.shape[1], rows)
+                )
             else:
                 need = rows * len(Z)
                 if z_pool is None or z_pool.size < need:
@@ -368,7 +375,7 @@ def refine(data, P, Q, rate, args, dist=None, ew=None, iters=None, obs=None):
                     z_bytes = (
                         total_z if z_cache is not None else (z if z.base is None else z.base).nbytes
                     )
-                    work.budget = 0 if fallback else max(0, budget - z_bytes)
+                    work.budget = max(0, budget - z_bytes)
                 q_sub = Q[i // 2 : j // 2]
                 cq_sub = None if finish else countQ[i // 2 : j // 2]
                 ll_sub = llf[i:j]
@@ -610,7 +617,10 @@ def decode(data, P, Q, Qd, x, rate, dist, ew, args, path, prob, score=None, like
                     G = buf[: len(z) * (b - a)].reshape(len(z), b - a, K)
                 if match is None:
                     if direct:
-                        cy.decodeRegion(z, table, cache, qd, *reg, D, probs, L, work)
+                        if phase:
+                            cy.refineRegion(z, table, cache, qd, *reg, True, None, None, L, work)
+                        else:
+                            cy.decodeRegion(z, table, cache, qd, *reg, D, probs, L, work)
                     if phase:
                         cy.emissions(z, table, c, use, K, a, b, G)
                 else:

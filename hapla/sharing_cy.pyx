@@ -7,7 +7,6 @@ __author__ = "Jonas Meisner"
 
 import numpy as np
 
-cimport openmp as omp
 from cython.parallel cimport prange, threadid
 from libc.math cimport sqrt
 from libc.stdint cimport int32_t, int64_t, uint8_t, uint32_t
@@ -32,7 +31,9 @@ cdef extern from *:
     #include <stdlib.h>
     #include <string.h>
     #include <math.h>
+    #ifdef _OPENMP
     #include <omp.h>
+    #endif
 
     #define HAPLA_MATCH_BUF 8192
 
@@ -1083,8 +1084,11 @@ cdef extern from *:
                 int b_err = 0;
                 #pragma omp parallel num_threads(nt)
                 {
-                    int tid = omp_get_thread_num();
-                    int team = omp_get_num_threads();
+                    int tid = 0, team = 1;
+                    #ifdef _OPENMP
+                    tid = omp_get_thread_num();
+                    team = omp_get_num_threads();
+                    #endif
                     int64_t b0 = ((int64_t)tid * cur_B) / team;
                     int64_t b1 = ((int64_t)(tid + 1) * cur_B) / team;
                     int terr = 0;
@@ -1183,8 +1187,11 @@ cdef extern from *:
                 int64_t n_batches = (W + 1 + bw - 1) / bw;
                 #pragma omp parallel num_threads(nt)
                 {
-                    int tid = omp_get_thread_num();
-                    int team = omp_get_num_threads();
+                    int tid = 0, team = 1;
+                    #ifdef _OPENMP
+                    tid = omp_get_thread_num();
+                    team = omp_get_num_threads();
+                    #endif
                     int active_work = (team > 1) ? (team - 1) : 1;
                     for (int64_t step = 0; step <= n_batches; ++step) {
                         if (tid == 0) {
@@ -3276,7 +3283,7 @@ cdef extern from *:
 
 ### Report current OpenMP thread limit for reusable worker scratch sizing
 def maxThreads():
-    return omp.omp_get_max_threads()
+    return hapla_clamp_threads(0)
 
 
 ### Exclude identical diploid pairs, allowing chromosome-wide phase swaps

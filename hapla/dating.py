@@ -12,6 +12,8 @@ from hapla.formats import sampleIndices
 from hapla.maps import chromosome
 from hapla.runtime import printTiming
 
+SWITCH_THRESHOLD = 1000.0  # strict likelihood-ratio cutoff to avoid erasing real recombinations
+
 
 ### Refine each log-time peak on a common grid, retaining boundary optima
 def maximize(score, lo, hi, cache=None):
@@ -134,6 +136,25 @@ def fit(data, P, Q, chroms, ids, dist, args, tmp):
             raise ValueError(
                 "Admixture time is not identifiable from the selected samples and windows"
             )
+        evals = 0
+        swaps = 0
+        if getattr(args, "phase_correct", False) and K > 1 and len(pick):
+            lap = perf_counter()
+            used = (n_bytes if n_bytes <= budget else 0) + sum(a.nbytes for a in work.values())
+            rem = max(1, budget - used) if budget > 0 else 0
+            for z, p, c, use, d, _, _, _ in parts:
+                swaps += cy.phaseSwap(z, p, c, use, q, t, d, SWITCH_THRESHOLD, work, rem)
+            for key in ("ps_buf", "ps_flip", "ps_p", "ps_ok"):
+                work.pop(key, None)
+            if swaps:
+                evals = len(cache)
+                cache.clear()
+                t, ll, status = maximize(score, args.date_min, args.date_max)[0]
+                if t is None:
+                    raise ValueError(
+                        "Admixture time is not identifiable from the selected samples and windows"
+                    )
+                printTiming(f"Date phase corrections: {swaps:,}.", perf_counter() - lap)
         info = dict(
             generations=t,
             status=status,
@@ -142,6 +163,7 @@ def fit(data, P, Q, chroms, ids, dist, args, tmp):
             chromosomes=C,
             min_generations=args.date_min,
             max_generations=args.date_max,
+            phase_corrections=swaps,
         )
         printTiming(
             f"Date: {t:,.3f} generations ({status.replace('_', ' ')}).", perf_counter() - tick
@@ -165,7 +187,7 @@ def fit(data, P, Q, chroms, ids, dist, args, tmp):
                 "Chromosome jackknife complete." if valid else "Chromosome jackknife unresolved.",
                 perf_counter() - lap,
             )
-        info.update(evaluations=len(cache), seconds=perf_counter() - tick)
+        info.update(evaluations=evals + len(cache), seconds=perf_counter() - tick)
         return info
     finally:
         work.clear()

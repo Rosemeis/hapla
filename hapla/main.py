@@ -395,7 +395,7 @@ def main():
     lai.add_argument(
         "--phase-correct",
         action="store_true",
-        help="Account for likely phase switches during posterior decoding",
+        help="Account for likely phase switches during dating and posterior decoding",
     )
     lai.add_argument(
         "--prefix",

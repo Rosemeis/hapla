@@ -133,13 +133,13 @@ def main(args):
     if args.subsampling < 2:
         raise ValueError("Please select a valid subsampling factor!")
     resolveOutput(args.out)
+
+    # Configure numerical pools before importing kernels
+    configureThreads(args.threads, blas=1)
     printHeader("admix", args)
     p_out = f"{args.out}.proj" if args.projection is not None else f"{args.out}"
     f_out = f"{p_out}.K{args.K}.s{args.seed}"
     start = time()
-
-    # Configure numerical pools before importing kernels
-    configureThreads(args.threads, blas=1)
 
     from math import ceil
 
@@ -396,6 +396,7 @@ def main(args):
             rng,
             None if init_weights is None else init_weights[: len(U)],
             return_p=W_s == W,
+            inplace=W_s == W,
         )
         if U_r is not None:
             Y = np.empty((M, len(S)), dtype=np.float32)

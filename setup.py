@@ -129,8 +129,15 @@ def _hasLibomp(inc, lib):
 
 
 ### Locate HTSlib through its prefix, Conda/Python env, pkg-config, or standard paths
-def htsFlags():
-    system = {"/usr/lib", "/usr/lib64", "/lib", "/lib64"}
+def htsFlags(ld_env=""):
+    system = {
+        "/usr/lib",
+        "/usr/lib64",
+        "/lib",
+        "/lib64",
+        "/usr/lib/x86_64-linux-gnu",
+        "/usr/lib/aarch64-linux-gnu",
+    }
 
     def fromPrefix(prefix):
         if not prefix:
@@ -149,7 +156,7 @@ def htsFlags():
         else:
             return None
         ld = [f"-L{lib}"]
-        if str(lib) not in system:
+        if str(lib) not in system and not _hasRpath(ld_env, lib):
             ld.append(f"-Wl,-rpath,{lib}")
         ld.append("-lhts")
         return [f"-I{root}/include"], ld
@@ -159,6 +166,7 @@ def htsFlags():
         found = fromPrefix(explicit)
         if found is not None:
             return found
+        raise RuntimeError(f"HTSLIB_PREFIX does not provide htslib/vcf.h and libhts: {explicit}")
     else:
         for prefix in dict.fromkeys(
             (os.environ.get("PREFIX"), sys.prefix, sys.base_prefix, os.environ.get("CONDA_PREFIX"))
@@ -179,7 +187,10 @@ def htsFlags():
             rpaths = [
                 f"-Wl,-rpath,{os.path.abspath(v[2:])}"
                 for v in ld
-                if v.startswith("-L") and v[2:] and os.path.abspath(v[2:]) not in system
+                if v.startswith("-L")
+                and v[2:]
+                and os.path.abspath(v[2:]) not in system
+                and not _hasRpath(ld_env, os.path.abspath(v[2:]))
             ]
             return cc, ld + rpaths
         for prefix in ("/opt/homebrew", "/usr/local", "/usr"):
@@ -270,10 +281,15 @@ class BuildExt(build_ext):
                 if not _compilerProbe(self.compiler, cc, code=vpop_code):
                     macros.append(("HAPLA_NO_AVX512_POPCNT", "1"))
 
+        ld_env = " ".join(
+            (
+                os.environ.get("LDSHARED") or sysconfig.get_config_var("LDSHARED") or "",
+                os.environ.get("LDFLAGS") or "",
+            )
+        )
         if sys.platform == "darwin" and _definesMacro(self.compiler, "__clang__"):
             omp_code = "#include <omp.h>\nint main(void) { return omp_get_max_threads(); }\n"
             apple = _definesMacro(self.compiler, "__apple_build_version__")
-            ld_env = _envFlags("LDFLAGS", "LDSHARED")
             explicit = os.environ.get("LIBOMP_PREFIX")
             if (
                 not explicit
@@ -378,7 +394,7 @@ class BuildExt(build_ext):
         else:
             omp_cc, omp_ld = ["-fopenmp"], ["-fopenmp"]
 
-        hts_cc, hts_ld = htsFlags()
+        hts_cc, hts_ld = htsFlags(" ".join((ld_env, *omp_ld)))
         for ext in self.extensions:
             name = ext.name.rsplit(".", 1)[-1]
             cargs, largs = cc.copy(), ld.copy()

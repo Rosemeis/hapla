@@ -1,4 +1,4 @@
-# hapla (v1.2.0)
+# hapla (v1.2.1)
 
 [![Tests](https://github.com/Rosemeis/hapla/actions/workflows/ci.yml/badge.svg)](https://github.com/Rosemeis/hapla/actions/workflows/ci.yml)
 [![PyPI](https://img.shields.io/pypi/v/hapla.svg)](https://pypi.org/project/hapla/)
@@ -272,10 +272,12 @@ Without a map, dating and fixed time assume 1 cM/Mb between window midpoints.
   the estimated weight gave slightly overconfident calls above 0.95. A weight of 1
   overstated certainty.
 - **Phase switches**: `--phase-correct` compares the likelihood of keeping or swapping
-  the two haplotypes after each window. Within each run favoring a swap, decoding
-  uses the strongest switch if the likelihood ratio exceeds 10. Calls and probabilities
-  follow the input haplotype order. Genotypes, fitted `P`, `Q` and dates stay unchanged.
-  Use this for statistically phased data and leave it off for trusted phase.
+  the two haplotypes after each window. With `--dating`, a strict pass (likelihood ratio
+  exceeding 1,000) swaps likely switches on the temporary dating copy and refits the date
+  (which then enters subsequent `P`/`Q` refinement). During decoding, within each run
+  favoring a swap, the strongest switch is applied if the likelihood ratio exceeds 10.
+  Calls and probabilities follow the input haplotype order, and input genotypes stay
+  unchanged. Use this for statistically phased data and leave it off for trusted phase.
 - **Filtering and memory**: filter by physical window length with `--min-length`,
   `--max-length`, or `--quantile`. `--buffer-mb` (256) budgets HMM batches and
   scratch space. Model parameters and emission tables use additional memory.

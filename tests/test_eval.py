@@ -382,3 +382,61 @@ class EvaluationPipeline(TemporaryTests):
         self.assertEqual(len(lines), 2)
         for row_s, row_v in zip(lines, huge):
             self.assertEqual(row_s, " ".join(f"{v:.4f}" for v in row_v))
+
+    def test_eval_windows_handles_omp_thread_limit_below_num_threads(self):
+        import os
+        import subprocess
+        import sys
+        from pathlib import Path
+
+        import hapla
+
+        code = (
+            "import numpy as np\n"
+            "from hapla import eval_cy\n"
+            "rng = np.random.default_rng(7)\n"
+            "W, N, R = 64, 512, 8\n"
+            "Z = rng.integers(0, 4, (W, 2 * N), dtype=np.uint8)\n"
+            "c = np.arange(0, (W + 1) * 4, 4, dtype=np.int64)\n"
+            "U = rng.standard_normal((N, R))\n"
+            "U, _ = np.linalg.qr(U)\n"
+            "U = np.ascontiguousarray(U, dtype=np.float64)\n"
+            "idx = np.arange(W, dtype=np.int64)\n"
+            "B = np.zeros((N, R))\n"
+            "A = np.zeros((R, R))\n"
+            "v = np.zeros(N)\n"
+            "eval_cy.evalWindows(Z, c, idx, U, v, None, B, A)\n"
+            "print(f'{v.sum():.10f} {B.sum():.10f} {A.sum():.10f}')\n"
+        )
+        py_path = str(Path(hapla.__file__).resolve().parent.parent)
+        env1 = {
+            **os.environ,
+            "PYTHONPATH": py_path,
+            "OMP_NUM_THREADS": "1",
+            "OMP_THREAD_LIMIT": "1",
+        }
+        env2 = {
+            **os.environ,
+            "PYTHONPATH": py_path,
+            "OMP_NUM_THREADS": "8",
+            "OMP_THREAD_LIMIT": "2",
+        }
+        r1 = subprocess.run(
+            [sys.executable, "-c", code],
+            env=env1,
+            check=True,
+            text=True,
+            capture_output=True,
+            timeout=60,
+        )
+        r2 = subprocess.run(
+            [sys.executable, "-c", code],
+            env=env2,
+            check=True,
+            text=True,
+            capture_output=True,
+            timeout=60,
+        )
+        a1 = [float(x) for x in r1.stdout.strip().split()]
+        a2 = [float(x) for x in r2.stdout.strip().split()]
+        np.testing.assert_allclose(a2, a1, rtol=1e-10, atol=1e-10)

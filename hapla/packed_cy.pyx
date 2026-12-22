@@ -48,12 +48,14 @@ cdef extern from *:
         return (unsigned)__builtin_ctzll(value);
     }
 
+    #if (HAPLA_POPCNT && !HAPLA_POPCNT_NATIVE) || (!HAPLA_POPCNT_NATIVE && !HAPLA_NEON)
     static inline unsigned hapla_popcount_sw(unsigned long long v) {
         v = v - ((v >> 1) & 0x5555555555555555ULL);
         v = (v & 0x3333333333333333ULL) + ((v >> 2) & 0x3333333333333333ULL);
         return (unsigned)((((v + (v >> 4)) & 0x0F0F0F0F0F0F0F0FULL)
             * 0x0101010101010101ULL) >> 56);
     }
+    #endif
 
     #if HAPLA_POPCNT && !HAPLA_POPCNT_NATIVE
     #define HAPLA_PKD_RT_POPCNT 1

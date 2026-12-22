@@ -1276,6 +1276,8 @@ cdef extern from *:
         int n_thr = 1;
         #ifdef _OPENMP
         n_thr = omp_get_max_threads();
+        int tlim_b = omp_get_thread_limit();
+        if (tlim_b > 0 && tlim_b < n_thr) n_thr = tlim_b;
         if (n_thr < 1) n_thr = 1;
         #endif
 
@@ -2573,6 +2575,8 @@ cdef extern from *:
         int n_thr_max = 1;
         #ifdef _OPENMP
         n_thr_max = omp_get_max_threads();
+        int tlim_w = omp_get_thread_limit();
+        if (tlim_w > 0 && tlim_w < n_thr_max) n_thr_max = tlim_w;
         if (n_thr_max < 1) n_thr_max = 1;
         #endif
         int n_thr_v = ((Py_ssize_t)n_thr_max > n_tiles) ? (int)n_tiles : n_thr_max;
@@ -2687,12 +2691,13 @@ cdef extern from *:
             (void)par_p;
             #pragma omp parallel num_threads(nt_p) reduction(|:bad) if (par_p)
             {
-                int tid = 0;
+                int tid = 0, team = 1;
                 #ifdef _OPENMP
                 tid = omp_get_thread_num();
+                team = omp_get_num_threads();
                 #endif
-                Py_ssize_t m0 = ((Py_ssize_t)tid * bw) / nt_p;
-                Py_ssize_t m1 = ((Py_ssize_t)(tid + 1) * bw) / nt_p;
+                Py_ssize_t m0 = ((Py_ssize_t)tid * bw) / team;
+                Py_ssize_t m1 = ((Py_ssize_t)(tid + 1) * bw) / team;
                 Py_ssize_t m = m0;
                 int loc_bad = 0;
                 while (m + 4 <= m1) {
@@ -3569,6 +3574,8 @@ cdef extern from *:
         int n_thr = 1;
         #ifdef _OPENMP
         n_thr = omp_get_max_threads();
+        int tlim_p = omp_get_thread_limit();
+        if (tlim_p > 0 && tlim_p < n_thr) n_thr = tlim_p;
         if (n_thr < 1) n_thr = 1;
         #endif
         if ((Py_ssize_t)n_thr > n_pat) n_thr = (int)n_pat;
@@ -3963,6 +3970,8 @@ cdef extern from *:
         int n_thr_max = 1;
         #ifdef _OPENMP
         n_thr_max = omp_get_max_threads();
+        int tlim_s = omp_get_thread_limit();
+        if (tlim_s > 0 && tlim_s < n_thr_max) n_thr_max = tlim_s;
         if (n_thr_max < 1) n_thr_max = 1;
         #endif
 
@@ -4040,23 +4049,37 @@ cdef extern from *:
         uint32_t* s_row = (uint32_t*)malloc((size_t)m_alloc * sizeof(uint32_t));
         uint8_t* s_has_v = (uint8_t*)malloc((size_t)m_alloc);
 
+        int nt_ws = ((Py_ssize_t)n_thr_max > max_B) ? (int)max_B : n_thr_max;
+        if (nt_ws < 1) nt_ws = 1;
+        size_t rr_sz = (size_t)R * (size_t)R;
+        size_t mp_r = (size_t)max_mp * (size_t)R;
+        size_t ut_sz = (!use_ut_all && R > 64) ? ((size_t)R * 64u + 8u) : 0u;
+        size_t ws_stride = (
+            5u * rr_sz + 768u * (size_t)R + 512u + 2u * mp_r + (size_t)max_mp + (size_t)N + ut_sz
+            + 8u
+        );
+        ws_stride = (ws_stride + 7u) & ~(size_t)7u;
+        void* ws_raw = malloc((size_t)nt_ws * ws_stride * sizeof(double) + 64u);
+        double* ws_base = ws_raw
+            ? (double*)(((uintptr_t)ws_raw + 63u) & ~(uintptr_t)63u) : NULL;
+
         if (
             !Y_C_all || !v_all || !vt_all || !M_all || !WC_all || !WE_all
             || !rC_all || !rE_all || !zC_all || !zE_all || !has_v
-            || !s_off || !s_idx || !s_row || !s_has_v
+            || !s_off || !s_idx || !s_row || !s_has_v || !ws_raw
         ) {
             free(Ut_all_raw);
             free(Y_C_all); free(v_all); free(vt_all);
             free(M_all); free(WC_all); free(WE_all);
             free(rC_all); free(rE_all); free(zC_all); free(zE_all);
             free(has_v); free(s_off); free(s_idx); free(s_row); free(s_has_v);
+            free(ws_raw);
             return -1;
         }
 
         const Py_ssize_t row_blk = (N <= 1024) ? 16 : 8;
         const Py_ssize_t n_rblk = (N + row_blk - 1) / row_blk;
         int bad = 0;
-        int oom = 0;
 
         for (Py_ssize_t p0 = 0; p0 < n_pat; ) {
             Py_ssize_t p1 = p0;
@@ -4080,46 +4103,41 @@ cdef extern from *:
                 s_off[p1 - p0] = m_sum;
             }
             Py_ssize_t B_pat = p1 - p0;
-            int nt_s1 = ((Py_ssize_t)n_thr_max > B_pat) ? (int)B_pat : n_thr_max;
+            int nt_s1 = ((Py_ssize_t)nt_ws > B_pat) ? (int)B_pat : nt_ws;
             int par_s1 = (nt_s1 > 1);
             (void)par_s1;
 
             // Step 1: evaluate patterns in parallel into disjoint batch slots
-            #pragma omp parallel num_threads(nt_s1) reduction(|:bad, oom) if (par_s1)
+            #pragma omp parallel num_threads(nt_s1) reduction(|:bad) if (par_s1)
             {
-                double* G = (double*)malloc((size_t)R * (size_t)R * sizeof(double));
-                double* L = (double*)malloc((size_t)R * (size_t)R * sizeof(double));
-                double* Linv = (double*)malloc((size_t)R * (size_t)R * sizeof(double));
-                double* TE = (double*)malloc((size_t)R * (size_t)R * sizeof(double));
-                double* TMP = (double*)malloc((size_t)R * (size_t)R * sizeof(double));
-                double* Aw = (double*)malloc(256u * (size_t)R * sizeof(double));
-                double* Atilde = (double*)malloc(512u * (size_t)R * sizeof(double));
-                double* row_invK = (double*)malloc(512u * sizeof(double));
-                double* d_mat = (double*)malloc((size_t)max_mp * (size_t)R * sizeof(double));
-                double* qE_mat = (double*)malloc((size_t)max_mp * (size_t)R * sizeof(double));
-                double* v_miss = (double*)malloc((size_t)max_mp * sizeof(double));
-                double* vh_p = (double*)malloc((size_t)N * sizeof(double));
-                void* Ut_raw = (!use_ut_all && R > 64)
-                    ? malloc((size_t)R * 64u * sizeof(double) + 64u) : NULL;
-                double* Ut_heap = Ut_raw
-                    ? (double*)(((uintptr_t)Ut_raw + 63u) & ~(uintptr_t)63u) : NULL;
+                int tid = 0;
+                #ifdef _OPENMP
+                tid = omp_get_thread_num();
+                #endif
+                double* cur = ws_base + (size_t)tid * ws_stride;
+                double* G = cur; cur += rr_sz;
+                double* L = cur; cur += rr_sz;
+                double* Linv = cur; cur += rr_sz;
+                double* TE = cur; cur += rr_sz;
+                double* TMP = cur; cur += rr_sz;
+                double* Aw = cur; cur += 256u * (size_t)R;
+                double* Atilde = cur; cur += 512u * (size_t)R;
+                double* row_invK = cur; cur += 512u;
+                double* d_mat = cur; cur += mp_r;
+                double* qE_mat = cur; cur += mp_r;
+                double* v_miss = cur; cur += (size_t)max_mp;
+                double* vh_p = cur; cur += (size_t)N;
+                double* Ut_heap = ut_sz
+                    ? (double*)(((uintptr_t)cur + 63u) & ~(uintptr_t)63u) : NULL;
                 HAPLA_ALIGN(64) double Ut_stack[64 * 64];
                 double* Ut_tmp = (R <= 64) ? Ut_stack : Ut_heap;
-
-                int ok = (
-                    G != NULL && L != NULL && Linv != NULL && TE != NULL && TMP != NULL
-                    && Aw != NULL && Atilde != NULL && row_invK != NULL
-                    && d_mat != NULL && qE_mat != NULL && v_miss != NULL && vh_p != NULL
-                    && (use_ut_all || R <= 64 || Ut_raw != NULL)
-                );
-                if (!ok) oom = 1;
 
                 #pragma omp for schedule(dynamic, 1)
                 for (Py_ssize_t bp = 0; bp < B_pat; bp++) {
                     Py_ssize_t p = p0 + bp;
                     status[p] = 0;
                     has_v[bp] = 0;
-                    if (!ok || bad) continue;
+                    if (bad) continue;
 
                     int64_t m0 = pat_m_off[p], m1 = pat_m_off[p + 1];
                     Py_ssize_t m_p = (Py_ssize_t)(m1 - m0);
@@ -4499,13 +4517,9 @@ cdef extern from *:
 
                     status[p] = 1;
                 }
-
-                free(G); free(L); free(Linv); free(TE); free(TMP);
-                free(Aw); free(Atilde); free(row_invK);
-                free(d_mat); free(qE_mat); free(v_miss); free(vh_p); free(Ut_raw);
             }
 
-            if (oom || bad) break;
+            if (bad) break;
 
             // Compact valid sparse rows and update global R x R W_C / W_E in deterministic order
             Py_ssize_t n_ok = 0, M_ok = 0;
@@ -4614,7 +4628,7 @@ cdef extern from *:
         free(M_all); free(WC_all); free(WE_all);
         free(rC_all); free(rE_all); free(zC_all); free(zE_all);
         free(has_v); free(s_off); free(s_idx); free(s_row); free(s_has_v);
-        if (oom) return -1;
+        free(ws_raw);
         return bad ? 1 : 0;
     }
 
@@ -5049,8 +5063,8 @@ def evalPatterns(
         if pat_m_off[p_i] > pat_m_off[p_i + 1] or pat_w_off[p_i] > pat_w_off[p_i + 1]:
             raise ValueError("Invalid pattern CSR offsets")
     for e_i in range(pat_m_off[n_pat]):
-        if <Py_ssize_t>pat_m_idx[e_i] >= N:
-            raise ValueError("Pattern sample index out of bounds")
+        if <Py_ssize_t>pat_m_idx[e_i] >= N or pat_m_h[e_i] > 1:
+            raise ValueError("Pattern sample index or haplotype count out of bounds")
     if n_files == 0:
         if pat_w_off[n_pat] > 0:
             raise ValueError("Pattern file index out of bounds")
@@ -5061,12 +5075,14 @@ def evalPatterns(
         free(Z_list)
         free(c_list)
         raise MemoryError("Cannot allocate pattern file pointer table")
+    keep_views = []
     try:
         for f in range(n_files):
             Z_view = data[f][0]
             c_view = data[f][1]
             if Z_view.shape[1] != 2 * N or c_view.shape[0] != Z_view.shape[0] + 1:
                 raise ValueError("Pattern data dimensions differ")
+            keep_views.append((Z_view, c_view))
             Z_list[f] = &Z_view[0, 0] if Z_view.shape[0] > 0 else NULL
             c_list[f] = &c_view[0]
         for e_i in range(pat_w_off[n_pat]):
@@ -5160,12 +5176,14 @@ def evalSparsePatterns(
         free(Z_list)
         free(c_list)
         raise MemoryError("Cannot allocate pattern file pointer table")
+    keep_views = []
     try:
         for f in range(n_files):
             Z_view = data[f][0]
             c_view = data[f][1]
             if Z_view.shape[1] != 2 * N or c_view.shape[0] != Z_view.shape[0] + 1:
                 raise ValueError("Pattern data dimensions differ")
+            keep_views.append((Z_view, c_view))
             Z_list[f] = &Z_view[0, 0] if Z_view.shape[0] > 0 else NULL
             c_list[f] = &c_view[0]
         for e_i in range(pat_w_off[n_pat]):

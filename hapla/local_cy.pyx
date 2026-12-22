@@ -12,7 +12,7 @@ from cython.parallel cimport prange, threadid
 from libc.math cimport INFINITY, exp, expm1, fabs, isfinite, log, log1p
 from libc.stdint cimport int32_t, int64_t, uint8_t, uint32_t, uint64_t
 from libc.stdio cimport FILE, fclose, fdopen, fwrite
-from libc.string cimport memchr, memcpy, memset
+from libc.string cimport memchr, memset
 from posix.unistd cimport close, dup
 
 from hapla._simd cimport hapla_has_avx2_fma, hapla_has_avx512, hapla_omp_barrier, hapla_simd_caps
@@ -9782,27 +9782,30 @@ cdef extern from *:
                 }
                 if (n_ok >= min_len) {
                     if ((int64_t)a >= K) return -1;
-                    for (int64_t k = 0; k < K; k++) tot[k] = 0.0;
-                    for (int64_t w = s; w < e; w++) {
-                        int64_t aw = beg + w;
-                        if (w + 4 < e && use[aw + 4] && z[aw + 4] != 255) {
-                            int64_t cp = c[aw + 4], zp = (int64_t)z[aw + 4];
-                            if (zp < c[aw + 5] - cp)
-                                __builtin_prefetch(table + (cp + zp) * K, 0, 3);
+                    int64_t b = 1 - (int64_t)a;
+                    if (K > 2) {
+                        for (int64_t k = 0; k < K; k++) tot[k] = 0.0;
+                        for (int64_t w = s; w < e; w++) {
+                            int64_t aw = beg + w;
+                            if (w + 4 < e && use[aw + 4] && z[aw + 4] != 255) {
+                                int64_t cp = c[aw + 4], zp = (int64_t)z[aw + 4];
+                                if (zp < c[aw + 5] - cp)
+                                    __builtin_prefetch(table + (cp + zp) * K, 0, 3);
+                            }
+                            if (use[aw] && z[aw] != 255) {
+                                int64_t zv = (int64_t)z[aw];
+                                if (zv >= c[aw + 1] - c[aw]) return -1;
+                                const double *row = table + (c[aw] + zv) * K;
+                                for (int64_t k = 0; k < K; k++) tot[k] += row[k];
+                            }
                         }
-                        if (use[aw] && z[aw] != 255) {
-                            int64_t zv = (int64_t)z[aw];
-                            if (zv >= c[aw + 1] - c[aw]) return -1;
-                            const double *row = table + (c[aw] + zv) * K;
-                            for (int64_t k = 0; k < K; k++) tot[k] += row[k];
-                        }
-                    }
-                    int64_t b = (a == 0) ? 1 : 0;
-                    double best = tot[b];
-                    for (int64_t k = 0; k < K; k++) {
-                        if (k != (int64_t)a && tot[k] > best) {
-                            best = tot[k];
-                            b = k;
+                        b = (a == 0) ? 1 : 0;
+                        double best = tot[b];
+                        for (int64_t k = 0; k < K; k++) {
+                            if (k != (int64_t)a && tot[k] > best) {
+                                best = tot[k];
+                                b = k;
+                            }
                         }
                     }
                     double mean = 0.0;
@@ -9816,7 +9819,9 @@ cdef extern from *:
                                 __builtin_prefetch(table + (cp + zp) * K, 0, 3);
                         }
                         if (use[aw] && z[aw] != 255) {
-                            const double *row = table + (c[aw] + (int64_t)z[aw]) * K;
+                            int64_t zv = (int64_t)z[aw];
+                            if (K == 2 && zv >= c[aw + 1] - c[aw]) return -1;
+                            const double *row = table + (c[aw] + zv) * K;
                             double v = row[a] - row[b];
                             if (t == 0) {
                                 v_min = v;
@@ -12740,14 +12745,6 @@ cdef extern from *:
         f64* CP_prev0, f64* CP_prev1, f64* RI_ckpt0, f64* RI_ckpt1,
         f64* B0_out, f64* B1_out, f64* ll0_out, f64* ll1_out
     ) noexcept nogil
-    int hapla_fb_pair_bwd_chunk(
-        int var_mode, const u8* z0, const u8* z1, const f64* scaled, const i64* c,
-        const u8* use, i64 beg, const f64* q, i64 c0, i64 c1, i64 K, i64 K_pad,
-        const f64* se, const f64* ss, const f64* fc0, const f64* fc1,
-        f64 sc0, f64 sc1, f64 cp_prev0, f64 cp_prev1, f64 ri_c0_0, f64 ri_c0_1,
-        f64* b0, f64* b1, f64* ca0, f64* ca1, f64* F0_loc, f64* F1_loc,
-        f64* G0, f64* G1, f64* c0_out, f64* c1_out, u8* D0, u8* D1, f64* P0, f64* P1
-    ) noexcept nogil
     int hapla_fb_pair_decode(
         int var_mode, const u8* z0, const u8* z1, const f64* scaled, const i64* c,
         const u8* use, i64 beg, const f64* q, i64 W, i64 K, i64 K_pad,
@@ -12886,7 +12883,6 @@ cdef extern from *:
         i32* rw0_full, i32* rw1_full, f64* ri0_full, f64* ri1_full,
         u8* D0, u8* D1, f64* P0, f64* P1
     ) noexcept nogil
-    void hapla_store_u8_relaxed(u8* p, u8 v) noexcept nogil
 
 
 hapla_simd_caps()
@@ -13984,48 +13980,108 @@ def posteriorDecode(
     return _posterior(E, Q, alpha, False, False, True, confidence, dist, cache)
 
 
-### Compare straight and crossed haplotypes at each window boundary
-cdef Py_ssize_t _switches(
-    f64* A, const f64* q, const f64* se, const f64* ss,
-    Py_ssize_t W, Py_ssize_t K, f64* buf, u8* flip,
+### Validate observed alleles across a paired row
+cdef inline int _checkAlleles(
+    const u8* zA,
+    const u8* zB,
+    const i64* c,
+    const u8* use,
+    Py_ssize_t W,
+) noexcept nogil:
+    cdef Py_ssize_t w, lim
+    for w in range(W):
+        if use[w]:
+            lim = c[w + 1] - c[w]
+            if (zA[w] != 255 and zA[w] >= lim) or (zB[w] != 255 and zB[w] >= lim):
+                return -2
+    return 0
+
+
+### Scale active states of one validated linear emission row to unit maximum
+cdef inline int _scaleProbRow(
+    const f64* P,
+    Py_ssize_t beg,
+    Py_ssize_t end,
+    u8 active_win,
+    u8 allele,
+    f64* sw,
+    const u8* act,
+    Py_ssize_t K,
+    Py_ssize_t Ka,
 ) noexcept nogil:
     cdef:
-        Py_ssize_t w, k, j, ja, Ka, peak = 0, count = 0
-        # Two scaled emission rows per window and both forward chains
-        f64* B = A + W * K
-        u8[255] act
-        f64[255] q_act, r, c
-        f64 qm = 1.0
-        f64* a
-        f64* b
-        f64* F
-        const f64* x
-        const f64* y
+        Py_ssize_t j, base
+        f64 m = 0.0, val, inv_m
+    if not active_win or allele == 255:
+        for j in range(Ka):
+            sw[j] = 1.0
+        return 0
+    if allele >= end - beg:
+        return -2
+    base = (beg + allele) * K
+    for j in range(Ka):
+        val = P[base + act[j]]
+        if val > m:
+            m = val
+    if not (m > 0.0):
+        return -1
+    inv_m = 1.0 / m
+    if isfinite(inv_m):
+        for j in range(Ka):
+            sw[j] = P[base + act[j]] * inv_m
+    else:
+        for j in range(Ka):
+            sw[j] = P[base + act[j]] / m
+    return 0
+
+
+### Compute crossed-to-straight odds ratio without subnormal overflow or 0*inf NaNs
+cdef inline f64 _switchRatio(f64 aa, f64 ab, f64 ba, f64 bb) noexcept nogil:
+    cdef f64 ratio
+    if not (
+        aa >= 0.0 and aa < INFINITY
+        and ab >= 0.0 and ab < INFINITY
+        and ba >= 0.0 and ba < INFINITY
+        and bb >= 0.0 and bb < INFINITY
+    ):
+        return -1.0
+    if ab == 0.0 or ba == 0.0:
+        return 0.0 if aa > 0.0 and bb > 0.0 else -1.0
+    if aa == 0.0 or bb == 0.0:
+        return INFINITY
+    ratio = (ab / aa) * (ba / bb)
+    if not isfinite(ratio) or ratio == 0.0:
+        ratio = exp(log(ab) + log(ba) - log(aa) - log(bb))
+    return ratio if ratio == ratio else -1.0
+
+
+### Scan scaled paired emissions for boundary likelihood ratios exceeding threshold
+cdef inline Py_ssize_t _findSwitches(
+    const f64* a,
+    const f64* b,
+    const f64* q_act,
+    const f64* se,
+    const f64* ss,
+    Py_ssize_t W,
+    Py_ssize_t Ka,
+    f64 threshold,
+    f64* F,
+    u8* flip,
+) noexcept nogil:
+    cdef:
+        Py_ssize_t w, k, ja, peak = 0, count = 0
+        f64[255] r, c
+        const f64* x = q_act
+        const f64* y = q_act
         f64* g
         f64* z
-        f64 e, s, u, v, aa, ab, ba, bb, ratio, best = 1.0
-        f64 shift = 0.0, span = 0.0
-
-    Ka = _activeStates(q, K, act, q_act, &qm)
-    if Ka <= 1:
-        return 0
-    a = buf
-    b = a + W * Ka
-    F = b + W * Ka
-    x = q_act
-    y = q_act
+        f64 e, s, u, v, inv_u, inv_v, eu, ev, aa, ab, ba, bb, ratio, best = 1.0
 
     # Forward probabilities for both haplotypes
     for w in range(W):
-        j = w * K
         ja = w * Ka
         g = F + 2 * ja
         z = g + Ka
-        if (
-            _scaleRow(A + j, a + ja, act, K, Ka, &shift, &span) < 0
-            or _scaleRow(B + j, b + ja, act, K, Ka, &shift, &span) < 0
-        ):
-            return -1
         e, s = se[w], ss[w]
         u = v = 0.0
         for k in range(Ka):
@@ -14035,9 +14091,16 @@ cdef Py_ssize_t _switches(
             v += z[k]
         if not (u > 0.0 and v > 0.0):
             return -1
-        for k in range(Ka):
-            g[k] /= u
-            z[k] /= v
+        inv_u = 1.0 / u
+        inv_v = 1.0 / v
+        if isfinite(inv_u) and isfinite(inv_v):
+            for k in range(Ka):
+                g[k] *= inv_u
+                z[k] *= inv_v
+        else:
+            for k in range(Ka):
+                g[k] = g[k] * inv_u if isfinite(inv_u) else g[k] / u
+                z[k] = z[k] * inv_v if isfinite(inv_v) else z[k] / v
         x, y = g, z
 
     # Join the forward and backward chains in both orders
@@ -14056,38 +14119,404 @@ cdef Py_ssize_t _switches(
             v += q_act[k] * c[k]
         if not (u > 0.0 and v > 0.0):
             return -1
+        eu = e / u
+        ev = e / v
         aa = ab = ba = bb = 0.0
-        for k in range(Ka):
-            r[k] = s + e * r[k] / u
-            c[k] = s + e * c[k] / v
-            aa += g[k] * r[k]
-            ab += g[k] * c[k]
-            ba += z[k] * r[k]
-            bb += z[k] * c[k]
-        if not (aa * bb > 0.0):
-            return -1
-        ratio = (ab * ba) / (aa * bb)
-        if not isfinite(ratio):
+        if isfinite(eu) and isfinite(ev):
+            for k in range(Ka):
+                r[k] = s + eu * r[k]
+                c[k] = s + ev * c[k]
+                aa += g[k] * r[k]
+                ab += g[k] * c[k]
+                ba += z[k] * r[k]
+                bb += z[k] * c[k]
+        else:
+            for k in range(Ka):
+                r[k] = s + (eu * r[k] if isfinite(eu) else e * (r[k] / u))
+                c[k] = s + (ev * c[k] if isfinite(ev) else e * (c[k] / v))
+                aa += g[k] * r[k]
+                ab += g[k] * c[k]
+                ba += z[k] * r[k]
+                bb += z[k] * c[k]
+        ratio = _switchRatio(aa, ab, ba, bb)
+        if ratio < 0.0:
             return -1
 
-        # Keep the leftmost peak in each run favoring a switch
-        if ratio >= best * (1.0 - 1e-12):
-            best, peak = ratio, w
+        # Keep the leftmost peak in each run favoring a switch without plateau drift
+        if ratio > 1.0 + 1e-12:
+            if ratio >= best * (1.0 - 1e-12):
+                peak = w
+                if ratio > best:
+                    best = ratio
         if ratio <= 1.0 + 1e-12 or w == 1:
-            if best > 10.0:
+            if best > threshold:
                 flip[peak] = 1
                 count += 1
             best = 1.0
+    return count
+
+
+### Stream pre-scaled K-state cluster rows directly without materializing per-window emissions
+cdef inline Py_ssize_t _findSwitchesZ(
+    const u8* zA,
+    const u8* zB,
+    const f64* p_scaled,
+    const u8* p_ok,
+    const i64* c_off,
+    const u8* use,
+    const f64* q,
+    const f64* se,
+    const f64* ss,
+    Py_ssize_t W,
+    Py_ssize_t K,
+    f64 threshold,
+    f64* F,
+    u8* flip,
+) noexcept nogil:
+    cdef:
+        Py_ssize_t w, k, ja, lim, idxA, idxB, peak = 0, count = 0
+        u8 a_id, b_id
+        f64[255] r, c
+        const f64* x = q
+        const f64* y = q
+        const f64* ra
+        const f64* rb
+        f64* g
+        f64* z
+        f64 e, s, u, v, inv_u, inv_v, eu, ev, aa, ab, ba, bb, ratio, best = 1.0
+
+    # Forward probabilities streaming pre-scaled cluster rows
+    for w in range(W):
+        ja = w * K
+        g = F + 2 * ja
+        z = g + K
+        e, s = se[w], ss[w]
+        u = v = 0.0
+        if not use[w]:
+            for k in range(K):
+                g[k] = e * x[k] + s * q[k]
+                z[k] = e * y[k] + s * q[k]
+                u += g[k]
+                v += z[k]
+        else:
+            lim = c_off[w + 1] - c_off[w]
+            a_id = zA[w]
+            b_id = zB[w]
+            if a_id == 255:
+                ra = NULL
+            elif a_id >= lim:
+                return -2
+            else:
+                idxA = c_off[w] + a_id
+                if not p_ok[idxA]:
+                    return -1
+                ra = p_scaled + idxA * K
+            if b_id == 255:
+                rb = NULL
+            elif b_id >= lim:
+                return -2
+            else:
+                idxB = c_off[w] + b_id
+                if not p_ok[idxB]:
+                    return -1
+                rb = p_scaled + idxB * K
+            for k in range(K):
+                g[k] = (e * x[k] + s * q[k]) * (ra[k] if ra != NULL else 1.0)
+                z[k] = (e * y[k] + s * q[k]) * (rb[k] if rb != NULL else 1.0)
+                u += g[k]
+                v += z[k]
+        if not (u > 0.0 and v > 0.0):
+            return -1
+        inv_u = 1.0 / u
+        inv_v = 1.0 / v
+        if isfinite(inv_u) and isfinite(inv_v):
+            for k in range(K):
+                g[k] *= inv_u
+                z[k] *= inv_v
+        else:
+            for k in range(K):
+                g[k] = g[k] * inv_u if isfinite(inv_u) else g[k] / u
+                z[k] = z[k] * inv_v if isfinite(inv_v) else z[k] / v
+        x, y = g, z
+
+    # Backward join comparing straight and crossed continuations
+    for k in range(K):
+        r[k] = c[k] = 1.0
+    for w in range(W - 1, 0, -1):
+        ja = w * K
+        g = F + 2 * (ja - K)
+        z = g + K
+        e, s = se[w], ss[w]
+        u = v = 0.0
+        if use[w]:
+            a_id = zA[w]
+            b_id = zB[w]
+            ra = p_scaled + (c_off[w] + a_id) * K if a_id != 255 else NULL
+            rb = p_scaled + (c_off[w] + b_id) * K if b_id != 255 else NULL
+            for k in range(K):
+                if ra != NULL:
+                    r[k] *= ra[k]
+                if rb != NULL:
+                    c[k] *= rb[k]
+                u += q[k] * r[k]
+                v += q[k] * c[k]
+        else:
+            for k in range(K):
+                u += q[k] * r[k]
+                v += q[k] * c[k]
+        if not (u > 0.0 and v > 0.0):
+            return -1
+        eu = e / u
+        ev = e / v
+        aa = ab = ba = bb = 0.0
+        if isfinite(eu) and isfinite(ev):
+            for k in range(K):
+                r[k] = s + eu * r[k]
+                c[k] = s + ev * c[k]
+                aa += g[k] * r[k]
+                ab += g[k] * c[k]
+                ba += z[k] * r[k]
+                bb += z[k] * c[k]
+        else:
+            for k in range(K):
+                r[k] = s + (eu * r[k] if isfinite(eu) else e * (r[k] / u))
+                c[k] = s + (ev * c[k] if isfinite(ev) else e * (c[k] / v))
+                aa += g[k] * r[k]
+                ab += g[k] * c[k]
+                ba += z[k] * r[k]
+                bb += z[k] * c[k]
+        ratio = _switchRatio(aa, ab, ba, bb)
+        if ratio < 0.0:
+            return -1
+
+        if ratio > 1.0 + 1e-12:
+            if ratio >= best * (1.0 - 1e-12):
+                peak = w
+                if ratio > best:
+                    best = ratio
+        if ratio <= 1.0 + 1e-12 or w == 1:
+            if best > threshold:
+                flip[peak] = 1
+                count += 1
+            best = 1.0
+    return count
+
+
+### Compare straight and crossed haplotypes at each window boundary
+cdef Py_ssize_t _switches(
+    f64* A, const f64* q, const f64* se, const f64* ss,
+    Py_ssize_t W, Py_ssize_t K, f64* buf, u8* flip, f64 threshold = 10.0,
+) noexcept nogil:
+    cdef:
+        Py_ssize_t w, j, ja, Ka, count
+        f64* B = A + W * K
+        u8[255] act
+        f64[255] q_act
+        f64 qm = 1.0
+        f64* a
+        f64* b
+        f64* F
+        f64 shift = 0.0, span = 0.0
+
+    Ka = _activeStates(q, K, act, q_act, &qm)
+    if Ka <= 1:
+        return 0
+    a = buf
+    b = a + W * Ka
+    F = b + W * Ka
+    for w in range(W):
+        j = w * K
+        ja = w * Ka
+        if (
+            _scaleRow(A + j, a + ja, act, K, Ka, &shift, &span) < 0
+            or _scaleRow(B + j, b + ja, act, K, Ka, &shift, &span) < 0
+        ):
+            return -1
+    count = _findSwitches(a, b, q_act, se, ss, W, Ka, threshold, F, flip)
+    if count <= 0:
+        return count
 
     # Apply switches only after the full scan succeeds
-    if not count:
-        return 0
     for w in range(1, W):
         flip[w] ^= flip[w - 1]
         if flip[w]:
             for j in range(w * K, (w + 1) * K):
                 A[j], B[j] = B[j], A[j]
     return count
+
+
+### Swap compact haplotype assignments in place at high-confidence phase switches
+cdef Py_ssize_t _switchesProb(
+    u8* zA,
+    u8* zB,
+    const f64* P,
+    const f64* p_scaled,
+    const u8* p_ok,
+    const i64* c,
+    const u8* use,
+    const f64* q,
+    const f64* se,
+    const f64* ss,
+    Py_ssize_t W,
+    Py_ssize_t K,
+    f64* buf,
+    u8* flip,
+    f64 threshold,
+) noexcept nogil:
+    cdef:
+        Py_ssize_t w, ja, Ka, count
+        int rc
+        u8[255] act
+        u8 tmp
+        f64[255] q_act
+        f64 qm = 1.0
+        f64* a
+        f64* b
+        f64* F
+
+    Ka = _activeStates(q, K, act, q_act, &qm)
+    if Ka <= 1:
+        return _checkAlleles(zA, zB, c, use, W)
+    memset(flip, 0, <size_t>W)
+    if Ka == K:
+        count = _findSwitchesZ(
+            zA, zB, p_scaled, p_ok, c, use, q, se, ss, W, K, threshold, buf, flip,
+        )
+    else:
+        a = buf
+        b = a + W * Ka
+        F = b + W * Ka
+        for w in range(W):
+            ja = w * Ka
+            rc = _scaleProbRow(P, c[w], c[w + 1], use[w], zA[w], a + ja, act, K, Ka)
+            if rc < 0:
+                return -2 if rc == -2 or _checkAlleles(zA, zB, c, use, W) < 0 else -1
+            rc = _scaleProbRow(P, c[w], c[w + 1], use[w], zB[w], b + ja, act, K, Ka)
+            if rc < 0:
+                return -2 if rc == -2 or _checkAlleles(zA, zB, c, use, W) < 0 else -1
+        count = _findSwitches(a, b, q_act, se, ss, W, Ka, threshold, F, flip)
+    if count <= 0:
+        if count == -1 and _checkAlleles(zA, zB, c, use, W) < 0:
+            return -2
+        return count
+
+    # Apply switches directly to the compact assignment rows
+    for w in range(1, W):
+        flip[w] ^= flip[w - 1]
+        if flip[w]:
+            tmp = zA[w]
+            zA[w] = zB[w]
+            zB[w] = tmp
+    return count
+
+
+### Swap compact cluster assignments in place across likely phase switches
+def phaseSwap(
+    u8[:, ::1] Z,
+    const f64[::1] P,
+    const i64[::1] c,
+    const u8[::1] use,
+    Q,
+    alpha,
+    dist=None,
+    f64 threshold = 1000.0,
+    work=None,
+    Py_ssize_t budget = 0,
+):
+    Q = np.asarray(Q, dtype=np.float64)
+    if Q.ndim != 2:
+        raise ValueError("Invalid HMM ancestry proportions")
+    cdef:
+        Py_ssize_t H = Z.shape[0], W = Z.shape[1], N = H // 2, K = Q.shape[1]
+        Py_ssize_t M = c[W] if c.shape[0] == W + 1 and W >= 0 else 0
+        Py_ssize_t nt, i, t, n, k, row, count = 0, row_words
+        int bad = 0, bad_p = 0, has_sub = 0
+        f64 m, val, inv_m
+    if H % 2 or not 1 <= K <= 255:
+        raise ValueError("Phase correction requires paired haplotypes and 1..255 ancestries")
+    if (
+        c.shape[0] != W + 1
+        or use.shape[0] != W
+        or not _offsetsValid(c)
+        or P.shape[0] != c[W] * K
+    ):
+        raise ValueError("Invalid cluster frequency or window dimensions")
+    if not isfinite(threshold) or threshold < 1.0:
+        raise ValueError("Phase switch threshold must be finite and at least one")
+    Q, rate = _checkQA(Q, N, K, alpha)
+    if dist is None:
+        se, ss = np.full(W, exp(-rate)), np.full(W, -expm1(-rate))
+    else:
+        _, se, ss, _, _ = _stepProb(dist, rate, W)
+
+    # Validate and pre-scale cluster rows once across the region
+    cdef:
+        f64[::1] p_scaled = _growBuf(work, "ps_p", (M * K,), np.float64)
+        u8[::1] p_ok = _growBuf(work, "ps_ok", (M,), np.uint8)
+        const f64* p_ptr = &P[0] if M * K else NULL
+        f64* ps_ptr = &p_scaled[0] if M * K else NULL
+        u8* ok_ptr = &p_ok[0] if M else NULL
+    with nogil:
+        for row in range(M):
+            m = 0.0
+            for k in range(K):
+                val = p_ptr[row * K + k]
+                if not (val >= 0.0) or val == INFINITY:
+                    bad_p = 1
+                    break
+                if val > m:
+                    m = val
+            if bad_p:
+                break
+            if m > 0.0:
+                ok_ptr[row] = 1
+                inv_m = 1.0 / m
+                if isfinite(inv_m):
+                    for k in range(K):
+                        ps_ptr[row * K + k] = p_ptr[row * K + k] * inv_m
+                else:
+                    for k in range(K):
+                        ps_ptr[row * K + k] = p_ptr[row * K + k] / m
+            else:
+                ok_ptr[row] = 0
+    if bad_p:
+        raise ValueError("Cluster frequencies must be finite and nonnegative")
+    if not N or W <= 1:
+        if N and W == 1:
+            for i in range(N):
+                if _checkAlleles(&Z[2 * i, 0], &Z[2 * i + 1, 0], &c[0], &use[0], 1) < 0:
+                    raise ValueError("Observed cluster assignment outside window range")
+        return 0
+    cdef const f64[:, ::1] q = Q
+    with nogil:
+        for i in range(N):
+            for k in range(K):
+                if q[i, k] <= 0.0:
+                    has_sub = 1
+                    break
+            if has_sub:
+                break
+    row_words = 4 * W * K if has_sub else 2 * W * K
+    nt = max(1, min(N, omp.omp_get_max_threads()))
+    if budget > 0:
+        nt = max(1, min(nt, budget // max(1, (8 * row_words + W))))
+    cdef:
+        const f64[::1] e = se, s = ss
+        f64[:, ::1] buf = _growBuf(work, "ps_buf", (nt, row_words), np.float64)
+        u8[:, ::1] flip = _growBuf(work, "ps_flip", (nt, W), np.uint8)
+    for i in prange(N, nogil=True, schedule="static", num_threads=nt):
+        t = threadid()
+        n = _switchesProb(
+            &Z[2 * i, 0], &Z[2 * i + 1, 0], p_ptr, ps_ptr, ok_ptr, &c[0], &use[0],
+            &q[i, 0], &e[0], &s[0], W, K, &buf[t, 0], &flip[t, 0], threshold,
+        )
+        if n == -2:
+            bad |= 1
+        elif n > 0:
+            count += n
+    if bad:
+        raise ValueError("Observed cluster assignment outside window range")
+    return int(count)
 
 
 ### Decode in place and restore input haplotype order
@@ -15441,7 +15870,7 @@ def matchDecodeRegion(
         u8[::1] need_retry = _growBuf(work, "pretry", (n_samp,), np.uint8, zero=True)
         f64[::1] pair_span = _growBuf(work, "pspan", (n_samp,))
         f64[::1] pair_thresh = _growBuf(work, "pthresh", (n_samp,))
-        u8[::1] dec_ok = _growBuf(work, "dec_ok", (n_samp,), np.uint8)
+        u8[::1] dec_ok = None
         i64[::1] fail_map = None
         f64[:, ::1] F_ck_d = None
         f64[:, ::1] S_ck_d = None
@@ -15449,20 +15878,8 @@ def matchDecodeRegion(
         f64[:, ::1] F_loc_d = None
         i32[:, ::1] rw_full_d = None
         f64[:, ::1] ri_full_d = None
-        int use_full_F = 1 if (
-            W * K_pad <= 131072
-            and nt_pair * (16 * W * K_pad + 24 * W) <= 32 * 1024 * 1024
-            and _fullFAvail(
-                work,
-                {
-                    "F_full_d": nt_pair * 16 * W * K_pad,
-                    "rw_full_d": nt_pair * 8 * W,
-                    "ri_full_d": nt_pair * 16 * W,
-                },
-                0,
-            ) >= 0
-        ) else 0
-        Py_ssize_t F_w_len = W if use_full_F else W_CHUNK
+        int use_full_F = 0
+        Py_ssize_t F_w_len = W_CHUNK
         f64* g0_p
         f64* g1_p
     for k in range(K):
@@ -15524,8 +15941,22 @@ def matchDecodeRegion(
         raise ValueError("Invalid cluster or matching index")
     if emit_only:
         return
-
+    dec_ok = _growBuf(work, "dec_ok", (n_samp,), np.uint8)
     if can_scaled:
+        use_full_F = 1 if (
+            W * K_pad <= 131072
+            and nt_pair * (16 * W * K_pad + 24 * W) <= 32 * 1024 * 1024
+            and _fullFAvail(
+                work,
+                {
+                    "F_full_d": nt_pair * 16 * W * K_pad,
+                    "rw_full_d": nt_pair * 8 * W,
+                    "ri_full_d": nt_pair * 16 * W,
+                },
+                0,
+            ) >= 0
+        ) else 0
+        F_w_len = W if use_full_F else W_CHUNK
         if use_full_F:
             _dropKeys(work, _CKPT_KEYS)
             _dropKeys(work, _FB_KEYS)
@@ -16905,7 +17336,7 @@ def tauRegion(
     cdef:
         Py_ssize_t H = Z.shape[0], W_full = Z.shape[1], W = end - beg
         Py_ssize_t nt, h, lag, fft_len = 0, h0, h1, h_blk, s, e, min_len
-        int bad = 0, any_run = 0
+        int bad = 0
         i64 total_runs = 0, r
         u8 cur
     if not 1 <= K <= 255:
@@ -16923,23 +17354,33 @@ def tauRegion(
     cdef const f64* tbl_ptr = &table[0] if table.shape[0] else NULL
     nt = max(1, min(H, min(threads, omp.omp_get_max_threads())))
     min_len = 3 * L
+    cdef i64[::1] max_run_h = np.zeros(H, dtype=np.int64)
+    cdef Py_ssize_t max_run = 0, run_len, log_m
     for h in prange(H, nogil=True, schedule="static", num_threads=nt):
         s = beg
+        run_len = 0
         while s < end:
             cur = D[h, s]
             e = s + 1
             while e < end and D[h, e] == cur:
                 e = e + 1
-            if e - s >= min_len:
-                any_run |= 1
-                break
+            if e - s >= min_len and e - s > run_len:
+                run_len = e - s
             s = e
-    if not any_run:
+        max_run_h[h] = run_len
+    for h in range(H):
+        if max_run_h[h] > max_run:
+            max_run = max_run_h[h]
+    if max_run < min_len:
         return 0
     if L > 64:
         fft_len = 1
-        while fft_len < W + L:
+        log_m = 0
+        while fft_len < max_run + L:
             fft_len <<= 1
+            log_m += 1
+        if (max_run - L) * L <= 6 * fft_len * log_m:
+            fft_len = 0
     h_blk = max(nt, min(H, max(<Py_ssize_t>1, (4 * 1024 * 1024) // (L + 1))))
     cdef:
         f64[::1] num_acc = np.zeros(L + 1, dtype=np.float64)
@@ -16947,7 +17388,7 @@ def tauRegion(
         f64[:, ::1] num_h = np.empty((h_blk, L + 1), dtype=np.float64)
         f64[:, ::1] den_h = np.empty((h_blk, L + 1), dtype=np.float64)
         i64[::1] runs_h = np.empty(h_blk, dtype=np.int64)
-        f64[:, ::1] x_buf = np.empty((nt, W), dtype=np.float64)
+        f64[:, ::1] x_buf = np.empty((nt, max_run), dtype=np.float64)
         f64[:, ::1] fft_re = np.empty((nt, fft_len), dtype=np.float64) if fft_len else None
         f64[:, ::1] fft_im = np.empty((nt, fft_len), dtype=np.float64) if fft_len else None
         f64[::1] tw_re = None

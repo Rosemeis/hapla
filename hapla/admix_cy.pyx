@@ -6454,11 +6454,18 @@ def weightedCounts(
     const u32[::1] rows = None,
 ):
     cdef:
-        Py_ssize_t N = Z.shape[1] // 2, W = Z.shape[0] if rows is None else rows.shape[0]
+        Py_ssize_t n_rows = Z.shape[0], N = Z.shape[1] // 2
+        Py_ssize_t W = n_rows if rows is None else rows.shape[0]
         Py_ssize_t b, t, w, i
         f64[::1] out = np.zeros(N)
-    if weights.shape[0] != Z.shape[0]:
+    if Z.shape[1] % 2:
+        raise ValueError("Haplotype assignment count must be even")
+    if weights.shape[0] != n_rows:
         raise ValueError("Window weights do not match assignments")
+    if rows is not None:
+        for t in range(W):
+            if <Py_ssize_t>rows[t] >= n_rows:
+                raise ValueError("Row index exceeds window count")
     for b in prange(
         (N + 255) // 256, nogil=True, schedule="static", use_threads_if=N * W >= 1048576
     ):
@@ -6473,9 +6480,16 @@ def weightedCounts(
 ### Count observed haplotypes in sample tiles without a window-by-sample mask
 def observedCounts(const u8[:, ::1] Z, const u32[::1] rows = None):
     cdef:
-        Py_ssize_t N = Z.shape[1] // 2, W = Z.shape[0] if rows is None else rows.shape[0]
+        Py_ssize_t n_rows = Z.shape[0], N = Z.shape[1] // 2
+        Py_ssize_t W = n_rows if rows is None else rows.shape[0]
         Py_ssize_t b, t, w, i, end
         u32[::1] out = np.zeros(N, np.uint32)
+    if Z.shape[1] % 2:
+        raise ValueError("Haplotype assignment count must be even")
+    if rows is not None:
+        for t in range(W):
+            if <Py_ssize_t>rows[t] >= n_rows:
+                raise ValueError("Row index exceeds window count")
     for b in prange(
         (N + 255) // 256, nogil=True, schedule="static", use_threads_if=N * W >= 1048576
     ):

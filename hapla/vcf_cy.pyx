@@ -97,7 +97,9 @@ cdef extern from *:
     #include <stdio.h>
     #include <stdlib.h>
     #include <string.h>
+    #ifdef _OPENMP
     #include <omp.h>
+    #endif
     #include "htslib/hts.h"
     #include "htslib/vcf.h"
     #include <sys/mman.h>

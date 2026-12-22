@@ -60,7 +60,7 @@ def configureThreads(n, blas=None):
     # Apply runtime setters if OpenMP or NumPy was already loaded in this process
     _applyLoadedOmp(n)
     if "numpy" in sys.modules:
-        blasThreads(int(nt))
+        blasThreads(nb)
 
 
 ### Update already-loaded OpenMP runtimes without loading any library prematurely
