@@ -180,6 +180,9 @@ cdef extern from *:
         do {
             ret = hts_getline(fp, '\n', line);
         } while (ret == 0);
+        if (ret > 0 && line->s != NULL && memchr(line->s, '\0', line->l) != NULL) {
+            return -2;
+        }
         return ret;
     }
 
@@ -2802,10 +2805,7 @@ cdef extern from *:
         uint8_t *out_missing,
         kstring_t *sbuf
     ) {
-        if (
-            line->l < 16 || line->s == NULL || line->s[0] == '#'
-            || memchr(line->s, '\0', line->l) != NULL
-        ) {
+        if (line->l < 16 || line->s == NULL || line->s[0] == '#') {
             return 0;
         }
         const char *p = line->s;
@@ -2817,7 +2817,7 @@ cdef extern from *:
         size_t clen = (size_t)(t - p);
         int32_t rid = cache->cached_rid;
         if (rid < 0 || clen != cache->cname_len || memcmp(p, cache->cname, clen) != 0) {
-            if (clen >= 256 || memchr(p, '\0', clen) != NULL) return 0;
+            if (clen >= 256) return 0;
             char ctmp[256];
             memcpy(ctmp, p, clen);
             ctmp[clen] = '\0';
