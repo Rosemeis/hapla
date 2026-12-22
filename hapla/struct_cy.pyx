@@ -298,6 +298,7 @@ cdef extern from *:
         HAPLA_LEFT_INCOMPLETE_BODY
     }
 
+    #if !HAPLA_NEON
     static inline void hapla_right_tile_base(
         const uint8_t * HAPLA_RESTRICT Z,
         int64_t W,
@@ -314,6 +315,7 @@ cdef extern from *:
     ) {
         HAPLA_RIGHT_TILE_BODY
     }
+    #endif
 
     #if HAPLA_AVX512
     HAPLA_TARGET_AVX512
@@ -1217,7 +1219,7 @@ cdef extern from *:
     #undef HAPLA_RIGHT_TILE_BODY
 
     #if HAPLA_NEON
-    // Widened ARM64 NEON (l0 += 20, 10 V-regs) handles default L = 20 in one single pass
+    // Widened ARM64 NEON (l0 += 30, 15 V-regs) handles up to L = 30 in one single pass
     #define HAPLA_LN_LD0 ((void)0)
     #define HAPLA_LN_LD1 float64x2_t q0 = vld1q_f64(qi + 0)
     #define HAPLA_LN_LD2 HAPLA_LN_LD1; float64x2_t q1 = vld1q_f64(qi + 2)
@@ -1229,6 +1231,11 @@ cdef extern from *:
     #define HAPLA_LN_LD8 HAPLA_LN_LD7; float64x2_t q7 = vld1q_f64(qi + 14)
     #define HAPLA_LN_LD9 HAPLA_LN_LD8; float64x2_t q8 = vld1q_f64(qi + 16)
     #define HAPLA_LN_LD10 HAPLA_LN_LD9; float64x2_t q9 = vld1q_f64(qi + 18)
+    #define HAPLA_LN_LD11 HAPLA_LN_LD10; float64x2_t q10 = vld1q_f64(qi + 20)
+    #define HAPLA_LN_LD12 HAPLA_LN_LD11; float64x2_t q11 = vld1q_f64(qi + 22)
+    #define HAPLA_LN_LD13 HAPLA_LN_LD12; float64x2_t q12 = vld1q_f64(qi + 24)
+    #define HAPLA_LN_LD14 HAPLA_LN_LD13; float64x2_t q13 = vld1q_f64(qi + 26)
+    #define HAPLA_LN_LD15 HAPLA_LN_LD14; float64x2_t q14 = vld1q_f64(qi + 28)
 
     #define HAPLA_LN_AD0(p_) ((void)0)
     #define HAPLA_LN_AD1(p_) vst1q_f64((p_) + 0, vaddq_f64(vld1q_f64((p_) + 0), q0))
@@ -1241,6 +1248,11 @@ cdef extern from *:
     #define HAPLA_LN_AD8(p_) HAPLA_LN_AD7(p_); vst1q_f64((p_) + 14, vaddq_f64(vld1q_f64((p_) + 14), q7))
     #define HAPLA_LN_AD9(p_) HAPLA_LN_AD8(p_); vst1q_f64((p_) + 16, vaddq_f64(vld1q_f64((p_) + 16), q8))
     #define HAPLA_LN_AD10(p_) HAPLA_LN_AD9(p_); vst1q_f64((p_) + 18, vaddq_f64(vld1q_f64((p_) + 18), q9))
+    #define HAPLA_LN_AD11(p_) HAPLA_LN_AD10(p_); vst1q_f64((p_) + 20, vaddq_f64(vld1q_f64((p_) + 20), q10))
+    #define HAPLA_LN_AD12(p_) HAPLA_LN_AD11(p_); vst1q_f64((p_) + 22, vaddq_f64(vld1q_f64((p_) + 22), q11))
+    #define HAPLA_LN_AD13(p_) HAPLA_LN_AD12(p_); vst1q_f64((p_) + 24, vaddq_f64(vld1q_f64((p_) + 24), q12))
+    #define HAPLA_LN_AD14(p_) HAPLA_LN_AD13(p_); vst1q_f64((p_) + 26, vaddq_f64(vld1q_f64((p_) + 26), q13))
+    #define HAPLA_LN_AD15(p_) HAPLA_LN_AD14(p_); vst1q_f64((p_) + 28, vaddq_f64(vld1q_f64((p_) + 28), q14))
 
     #define HAPLA_LN_STEP(P, NV, ADD_T) do { double *p_ = (P); HAPLA_LN_AD##NV(p_); ADD_T; } while (0)
 
@@ -1310,17 +1322,22 @@ cdef extern from *:
         double *M1 = miss4 ? (miss4 + 1 * L) : NULL;
         double *M2 = miss4 ? (miss4 + 2 * L) : NULL;
         double *M3 = miss4 ? (miss4 + 3 * L) : NULL;
-        for (int64_t l0 = 0; l0 < L; l0 += 20) {
-            int64_t n = (L - l0 > 20) ? 20 : (L - l0);
+        for (int64_t l0 = 0; l0 < L; l0 += 30) {
+            int64_t n = (L - l0 > 30) ? 30 : (L - l0);
             int64_t nv = n >> 1, rem = n & 1;
             double *B0 = A0 + l0, *B1 = A1 + l0, *B2 = A2 + l0, *B3 = A3 + l0;
             double *m0p = M0 ? (M0 + l0) : NULL, *m1p = M1 ? (M1 + l0) : NULL;
             double *m2p = M2 ? (M2 + l0) : NULL, *m3p = M3 ? (M3 + l0) : NULL;
             switch (nv) {
-                case 10:
-                    if (!has_miss) { HAPLA_LN_LOOP_C(10, (void)0, (void)0); }
-                    else { HAPLA_LN_LOOP_M(10, (void)0, (void)0); }
+                case 15:
+                    if (!has_miss) { HAPLA_LN_LOOP_C(15, (void)0, (void)0); }
+                    else { HAPLA_LN_LOOP_M(15, (void)0, (void)0); }
                     break;
+                case 14: HAPLA_LN_DISP(14, 28); break;
+                case 13: HAPLA_LN_DISP(13, 26); break;
+                case 12: HAPLA_LN_DISP(12, 24); break;
+                case 11: HAPLA_LN_DISP(11, 22); break;
+                case 10: HAPLA_LN_DISP(10, 20); break;
                 case 9: HAPLA_LN_DISP(9, 18); break;
                 case 8: HAPLA_LN_DISP(8, 16); break;
                 case 7: HAPLA_LN_DISP(7, 14); break;
@@ -1402,6 +1419,11 @@ cdef extern from *:
     #undef HAPLA_LN_LD8
     #undef HAPLA_LN_LD9
     #undef HAPLA_LN_LD10
+    #undef HAPLA_LN_LD11
+    #undef HAPLA_LN_LD12
+    #undef HAPLA_LN_LD13
+    #undef HAPLA_LN_LD14
+    #undef HAPLA_LN_LD15
     #undef HAPLA_LN_AD0
     #undef HAPLA_LN_AD1
     #undef HAPLA_LN_AD2
@@ -1413,6 +1435,11 @@ cdef extern from *:
     #undef HAPLA_LN_AD8
     #undef HAPLA_LN_AD9
     #undef HAPLA_LN_AD10
+    #undef HAPLA_LN_AD11
+    #undef HAPLA_LN_AD12
+    #undef HAPLA_LN_AD13
+    #undef HAPLA_LN_AD14
+    #undef HAPLA_LN_AD15
     #undef HAPLA_LN_STEP
     #undef HAPLA_LN_LOOP_C
     #undef HAPLA_LN_LOOP_M
@@ -1429,6 +1456,11 @@ cdef extern from *:
     #define HAPLA_RN_LD8 HAPLA_RN_LD7; float64x2_t a7 = vld1q_f64(qi + 14)
     #define HAPLA_RN_LD9 HAPLA_RN_LD8; float64x2_t a8 = vld1q_f64(qi + 16)
     #define HAPLA_RN_LD10 HAPLA_RN_LD9; float64x2_t a9 = vld1q_f64(qi + 18)
+    #define HAPLA_RN_LD11 HAPLA_RN_LD10; float64x2_t a10 = vld1q_f64(qi + 20)
+    #define HAPLA_RN_LD12 HAPLA_RN_LD11; float64x2_t a11 = vld1q_f64(qi + 22)
+    #define HAPLA_RN_LD13 HAPLA_RN_LD12; float64x2_t a12 = vld1q_f64(qi + 24)
+    #define HAPLA_RN_LD14 HAPLA_RN_LD13; float64x2_t a13 = vld1q_f64(qi + 26)
+    #define HAPLA_RN_LD15 HAPLA_RN_LD14; float64x2_t a14 = vld1q_f64(qi + 28)
 
     #define HAPLA_RN_AD0 ((void)0)
     #define HAPLA_RN_AD1 a0 = vaddq_f64(a0, vaddq_f64(vld1q_f64(r_ + 0), vld1q_f64(s_ + 0)))
@@ -1441,6 +1473,11 @@ cdef extern from *:
     #define HAPLA_RN_AD8 HAPLA_RN_AD7; a7 = vaddq_f64(a7, vaddq_f64(vld1q_f64(r_ + 14), vld1q_f64(s_ + 14)))
     #define HAPLA_RN_AD9 HAPLA_RN_AD8; a8 = vaddq_f64(a8, vaddq_f64(vld1q_f64(r_ + 16), vld1q_f64(s_ + 16)))
     #define HAPLA_RN_AD10 HAPLA_RN_AD9; a9 = vaddq_f64(a9, vaddq_f64(vld1q_f64(r_ + 18), vld1q_f64(s_ + 18)))
+    #define HAPLA_RN_AD11 HAPLA_RN_AD10; a10 = vaddq_f64(a10, vaddq_f64(vld1q_f64(r_ + 20), vld1q_f64(s_ + 20)))
+    #define HAPLA_RN_AD12 HAPLA_RN_AD11; a11 = vaddq_f64(a11, vaddq_f64(vld1q_f64(r_ + 22), vld1q_f64(s_ + 22)))
+    #define HAPLA_RN_AD13 HAPLA_RN_AD12; a12 = vaddq_f64(a12, vaddq_f64(vld1q_f64(r_ + 24), vld1q_f64(s_ + 24)))
+    #define HAPLA_RN_AD14 HAPLA_RN_AD13; a13 = vaddq_f64(a13, vaddq_f64(vld1q_f64(r_ + 26), vld1q_f64(s_ + 26)))
+    #define HAPLA_RN_AD15 HAPLA_RN_AD14; a14 = vaddq_f64(a14, vaddq_f64(vld1q_f64(r_ + 28), vld1q_f64(s_ + 28)))
 
     #define HAPLA_RN_ST0 ((void)0)
     #define HAPLA_RN_ST1 vst1q_f64(qi + 0, a0)
@@ -1453,13 +1490,18 @@ cdef extern from *:
     #define HAPLA_RN_ST8 HAPLA_RN_ST7; vst1q_f64(qi + 14, a7)
     #define HAPLA_RN_ST9 HAPLA_RN_ST8; vst1q_f64(qi + 16, a8)
     #define HAPLA_RN_ST10 HAPLA_RN_ST9; vst1q_f64(qi + 18, a9)
+    #define HAPLA_RN_ST11 HAPLA_RN_ST10; vst1q_f64(qi + 20, a10)
+    #define HAPLA_RN_ST12 HAPLA_RN_ST11; vst1q_f64(qi + 22, a11)
+    #define HAPLA_RN_ST13 HAPLA_RN_ST12; vst1q_f64(qi + 24, a12)
+    #define HAPLA_RN_ST14 HAPLA_RN_ST13; vst1q_f64(qi + 26, a13)
+    #define HAPLA_RN_ST15 HAPLA_RN_ST14; vst1q_f64(qi + 28, a14)
 
-    #define HAPLA_RN_LOOP_C(NV, T_LD, T_AD, T_ST) do { \
+    #define HAPLA_RN_LOOP_C_N(NV, T_LD, T_AD, T_ST, NW_EXPR) do { \
         for (int64_t i = i0; i < i1; ++i) { \
             double * HAPLA_RESTRICT qi = Q + i * L + l0; \
             int64_t h = 2 * i; \
             HAPLA_RN_LD##NV; T_LD; \
-            for (int t = 0; t < nw; ++t) { \
+            for (int t = 0; t < (NW_EXPR); ++t) { \
                 const double *r_ = Aw[t] + (int64_t)zw[t][h] * L + l0; \
                 const double *s_ = Aw[t] + (int64_t)zw[t][h + 1] * L + l0; \
                 HAPLA_RN_AD##NV; T_AD; \
@@ -1468,12 +1510,17 @@ cdef extern from *:
         } \
     } while (0)
 
-    #define HAPLA_RN_LOOP_M(NV, T_LD, T_AD, T_ST) do { \
+    #define HAPLA_RN_LOOP_C(NV, T_LD, T_AD, T_ST) do { \
+        if (nw == 8) { HAPLA_RN_LOOP_C_N(NV, T_LD, T_AD, T_ST, 8); } \
+        else { HAPLA_RN_LOOP_C_N(NV, T_LD, T_AD, T_ST, nw); } \
+    } while (0)
+
+    #define HAPLA_RN_LOOP_M_N(NV, T_LD, T_AD, T_ST, NW_EXPR) do { \
         for (int64_t i = i0; i < i1; ++i) { \
             double * HAPLA_RESTRICT qi = Q + i * L + l0; \
             int64_t h = 2 * i; \
             HAPLA_RN_LD##NV; T_LD; \
-            for (int t = 0; t < nw; ++t) { \
+            for (int t = 0; t < (NW_EXPR); ++t) { \
                 uint8_t zr = zw[t][h], zs = zw[t][h + 1]; \
                 const double *r_ = (zr != 255) ? (Aw[t] + (int64_t)zr * L + l0) : (mw[t] + l0); \
                 const double *s_ = (zs != 255) ? (Aw[t] + (int64_t)zs * L + l0) : (mw[t] + l0); \
@@ -1481,6 +1528,11 @@ cdef extern from *:
             } \
             HAPLA_RN_ST##NV; T_ST; \
         } \
+    } while (0)
+
+    #define HAPLA_RN_LOOP_M(NV, T_LD, T_AD, T_ST) do { \
+        if (nw == 8) { HAPLA_RN_LOOP_M_N(NV, T_LD, T_AD, T_ST, 8); } \
+        else { HAPLA_RN_LOOP_M_N(NV, T_LD, T_AD, T_ST, nw); } \
     } while (0)
 
     #define HAPLA_RN_DISP(NV, OFF) do { \
@@ -1504,14 +1556,19 @@ cdef extern from *:
         int64_t L,
         int has_miss
     ) {
-        for (int64_t l0 = 0; l0 < L; l0 += 20) {
-            int64_t n = (L - l0 > 20) ? 20 : (L - l0);
+        for (int64_t l0 = 0; l0 < L; l0 += 30) {
+            int64_t n = (L - l0 > 30) ? 30 : (L - l0);
             int64_t nv = n >> 1, rem = n & 1;
             switch (nv) {
-                case 10:
-                    if (!has_miss) { HAPLA_RN_LOOP_C(10, (void)0, (void)0, (void)0); }
-                    else { HAPLA_RN_LOOP_M(10, (void)0, (void)0, (void)0); }
+                case 15:
+                    if (!has_miss) { HAPLA_RN_LOOP_C(15, (void)0, (void)0, (void)0); }
+                    else { HAPLA_RN_LOOP_M(15, (void)0, (void)0, (void)0); }
                     break;
+                case 14: HAPLA_RN_DISP(14, 28); break;
+                case 13: HAPLA_RN_DISP(13, 26); break;
+                case 12: HAPLA_RN_DISP(12, 24); break;
+                case 11: HAPLA_RN_DISP(11, 22); break;
+                case 10: HAPLA_RN_DISP(10, 20); break;
                 case 9: HAPLA_RN_DISP(9, 18); break;
                 case 8: HAPLA_RN_DISP(8, 16); break;
                 case 7: HAPLA_RN_DISP(7, 14); break;
@@ -1542,6 +1599,11 @@ cdef extern from *:
     #undef HAPLA_RN_LD8
     #undef HAPLA_RN_LD9
     #undef HAPLA_RN_LD10
+    #undef HAPLA_RN_LD11
+    #undef HAPLA_RN_LD12
+    #undef HAPLA_RN_LD13
+    #undef HAPLA_RN_LD14
+    #undef HAPLA_RN_LD15
     #undef HAPLA_RN_AD0
     #undef HAPLA_RN_AD1
     #undef HAPLA_RN_AD2
@@ -1553,6 +1615,11 @@ cdef extern from *:
     #undef HAPLA_RN_AD8
     #undef HAPLA_RN_AD9
     #undef HAPLA_RN_AD10
+    #undef HAPLA_RN_AD11
+    #undef HAPLA_RN_AD12
+    #undef HAPLA_RN_AD13
+    #undef HAPLA_RN_AD14
+    #undef HAPLA_RN_AD15
     #undef HAPLA_RN_ST0
     #undef HAPLA_RN_ST1
     #undef HAPLA_RN_ST2
@@ -1564,6 +1631,13 @@ cdef extern from *:
     #undef HAPLA_RN_ST8
     #undef HAPLA_RN_ST9
     #undef HAPLA_RN_ST10
+    #undef HAPLA_RN_ST11
+    #undef HAPLA_RN_ST12
+    #undef HAPLA_RN_ST13
+    #undef HAPLA_RN_ST14
+    #undef HAPLA_RN_ST15
+    #undef HAPLA_RN_LOOP_C_N
+    #undef HAPLA_RN_LOOP_M_N
     #undef HAPLA_RN_LOOP_C
     #undef HAPLA_RN_LOOP_M
     #undef HAPLA_RN_DISP
@@ -4148,12 +4222,62 @@ cdef int _frequency_var(
     f64* out,
 ) noexcept nogil:
     cdef:
-        u64[255] hom
-        u64[255] het
-        u64[255] one
-        Py_ssize_t i, k, r, s, full = 0, partial = 0
-        u64 cnt_k
+        u64[256] cnt0
+        u64[256] cnt1
+        u64[256] hom
+        u64[256] het
+        u64[256] one
+        Py_ssize_t i, N2, k, r, s, r1, s1, full = 0, partial = 0
+        u64 cnt_k, hom_k, het_k
         f64 q, x
+    memset(&cnt0[0], 0, 256 * sizeof(u64))
+    memset(&cnt1[0], 0, 256 * sizeof(u64))
+    memset(&hom[0], 0, 256 * sizeof(u64))
+    N2 = N & ~1
+    for i in range(0, N2, 2):
+        r, s = z[2 * i], z[2 * i + 1]
+        r1, s1 = z[2 * i + 2], z[2 * i + 3]
+        cnt0[r] += 1
+        cnt1[s] += 1
+        hom[r] += (r == s)
+        cnt0[r1] += 1
+        cnt1[s1] += 1
+        hom[r1] += (r1 == s1)
+    if N2 < N:
+        r, s = z[2 * N2], z[2 * N2 + 1]
+        cnt0[r] += 1
+        cnt1[s] += 1
+        hom[r] += (r == s)
+    for k in range(256):
+        cnt0[k] += cnt1[k]
+    if cnt0[255] == 0:
+        for k in range(K, 255):
+            if cnt0[k]:
+                return 1
+        obs[0] = 2 * N
+        if levels != NULL:
+            levels[0] = 0
+        if obs[0]:
+            for k in range(K):
+                cnt_k = cnt0[k]
+                hom_k = hom[k]
+                het_k = cnt_k - 2 * hom_k
+                if levels != NULL:
+                    levels[0] += cnt_k != 0
+                q = <f64>cnt_k / obs[0]
+                p[k] = q
+                x = 1.0 - 2.0 * q
+                out[k] = (
+                    4 * hom_k * (1.0 - q) * (1.0 - q)
+                    + het_k * x * x
+                    + 4 * (N - hom_k - het_k) * q * q
+                )
+        else:
+            for k in range(K):
+                p[k] = 0.0
+                out[k] = 0.0
+        return 0
+    # Slow path when missing entries (255) are present
     memset(&hom[0], 0, K * sizeof(u64))
     memset(&het[0], 0, K * sizeof(u64))
     memset(&one[0], 0, K * sizeof(u64))
@@ -4340,7 +4464,7 @@ cpdef void leftProduct(
     bint check = True,
 ):
     cdef:
-        Py_ssize_t W = Z.shape[0], N = Q.shape[0], L = Q.shape[1], Ktot = c[W]
+        Py_ssize_t W = Z.shape[0], N = Q.shape[0], L = Q.shape[1], Ktot
         Py_ssize_t w, wb, ngrp, l, i0, i1, strip, npart, part, k
         int nt, nt_max, s2 = 1 if scale2 else 0, tid, bad = 0, grp_bad
         int isa = 2 if hapla_has_avx512() else (1 if hapla_has_avx2_fma() else 0)
@@ -4356,7 +4480,10 @@ cpdef void leftProduct(
         f64* miss_ptr = NULL
         const i64* obs_ptr = NULL
 
-    if Z.shape[1] != 2 * N or c.shape[0] != W + 1 or c[0] != 0 or Ktot < 0:
+    if Z.shape[1] != 2 * N or c.shape[0] != W + 1 or c[0] != 0:
+        raise ValueError("Left product dimensions differ")
+    Ktot = c[W]
+    if Ktot < 0:
         raise ValueError("Left product dimensions differ")
     if (
         p.shape[0] < Ktot
@@ -4383,9 +4510,7 @@ cpdef void leftProduct(
             if bad:
                 raise ValueError("Observed assignment is outside its window's cluster range")
         return
-    nt_max = omp.omp_get_max_threads()
-    if nt_max < 1:
-        nt_max = 1
+    nt_max = hapla_clamp_threads(0)
     nt = <int>max(<Py_ssize_t>1, min(W, <Py_ssize_t>nt_max))
     if obs is not None:
         obs_ptr = &obs[0]
@@ -4395,14 +4520,9 @@ cpdef void leftProduct(
 
     ngrp = (W + 3) // 4
 
-    # Sample-parallel fallback when window groups cannot saturate available cores
-    if (
-        nt_max > 1
-        and ngrp < nt_max
-        and N >= 2048
-        and Ktot * L * 8 <= 4 * 1024 * 1024
-    ):
-        npart = min(<Py_ssize_t>nt_max, N // 1024)
+    # Fixed-partition sample-parallel path for very narrow cache-resident window blocks
+    if W < 12 and N >= 2048 and Ktot * L * 8 <= 256 * 1024:
+        npart = min(<Py_ssize_t>16, N // 1024)
         if npart * (Ktot + (W if obs_ptr != NULL else 0)) * L * 8 > 32 * 1024 * 1024:
             npart = max(
                 <Py_ssize_t>1,
@@ -4423,7 +4543,9 @@ cpdef void leftProduct(
             A_parts = np.zeros((npart, Ktot, L), dtype=np.float64)
             if obs_ptr != NULL:
                 miss_parts = np.zeros((npart, W, L), dtype=np.float64)
-            for part in prange(npart, nogil=True, schedule="static", num_threads=<int>npart):
+            for part in prange(
+                npart, nogil=True, schedule="static", num_threads=<int>min(npart, <Py_ssize_t>nt_max)
+            ):
                 i0 = (part * N) // npart
                 i1 = ((part + 1) * N) // npart
                 w = 0
@@ -4946,6 +5068,8 @@ def gram(
         raise ValueError("Invalid Gram matrix output dimensions")
     if obs is not None and obs.shape[0] != W:
         raise ValueError("Invalid Gram observed-count dimensions")
+    if (M_acc is None) != (P2_acc is None):
+        raise ValueError("M_acc and P2_acc must be provided together")
     if M_acc is not None and M_acc.shape[0] != N:
         raise ValueError("Invalid Gram accumulator dimensions")
     if P2_acc is not None and P2_acc.shape[0] < 1:
@@ -5023,9 +5147,9 @@ def gram(
             for t in range(Wc):
                 P2 += p2[comp_w[t]]
 
-        # Keep scratch <= 32 MiB and uint8 lane accumulators <= 128
+        # Keep scratch <= 32 MiB and uint8 lane accumulators <= 240 (< 255)
         Bmax = min(
-            <Py_ssize_t>(2048 if isa >= 2 else (1024 if isa >= 1 else 512)),
+            <Py_ssize_t>(3840 if isa >= 2 else (1920 if isa >= 1 else 960)),
             max(<Py_ssize_t>64, (<Py_ssize_t>(32 * 1024 * 1024) // (2 * N)) & ~63),
         )
         Hbuf = np.empty(N * 2 * min(Wc, Bmax), dtype=np.uint8)
@@ -5059,7 +5183,7 @@ def gram(
                 P2 += p2[inc_w[t]]
 
         Binc = min(
-            <Py_ssize_t>(2048 if isa >= 2 else (1024 if isa >= 1 else 512)),
+            <Py_ssize_t>(3840 if isa >= 2 else (1920 if isa >= 1 else 960)),
             max(<Py_ssize_t>64, (<Py_ssize_t>(32 * 1024 * 1024) // (10 * N)) & ~63),
         )
         B = min(Wi, Binc)

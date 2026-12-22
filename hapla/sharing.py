@@ -74,6 +74,23 @@ def cache(path, dtype, shape):
     return np.memmap(path, mode="w+", dtype=dtype, shape=shape)
 
 
+### Reuse per-thread sums and indices, switching to hash tables for large cohorts
+def scratch(N, batch, nt):
+    nt = min(nt, batch)
+    width = N if N <= 65536 else 0
+    if width:
+        nt = min(nt, max(1, (32 * 1024**2) // (12 * width)))
+    if nt <= 1:
+        return None
+    return [
+        np.zeros((nt, width)),
+        np.empty((nt, width), np.uint32),
+        np.empty(0, np.uint32),
+        np.empty(0),
+        np.empty(batch, np.int64),
+    ]
+
+
 ### Cache sparse chromosome profiles
 def paint(path, count, x, left, right, bins=1, threads=0):
     N = len(count) // 2
@@ -101,32 +118,7 @@ def paint(path, count, x, left, right, bins=1, threads=0):
     work_buf = np.empty(
         (max(1, min(256, nt_cap)), W_x + 3 * (W_x // 16) + 3 * (W_x // 128)), np.float64
     )
-    if N > 65536:
-        nt_c = min(nt_cap, 128)
-        c_scratch = (
-            [
-                np.empty((nt_c, 0), np.float64),
-                np.empty((0, 0), np.uint32),
-                np.empty(0, np.uint32),
-                np.empty(0, np.float64),
-                np.empty(128, np.int64),
-            ]
-            if nt_c > 1
-            else None
-        )
-    else:
-        nt_c = min(nt_cap, 128, max(1, (32 * 1024**2) // (12 * max(N, 1))))
-        c_scratch = (
-            [
-                np.zeros((nt_c, N), np.float64),
-                np.empty((nt_c, N), np.uint32),
-                np.empty(0, np.uint32),
-                np.empty(0, np.float64),
-                np.empty(128, np.int64),
-            ]
-            if nt_c > 1
-            else None
-        )
+    work = scratch(N, 128, nt_cap)
     with (path / "columns").open("wb") as cols, (path / "values").open("wb") as vals:
         for slot in range(bins):
             first, last = slot * chunk, min((slot + 1) * chunk, N)
@@ -172,7 +164,7 @@ def paint(path, count, x, left, right, bins=1, threads=0):
                     seen,
                     hit,
                     beg,
-                    c_scratch,
+                    work,
                     threads,
                 )
                 col_buf[:n].tofile(cols)
@@ -212,42 +204,17 @@ def profiles(data, cov, path, *, root=False, transpose=True, threads=0):
     col, val = np.empty(n, np.uint32), np.empty(n)
     sums, hit = np.zeros(N), np.empty(N, np.uint32)
     nt_cap = cy.maxThreads() if threads <= 0 else min(threads, cy.maxThreads())
-    if N > 65536:
-        nt_m = min(nt_cap, chunk)
-        m_scratch = (
-            [
-                np.empty((nt_m, 0), np.float64),
-                np.empty((0, 0), np.uint32),
-                np.empty(0, np.uint32),
-                np.empty(0, np.float64),
-                np.empty(chunk, np.int64),
-            ]
-            if len(data) > 1 and nt_m > 1 and chunk >= 4
-            else None
-        )
-    else:
-        nt_m = min(nt_cap, chunk, max(1, (32 * 1024**2) // (12 * max(N, 1))))
-        m_scratch = (
-            [
-                np.zeros((nt_m, N), np.float64),
-                np.empty((nt_m, N), np.uint32),
-                np.empty(0, np.uint32),
-                np.empty(0, np.float64),
-                np.empty(chunk, np.int64),
-            ]
-            if len(data) > 1 and nt_m > 1 and chunk >= 4
-            else None
-        )
+    work = scratch(N, chunk, nt_cap) if len(data) > 1 and chunk >= 4 else None
     with (path / "columns").open("wb") as cols, (path / "values").open("wb") as vals:
         for beg in range(0, N, chunk):
             end = min(beg + chunk, N)
             n = cy.combine(
-                data, cov, beg, row[: end - beg + 1], col, val, sums, hit, root, m_scratch, threads
+                data, cov, beg, row[: end - beg + 1], col, val, sums, hit, root, work, threads
             )
             col[:n].tofile(cols)
             val[:n].tofile(vals)
             rows[beg + 1 : end + 1] = rows[beg] + row[1 : end - beg + 1]
-    del m_scratch
+    del work
     n = int(rows[-1])
     col = np.memmap(path / "columns", mode="r", dtype=np.uint32, shape=(n,))
     val = np.memmap(path / "values", mode="r", dtype=np.float64, shape=(n,))
@@ -402,6 +369,7 @@ def grm(path, data, mean, ss, tile=None, threads=1):
     scale = (N - 1) / ss
     nnz = len(col)
     c_val = float(np.dot(mean, mean))
+    nt_cap = cy.maxThreads() if threads <= 0 else min(threads, cy.maxThreads())
 
     # Sparse-sparse lower triangle when Y is sparse and centering is well-conditioned
     if N > 0 and nnz <= 0.2 * N * N and ss >= 1e-5 * N * c_val:
@@ -410,13 +378,29 @@ def grm(path, data, mean, ss, tile=None, threads=1):
         r_vec = cy.rowDots(ptr, col, val, mean, threads)
         s_tile = min(N, max(1, min(256, 32 * 1024**2 // (4 * max(N, 1)))) if tile is None else tile)
         buf = np.empty(s_tile * N, dtype=np.float32)
+        nt_g = max(1, min(s_tile, nt_cap))
+        j_blk = min(N, max(4096, (64 * 1024**2) // (nt_g * 8)))
+        acc = np.zeros((nt_g, j_blk), dtype=np.float64)
         if len(data) == 2:
             tptr, tcol, tval = data[1]
             with Path(path).open("wb") as dst:
                 for beg in range(0, N, s_tile):
                     end = min(beg + s_tile, N)
                     n = cy.sparseGramBlock(
-                        ptr, col, val, tptr, tcol, tval, r_vec, c_val, scale, beg, end, buf, threads
+                        ptr,
+                        col,
+                        val,
+                        tptr,
+                        tcol,
+                        tval,
+                        r_vec,
+                        c_val,
+                        scale,
+                        beg,
+                        end,
+                        buf,
+                        threads,
+                        acc,
                     )
                     buf[:n].astype("<f4", copy=False).tofile(dst)
         elif 12 * nnz <= 256 * 1024**2:
@@ -428,7 +412,20 @@ def grm(path, data, mean, ss, tile=None, threads=1):
                 for beg in range(0, N, s_tile):
                     end = min(beg + s_tile, N)
                     n = cy.sparseGramBlock(
-                        ptr, col, val, tptr, tcol, tval, r_vec, c_val, scale, beg, end, buf, threads
+                        ptr,
+                        col,
+                        val,
+                        tptr,
+                        tcol,
+                        tval,
+                        r_vec,
+                        c_val,
+                        scale,
+                        beg,
+                        end,
+                        buf,
+                        threads,
+                        acc,
                     )
                     buf[:n].astype("<f4", copy=False).tofile(dst)
         else:
@@ -456,6 +453,7 @@ def grm(path, data, mean, ss, tile=None, threads=1):
                                 end,
                                 buf,
                                 threads,
+                                acc,
                             )
                             buf[:n].astype("<f4", copy=False).tofile(dst)
                 finally:
@@ -467,7 +465,7 @@ def grm(path, data, mean, ss, tile=None, threads=1):
     tile = min(N, tile)
     ld_row = N + (8 if N >= 512 and N % 512 == 0 else 0)
     neg = np.ascontiguousarray(0.0 - mean, dtype=np.float64)
-    use_par = threads > 1
+    use_par = nt_cap > 1
     buf = np.empty(tile * N, dtype=np.float32)
 
     # Expand the centered matrix once when it fits comfortably in 128 MiB

@@ -41,7 +41,7 @@ def _probeLinkFlags(compiler):
         shlex.split(sysconfig.get_config_var("CFLAGS") or ""),
     )
     out = []
-    have_arch = False
+    have_arch = bool(seen)
     have_sysroot = "-isysroot" in exe or "-isysroot" in extra
     have_min = any(t.startswith("-mmacosx-version-min") for t in (*exe, *extra))
     for toks in srcs:
@@ -129,8 +129,15 @@ def _hasLibomp(inc, lib):
 
 
 ### Locate HTSlib through its prefix, Conda/Python env, pkg-config, or standard paths
-def htsFlags():
-    system = {"/usr/lib", "/usr/lib64", "/lib", "/lib64"}
+def htsFlags(ld_env=""):
+    system = {
+        "/usr/lib",
+        "/usr/lib64",
+        "/lib",
+        "/lib64",
+        "/usr/lib/x86_64-linux-gnu",
+        "/usr/lib/aarch64-linux-gnu",
+    }
 
     def fromPrefix(prefix):
         if not prefix:
@@ -149,7 +156,7 @@ def htsFlags():
         else:
             return None
         ld = [f"-L{lib}"]
-        if str(lib) not in system:
+        if str(lib) not in system and not _hasRpath(ld_env, lib):
             ld.append(f"-Wl,-rpath,{lib}")
         ld.append("-lhts")
         return [f"-I{root}/include"], ld
@@ -159,6 +166,7 @@ def htsFlags():
         found = fromPrefix(explicit)
         if found is not None:
             return found
+        raise RuntimeError(f"HTSLIB_PREFIX does not provide htslib/vcf.h and libhts: {explicit}")
     else:
         for prefix in dict.fromkeys(
             (os.environ.get("PREFIX"), sys.prefix, sys.base_prefix, os.environ.get("CONDA_PREFIX"))
@@ -179,7 +187,10 @@ def htsFlags():
             rpaths = [
                 f"-Wl,-rpath,{os.path.abspath(v[2:])}"
                 for v in ld
-                if v.startswith("-L") and v[2:] and os.path.abspath(v[2:]) not in system
+                if v.startswith("-L")
+                and v[2:]
+                and os.path.abspath(v[2:]) not in system
+                and not _hasRpath(ld_env, os.path.abspath(v[2:]))
             ]
             return cc, ld + rpaths
         for prefix in ("/opt/homebrew", "/usr/local", "/usr"):
@@ -230,12 +241,18 @@ class BuildExt(build_ext):
                 "static int probe(const void *p) {\n"
                 "    __m512i a = _mm512_loadu_si512(p);\n"
                 "    __mmask64 m = _mm512_cmpneq_epu8_mask(a, _mm512_set1_epi8(1));\n"
+                "    __m512i z = _mm512_maskz_loadu_epi8(m, p);\n"
+                "    __m128i z16 = _mm_maskz_loadu_epi8((__mmask16)m, p);\n"
                 "    __m512d d = _mm512_loadu_pd((const double *)p);\n"
                 "    d = _mm512_mask3_fmadd_pd(d, d, d, (__mmask8)m);\n"
                 "    __m256d h = _mm512_extractf64x4_pd(d, 1);\n"
                 "    __mmask8 v = _mm256_cmple_epu32_mask(\n"
                 "        _mm256_loadu_si256((const __m256i *)p), _mm256_set1_epi32(7));\n"
-                "    return (int)(m & 1U) + (int)v +\n"
+                "    unsigned rmax = _mm512_reduce_max_epu32(z);\n"
+                "    unsigned long long rmin = _mm512_reduce_min_epu64(a);\n"
+                "    double dmax = _mm512_reduce_max_pd(d);\n"
+                "    return (int)(m & 1U) + (int)v + (int)(rmax & 1U) + (int)(rmin & 1ULL) +\n"
+                "        _mm_cvtsi128_si32(z16) + (dmax > 0.0) +\n"
                 "        (_mm_cvtsd_f64(_mm256_castpd256_pd128(h)) > 0);\n"
                 "}\n"
                 "int main(int argc, char **argv) { return probe(argv[0]) + argc; }\n"
@@ -264,10 +281,15 @@ class BuildExt(build_ext):
                 if not _compilerProbe(self.compiler, cc, code=vpop_code):
                     macros.append(("HAPLA_NO_AVX512_POPCNT", "1"))
 
+        ld_env = " ".join(
+            (
+                os.environ.get("LDSHARED") or sysconfig.get_config_var("LDSHARED") or "",
+                os.environ.get("LDFLAGS") or "",
+            )
+        )
         if sys.platform == "darwin" and _definesMacro(self.compiler, "__clang__"):
             omp_code = "#include <omp.h>\nint main(void) { return omp_get_max_threads(); }\n"
             apple = _definesMacro(self.compiler, "__apple_build_version__")
-            ld_env = _envFlags("LDFLAGS", "LDSHARED")
             explicit = os.environ.get("LIBOMP_PREFIX")
             if (
                 not explicit
@@ -372,7 +394,7 @@ class BuildExt(build_ext):
         else:
             omp_cc, omp_ld = ["-fopenmp"], ["-fopenmp"]
 
-        hts_cc, hts_ld = htsFlags()
+        hts_cc, hts_ld = htsFlags(" ".join((ld_env, *omp_ld)))
         for ext in self.extensions:
             name = ext.name.rsplit(".", 1)[-1]
             cargs, largs = cc.copy(), ld.copy()

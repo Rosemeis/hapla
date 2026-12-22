@@ -345,9 +345,15 @@ def alsStep(Y, V, p_vec, k_vec, c_vec, Q, P=None, weights=None, write_p=True):
 
 
 ### Alternating least square (ALS) for initializing Q and P
-def factorALS(U, S, V, p_vec, k_vec, c_vec, iter, tole, rng, weights=None, return_p=True):
+def factorALS(
+    U, S, V, p_vec, k_vec, c_vec, iter, tole, rng, weights=None, return_p=True, inplace=False
+):
     M, K = U.shape[0], len(S) + 1
-    Y = np.ascontiguousarray(U * S, dtype=np.float32)
+    if inplace and U.dtype == np.float32 and U.flags.c_contiguous and U.flags.writeable:
+        U *= S.astype(np.float32, copy=False)
+        Y = U
+    else:
+        Y = np.ascontiguousarray(U * S, dtype=np.float32)
     V32 = np.ascontiguousarray(V, dtype=np.float32)
     p32 = np.ascontiguousarray(p_vec, dtype=np.float32)
     w32 = None if weights is None else np.ascontiguousarray(weights, dtype=np.float32)

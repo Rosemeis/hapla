@@ -245,6 +245,7 @@ def _loadPath(item):
 
 ### Select ancestry copies globally and publish all chromosome outputs together
 def main(args):
+    paths, lai, support, bcf = checkArgs(args)
     configureThreads(args.threads, blas=1)
     import numpy as np
 
@@ -252,7 +253,6 @@ def main(args):
     from hapla.vcf_cy import BcfThreadPool, buildCopyMap, deconvWeights, writePathFile
 
     blasThreads(1)
-    paths, lai, support, bcf = checkArgs(args)
     start = perf_counter()
     printHeader("deconv", args)
     meta = []

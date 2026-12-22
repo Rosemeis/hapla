@@ -5,6 +5,7 @@ __author__ = "Jonas Meisner"
 from concurrent.futures import ThreadPoolExecutor
 from hashlib import file_digest, sha256
 from pathlib import Path
+from threading import Lock
 
 
 ### Hash multiple files within the thread budget (main thread shares the work)
@@ -13,13 +14,43 @@ def _hashMany(paths, threads=1):
     workers = min(n, max(1, int(threads)))
     if workers <= 1:
         return [fileHash(p) for p in paths]
-    main_start = n - n // workers
-    with ThreadPoolExecutor(max_workers=workers - 1) as pool:
-        futs = [pool.submit(fileHash, p) for p in paths[:main_start]]
+
+    def _size(i):
         try:
-            tail = [fileHash(p) for p in paths[main_start:]]
-            return [f.result() for f in futs] + tail
+            return Path(paths[i]).stat().st_size
+        except OSError:
+            return 0
+
+    order = sorted(range(n), key=_size, reverse=True)
+    out = [None] * n
+    pos, stop = 0, False
+    lock = Lock()
+
+    def _worker():
+        nonlocal pos, stop
+        while True:
+            with lock:
+                if stop or pos >= n:
+                    return
+                idx = order[pos]
+                pos += 1
+            try:
+                out[idx] = fileHash(paths[idx])
+            except BaseException:
+                with lock:
+                    stop = True
+                raise
+
+    with ThreadPoolExecutor(max_workers=workers - 1) as pool:
+        futs = [pool.submit(_worker) for _ in range(workers - 1)]
+        try:
+            _worker()
+            for fut in futs:
+                fut.result()
+            return out
         except BaseException:
+            with lock:
+                stop = True
             for fut in futs:
                 fut.cancel()
             raise

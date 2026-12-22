@@ -148,6 +148,7 @@ def subspace(data, p, a, L, chunk, power, rng, *, check=True):
 def pca(data, p, K, chunk, power, seed, v=None, *, check=True):
     import numpy as np
 
+    from hapla import admix_cy
     from hapla import struct_cy as cy
 
     a = scale(p)
@@ -172,7 +173,7 @@ def pca(data, p, K, chunk, power, seed, v=None, *, check=True):
     for Z, c, s, obs in blocks(data, chunk):
         A = buf[: c[-1]]
         cy.leftProduct(Z, c, p[s], a[s], Q, sums, A, obs, check=False)
-        T += A.T @ A
+        T += admix_cy.gramCol(A) if A.shape[1] <= 64 else A.T @ A
     vals, R = np.linalg.eigh(T)
     vals, R = vals[::-1], R[:, ::-1]
     tol = np.finfo(float).eps * max(M, N) * energy
@@ -335,11 +336,6 @@ def main(args):
     if args.hsm_groups is not None and args.hsm_groups >= len(ids):
         raise ValueError("Sharing groups must be between one and samples minus one")
     M = int(k.sum(dtype=np.int64))
-    levels = np.empty(len(k), np.uint8) if args.grm or hsm else None
-    v = np.empty(M, dtype=np.float64) if args.pca is not None else None
-    data, p = readData(
-        paths, k, sizes, len(ids), freq=args.grm or args.pca is not None, levels=levels, var=v
-    )
     keys = (
         featureKeys(paths, k, sizes, threads=args.threads)
         if args.loadings or args.projection
@@ -347,6 +343,11 @@ def main(args):
     )
     if args.projection:
         checkModel(args.projection, keys, threads=args.threads)
+    levels = np.empty(len(k), np.uint8) if args.grm or hsm else None
+    v = np.empty(M, dtype=np.float64) if args.pca is not None else None
+    data, p = readData(
+        paths, k, sizes, len(ids), freq=args.grm or args.pca is not None, levels=levels, var=v
+    )
     if v is not None and not np.any(v > 0):
         raise ValueError("Population structure requires positive empirical dosage variation")
     stats = dict(

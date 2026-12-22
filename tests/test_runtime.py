@@ -70,19 +70,14 @@ class OutputTests(TemporaryTests):
                 self.assertIn(res.stderr.strip(), log)
         self.assertEqual(*payloads)
 
-    def test_cli_double_dash_prefix_and_commit_rollback_resilience(self):
-        from hapla.runtime import commitOutputs, stageOutputs
+    def test_command_names_and_double_dash_prefix(self):
+        self.assertIn("{cluster,predict,struct,admix,local,deconv,eval}", command("--help").stdout)
+        self.assertIn(f"v{hapla.__version__}", command("--", "local", "--version").stdout)
+        self.assertIn("usage: hapla local", command("--", "local").stdout)
+        self.assertIn("invalid choice", command("--", "--version", success=False).stderr)
 
-        # Leading "--" before a subcommand must work across Python 3.11+, without
-        # treating "-- --version" as an option, and removed fatash alias must fail
-        res = command("--", "local", "--version")
-        self.assertIn(f"v{hapla.__version__}", res.stdout)
-        res_h = command("--", "local")
-        self.assertIn("usage: hapla local", res_h.stdout)
-        res_d = command("--", "--version", success=False)
-        self.assertIn("invalid choice", res_d.stderr)
-        res_f = command("fatash", "--version", success=False)
-        self.assertIn("invalid choice", res_f.stderr)
+    def test_output_conflicts_and_rollback(self):
+        from hapla.runtime import commitOutputs, stageOutputs
 
         # Path traversal through a nonexistent parent must not bypass conflict or regular checks
         inp = self.root / "input.vcf"
@@ -144,7 +139,7 @@ import json
 import os
 import sys
 from hapla.main import main
-sys.argv = "hapla local --threads 3 --clusters a --qfile q --pfile p --min-length 0".split()
+sys.argv = "hapla local --threads 3 --clusters a --qfile q --pfile p --min-length 1".split()
 try:
     main()
 except SystemExit as err:
@@ -189,8 +184,8 @@ print(json.dumps([
             check=True,
             timeout=30,
         )
-        self.assertEqual(json.loads(res.stdout), [3, 3, 0, 1, ["1"] * 11, False])
-        self.assertIn("Window length bounds", res.stderr)
+        self.assertEqual(json.loads(res.stdout.splitlines()[-1]), [3, 3, 0, 1, ["1"] * 11, False])
+        self.assertIn("bca file doesn't exist", res.stderr)
         self.assertNotIn("OMP:", res.stderr)
         self.assertNotIn("KMP:", res.stderr)
 
@@ -313,6 +308,66 @@ print(json.dumps([ctypes.CDLL(admix_cy.__file__).omp_get_max_threads(),
         # Two submitted batches and one producer batch may be retained
         self.assertLessEqual(peak, 3)
         self.assertEqual(output, list(range(100)))
+
+    def test_thread_cap_overflow_and_check_args_order(self):
+        from hapla.runtime import MAX_THREADS, configureThreads, threadPlan
+
+        with self.assertRaises(ValueError):
+            configureThreads(MAX_THREADS + 1)
+        with self.assertRaises(ValueError):
+            threadPlan(MAX_THREADS + 1, 4)
+
+        # Excessive --threads and integer-overflow flags must fail cleanly with code 2
+        for argv in (
+            ("local", "--threads", "2147483648", "--clusters", "a", "--qfile", "q", "--pfile", "p"),
+            (
+                "deconv",
+                "--threads",
+                "2147483648",
+                "--clusters",
+                "a",
+                "--path-filelist",
+                "p",
+                "--K",
+                "2",
+            ),
+            ("struct", "--threads", "2147483648", "--clusters", "a", "--pca", "1"),
+            ("cluster", "--threads", "2147483648", "--bcf", "a", "--size", "8"),
+        ):
+            res = command(*argv, success=False)
+            self.assertEqual(res.returncode, 2)
+            self.assertIn("error:", res.stderr)
+            self.assertNotIn("Traceback", res.stderr)
+
+        # Invalid arguments in local and deconv must reject before mutating OMP_NUM_THREADS
+        for cmd_str in (
+            "hapla local --threads 3 --clusters a --qfile q --pfile p --min-length 0",
+            "hapla deconv --threads 3 --clusters a --path-filelist p --K 0",
+        ):
+            code = (
+                "import os, sys\n"
+                "from hapla.main import main\n"
+                f"sys.argv = {cmd_str!r}.split()\n"
+                "try:\n"
+                "    main()\n"
+                "except SystemExit as err:\n"
+                "    assert err.code == 2\n"
+                "print(os.environ.get('OMP_NUM_THREADS', ''))\n"
+            )
+            env = dict(
+                os.environ,
+                PYTHONPATH=str(Path(hapla.__file__).resolve().parent.parent),
+                OMP_NUM_THREADS="7",
+            )
+            res = subprocess.run(
+                [sys.executable, "-c", code],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=True,
+                timeout=30,
+            )
+            self.assertEqual(res.stdout.strip(), "7")
 
 
 if __name__ == "__main__":

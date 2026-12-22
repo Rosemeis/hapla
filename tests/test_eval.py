@@ -333,3 +333,110 @@ class EvaluationPipeline(TemporaryTests):
             np.testing.assert_array_equal(R_big[:, idx], 0.0)
             self.assertFalse(np.any(np.signbit(R_big[idx, :])))
             self.assertFalse(np.any(np.signbit(R_big[:, idx])))
+
+        # gramAccum(mirror=True) must mirror upper triangle even on empty W=0
+        S_empty = np.array([[1.0, 2.0], [0.0, 3.0]])
+        eval_cy.gramAccum(np.zeros((0, 4), np.uint8), np.zeros(1, np.int64), S_empty, mirror=True)
+        self.assertEqual(S_empty[1, 0], 2.0)
+
+        # evalPatterns must reject empty pat_m_off and use zero-residual status 2 when n_obs == K
+        with self.assertRaises(ValueError):
+            eval_cy.evalPatterns(
+                [(np.zeros((1, 4), np.uint8), np.array([0, 2], np.int64))],
+                np.eye(2),
+                np.zeros(0, np.int64),
+                np.zeros(0, np.uint32),
+                np.zeros(0, np.uint8),
+                np.zeros(1, np.int64),
+                np.zeros(0, np.int32),
+                np.zeros(0, np.int64),
+                np.zeros((2, 2)),
+                np.zeros((2, 2)),
+                np.zeros((2, 2)),
+                np.zeros((2, 2)),
+                np.zeros(2),
+            )
+        st_eq, _, _ = eval_cy.evalPatterns(
+            [(np.array([[0, 1, 1, 0]], np.uint8), np.array([0, 2], np.int64))],
+            np.eye(2),
+            np.array([0, 0], np.int64),
+            np.zeros(0, np.uint32),
+            np.zeros(0, np.uint8),
+            np.array([0, 1], np.int64),
+            np.array([0], np.int32),
+            np.array([0], np.int64),
+            np.zeros((2, 2)),
+            np.zeros((2, 2)),
+            np.zeros((2, 2)),
+            np.zeros((2, 2)),
+            np.zeros(2),
+        )
+        self.assertEqual(int(st_eq[0]), 2)
+
+        # writeMatrix must format large finite floats (|val| >= 1e26) without raising OSError
+        huge = np.array([[1e26, -1e30], [1e300, -1e300]], dtype=np.float64)
+        huge_path = self.root / "huge.txt"
+        with open(huge_path, "wb") as dst:
+            writeMatrix(dst.fileno(), huge)
+        lines = huge_path.read_text(encoding="ascii").splitlines()
+        self.assertEqual(len(lines), 2)
+        for row_s, row_v in zip(lines, huge):
+            self.assertEqual(row_s, " ".join(f"{v:.4f}" for v in row_v))
+
+    def test_eval_windows_handles_omp_thread_limit_below_num_threads(self):
+        import os
+        import subprocess
+        import sys
+        from pathlib import Path
+
+        import hapla
+
+        code = (
+            "import numpy as np\n"
+            "from hapla import eval_cy\n"
+            "rng = np.random.default_rng(7)\n"
+            "W, N, R = 64, 512, 8\n"
+            "Z = rng.integers(0, 4, (W, 2 * N), dtype=np.uint8)\n"
+            "c = np.arange(0, (W + 1) * 4, 4, dtype=np.int64)\n"
+            "U = rng.standard_normal((N, R))\n"
+            "U, _ = np.linalg.qr(U)\n"
+            "U = np.ascontiguousarray(U, dtype=np.float64)\n"
+            "idx = np.arange(W, dtype=np.int64)\n"
+            "B = np.zeros((N, R))\n"
+            "A = np.zeros((R, R))\n"
+            "v = np.zeros(N)\n"
+            "eval_cy.evalWindows(Z, c, idx, U, v, None, B, A)\n"
+            "print(f'{v.sum():.10f} {B.sum():.10f} {A.sum():.10f}')\n"
+        )
+        py_path = str(Path(hapla.__file__).resolve().parent.parent)
+        env1 = {
+            **os.environ,
+            "PYTHONPATH": py_path,
+            "OMP_NUM_THREADS": "1",
+            "OMP_THREAD_LIMIT": "1",
+        }
+        env2 = {
+            **os.environ,
+            "PYTHONPATH": py_path,
+            "OMP_NUM_THREADS": "8",
+            "OMP_THREAD_LIMIT": "2",
+        }
+        r1 = subprocess.run(
+            [sys.executable, "-c", code],
+            env=env1,
+            check=True,
+            text=True,
+            capture_output=True,
+            timeout=60,
+        )
+        r2 = subprocess.run(
+            [sys.executable, "-c", code],
+            env=env2,
+            check=True,
+            text=True,
+            capture_output=True,
+            timeout=60,
+        )
+        a1 = [float(x) for x in r1.stdout.strip().split()]
+        a2 = [float(x) for x in r2.stdout.strip().split()]
+        np.testing.assert_allclose(a2, a1, rtol=1e-10, atol=1e-10)

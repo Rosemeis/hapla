@@ -133,13 +133,13 @@ def main(args):
     if args.subsampling < 2:
         raise ValueError("Please select a valid subsampling factor!")
     resolveOutput(args.out)
+
+    # Configure numerical pools before importing kernels
+    configureThreads(args.threads, blas=1)
     printHeader("admix", args)
     p_out = f"{args.out}.proj" if args.projection is not None else f"{args.out}"
     f_out = f"{p_out}.K{args.K}.s{args.seed}"
     start = time()
-
-    # Configure numerical pools before importing kernels
-    configureThreads(args.threads, blas=1)
 
     from math import ceil
 
@@ -206,6 +206,7 @@ def main(args):
     del z_tmp
 
     # Give every cluster window one unit of total SNP weight
+    W_clusters = int(f_vec[-1])
     weights = None
     snp_count = 0
     if snp_vcf is not None:
@@ -265,7 +266,7 @@ def main(args):
     del obs, miss_rows
     c_vec = c_tmp * args.K
 
-    print(f"Data size: {N:,} samples, {W:,} windows, {M_clusters:,} clusters", flush=True)
+    print(f"Data size: {N:,} samples, {W_clusters:,} windows, {M_clusters:,} clusters", flush=True)
     printMissing(n_miss, W * 2 * N)
     print("\nInitialization:", flush=True)
 
@@ -395,6 +396,7 @@ def main(args):
             rng,
             None if init_weights is None else init_weights[: len(U)],
             return_p=W_s == W,
+            inplace=W_s == W,
         )
         if U_r is not None:
             Y = np.empty((M, len(S)), dtype=np.float32)
@@ -426,7 +428,7 @@ def main(args):
 
     stats = dict(
         samples=N,
-        windows=W,
+        windows=W_clusters,
         clusters=int(M_clusters),
         K=args.K,
         threads=args.threads,

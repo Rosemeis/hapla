@@ -36,6 +36,10 @@ cdef extern from *:
     #include <stdlib.h>
     #include <string.h>
 
+    #define HAPLA_ANY_MISS8(a0_, b0_, a1_, b1_, a2_, b2_, a3_, b3_) \
+        (((a0_) == 255) | ((b0_) == 255) | ((a1_) == 255) | ((b1_) == 255) \
+         | ((a2_) == 255) | ((b2_) == 255) | ((a3_) == 255) | ((b3_) == 255))
+
     static inline HAPLA_ALWAYS_INLINE double hapla_cap_f64(double v, double cap) {
         return v > cap ? cap : v;
     }
@@ -818,6 +822,7 @@ cdef extern from *:
         }
         if (n == 2) {
             double v = 0.5 * (1.0 + x[0] - x[stride]);
+            if (!isfinite(v)) v = 0.5;
             if (v < lo) v = lo;
             if (v > 1.0 - lo) v = 1.0 - lo;
             x[0] = v;
@@ -832,8 +837,14 @@ cdef extern from *:
         }
         double sum = 0.0;
         for (ptrdiff_t j = 0; j < n; ++j) {
+            const double xj = x[j * stride];
+            if (!isfinite(xj)) {
+                const double inv = 1.0 / (double)n;
+                for (ptrdiff_t t = 0; t < n; ++t) x[t * stride] = inv;
+                return;
+            }
             act[j] = 1;
-            sum += x[j * stride] - lo;
+            sum += xj - lo;
         }
         ptrdiff_t cnt = n;
         double theta = 0.0;
@@ -915,39 +926,6 @@ cdef extern from *:
             if (!isfinite(b[c])) return 0;
         }
         return 1;
-    }
-
-    // Store reciprocal 1/U[j,j] on diagonal so solves and triangular inverse need zero divisions
-    static inline int hapla_chol_upper(int n, double *A, int ld) {
-        for (int j = 0; j < n; ++j) {
-            double *uj = A + (ptrdiff_t)j * ld;
-            if (!(uj[j] > 0.0)) return 0;
-            const double il = 1.0 / sqrt(uj[j]);
-            uj[j] = il;
-            for (int k = j + 1; k < n; ++k) uj[k] *= il;
-            for (int i = j + 1; i < n; ++i) {
-                double *ai = A + (ptrdiff_t)i * ld;
-                const double u = uj[i];
-                HAPLA_OMP_SIMD(omp simd)
-                for (int k = i; k < n; ++k) ai[k] -= u * uj[k];
-            }
-        }
-        return 1;
-    }
-
-    static inline void hapla_chol_solve(int n, const double *U, int ld, double *b) {
-        for (int i = 0; i < n; ++i) {
-            const double *ui = U + (ptrdiff_t)i * ld;
-            const double y = (b[i] *= ui[i]);
-            HAPLA_OMP_SIMD(omp simd)
-            for (int k = i + 1; k < n; ++k) b[k] -= ui[k] * y;
-        }
-        for (int i = n - 1; i >= 0; --i) {
-            const double *ui = U + (ptrdiff_t)i * ld;
-            double acc = 0.0;
-            for (int k = i + 1; k < n; ++k) acc += ui[k] * b[k];
-            b[i] = (b[i] - acc) * ui[i];
-        }
     }
 
     // Pack symmetric outer product v * v' into upper triangle (kp = K*(K+1)/2)
@@ -1194,19 +1172,19 @@ cdef extern from *:
     }
 
     // Exact K-variable lower-bounded and box-constrained QP solvers (compiled for base, AVX2, AVX-512)
+    // Store reciprocal 1/U[j,j] on diagonal so solves and triangular inverse need zero divisions
     // Returns bitmask: bit 0 = KKT reached with active residuals in r[], bit 1 = valid Cholesky in A
-    #define HAPLA_DEFINE_SOLVE_P_SET(SFX, FN_ATTR, INL_ATTR, DOT_FN)                         \
+    #define HAPLA_DEFINE_SOLVE_P_SET(SFX, FN_ATTR, INL_ATTR, DOT_FN, AXPY1_FN)               \
     INL_ATTR static inline int hapla_chol_upper_##SFX(int n, double *__restrict A, int ld) { \
         for (int j = 0; j < n; ++j) {                                                        \
             double *__restrict uj = A + (ptrdiff_t)j * ld;                                   \
-            if (!(uj[j] > 0.0)) return 0;                                                    \
+            if (!(uj[j] > 0.0 && isfinite(uj[j]))) return 0;                                 \
             const double il = 1.0 / sqrt(uj[j]);                                             \
             uj[j] = il;                                                                      \
             for (int k = j + 1; k < n; ++k) uj[k] *= il;                                     \
             for (int i = j + 1; i < n; ++i) {                                                \
                 double *__restrict ai = A + (ptrdiff_t)i * ld;                               \
-                const double u = uj[i];                                                      \
-                for (int k = i; k < n; ++k) ai[k] -= u * uj[k];                              \
+                AXPY1_FN(ai + i, uj + i, -uj[i], n - i);                                     \
             }                                                                                \
         }                                                                                    \
         return 1;                                                                            \
@@ -1216,11 +1194,11 @@ cdef extern from *:
         for (int i = 0; i < n; ++i) {                                                        \
             const double *__restrict ui = U + (ptrdiff_t)i * ld;                             \
             const double y = (b[i] *= ui[i]);                                                \
-            for (int k = i + 1; k < n; ++k) b[k] -= ui[k] * y;                               \
+            if (i + 1 < n) AXPY1_FN(b + i + 1, ui + i + 1, -y, n - i - 1);                   \
         }                                                                                    \
         for (int i = n - 1; i >= 0; --i) {                                                   \
             const double *__restrict ui = U + (ptrdiff_t)i * ld;                             \
-            const double acc = DOT_FN(ui + i + 1, b + i + 1, n - i - 1);                     \
+            const double acc = (i + 1 < n) ? DOT_FN(ui + i + 1, b + i + 1, n - i - 1) : 0.0; \
             b[i] = (b[i] - acc) * ui[i];                                                     \
         }                                                                                    \
     }                                                                                        \
@@ -1251,11 +1229,17 @@ cdef extern from *:
                 for (int i = 0; i < K; ++i) {                                                \
                     if (state[i] != 0) { s0 -= h0[i] * d[i]; s1 -= h1[i] * d[i]; }           \
                 }                                                                            \
-                const double det = h0[i0] * h1[i1] - h0[i1] * h0[i1];                        \
+                const double h00 = h0[i0], h01 = h0[i1], h11 = h1[i1];                       \
+                const double sc = fmax(h00, h11);                                            \
+                if (!(sc > 0.0 && isfinite(sc))) goto fallback_box;                          \
+                const double isc = 1.0 / sc;                                                 \
+                const double a00 = h00 * isc, a01 = h01 * isc, a11 = h11 * isc;              \
+                const double det = a00 * a11 - a01 * a01;                                    \
                 if (!(det > 0.0)) goto fallback_box;                                         \
                 const double idet = 1.0 / det;                                               \
-                d[i0] = (h1[i1] * s0 - h0[i1] * s1) * idet;                                  \
-                d[i1] = (h0[i0] * s1 - h0[i1] * s0) * idet;                                  \
+                const double t0 = s0 * isc, t1 = s1 * isc;                                   \
+                d[i0] = (a11 * t0 - a01 * t1) * idet;                                        \
+                d[i1] = (a00 * t1 - a01 * t0) * idet;                                        \
             } else if (nf > 2) {                                                             \
                 if (nf == K) {                                                               \
                     for (int a = 0; a < K; ++a) {                                            \
@@ -1283,6 +1267,7 @@ cdef extern from *:
             for (int i = 0; i < K; ++i) {                                                    \
                 int ns = 0;                                                                  \
                 if (state[i] == 0) {                                                         \
+                    if (!isfinite(d[i])) goto fallback_box;                                  \
                     if (d[i] < lo[i] - 1e-13) ns = -1;                                       \
                     else if (d[i] > hi[i] + 1e-13) ns = 1;                                   \
                     if (ns != 0) kkt = 0;                                                    \
@@ -1372,11 +1357,17 @@ cdef extern from *:
             tr += H[k * K + k];                                                              \
         }                                                                                    \
         const double mtol = 1e-11 * (gmax + tr / (double)K + 1.0);                           \
+        uint64_t m_prev1 = 0, m_prev2 = 0;                                                   \
         for (int it = 0; it < 10; ++it) {                                                    \
             int nf = 0, na = 0;                                                              \
+            uint64_t cur_mask = 0;                                                           \
             for (int k = 0; k < K; ++k) {                                                    \
                 if (state[k] == 0) fc[nf++] = k;                                             \
-                else { ac[na++] = k; d[k] = lo[k]; }                                         \
+                else {                                                                       \
+                    ac[na++] = k;                                                            \
+                    d[k] = lo[k];                                                            \
+                    if (K <= 64) cur_mask |= ((uint64_t)1 << k);                             \
+                }                                                                            \
             }                                                                                \
             if (nf == 1) {                                                                   \
                 const int i0 = fc[0];                                                        \
@@ -1395,11 +1386,16 @@ cdef extern from *:
                     s1 -= h1[aj] * lj;                                                       \
                 }                                                                            \
                 const double h00 = h0[i0], h01 = h0[i1], h11 = h1[i1];                       \
-                const double det = h00 * h11 - h01 * h01;                                    \
+                const double sc = fmax(h00, h11);                                            \
+                if (!(sc > 0.0 && isfinite(sc))) goto fallback_lb;                           \
+                const double isc = 1.0 / sc;                                                 \
+                const double a00 = h00 * isc, a01 = h01 * isc, a11 = h11 * isc;              \
+                const double det = a00 * a11 - a01 * a01;                                    \
                 if (!(det > 0.0)) goto fallback_lb;                                          \
                 const double idet = 1.0 / det;                                               \
-                d[i0] = (h11 * s0 - h01 * s1) * idet;                                        \
-                d[i1] = (h00 * s1 - h01 * s0) * idet;                                        \
+                const double t0 = s0 * isc, t1 = s1 * isc;                                   \
+                d[i0] = (a11 * t0 - a01 * t1) * idet;                                        \
+                d[i1] = (a00 * t1 - a01 * t0) * idet;                                        \
             } else if (nf > 2) {                                                             \
                 if (na == 0) {                                                               \
                     for (int a = 0; a < K; ++a) {                                            \
@@ -1424,9 +1420,11 @@ cdef extern from *:
                 for (int a = 0; a < nf; ++a) d[fc[a]] = b[a];                                \
             }                                                                                \
             int kkt = 1;                                                                     \
+            uint64_t next_mask = 0;                                                          \
             for (int k = 0; k < K; ++k) {                                                    \
                 uint8_t ns = state[k];                                                       \
                 if (state[k] == 0) {                                                         \
+                    if (!isfinite(d[k])) goto fallback_lb;                                   \
                     if (d[k] < lo[k] - 1e-13) { ns = 1; kkt = 0; }                           \
                 } else {                                                                     \
                     const double rk = DOT_FN(H + (ptrdiff_t)k * K, d, K) - g[k];             \
@@ -1434,8 +1432,13 @@ cdef extern from *:
                     if (rk < -mtol) { ns = 0; kkt = 0; }                                     \
                 }                                                                            \
                 if (ns != state[k]) state[k] = ns;                                           \
+                if (K <= 64 && ns) next_mask |= ((uint64_t)1 << k);                          \
             }                                                                                \
             if (kkt) return 1 | (nf > 2 ? 2 : 0);                                            \
+            if (K <= 64 && ((it >= 1 && next_mask == m_prev1)                                \
+                    || (it >= 2 && next_mask == m_prev2))) goto fallback_lb;                 \
+            m_prev2 = m_prev1;                                                               \
+            m_prev1 = cur_mask;                                                              \
         }                                                                                    \
     fallback_lb:                                                                             \
         for (int k = 0; k < K; ++k) {                                                        \
@@ -1488,10 +1491,7 @@ cdef extern from *:
                 }                                                                            \
             }                                                                                \
             for (int k = 0; k < K; ++k) {                                                    \
-                double s = -g[k];                                                            \
-                const double *hk = H + (ptrdiff_t)k * K;                                     \
-                for (int l = 0; l < K; ++l) s += hk[l] * d[l];                               \
-                r[k] = s;                                                                    \
+                r[k] = DOT_FN(H + (ptrdiff_t)k * K, d, K) - g[k];                            \
             }                                                                                \
             int rel = -1;                                                                    \
             double worst = mtol;                                                             \
@@ -1550,36 +1550,71 @@ cdef extern from *:
             }                                                                                \
             double h00 = h0[i0], h11 = h1[i1];                                               \
             const double h01 = h0[i1];                                                       \
-            double det = h00 * h11 - h01 * h01;                                              \
-            if (!(det > 1e-30 * h00 * h11)) {                                                \
-                const double bump = 1e-6 * (h00 + h11) + 1e-12;                              \
-                h00 += bump; h11 += bump;                                                    \
-                det = h00 * h11 - h01 * h01;                                                 \
+            const double sc = fmax(h00, h11);                                                \
+            if (sc > 0.0 && isfinite(sc)) {                                                  \
+                const double isc = 1.0 / sc;                                                 \
+                double a00 = h00 * isc, a11 = h11 * isc;                                     \
+                const double a01 = h01 * isc;                                                \
+                double det = a00 * a11 - a01 * a01;                                          \
+                if (!(det > 1e-30 * a00 * a11)) {                                            \
+                    const double bump = 1e-6 * (a00 + a11) + 1e-12;                          \
+                    a00 += bump; a11 += bump;                                                \
+                    det = a00 * a11 - a01 * a01;                                             \
+                }                                                                            \
+                const double idet = 1.0 / det;                                               \
+                const double m00 = (a11 * idet) * isc;                                       \
+                const double m01 = (-a01 * idet) * isc;                                      \
+                const double m11 = (a00 * idet) * isc;                                       \
+                const double t0 = s0 * isc, t1 = s1 * isc;                                   \
+                u0[i0] = (a11 * t0 - a01 * t1) * idet;                                       \
+                u0[i1] = (a00 * t1 - a01 * t0) * idet;                                       \
+                Mc[row_off[i0] + i0] = m00;                                                  \
+                Mc[row_off[i0] + i1] = m01;                                                  \
+                Mc[row_off[i1] + i1] = m11;                                                  \
+                S[i0 * K + i0] += m00; S[i0 * K + i1] += m01;                                \
+                S[i1 * K + i0] += m01; S[i1 * K + i1] += m11;                                \
+            } else {                                                                         \
+                ok = 0;                                                                      \
             }                                                                                \
-            const double idet = 1.0 / det;                                                   \
-            const double m00 = h11 * idet, m01 = -h01 * idet, m11 = h00 * idet;              \
-            u0[i0] = m00 * s0 + m01 * s1;                                                    \
-            u0[i1] = m01 * s0 + m11 * s1;                                                    \
-            Mc[row_off[i0] + i0] = m00;                                                      \
-            Mc[row_off[i0] + i1] = m01;                                                      \
-            Mc[row_off[i1] + i1] = m11;                                                      \
-            S[i0 * K + i0] += m00; S[i0 * K + i1] += m01;                                    \
-            S[i1 * K + i0] += m01; S[i1 * K + i1] += m11;                                    \
         } else if (nf > 2) {                                                                 \
-            int ok_chol = have_chol;                                                         \
+            int use_dc = have_chol != 0;                                                     \
+            int ok_chol = (have_chol & 1) != 0;                                              \
             if (!ok_chol) {                                                                  \
                 double dmax = 0.0;                                                           \
-                for (int a = 0; a < nf; ++a) {                                               \
-                    const int ia = fc[a];                                                    \
-                    const double *ha = Hmat + (ptrdiff_t)ia * K;                             \
-                    double s = g_c[ia];                                                      \
-                    for (int j = 0; j < na; ++j) s -= ha[ac[j]] * lo_c[ac[j]];               \
-                    rhs[a] = s;                                                              \
-                    if (ha[ia] > dmax) dmax = ha[ia];                                        \
-                    for (int col = a; col < nf; ++col) A[a * nf + col] = ha[fc[col]];        \
+                if (na == 0) {                                                               \
+                    for (int a = 0; a < K; ++a) {                                            \
+                        const double *ha = Hmat + (ptrdiff_t)a * K;                          \
+                        if (!use_dc) rhs[a] = g_c[a];                                        \
+                        if (ha[a] > dmax) dmax = ha[a];                                      \
+                        double *aa = A + (ptrdiff_t)a * K;                                   \
+                        for (int col = a; col < K; ++col) aa[col] = ha[col];                 \
+                    }                                                                        \
+                } else {                                                                     \
+                    for (int a = 0; a < nf; ++a) {                                           \
+                        const int ia = fc[a];                                                \
+                        const double *ha = Hmat + (ptrdiff_t)ia * K;                         \
+                        if (!use_dc) {                                                       \
+                            double s = g_c[ia];                                              \
+                            for (int j = 0; j < na; ++j) s -= ha[ac[j]] * lo_c[ac[j]];       \
+                            rhs[a] = s;                                                      \
+                        }                                                                    \
+                        if (ha[ia] > dmax) dmax = ha[ia];                                    \
+                        double *aa = A + (ptrdiff_t)a * nf;                                  \
+                        for (int col = a; col < nf; ++col) aa[col] = ha[fc[col]];            \
+                    }                                                                        \
                 }                                                                            \
                 ok_chol = hapla_chol_upper_##SFX(nf, A, nf);                                 \
                 if (!ok_chol) {                                                              \
+                    if (use_dc) {                                                            \
+                        for (int a = 0; a < nf; ++a) {                                       \
+                            const int ia = fc[a];                                            \
+                            const double *ha = Hmat + (ptrdiff_t)ia * K;                     \
+                            double s = g_c[ia];                                              \
+                            for (int j = 0; j < na; ++j) s -= ha[ac[j]] * lo_c[ac[j]];       \
+                            rhs[a] = s;                                                      \
+                        }                                                                    \
+                        use_dc = 0;                                                          \
+                    }                                                                        \
                     double bump = 1e-6 * dmax + 1e-12;                                       \
                     for (int tries = 0; tries < 5 && !ok_chol; ++tries) {                    \
                         for (int a = 0; a < nf; ++a) {                                       \
@@ -1591,7 +1626,7 @@ cdef extern from *:
                         bump *= 100.0;                                                       \
                     }                                                                        \
                 }                                                                            \
-                if (ok_chol) {                                                               \
+                if (ok_chol && !use_dc) {                                                    \
                     hapla_chol_solve_##SFX(nf, A, nf, rhs);                                  \
                     for (int a = 0; a < nf; ++a) u0[fc[a]] = rhs[a];                         \
                 }                                                                            \
@@ -1605,10 +1640,10 @@ cdef extern from *:
                     for (int m = i + 1; m < nf; ++m) {                                       \
                         const double coef = -rii * A[i * nf + m];                            \
                         const double *__restrict rm = R + (ptrdiff_t)m * nf;                 \
-                        for (int j = m; j < nf; ++j) ri[j] += coef * rm[j];                  \
+                        AXPY1_FN(ri + m, rm + m, coef, nf - m);                              \
                     }                                                                        \
                 }                                                                            \
-                if (have_chol) {                                                             \
+                if (use_dc) {                                                                \
                     for (int i = 0; i < nf; ++i) u0[fc[i]] = dc[fc[i]];                      \
                     for (int i = 0; i < nf; ++i) {                                           \
                         const int fi = fc[i];                                                \
@@ -1648,6 +1683,31 @@ cdef extern from *:
         }                                                                                    \
         valid[c] = (uint8_t)ok;                                                              \
     }                                                                                        \
+    INL_ATTR static inline void hapla_commit_missed_##SFX(                                   \
+            int C, int K, int kp, const int *row_off,                                        \
+            const double *H_w, const double *g_w, const double *lo,                          \
+            const double *d_all, const double *nu,                                           \
+            const uint8_t *st_try, const uint8_t *miss_flag,                                 \
+            uint8_t *state, uint8_t *valid,                                                  \
+            double *M_cache, double *u0_cache, double *S,                                    \
+            int *fc, int *ac, double *Hmat, double *A, double *R, double *rhs) {             \
+        for (int c = 0; c < C; ++c) {                                                        \
+            const uint8_t mf = miss_flag[c];                                                 \
+            if (!mf) continue;                                                               \
+            const double *Hc = H_w + (ptrdiff_t)c * kp;                                      \
+            const double *g_c = g_w + (ptrdiff_t)c * K;                                      \
+            const double *lo_c = lo + (ptrdiff_t)c * K;                                      \
+            const double *dc = d_all + (ptrdiff_t)c * K;                                     \
+            uint8_t *st = state + (ptrdiff_t)c * K;                                          \
+            const uint8_t *stn = st_try + (ptrdiff_t)c * K;                                  \
+            for (int k = 0; k < K; ++k) st[k] = stn[k];                                      \
+            hapla_unpack_sym(Hc, Hmat, K);                                                   \
+            hapla_update_cluster_cache_##SFX(                                                \
+                c, K, kp, row_off, Hmat, g_c, lo_c, dc, nu, mf == 2 ? 2 : 0, st, valid,      \
+                M_cache, u0_cache, S, fc, ac, A, R, rhs                                      \
+            );                                                                               \
+        }                                                                                    \
+    }                                                                                        \
     INL_ATTR static inline double hapla_eval_dual_P_##SFX(                                   \
             int C, int K, int kp, const int *row_off,                                        \
             const double *H_w, const double *g_w, const double *lo,                          \
@@ -1655,6 +1715,7 @@ cdef extern from *:
             int commit, uint8_t *state, uint8_t *valid,                                      \
             double *M_cache, double *u0_cache, double *d_all,                                \
             double *S, double *res, int *n_miss_out,                                         \
+            uint8_t *st_try, uint8_t *miss_flag,                                             \
             int *fc, int *ac, double *Hmat, double *A, double *R,                            \
             double *gc, double *dc, double *rc, double *rhs, uint8_t *st_tmp) {              \
         double val = 0.0;                                                                    \
@@ -1664,6 +1725,7 @@ cdef extern from *:
             const double *lo_c = lo + (ptrdiff_t)c * K;                                      \
             double *d_out = d_all + (ptrdiff_t)c * K;                                        \
             if (!active_c[c]) {                                                              \
+                if (!commit && miss_flag != NULL) miss_flag[c] = 0;                          \
                 if (commit && !valid[c]) {                                                   \
                     double *u0 = u0_cache + (ptrdiff_t)c * K;                                \
                     memset(M_cache + (ptrdiff_t)c * kp, 0, (size_t)kp * sizeof(double));     \
@@ -1747,6 +1809,7 @@ cdef extern from *:
                     }                                                                        \
                 }                                                                            \
                 if (ok) {                                                                    \
+                    if (!commit && miss_flag != NULL) miss_flag[c] = 0;                      \
                     double vc = 0.0;                                                         \
                     for (int a = 0; a < na; ++a) vc += lo_c[ac[a]] * rc[ac[a]];              \
                     for (int k = 0; k < K; ++k) {                                            \
@@ -1766,9 +1829,13 @@ cdef extern from *:
             if (commit) {                                                                    \
                 for (int k = 0; k < K; ++k) st[k] = st_tmp[k];                               \
                 hapla_update_cluster_cache_##SFX(                                            \
-                    c, K, kp, row_off, Hmat, g_c, lo_c, dc, nu, (qpst & 2) != 0, st, valid,  \
-                    M_cache, u0_cache, S, fc, ac, A, R, rhs                                  \
+                    c, K, kp, row_off, Hmat, g_c, lo_c, dc, nu, (qpst & 2) ? 1 : 0, st,      \
+                    valid, M_cache, u0_cache, S, fc, ac, A, R, rhs                           \
                 );                                                                           \
+            } else if (miss_flag != NULL) {                                                  \
+                miss_flag[c] = (qpst & 1) ? 2 : 1;                                           \
+                uint8_t *stn = st_try + (ptrdiff_t)c * K;                                    \
+                for (int k = 0; k < K; ++k) stn[k] = st_tmp[k];                              \
             }                                                                                \
             if (qpst & 1) {                                                                  \
                 double vc = 0.0;                                                             \
@@ -1782,9 +1849,7 @@ cdef extern from *:
             } else {                                                                         \
                 double vc = 0.0;                                                             \
                 for (int k = 0; k < K; ++k) {                                                \
-                    double hk = 0.0;                                                         \
-                    const double *hm = Hmat + (ptrdiff_t)k * K;                              \
-                    for (int l = 0; l < K; ++l) hk += hm[l] * dc[l];                         \
+                    const double hk = DOT_FN(Hmat + (ptrdiff_t)k * K, dc, K);                \
                     vc += dc[k] * (0.5 * hk - gc[k]);                                        \
                     d_out[k] = dc[k];                                                        \
                     res[k] += dc[k];                                                         \
@@ -1813,10 +1878,12 @@ cdef extern from *:
         row_off[0] = 0;                                                                      \
         for (int r = 1; r < K; ++r) row_off[r] = row_off[r - 1] + (K - r);                   \
         uint8_t *state = ws_u8;                                                              \
-        uint8_t *st_tmp = state + (ptrdiff_t)C * K;                                          \
+        uint8_t *st_try = state + (ptrdiff_t)C * K;                                          \
+        uint8_t *st_tmp = st_try + (ptrdiff_t)C * K;                                         \
         uint8_t *valid = st_tmp + K;                                                         \
         uint8_t *active_c = valid + C;                                                       \
-        uint8_t *proj_act = active_c + C;                                                    \
+        uint8_t *miss_flag = active_c + C;                                                   \
+        uint8_t *proj_act = miss_flag + C;                                                    \
         int n_active = 0, last_active = -1;                                                  \
         for (int c = 0; c < C; ++c) {                                                        \
             const int act = obs_c[c] > 0;                                                    \
@@ -1858,7 +1925,38 @@ cdef extern from *:
         double *gs_g = gs_a + C;                                                             \
         double *gs_lo = gs_g + C;                                                            \
         double *gs_d = gs_lo + C;                                                            \
+        const int is_f32 = (f32h & 1) != 0;                                                  \
+        const int folded_c2 = (f32h & 2) != 0;                                               \
         double tr_sum = 0.0, dmax = 0.0;                                                     \
+        if (C == 2 && folded_c2) {                                                           \
+            for (int k = 0; k < K; ++k) tr_sum += H_w[row_off[k] + k];                       \
+            if (is_f32) {                                                                    \
+                for (int k = 0; k < 2 * K; ++k) {                                            \
+                    if (H_w[kp + k] > dmax) dmax = H_w[kp + k];                              \
+                }                                                                            \
+            }                                                                                \
+            const double tau = tr_sum / (double)(2 * K);                                     \
+            const double ridge = (is_f32 ? 1e-5 * dmax : 1e-8 * tau) + 1e-12;                \
+            hapla_unpack_sym(H_w, Hmat, K);                                                  \
+            double gmax = 0.0;                                                               \
+            for (int k = 0; k < K; ++k) {                                                    \
+                Hmat[k * K + k] += 2.0 * ridge;                                              \
+                gc[k] = g_w[k];                                                              \
+                if (fabs(gc[k]) > gmax) gmax = fabs(gc[k]);                                  \
+                lo[k] = PRO_LO - P_w[k];                                                     \
+                hi0[k] = (1.0 - PRO_LO) - P_w[k];                                            \
+            }                                                                                \
+            const double mtol = 1e-11 * (gmax + tau) + 1e-12;                                \
+            hapla_qp_box2_##SFX(K, Hmat, gc, lo, hi0, mtol, dc, qp_st, fc, A, rhs, rc);      \
+            for (int k = 0; k < K; ++k) {                                                    \
+                double p0 = isfinite(dc[k]) ? (P_w[k] + dc[k]) : P_w[k];                     \
+                if (!(p0 >= PRO_LO)) p0 = PRO_LO;                                            \
+                if (p0 > 1.0 - PRO_LO) p0 = 1.0 - PRO_LO;                                    \
+                out[k] = p0;                                                                 \
+                out[K + k] = 1.0 - p0;                                                       \
+            }                                                                                \
+            return;                                                                          \
+        }                                                                                    \
         for (int c = 0; c < C; ++c) {                                                        \
             if (!active_c[c]) continue;                                                      \
             const double *Hc = H_w + (ptrdiff_t)c * kp;                                      \
@@ -1869,7 +1967,7 @@ cdef extern from *:
             }                                                                                \
         }                                                                                    \
         const double tau = tr_sum / (double)(n_active * K);                                  \
-        const double ridge = (f32h ? 1e-5 * dmax : 1e-8 * tau) + 1e-12;                      \
+        const double ridge = (is_f32 ? 1e-5 * dmax : 1e-8 * tau) + 1e-12;                      \
         if (C == 2) {                                                                        \
             for (int t = 0; t < kp; ++t) H_w[t] += H_w[kp + t];                              \
             hapla_unpack_sym(H_w, Hmat, K);                                                  \
@@ -1884,8 +1982,8 @@ cdef extern from *:
             const double mtol = 1e-11 * (gmax + tau) + 1e-12;                                \
             hapla_qp_box2_##SFX(K, Hmat, gc, lo, hi0, mtol, dc, qp_st, fc, A, rhs, rc);      \
             for (int k = 0; k < K; ++k) {                                                    \
-                double p0 = P_w[k] + dc[k];                                                  \
-                if (p0 < PRO_LO) p0 = PRO_LO;                                                \
+                double p0 = isfinite(dc[k]) ? (P_w[k] + dc[k]) : P_w[k];                     \
+                if (!(p0 >= PRO_LO)) p0 = PRO_LO;                                            \
                 if (p0 > 1.0 - PRO_LO) p0 = 1.0 - PRO_LO;                                    \
                 out[k] = p0;                                                                 \
                 out[K + k] = 1.0 - p0;                                                       \
@@ -1905,15 +2003,31 @@ cdef extern from *:
             }                                                                                \
         }                                                                                    \
         for (int k = 0; k < K; ++k) {                                                        \
-            double s = 0.0;                                                                  \
-            for (int c = 0; c < C; ++c) s += P_w[c * K + k] * g_w[c * K + k];                \
-            nu[k] = s;                                                                       \
+            double s = 0.0, sf = 0.0, num = 0.0, den = 0.0, lo_sum = 0.0;                    \
+            for (int c = 0; c < C; ++c) {                                                    \
+                s += P_w[c * K + k] * g_w[c * K + k];                                        \
+                if (active_c[c]) {                                                           \
+                    const double ih = 1.0 / H_w[(ptrdiff_t)c * kp + row_off[k] + k];         \
+                    sf += ih;                                                                \
+                    if (state[c * K + k] == 0) {                                             \
+                        num += g_w[c * K + k] * ih;                                          \
+                        den += ih;                                                           \
+                    } else {                                                                 \
+                        lo_sum += lo[c * K + k];                                             \
+                    }                                                                        \
+                } else {                                                                     \
+                    lo_sum += lo[c * K + k];                                                 \
+                }                                                                            \
+            }                                                                                \
+            const double nu_d = den > 0.0 ? (num + lo_sum) / den : s;                        \
+            nu[k] = isfinite(nu_d) ? nu_d : s;                                               \
+            hi0[k] = sf > 0.0 ? sf : 1e-12;                                                  \
         }                                                                                    \
         memset(S, 0, (size_t)K * (size_t)K * sizeof(double));                                \
         int n_miss = 0;                                                                      \
         double val = hapla_eval_dual_P_##SFX(                                                \
             C, K, kp, row_off, H_w, g_w, lo, active_c, ridge, nu, 1,                         \
-            state, valid, M_cache, u0_cache, d_all, S, res, &n_miss,                         \
+            state, valid, M_cache, u0_cache, d_all, S, res, &n_miss, NULL, NULL,             \
             fc, ac, Hmat, A, R, gc, dc, rc, rhs, st_tmp                                      \
         );                                                                                   \
         double res_max = 0.0;                                                                \
@@ -1935,7 +2049,8 @@ cdef extern from *:
                     S_reg[i * K + j] = v;                                                    \
                     S_reg[j * K + i] = v;                                                    \
                 }                                                                            \
-                const double reg = (S[i * K + i] < 1e-14 * s_scale ? 1e-6 : 1e-13) * s_scale; \
+                const double reg = fmax(                                                     \
+                    1e-13 * s_scale, S[i * K + i] < 1e-12 * hi0[i] ? hi0[i] : 0.0);          \
                 S_reg[i * K + i] += reg;                                                     \
                 dnu[i] = res[i];                                                             \
             }                                                                                \
@@ -1944,7 +2059,8 @@ cdef extern from *:
             } else {                                                                         \
                 for (int i = 0; i < K; ++i) {                                                \
                     for (int j = 0; j < K; ++j) S_reg[i * K + j] = S[i * K + j];             \
-                    const double reg = (S[i * K + i] < 1e-14 * s_scale ? 1e-6 : 1e-13) * s_scale; \
+                    const double reg = fmax(                                                 \
+                        1e-13 * s_scale, S[i * K + i] < 1e-12 * hi0[i] ? hi0[i] : 0.0);      \
                     S_reg[i * K + i] += reg;                                                 \
                     dnu[i] = res[i];                                                         \
                 }                                                                            \
@@ -1956,8 +2072,9 @@ cdef extern from *:
             for (int k = 0; k < K; ++k) nu_try[k] = nu[k] + dnu[k];                          \
             int miss1 = 0;                                                                   \
             double val_try = hapla_eval_dual_P_##SFX(                                        \
-                C, K, kp, row_off, H_w, g_w, lo, active_c, ridge, nu_try, 1,                 \
+                C, K, kp, row_off, H_w, g_w, lo, active_c, ridge, nu_try, 0,                 \
                 state, valid, M_cache, u0_cache, d_all, S, res_try, &miss1,                  \
+                st_try, miss_flag,                                                           \
                 fc, ac, Hmat, A, R, gc, dc, rc, rhs, st_tmp                                  \
             );                                                                               \
             double rmax_try = 0.0;                                                           \
@@ -1972,10 +2089,24 @@ cdef extern from *:
                 for (int k = 0; k < K; ++k) { nu[k] = nu_try[k]; res[k] = res_try[k]; }      \
                 val = val_try;                                                               \
                 res_max = rmax_try;                                                          \
-                if (miss1 == 0 && res_max <= 1e-10) break;                                   \
+                if (res_max <= 1e-11 || (miss1 == 0 && res_max <= 1e-10)) break;             \
+                if (miss1 > 0 && it + 1 < 25) {                                              \
+                    hapla_commit_missed_##SFX(                                               \
+                        C, K, kp, row_off, H_w, g_w, lo, d_all, nu,                          \
+                        st_try, miss_flag, state, valid, M_cache, u0_cache, S,               \
+                        fc, ac, Hmat, A, R, rhs                                              \
+                    );                                                                       \
+                }                                                                            \
                 continue;                                                                    \
             }                                                                                \
             double alpha = 0.5;                                                              \
+            if (isfinite(val_try) && val_try < val) {                                        \
+                const double den = 2.0 * (slope + val - val_try);                            \
+                if (den > 0.0) {                                                             \
+                    const double aq = slope / den;                                           \
+                    if (aq < 0.5) alpha = aq > 1e-5 ? aq : 1e-5;                             \
+                }                                                                            \
+            }                                                                                \
             int accepted = 0;                                                                \
             while (alpha >= 1e-6) {                                                          \
                 for (int k = 0; k < K; ++k) nu_try[k] = nu[k] + alpha * dnu[k];              \
@@ -1983,6 +2114,7 @@ cdef extern from *:
                 val_try = hapla_eval_dual_P_##SFX(                                           \
                     C, K, kp, row_off, H_w, g_w, lo, active_c, ridge, nu_try, 0,             \
                     state, valid, M_cache, u0_cache, d_all, S, res_try, &miss_t,             \
+                    st_try, miss_flag,                                                       \
                     fc, ac, Hmat, A, R, gc, dc, rc, rhs, st_tmp                              \
                 );                                                                           \
                 rmax_try = 0.0;                                                              \
@@ -1994,29 +2126,35 @@ cdef extern from *:
                 if (isfinite(val_try) && isfinite(rmax_try)                                  \
                         && (val_try >= val + 1e-4 * alpha * slope - 1e-13 * fabs(val)        \
                             || rmax_try < 0.5 * res_max)) {                                  \
-                    for (int k = 0; k < K; ++k) nu[k] = nu_try[k];                           \
-                    val = hapla_eval_dual_P_##SFX(                                           \
-                        C, K, kp, row_off, H_w, g_w, lo, active_c, ridge, nu, 1,             \
-                        state, valid, M_cache, u0_cache, d_all, S, res, &miss_t,             \
-                        fc, ac, Hmat, A, R, gc, dc, rc, rhs, st_tmp                          \
-                    );                                                                       \
-                    res_max = 0.0;                                                           \
-                    for (int k = 0; k < K; ++k) {                                            \
-                        const double ar = fabs(res[k]);                                      \
-                        if (!isfinite(ar)) { res_max = INFINITY; break; }                    \
-                        if (ar > res_max) res_max = ar;                                      \
-                    }                                                                        \
-                    if (!isfinite(val)) res_max = INFINITY;                                  \
+                    for (int k = 0; k < K; ++k) { nu[k] = nu_try[k]; res[k] = res_try[k]; }  \
+                    val = val_try;                                                           \
+                    res_max = rmax_try;                                                      \
                     accepted = 1;                                                            \
+                    if (res_max > 1e-11 && miss_t > 0 && it + 1 < 25) {                      \
+                        hapla_commit_missed_##SFX(                                           \
+                            C, K, kp, row_off, H_w, g_w, lo, d_all, nu,                      \
+                            st_try, miss_flag, state, valid, M_cache, u0_cache, S,           \
+                            fc, ac, Hmat, A, R, rhs                                          \
+                        );                                                                   \
+                    }                                                                        \
                     break;                                                                   \
                 }                                                                            \
-                alpha *= 0.5;                                                                \
+                double next_a = 0.5 * alpha;                                                 \
+                if (isfinite(val_try) && val_try < val) {                                    \
+                    const double den = 2.0 * (alpha * slope + val - val_try);                \
+                    if (den > 0.0) {                                                         \
+                        const double aq = (alpha * alpha * slope) / den;                     \
+                        if (aq < next_a) next_a = aq > 0.1 * alpha ? aq : 0.1 * alpha;       \
+                    }                                                                        \
+                }                                                                            \
+                alpha = next_a;                                                              \
             }                                                                                \
             if (!accepted) {                                                                 \
                 int miss_r = 0;                                                              \
                 hapla_eval_dual_P_##SFX(                                                     \
                     C, K, kp, row_off, H_w, g_w, lo, active_c, ridge, nu, 0,                 \
                     state, valid, M_cache, u0_cache, d_all, S, res_try, &miss_r,             \
+                    NULL, NULL,                                                              \
                     fc, ac, Hmat, A, R, gc, dc, rc, rhs, st_tmp                              \
                 );                                                                           \
                 break;                                                                       \
@@ -2126,7 +2264,7 @@ cdef extern from *:
 
     static inline ptrdiff_t hapla_p_ws_u8(int C_max, int K) {
         const ptrdiff_t m = C_max > K ? C_max : K;
-        return (ptrdiff_t)C_max * K + 2 * C_max + K + m + 4;
+        return 2 * (ptrdiff_t)C_max * K + 3 * (ptrdiff_t)C_max + K + m + 4;
     }
 
     static inline ptrdiff_t hapla_q_ws_doubles(int K) {
@@ -2137,12 +2275,16 @@ cdef extern from *:
         return 2 * (ptrdiff_t)K + 2;
     }
 
-    HAPLA_DEFINE_SOLVE_P_SET(base, , , hapla_dot_f64_base)
+    HAPLA_DEFINE_SOLVE_P_SET(base, , , hapla_dot_f64_base, hapla_axpy1_f64)
     #if HAPLA_AVX2_FMA
-    HAPLA_DEFINE_SOLVE_P_SET(avx2, HAPLA_TARGET_AVX2_FMA, HAPLA_TARGET_AVX2_FMA_INL, hapla_dot_f64_avx2)
+    HAPLA_DEFINE_SOLVE_P_SET(
+        avx2, HAPLA_TARGET_AVX2_FMA, HAPLA_TARGET_AVX2_FMA_INL,
+        hapla_dot_f64_avx2, hapla_axpy1_f64_avx2)
     #endif
     #if HAPLA_AVX512
-    HAPLA_DEFINE_SOLVE_P_SET(avx512, HAPLA_TARGET_AVX512, HAPLA_TARGET_AVX512_INL, hapla_dot_f64_avx512)
+    HAPLA_DEFINE_SOLVE_P_SET(
+        avx512, HAPLA_TARGET_AVX512, HAPLA_TARGET_AVX512_INL,
+        hapla_dot_f64_avx512, hapla_axpy1_f64_avx512)
     #endif
     #undef HAPLA_DEFINE_SOLVE_P_SET
 
@@ -2191,8 +2333,9 @@ cdef extern from *:
             const double ag = fabs(g[k]);
             if (ag > gmax) gmax = ag;
         }
-        if (!(tr > 0.0)) {
+        if (!(tr > 0.0) || !isfinite(tr) || !isfinite(gmax)) {
             if (out != q) memcpy(out, q, (size_t)K * sizeof(double));
+            hapla_project_simplex(out, K, 1, PRO_LO, proj_act);
             return;
         }
         const double ridge = (f32h ? 1e-5 * dmax : 1e-8 * (tr / (double)K)) + 1e-12;
@@ -2269,10 +2412,10 @@ cdef extern from *:
                     for (int c = a; c < nf; ++c) A[a * nf + c] = H[ia * K + fr[c]];
                     A[a * nf + a] += ridge;
                 }
-                if (hapla_chol_upper(nf, A, nf)) {
-                    hapla_chol_solve(nf, A, nf, b);
+                if (hapla_chol_upper_base(nf, A, nf)) {
+                    hapla_chol_solve_base(nf, A, nf, b);
                     for (int a = 0; a < nf; ++a) v[a] = 1.0;
-                    hapla_chol_solve(nf, A, nf, v);
+                    hapla_chol_solve_base(nf, A, nf, v);
                     double su = 0.0, sv = 0.0;
                     for (int a = 0; a < nf; ++a) { su += b[a]; sv += v[a]; }
                     nu = (su + sumW) / sv;
@@ -2319,9 +2462,7 @@ cdef extern from *:
                 }
             }
             for (int i = 0; i < K; ++i) {
-                double s = -g[i] + ridge * d[i];
-                for (int k = 0; k < K; ++k) s += H[i * K + k] * d[k];
-                r[i] = s;
+                r[i] = hapla_dot_f64_base(H + (ptrdiff_t)i * K, d, K) - g[i] + ridge * d[i];
             }
             if (nf == 0) {
                 int i_hi = -1, i_lo = -1;
@@ -2350,34 +2491,89 @@ cdef extern from *:
         hapla_project_simplex(out, K, 1, PRO_LO, proj_act);
     }
 
+    // Subnormal-safe single-allele P gradient/Hessian fallback when h < 1e-150
+    HAPLA_NOINLINE
+    static void hapla_acc_P_slow_f64(
+            double *__restrict gc, double *__restrict Hc,
+            const double *__restrict qi, const double *__restrict qo,
+            double h, double mult, double sgn, int KK, int KP) {
+        if (!(h > 0.0)) return;
+        for (int k = 0; k < KK; ++k) {
+            if (qi[k] != 0.0) gc[k] += sgn * hapla_cap_f64(mult * (qi[k] / h), 1e150);
+        }
+        const double r = 1.0 / h;
+        const double b = hapla_cap_f64(mult * r * r, 1e200);
+        hapla_axpy1_f64(Hc, qo, b, KP);
+    }
+
+    HAPLA_NOINLINE
+    static void hapla_acc_P_slow_f32(
+            double *__restrict gc, float *__restrict Fc, float *__restrict diag,
+            const double *__restrict qi, const float *__restrict qo,
+            double h, double mult, double sgn, int KK, int KP) {
+        if (!(h > 0.0)) return;
+        for (int k = 0; k < KK; ++k) {
+            if (qi[k] != 0.0) gc[k] += sgn * hapla_cap_f64(mult * (qi[k] / h), 1e150);
+        }
+        const double r = 1.0 / h;
+        const float b = hapla_cap_f32(mult * r * r, 1e28);
+        hapla_axpy1_f32(Fc, qo, b, KP);
+        if (diag != NULL) {
+            for (int k = 0; k < KK; ++k) {
+                const float qk = (float)qi[k];
+                diag[k] += b * (qk * qk);
+            }
+        }
+    }
+
+    #define HAPLA_SLOW_P_F64(gc_, hc_, qi_, qo_, h_, m_, s_, KK_, KP_) \
+        hapla_acc_P_slow_f64((gc_), (hc_), (qi_), (qo_), (h_), (m_), (s_), (KK_), (KP_))
+    #define HAPLA_SLOW_P_F32(gc_, hc_, qi_, qo_, h_, m_, s_, KK_, KP_) \
+        hapla_acc_P_slow_f32((gc_), (hc_), NULL, (qi_), (qo_), (h_), (m_), (s_), (KK_), (KP_))
+
     // Deduplicated single-window SQP P accumulation (f64 and f32, base + AVX2+FMA)
-    #define HAPLA_ACC_P_PAIR_BODY(H_TYPE, H_DST, CAP, CAST, DOT1, DOT2, AXPY_G1, AXPY_G2, AXPY_H1, AXPY_H2) \
+    #define HAPLA_ACC_P_PAIR_BODY(H_TYPE, H_DST, CAP, CAST, SLOW_P, DOT1, DOT2, AXPY_G1, AXPY_G2, AXPY_H1, AXPY_H2) \
         if (c0 == c1) {                                                                 \
             const double *p0 = p + (ptrdiff_t)c0 * KK;                                  \
             const double h = DOT1(p0, qi, KK);                                          \
             if (want_ll) hapla_log_mul2(&acc, h, h);                                    \
-            const double r = 1.0 / h, a = 2.0 * r;                                      \
-            const H_TYPE b = CAST(hapla_cap_f64(a * r, CAP));                           \
             obs_c[c0] += 2;                                                             \
-            AXPY_G1(g_w + (ptrdiff_t)c0 * KK, qi, a, KK);                               \
-            AXPY_H1((H_DST) + (ptrdiff_t)c0 * KP, qo, b, KP);                           \
+            if (__builtin_expect(h >= 1e-150, 1)) {                                     \
+                const double r = 1.0 / h, a = 2.0 * r;                                  \
+                const H_TYPE b = CAST(hapla_cap_f64(a * r, CAP));                       \
+                AXPY_G1(g_w + (ptrdiff_t)c0 * KK, qi, a, KK);                           \
+                AXPY_H1((H_DST) + (ptrdiff_t)c0 * KP, qo, b, KP);                       \
+            } else {                                                                    \
+                SLOW_P(                                                                 \
+                    g_w + (ptrdiff_t)c0 * KK, (H_DST) + (ptrdiff_t)c0 * KP,             \
+                    qi, qo, h, 2.0, 1.0, KK, KP);                                       \
+            }                                                                           \
         } else {                                                                        \
             const double *p0 = p + (ptrdiff_t)c0 * KK;                                  \
             const double *p1 = p + (ptrdiff_t)c1 * KK;                                  \
             double h0, h1;                                                              \
             DOT2(p0, p1, qi, KK, &h0, &h1);                                             \
             if (want_ll) hapla_log_mul2(&acc, h0, h1);                                  \
-            double r0, r1;                                                              \
-            hapla_inv2(h0, h1, &r0, &r1);                                               \
-            const H_TYPE b0 = CAST(hapla_cap_f64(r0 * r0, CAP));                        \
-            const H_TYPE b1 = CAST(hapla_cap_f64(r1 * r1, CAP));                        \
             obs_c[c0] += 1;                                                             \
             obs_c[c1] += 1;                                                             \
-            AXPY_G2(                                                                    \
-                g_w + (ptrdiff_t)c0 * KK, g_w + (ptrdiff_t)c1 * KK, qi, r0, r1, KK);    \
-            AXPY_H2(                                                                    \
-                (H_DST) + (ptrdiff_t)c0 * KP, (H_DST) + (ptrdiff_t)c1 * KP,             \
-                qo, b0, b1, KP);                                                        \
+            if (__builtin_expect(h0 >= 1e-150 && h1 >= 1e-150, 1)) {                    \
+                double r0, r1;                                                          \
+                hapla_inv2(h0, h1, &r0, &r1);                                           \
+                const H_TYPE b0 = CAST(hapla_cap_f64(r0 * r0, CAP));                    \
+                const H_TYPE b1 = CAST(hapla_cap_f64(r1 * r1, CAP));                    \
+                AXPY_G2(                                                                \
+                    g_w + (ptrdiff_t)c0 * KK, g_w + (ptrdiff_t)c1 * KK, qi, r0, r1, KK); \
+                AXPY_H2(                                                                \
+                    (H_DST) + (ptrdiff_t)c0 * KP, (H_DST) + (ptrdiff_t)c1 * KP,         \
+                    qo, b0, b1, KP);                                                    \
+            } else {                                                                    \
+                SLOW_P(                                                                 \
+                    g_w + (ptrdiff_t)c0 * KK, (H_DST) + (ptrdiff_t)c0 * KP,             \
+                    qi, qo, h0, 1.0, 1.0, KK, KP);                                      \
+                SLOW_P(                                                                 \
+                    g_w + (ptrdiff_t)c1 * KK, (H_DST) + (ptrdiff_t)c1 * KP,             \
+                    qi, qo, h1, 1.0, 1.0, KK, KP);                                      \
+            }                                                                           \
         }
 
     static inline HAPLA_ALWAYS_INLINE void hapla_dot2_f64_base(
@@ -2420,7 +2616,7 @@ cdef extern from *:
                 const uint8_t c0 = z[2 * i], c1 = z[2 * i + 1];                         \
                 const double *qi = Q + i * KK, *qo = q_out + i * KP;                    \
                 HAPLA_ACC_P_PAIR_BODY(                                                  \
-                    double, H_w, 1e200, (double), DOT1, DOT2,                           \
+                    double, H_w, 1e200, (double), HAPLA_SLOW_P_F64, DOT1, DOT2,         \
                     AXPY_G1, AXPY_G2, AXPY_G1, AXPY_G2)                                 \
             }                                                                           \
         } else {                                                                        \
@@ -2429,16 +2625,22 @@ cdef extern from *:
                 const double *qi = Q + i * KK, *qo = q_out + i * KP;                    \
                 if (c0 != 255 && c1 != 255) {                                           \
                     HAPLA_ACC_P_PAIR_BODY(                                              \
-                        double, H_w, 1e200, (double), DOT1, DOT2,                       \
+                        double, H_w, 1e200, (double), HAPLA_SLOW_P_F64, DOT1, DOT2,     \
                         AXPY_G1, AXPY_G2, AXPY_G1, AXPY_G2)                             \
                 } else if (c0 != 255 || c1 != 255) {                                    \
                     const uint8_t cc = (c0 != 255) ? c0 : c1;                           \
                     const double h = DOT1(p + (ptrdiff_t)cc * KK, qi, KK);              \
                     if (want_ll) hapla_log_mul1(&acc, h);                               \
-                    const double r = 1.0 / h, b = hapla_cap_f64(r * r, 1e200);          \
                     obs_c[cc] += 1;                                                     \
-                    AXPY_G1(g_w + (ptrdiff_t)cc * KK, qi, r, KK);                       \
-                    AXPY_G1(H_w + (ptrdiff_t)cc * KP, qo, b, KP);                       \
+                    if (__builtin_expect(h >= 1e-150, 1)) {                             \
+                        const double r = 1.0 / h, b = hapla_cap_f64(r * r, 1e200);      \
+                        AXPY_G1(g_w + (ptrdiff_t)cc * KK, qi, r, KK);                   \
+                        AXPY_G1(H_w + (ptrdiff_t)cc * KP, qo, b, KP);                   \
+                    } else {                                                            \
+                        HAPLA_SLOW_P_F64(                                               \
+                            g_w + (ptrdiff_t)cc * KK, H_w + (ptrdiff_t)cc * KP,         \
+                            qi, qo, h, 1.0, 1.0, KK, KP);                               \
+                    }                                                                   \
                 }                                                                       \
             }                                                                           \
         }                                                                               \
@@ -2458,7 +2660,7 @@ cdef extern from *:
                     const double *qi = Q + i * KK;                                      \
                     const float *qo = q_out + i * KP;                                   \
                     HAPLA_ACC_P_PAIR_BODY(                                              \
-                        float, H_f, 1e28, (float), DOT1, DOT2,                          \
+                        float, H_f, 1e28, (float), HAPLA_SLOW_P_F32, DOT1, DOT2,        \
                         AXPY_G1, AXPY_G2, AXPY_H1, AXPY_H2)                             \
                 }                                                                       \
             } else {                                                                    \
@@ -2468,17 +2670,23 @@ cdef extern from *:
                     const float *qo = q_out + i * KP;                                   \
                     if (c0 != 255 && c1 != 255) {                                       \
                         HAPLA_ACC_P_PAIR_BODY(                                          \
-                            float, H_f, 1e28, (float), DOT1, DOT2,                      \
+                            float, H_f, 1e28, (float), HAPLA_SLOW_P_F32, DOT1, DOT2,    \
                             AXPY_G1, AXPY_G2, AXPY_H1, AXPY_H2)                         \
                     } else if (c0 != 255 || c1 != 255) {                                \
                         const uint8_t cc = (c0 != 255) ? c0 : c1;                       \
                         const double h = DOT1(p + (ptrdiff_t)cc * KK, qi, KK);          \
                         if (want_ll) hapla_log_mul1(&acc, h);                           \
-                        const double r = 1.0 / h;                                       \
-                        const float b = hapla_cap_f32(r * r, 1e28);                     \
                         obs_c[cc] += 1;                                                 \
-                        AXPY_G1(g_w + (ptrdiff_t)cc * KK, qi, r, KK);                   \
-                        AXPY_H1(H_f + (ptrdiff_t)cc * KP, qo, b, KP);                   \
+                        if (__builtin_expect(h >= 1e-150, 1)) {                         \
+                            const double r = 1.0 / h;                                   \
+                            const float b = hapla_cap_f32(r * r, 1e28);                 \
+                            AXPY_G1(g_w + (ptrdiff_t)cc * KK, qi, r, KK);               \
+                            AXPY_H1(H_f + (ptrdiff_t)cc * KP, qo, b, KP);               \
+                        } else {                                                        \
+                            HAPLA_SLOW_P_F32(                                           \
+                                g_w + (ptrdiff_t)cc * KK, H_f + (ptrdiff_t)cc * KP,     \
+                                qi, qo, h, 1.0, 1.0, KK, KP);                           \
+                        }                                                               \
                     }                                                                   \
                 }                                                                       \
             }                                                                           \
@@ -2509,15 +2717,44 @@ cdef extern from *:
             int *__restrict obs_c, ptrdiff_t N, int C, int K, int kp, int missing, int want_ll) {
         switch (K) {
             case 8: { HAPLA_ACC_P_F32_BODY(8, 36, hapla_dot_f64_base, hapla_dot2_f64_base, hapla_axpy1_f64, hapla_axpy2_f64, hapla_axpy1_f32, hapla_axpy2_f32) }
+            case 9: { HAPLA_ACC_P_F32_BODY(9, 45, hapla_dot_f64_base, hapla_dot2_f64_base, hapla_axpy1_f64, hapla_axpy2_f64, hapla_axpy1_f32, hapla_axpy2_f32) }
             case 10: { HAPLA_ACC_P_F32_BODY(10, 55, hapla_dot_f64_base, hapla_dot2_f64_base, hapla_axpy1_f64, hapla_axpy2_f64, hapla_axpy1_f32, hapla_axpy2_f32) }
+            case 11: { HAPLA_ACC_P_F32_BODY(11, 66, hapla_dot_f64_base, hapla_dot2_f64_base, hapla_axpy1_f64, hapla_axpy2_f64, hapla_axpy1_f32, hapla_axpy2_f32) }
             case 12: { HAPLA_ACC_P_F32_BODY(12, 78, hapla_dot_f64_base, hapla_dot2_f64_base, hapla_axpy1_f64, hapla_axpy2_f64, hapla_axpy1_f32, hapla_axpy2_f32) }
+            case 13: { HAPLA_ACC_P_F32_BODY(13, 91, hapla_dot_f64_base, hapla_dot2_f64_base, hapla_axpy1_f64, hapla_axpy2_f64, hapla_axpy1_f32, hapla_axpy2_f32) }
+            case 14: { HAPLA_ACC_P_F32_BODY(14, 105, hapla_dot_f64_base, hapla_dot2_f64_base, hapla_axpy1_f64, hapla_axpy2_f64, hapla_axpy1_f32, hapla_axpy2_f32) }
+            case 15: { HAPLA_ACC_P_F32_BODY(15, 120, hapla_dot_f64_base, hapla_dot2_f64_base, hapla_axpy1_f64, hapla_axpy2_f64, hapla_axpy1_f32, hapla_axpy2_f32) }
             case 16: { HAPLA_ACC_P_F32_BODY(16, 136, hapla_dot_f64_base, hapla_dot2_f64_base, hapla_axpy1_f64, hapla_axpy2_f64, hapla_axpy1_f32, hapla_axpy2_f32) }
             default: { HAPLA_ACC_P_F32_BODY(K, kp, hapla_dot_f64_base, hapla_dot2_f64_base, hapla_axpy1_f64, hapla_axpy2_f64, hapla_axpy1_f32, hapla_axpy2_f32) }
         }
     }
 
+    #define HAPLA_P4_DIAG1_F32(Fx_, cc_, wh_, KK_, KP_) do { \
+        float *da_ = (Fx_) + (KP_) + (ptrdiff_t)(cc_) * (KK_); \
+        for (int k_ = 0; k_ < (KK_); ++k_) { \
+            const float qk_ = (float)qi[k_]; \
+            da_[k_] += (wh_) * (qk_ * qk_); \
+        } \
+    } while (0)
+
+    #define HAPLA_P4_DIAG2_F32(Fx_, w0_, w1_, KK_, KP_) do { \
+        float *d0_ = (Fx_) + (KP_), *d1_ = d0_ + (KK_); \
+        for (int k_ = 0; k_ < (KK_); ++k_) { \
+            const float qk_ = (float)qi[k_], q2_ = qk_ * qk_; \
+            d0_[k_] += (w0_) * q2_; \
+            d1_[k_] += (w1_) * q2_; \
+        } \
+    } while (0)
+
     #define HAPLA_P4_UPD_F64(Gx, Hx, Ox, ax, bx, k_, KK_, KP_, AXPY_G1, AXPY_G2, AXPY_H1, AXPY_H2) do { \
-        if ((ax) == (bx)) { \
+        if (c2) { \
+            (Ox)[ax] += 1; (Ox)[bx] += 1; \
+            const double sg_ = ((ax) == 0 ? ra[k_] : -ra[k_]) + ((bx) == 0 ? rb[k_] : -rb[k_]); \
+            const double wh_ = ((ax) == (bx)) \
+                ? hapla_cap_f64(wa[k_] + wb[k_], 1e200) : (wa[k_] + wb[k_]); \
+            AXPY_G1((Gx), qi, sg_, (KK_)); \
+            AXPY_H1((Hx), qo, wh_, (KP_)); \
+        } else if ((ax) == (bx)) { \
             (Ox)[ax] += 2; \
             AXPY_G1((Gx) + (ptrdiff_t)(ax) * (KK_), qi, ra[k_] + rb[k_], (KK_)); \
             AXPY_H1((Hx) + (ptrdiff_t)(ax) * (KP_), qo, hapla_cap_f64(wa[k_] + wb[k_], 1e200), (KP_)); \
@@ -2529,7 +2766,20 @@ cdef extern from *:
     } while (0)
 
     #define HAPLA_P4_UPD_F32(Gx, Fx, Ox, ax, bx, k_, KK_, KP_, AXPY_G1, AXPY_G2, AXPY_H1, AXPY_H2) do { \
-        if ((ax) == (bx)) { \
+        if (c2) { \
+            (Ox)[ax] += 1; (Ox)[bx] += 1; \
+            const double sg_ = ((ax) == 0 ? ra[k_] : -ra[k_]) + ((bx) == 0 ? rb[k_] : -rb[k_]); \
+            const float wsum_ = hapla_cap_f32((double)wa[k_] + (double)wb[k_], 1e28); \
+            const float w0_ = ((ax) == (bx)) ? ((ax) == 0 ? wsum_ : 0.0f) : ((ax) == 0 ? wa[k_] : wb[k_]); \
+            const float w1_ = ((ax) == (bx)) ? ((ax) == 1 ? wsum_ : 0.0f) : ((ax) == 0 ? wb[k_] : wa[k_]); \
+            AXPY_G1((Gx), qi, sg_, (KK_)); \
+            AXPY_H1((Fx), qo, w0_ + w1_, (KP_)); \
+            if ((KK_) <= 16) { \
+                AXPY_H2((Fx) + (KP_), (Fx) + (KP_) + (KK_), q2, w0_, w1_, (KK_)); \
+            } else { \
+                HAPLA_P4_DIAG2_F32((Fx), w0_, w1_, (KK_), (KP_)); \
+            } \
+        } else if ((ax) == (bx)) { \
             (Ox)[ax] += 2; \
             AXPY_G1((Gx) + (ptrdiff_t)(ax) * (KK_), qi, ra[k_] + rb[k_], (KK_)); \
             AXPY_H1((Fx) + (ptrdiff_t)(ax) * (KP_), qo, hapla_cap_f32((double)wa[k_] + (double)wb[k_], 1e28), (KP_)); \
@@ -2540,12 +2790,293 @@ cdef extern from *:
         } \
     } while (0)
 
+    #define HAPLA_P4_MISS_F64(KK_, KP_, DOT1_, DOT2_, AXPY_G1_, AXPY_G2_, AXPY_H1_, AXPY_H2_, STORE_AP_, LOAD_AP_) do { \
+        double ap_[4]; \
+        if (want_ll) { STORE_AP_; } \
+        const uint8_t as_[4] = {a0, a1, a2, a3}, bs_[4] = {b0, b1, b2, b3}; \
+        const double *ps_[4] = {P0, P1, P2, P3}; \
+        double *gs_[4] = {G0, G1, G2, G3}, *hs_[4] = {H0, H1, H2, H3}; \
+        int *os_[4] = {O0, O1, O2, O3}; \
+        for (int b_ = 0; b_ < 4; ++b_) { \
+            const uint8_t ca_ = as_[b_], cb_ = bs_[b_]; \
+            if (ca_ != 255 && cb_ != 255) { \
+                if (ca_ == cb_) { \
+                    const double h_ = DOT1_(ps_[b_] + (ptrdiff_t)ca_ * (KK_), qi, (KK_)); \
+                    if (want_ll) { acc[b_].prod = ap_[b_]; hapla_log_mul2(&acc[b_], h_, h_); ap_[b_] = acc[b_].prod; } \
+                    os_[b_][ca_] += 2; \
+                    if (__builtin_expect(h_ >= 1e-150, 1)) { \
+                        const double r_ = 1.0 / h_, a_ = 2.0 * r_, w_ = hapla_cap_f64(a_ * r_, 1e200); \
+                        if (c2) { \
+                            AXPY_G1_(gs_[b_], qi, ca_ == 0 ? a_ : -a_, (KK_)); \
+                            AXPY_H1_(hs_[b_], qo, w_, (KP_)); \
+                        } else { \
+                            AXPY_G1_(gs_[b_] + (ptrdiff_t)ca_ * (KK_), qi, a_, (KK_)); \
+                            AXPY_H1_(hs_[b_] + (ptrdiff_t)ca_ * (KP_), qo, w_, (KP_)); \
+                        } \
+                    } else { \
+                        hapla_acc_P_slow_f64( \
+                            c2 ? gs_[b_] : (gs_[b_] + (ptrdiff_t)ca_ * (KK_)), \
+                            c2 ? hs_[b_] : (hs_[b_] + (ptrdiff_t)ca_ * (KP_)), \
+                            qi, qo, h_, 2.0, (c2 && ca_ != 0) ? -1.0 : 1.0, (KK_), (KP_)); \
+                    } \
+                } else { \
+                    double h0_, h1_; \
+                    DOT2_(ps_[b_] + (ptrdiff_t)ca_ * (KK_), ps_[b_] + (ptrdiff_t)cb_ * (KK_), qi, (KK_), &h0_, &h1_); \
+                    if (want_ll) { acc[b_].prod = ap_[b_]; hapla_log_mul2(&acc[b_], h0_, h1_); ap_[b_] = acc[b_].prod; } \
+                    os_[b_][ca_] += 1; os_[b_][cb_] += 1; \
+                    if (__builtin_expect(h0_ >= 1e-150 && h1_ >= 1e-150, 1)) { \
+                        double r0_, r1_; \
+                        hapla_inv2(h0_, h1_, &r0_, &r1_); \
+                        const double w0_ = hapla_cap_f64(r0_ * r0_, 1e200), w1_ = hapla_cap_f64(r1_ * r1_, 1e200); \
+                        if (c2) { \
+                            AXPY_G1_(gs_[b_], qi, ca_ == 0 ? (r0_ - r1_) : (r1_ - r0_), (KK_)); \
+                            AXPY_H1_(hs_[b_], qo, w0_ + w1_, (KP_)); \
+                        } else { \
+                            AXPY_G2_(gs_[b_] + (ptrdiff_t)ca_ * (KK_), gs_[b_] + (ptrdiff_t)cb_ * (KK_), qi, r0_, r1_, (KK_)); \
+                            AXPY_H2_(hs_[b_] + (ptrdiff_t)ca_ * (KP_), hs_[b_] + (ptrdiff_t)cb_ * (KP_), qo, w0_, w1_, (KP_)); \
+                        } \
+                    } else { \
+                        hapla_acc_P_slow_f64( \
+                            c2 ? gs_[b_] : (gs_[b_] + (ptrdiff_t)ca_ * (KK_)), \
+                            c2 ? hs_[b_] : (hs_[b_] + (ptrdiff_t)ca_ * (KP_)), \
+                            qi, qo, h0_, 1.0, (c2 && ca_ != 0) ? -1.0 : 1.0, (KK_), (KP_)); \
+                        hapla_acc_P_slow_f64( \
+                            c2 ? gs_[b_] : (gs_[b_] + (ptrdiff_t)cb_ * (KK_)), \
+                            c2 ? hs_[b_] : (hs_[b_] + (ptrdiff_t)cb_ * (KP_)), \
+                            qi, qo, h1_, 1.0, (c2 && cb_ != 0) ? -1.0 : 1.0, (KK_), (KP_)); \
+                    } \
+                } \
+            } else if (ca_ != 255 || cb_ != 255) { \
+                const uint8_t cc_ = ca_ != 255 ? ca_ : cb_; \
+                const double h_ = DOT1_(ps_[b_] + (ptrdiff_t)cc_ * (KK_), qi, (KK_)); \
+                if (want_ll) { acc[b_].prod = ap_[b_]; hapla_log_mul1(&acc[b_], h_); ap_[b_] = acc[b_].prod; } \
+                os_[b_][cc_] += 1; \
+                if (__builtin_expect(h_ >= 1e-150, 1)) { \
+                    const double r_ = 1.0 / h_, w_ = hapla_cap_f64(r_ * r_, 1e200); \
+                    if (c2) { \
+                        AXPY_G1_(gs_[b_], qi, cc_ == 0 ? r_ : -r_, (KK_)); \
+                        AXPY_H1_(hs_[b_], qo, w_, (KP_)); \
+                    } else { \
+                        AXPY_G1_(gs_[b_] + (ptrdiff_t)cc_ * (KK_), qi, r_, (KK_)); \
+                        AXPY_H1_(hs_[b_] + (ptrdiff_t)cc_ * (KP_), qo, w_, (KP_)); \
+                    } \
+                } else { \
+                    hapla_acc_P_slow_f64( \
+                        c2 ? gs_[b_] : (gs_[b_] + (ptrdiff_t)cc_ * (KK_)), \
+                        c2 ? hs_[b_] : (hs_[b_] + (ptrdiff_t)cc_ * (KP_)), \
+                        qi, qo, h_, 1.0, (c2 && cc_ != 0) ? -1.0 : 1.0, (KK_), (KP_)); \
+                } \
+            } \
+        } \
+        if (want_ll) { LOAD_AP_; } \
+    } while (0)
+
+    #define HAPLA_P4_MISS_F32(KK_, KP_, DOT1_, DOT2_, AXPY_G1_, AXPY_G2_, AXPY_H1_, AXPY_H2_, STORE_AP_, LOAD_AP_) do { \
+        double ap_[4]; \
+        if (want_ll) { STORE_AP_; } \
+        const uint8_t as_[4] = {a0, a1, a2, a3}, bs_[4] = {b0, b1, b2, b3}; \
+        const double *ps_[4] = {P0, P1, P2, P3}; \
+        double *gs_[4] = {G0, G1, G2, G3}; \
+        float *fs_[4] = {F0, F1, F2, F3}; \
+        int *os_[4] = {O0, O1, O2, O3}; \
+        for (int b_ = 0; b_ < 4; ++b_) { \
+            const uint8_t ca_ = as_[b_], cb_ = bs_[b_]; \
+            if (ca_ != 255 && cb_ != 255) { \
+                if (ca_ == cb_) { \
+                    const double h_ = DOT1_(ps_[b_] + (ptrdiff_t)ca_ * (KK_), qi, (KK_)); \
+                    if (want_ll) { acc[b_].prod = ap_[b_]; hapla_log_mul2(&acc[b_], h_, h_); ap_[b_] = acc[b_].prod; } \
+                    os_[b_][ca_] += 2; \
+                    if (__builtin_expect(h_ >= 1e-150, 1)) { \
+                        const double r_ = 1.0 / h_, a_ = 2.0 * r_; \
+                        const float w_ = hapla_cap_f32(a_ * r_, 1e28); \
+                        if (c2) { \
+                            AXPY_G1_(gs_[b_], qi, ca_ == 0 ? a_ : -a_, (KK_)); \
+                            AXPY_H1_(fs_[b_], qo, w_, (KP_)); \
+                            HAPLA_P4_DIAG1_F32(fs_[b_], ca_, w_, (KK_), (KP_)); \
+                        } else { \
+                            AXPY_G1_(gs_[b_] + (ptrdiff_t)ca_ * (KK_), qi, a_, (KK_)); \
+                            AXPY_H1_(fs_[b_] + (ptrdiff_t)ca_ * (KP_), qo, w_, (KP_)); \
+                        } \
+                    } else { \
+                        hapla_acc_P_slow_f32( \
+                            c2 ? gs_[b_] : (gs_[b_] + (ptrdiff_t)ca_ * (KK_)), \
+                            c2 ? fs_[b_] : (fs_[b_] + (ptrdiff_t)ca_ * (KP_)), \
+                            c2 ? (fs_[b_] + (KP_) + (ptrdiff_t)ca_ * (KK_)) : NULL, \
+                            qi, qo, h_, 2.0, (c2 && ca_ != 0) ? -1.0 : 1.0, (KK_), (KP_)); \
+                    } \
+                } else { \
+                    double h0_, h1_; \
+                    DOT2_(ps_[b_] + (ptrdiff_t)ca_ * (KK_), ps_[b_] + (ptrdiff_t)cb_ * (KK_), qi, (KK_), &h0_, &h1_); \
+                    if (want_ll) { acc[b_].prod = ap_[b_]; hapla_log_mul2(&acc[b_], h0_, h1_); ap_[b_] = acc[b_].prod; } \
+                    os_[b_][ca_] += 1; os_[b_][cb_] += 1; \
+                    if (__builtin_expect(h0_ >= 1e-150 && h1_ >= 1e-150, 1)) { \
+                        double r0_, r1_; \
+                        hapla_inv2(h0_, h1_, &r0_, &r1_); \
+                        const float w0_ = hapla_cap_f32(r0_ * r0_, 1e28), w1_ = hapla_cap_f32(r1_ * r1_, 1e28); \
+                        if (c2) { \
+                            const float dw0_ = ca_ == 0 ? w0_ : w1_, dw1_ = ca_ == 0 ? w1_ : w0_; \
+                            AXPY_G1_(gs_[b_], qi, ca_ == 0 ? (r0_ - r1_) : (r1_ - r0_), (KK_)); \
+                            AXPY_H1_(fs_[b_], qo, dw0_ + dw1_, (KP_)); \
+                            HAPLA_P4_DIAG2_F32(fs_[b_], dw0_, dw1_, (KK_), (KP_)); \
+                        } else { \
+                            AXPY_G2_(gs_[b_] + (ptrdiff_t)ca_ * (KK_), gs_[b_] + (ptrdiff_t)cb_ * (KK_), qi, r0_, r1_, (KK_)); \
+                            AXPY_H2_(fs_[b_] + (ptrdiff_t)ca_ * (KP_), fs_[b_] + (ptrdiff_t)cb_ * (KP_), qo, w0_, w1_, (KP_)); \
+                        } \
+                    } else { \
+                        hapla_acc_P_slow_f32( \
+                            c2 ? gs_[b_] : (gs_[b_] + (ptrdiff_t)ca_ * (KK_)), \
+                            c2 ? fs_[b_] : (fs_[b_] + (ptrdiff_t)ca_ * (KP_)), \
+                            c2 ? (fs_[b_] + (KP_) + (ptrdiff_t)ca_ * (KK_)) : NULL, \
+                            qi, qo, h0_, 1.0, (c2 && ca_ != 0) ? -1.0 : 1.0, (KK_), (KP_)); \
+                        hapla_acc_P_slow_f32( \
+                            c2 ? gs_[b_] : (gs_[b_] + (ptrdiff_t)cb_ * (KK_)), \
+                            c2 ? fs_[b_] : (fs_[b_] + (ptrdiff_t)cb_ * (KP_)), \
+                            c2 ? (fs_[b_] + (KP_) + (ptrdiff_t)cb_ * (KK_)) : NULL, \
+                            qi, qo, h1_, 1.0, (c2 && cb_ != 0) ? -1.0 : 1.0, (KK_), (KP_)); \
+                    } \
+                } \
+            } else if (ca_ != 255 || cb_ != 255) { \
+                const uint8_t cc_ = ca_ != 255 ? ca_ : cb_; \
+                const double h_ = DOT1_(ps_[b_] + (ptrdiff_t)cc_ * (KK_), qi, (KK_)); \
+                if (want_ll) { acc[b_].prod = ap_[b_]; hapla_log_mul1(&acc[b_], h_); ap_[b_] = acc[b_].prod; } \
+                os_[b_][cc_] += 1; \
+                if (__builtin_expect(h_ >= 1e-150, 1)) { \
+                    const double r_ = 1.0 / h_; \
+                    const float w_ = hapla_cap_f32(r_ * r_, 1e28); \
+                    if (c2) { \
+                        AXPY_G1_(gs_[b_], qi, cc_ == 0 ? r_ : -r_, (KK_)); \
+                        AXPY_H1_(fs_[b_], qo, w_, (KP_)); \
+                        HAPLA_P4_DIAG1_F32(fs_[b_], cc_, w_, (KK_), (KP_)); \
+                    } else { \
+                        AXPY_G1_(gs_[b_] + (ptrdiff_t)cc_ * (KK_), qi, r_, (KK_)); \
+                        AXPY_H1_(fs_[b_] + (ptrdiff_t)cc_ * (KP_), qo, w_, (KP_)); \
+                    } \
+                } else { \
+                    hapla_acc_P_slow_f32( \
+                        c2 ? gs_[b_] : (gs_[b_] + (ptrdiff_t)cc_ * (KK_)), \
+                        c2 ? fs_[b_] : (fs_[b_] + (ptrdiff_t)cc_ * (KP_)), \
+                        c2 ? (fs_[b_] + (KP_) + (ptrdiff_t)cc_ * (KK_)) : NULL, \
+                        qi, qo, h_, 1.0, (c2 && cc_ != 0) ? -1.0 : 1.0, (KK_), (KP_)); \
+                } \
+            } \
+        } \
+        if (want_ll) { LOAD_AP_; } \
+    } while (0)
+
+    #define HAPLA_P4_SLOW_F64(KK_, KP_, AXPY_G1_, AXPY_G2_, AXPY_H1_, AXPY_H2_) do { \
+        const uint8_t as_[4] = {a0, a1, a2, a3}, bs_[4] = {b0, b1, b2, b3}; \
+        double *gs_[4] = {G0, G1, G2, G3}, *hs_[4] = {H0, H1, H2, H3}; \
+        int *os_[4] = {O0, O1, O2, O3}; \
+        for (int b_ = 0; b_ < 4; ++b_) { \
+            const uint8_t ca_ = as_[b_], cb_ = bs_[b_]; \
+            if (ca_ == cb_) { \
+                os_[b_][ca_] += 2; \
+                if (ha[b_] >= 1e-150) { \
+                    const double r_ = 1.0 / ha[b_], a_ = 2.0 * r_, w_ = hapla_cap_f64(a_ * r_, 1e200); \
+                    if (c2) { \
+                        AXPY_G1_(gs_[b_], qi, ca_ == 0 ? a_ : -a_, (KK_)); \
+                        AXPY_H1_(hs_[b_], qo, w_, (KP_)); \
+                    } else { \
+                        AXPY_G1_(gs_[b_] + (ptrdiff_t)ca_ * (KK_), qi, a_, (KK_)); \
+                        AXPY_H1_(hs_[b_] + (ptrdiff_t)ca_ * (KP_), qo, w_, (KP_)); \
+                    } \
+                } else { \
+                    hapla_acc_P_slow_f64( \
+                        c2 ? gs_[b_] : (gs_[b_] + (ptrdiff_t)ca_ * (KK_)), \
+                        c2 ? hs_[b_] : (hs_[b_] + (ptrdiff_t)ca_ * (KP_)), \
+                        qi, qo, ha[b_], 2.0, (c2 && ca_ != 0) ? -1.0 : 1.0, (KK_), (KP_)); \
+                } \
+            } else { \
+                os_[b_][ca_] += 1; os_[b_][cb_] += 1; \
+                if (ha[b_] >= 1e-150 && hb[b_] >= 1e-150) { \
+                    double r0_, r1_; \
+                    hapla_inv2(ha[b_], hb[b_], &r0_, &r1_); \
+                    const double w0_ = hapla_cap_f64(r0_ * r0_, 1e200), w1_ = hapla_cap_f64(r1_ * r1_, 1e200); \
+                    if (c2) { \
+                        AXPY_G1_(gs_[b_], qi, ca_ == 0 ? (r0_ - r1_) : (r1_ - r0_), (KK_)); \
+                        AXPY_H1_(hs_[b_], qo, w0_ + w1_, (KP_)); \
+                    } else { \
+                        AXPY_G2_(gs_[b_] + (ptrdiff_t)ca_ * (KK_), gs_[b_] + (ptrdiff_t)cb_ * (KK_), qi, r0_, r1_, (KK_)); \
+                        AXPY_H2_(hs_[b_] + (ptrdiff_t)ca_ * (KP_), hs_[b_] + (ptrdiff_t)cb_ * (KP_), qo, w0_, w1_, (KP_)); \
+                    } \
+                } else { \
+                    hapla_acc_P_slow_f64( \
+                        c2 ? gs_[b_] : (gs_[b_] + (ptrdiff_t)ca_ * (KK_)), \
+                        c2 ? hs_[b_] : (hs_[b_] + (ptrdiff_t)ca_ * (KP_)), \
+                        qi, qo, ha[b_], 1.0, (c2 && ca_ != 0) ? -1.0 : 1.0, (KK_), (KP_)); \
+                    hapla_acc_P_slow_f64( \
+                        c2 ? gs_[b_] : (gs_[b_] + (ptrdiff_t)cb_ * (KK_)), \
+                        c2 ? hs_[b_] : (hs_[b_] + (ptrdiff_t)cb_ * (KP_)), \
+                        qi, qo, hb[b_], 1.0, (c2 && cb_ != 0) ? -1.0 : 1.0, (KK_), (KP_)); \
+                } \
+            } \
+        } \
+    } while (0)
+
+    #define HAPLA_P4_SLOW_F32(KK_, KP_, AXPY_G1_, AXPY_G2_, AXPY_H1_, AXPY_H2_) do { \
+        const uint8_t as_[4] = {a0, a1, a2, a3}, bs_[4] = {b0, b1, b2, b3}; \
+        double *gs_[4] = {G0, G1, G2, G3}; \
+        float *fs_[4] = {F0, F1, F2, F3}; \
+        int *os_[4] = {O0, O1, O2, O3}; \
+        for (int b_ = 0; b_ < 4; ++b_) { \
+            const uint8_t ca_ = as_[b_], cb_ = bs_[b_]; \
+            if (ca_ == cb_) { \
+                os_[b_][ca_] += 2; \
+                if (ha[b_] >= 1e-150) { \
+                    const double r_ = 1.0 / ha[b_], a_ = 2.0 * r_; \
+                    const float w_ = hapla_cap_f32(a_ * r_, 1e28); \
+                    if (c2) { \
+                        AXPY_G1_(gs_[b_], qi, ca_ == 0 ? a_ : -a_, (KK_)); \
+                        AXPY_H1_(fs_[b_], qo, w_, (KP_)); \
+                        HAPLA_P4_DIAG1_F32(fs_[b_], ca_, w_, (KK_), (KP_)); \
+                    } else { \
+                        AXPY_G1_(gs_[b_] + (ptrdiff_t)ca_ * (KK_), qi, a_, (KK_)); \
+                        AXPY_H1_(fs_[b_] + (ptrdiff_t)ca_ * (KP_), qo, w_, (KP_)); \
+                    } \
+                } else { \
+                    hapla_acc_P_slow_f32( \
+                        c2 ? gs_[b_] : (gs_[b_] + (ptrdiff_t)ca_ * (KK_)), \
+                        c2 ? fs_[b_] : (fs_[b_] + (ptrdiff_t)ca_ * (KP_)), \
+                        c2 ? (fs_[b_] + (KP_) + (ptrdiff_t)ca_ * (KK_)) : NULL, \
+                        qi, qo, ha[b_], 2.0, (c2 && ca_ != 0) ? -1.0 : 1.0, (KK_), (KP_)); \
+                } \
+            } else { \
+                os_[b_][ca_] += 1; os_[b_][cb_] += 1; \
+                if (ha[b_] >= 1e-150 && hb[b_] >= 1e-150) { \
+                    double r0_, r1_; \
+                    hapla_inv2(ha[b_], hb[b_], &r0_, &r1_); \
+                    const float w0_ = hapla_cap_f32(r0_ * r0_, 1e28), w1_ = hapla_cap_f32(r1_ * r1_, 1e28); \
+                    if (c2) { \
+                        const float dw0_ = ca_ == 0 ? w0_ : w1_, dw1_ = ca_ == 0 ? w1_ : w0_; \
+                        AXPY_G1_(gs_[b_], qi, ca_ == 0 ? (r0_ - r1_) : (r1_ - r0_), (KK_)); \
+                        AXPY_H1_(fs_[b_], qo, dw0_ + dw1_, (KP_)); \
+                        HAPLA_P4_DIAG2_F32(fs_[b_], dw0_, dw1_, (KK_), (KP_)); \
+                    } else { \
+                        AXPY_G2_(gs_[b_] + (ptrdiff_t)ca_ * (KK_), gs_[b_] + (ptrdiff_t)cb_ * (KK_), qi, r0_, r1_, (KK_)); \
+                        AXPY_H2_(fs_[b_] + (ptrdiff_t)ca_ * (KP_), fs_[b_] + (ptrdiff_t)cb_ * (KP_), qo, w0_, w1_, (KP_)); \
+                    } \
+                } else { \
+                    hapla_acc_P_slow_f32( \
+                        c2 ? gs_[b_] : (gs_[b_] + (ptrdiff_t)ca_ * (KK_)), \
+                        c2 ? fs_[b_] : (fs_[b_] + (ptrdiff_t)ca_ * (KP_)), \
+                        c2 ? (fs_[b_] + (KP_) + (ptrdiff_t)ca_ * (KK_)) : NULL, \
+                        qi, qo, ha[b_], 1.0, (c2 && ca_ != 0) ? -1.0 : 1.0, (KK_), (KP_)); \
+                    hapla_acc_P_slow_f32( \
+                        c2 ? gs_[b_] : (gs_[b_] + (ptrdiff_t)cb_ * (KK_)), \
+                        c2 ? fs_[b_] : (fs_[b_] + (ptrdiff_t)cb_ * (KP_)), \
+                        c2 ? (fs_[b_] + (KP_) + (ptrdiff_t)cb_ * (KK_)) : NULL, \
+                        qi, qo, hb[b_], 1.0, (c2 && cb_ != 0) ? -1.0 : 1.0, (KK_), (KP_)); \
+                } \
+            } \
+        } \
+    } while (0)
+
     #if HAPLA_AVX2_FMA || HAPLA_AVX512
     #define HAPLA_P4_INV_OK(hprod_, hva_, hvb_) ( \
         _mm256_movemask_pd(_mm256_and_pd( \
             _mm256_and_pd(_mm256_cmp_pd((hprod_), tiny4, _CMP_GE_OQ), \
                           _mm256_cmp_pd((hprod_), hi200, _CMP_LE_OQ)), \
-            _mm256_cmp_pd(_mm256_min_pd((hva_), (hvb_)), _mm256_setzero_pd(), _CMP_GT_OQ))) == 0xF)
+            _mm256_cmp_pd(_mm256_min_pd((hva_), (hvb_)), tiny150, _CMP_GE_OQ))) == 0xF)
 
     #define HAPLA_P_LL4(hprod_, hva_, hvb_) do { \
         const __m256d np_ = _mm256_mul_pd(acc_p, (hprod_)); \
@@ -2572,7 +3103,7 @@ cdef extern from *:
         } \
     } while (0)
 
-    #define HAPLA_ACC_P_4WIN_X86_BODY(KK_EXPR, KP_EXPR, DOT4, AXPY_G1, AXPY_G2, AXPY_H1, AXPY_H2) \
+    #define HAPLA_ACC_P_4WIN_X86_BODY(KK_EXPR, KP_EXPR, DOT1, DOT2, DOT4, AXPY_G1, AXPY_G2, AXPY_H1, AXPY_H2) \
         const int KK = (KK_EXPR), KP = (KP_EXPR); \
         for (ptrdiff_t i = 0; i < N; ++i) { \
             const double *qi = Q + i * KK, *qo = q_out + i * KP; \
@@ -2580,6 +3111,11 @@ cdef extern from *:
             const uint8_t a1 = z1[2 * i], b1 = z1[2 * i + 1]; \
             const uint8_t a2 = z2[2 * i], b2 = z2[2 * i + 1]; \
             const uint8_t a3 = z3[2 * i], b3 = z3[2 * i + 1]; \
+            if (__builtin_expect(has_miss && HAPLA_ANY_MISS8(a0, b0, a1, b1, a2, b2, a3, b3), 0)) { \
+                HAPLA_P4_MISS_F64(KK, KP, DOT1, DOT2, AXPY_G1, AXPY_G2, AXPY_H1, AXPY_H2, \
+                    _mm256_storeu_pd(ap_, acc_p), acc_p = _mm256_loadu_pd(ap_)); \
+                continue; \
+            } \
             const __m256d hva = DOT4( \
                 P0 + (ptrdiff_t)a0 * KK, P1 + (ptrdiff_t)a1 * KK, \
                 P2 + (ptrdiff_t)a2 * KK, P3 + (ptrdiff_t)a3 * KK, qi, KK); \
@@ -2599,11 +3135,9 @@ cdef extern from *:
             } else { \
                 double ha[4], hb[4]; \
                 _mm256_storeu_pd(ha, hva); _mm256_storeu_pd(hb, hvb); \
-                for (int b_ = 0; b_ < 4; ++b_) { \
-                    hapla_inv2(ha[b_], hb[b_], &ra[b_], &rb[b_]); \
-                    wa[b_] = hapla_cap_f64(ra[b_] * ra[b_], 1e200); \
-                    wb[b_] = hapla_cap_f64(rb[b_] * rb[b_], 1e200); \
-                } \
+                if (want_ll) HAPLA_P_LL4(hprod, hva, hvb); \
+                HAPLA_P4_SLOW_F64(KK, KP, AXPY_G1, AXPY_G2, AXPY_H1, AXPY_H2); \
+                continue; \
             } \
             if (want_ll) HAPLA_P_LL4(hprod, hva, hvb); \
             HAPLA_P4_UPD_F64(G0, H0, O0, a0, b0, 0, KK, KP, AXPY_G1, AXPY_G2, AXPY_H1, AXPY_H2); \
@@ -2612,7 +3146,7 @@ cdef extern from *:
             HAPLA_P4_UPD_F64(G3, H3, O3, a3, b3, 3, KK, KP, AXPY_G1, AXPY_G2, AXPY_H1, AXPY_H2); \
         }
 
-    #define HAPLA_ACC_P_F32_4WIN_X86_BODY(KK_EXPR, KP_EXPR, DOT4, AXPY_G1, AXPY_G2, AXPY_H1, AXPY_H2) \
+    #define HAPLA_ACC_P_F32_4WIN_X86_BODY(KK_EXPR, KP_EXPR, DOT1, DOT2, DOT4, AXPY_G1, AXPY_G2, AXPY_H1, AXPY_H2) \
         const int KK = (KK_EXPR), KP = (KP_EXPR); \
         for (ptrdiff_t i = i0; i < i1; ++i) { \
             const double *qi = Q + i * KK; \
@@ -2621,6 +3155,11 @@ cdef extern from *:
             const uint8_t a1 = z1[2 * i], b1 = z1[2 * i + 1]; \
             const uint8_t a2 = z2[2 * i], b2 = z2[2 * i + 1]; \
             const uint8_t a3 = z3[2 * i], b3 = z3[2 * i + 1]; \
+            if (__builtin_expect(has_miss && HAPLA_ANY_MISS8(a0, b0, a1, b1, a2, b2, a3, b3), 0)) { \
+                HAPLA_P4_MISS_F32(KK, KP, DOT1, DOT2, AXPY_G1, AXPY_G2, AXPY_H1, AXPY_H2, \
+                    _mm256_storeu_pd(ap_, acc_p), acc_p = _mm256_loadu_pd(ap_)); \
+                continue; \
+            } \
             const __m256d hva = DOT4( \
                 P0 + (ptrdiff_t)a0 * KK, P1 + (ptrdiff_t)a1 * KK, \
                 P2 + (ptrdiff_t)a2 * KK, P3 + (ptrdiff_t)a3 * KK, qi, KK); \
@@ -2641,13 +3180,18 @@ cdef extern from *:
             } else { \
                 double ha[4], hb[4]; \
                 _mm256_storeu_pd(ha, hva); _mm256_storeu_pd(hb, hvb); \
-                for (int b_ = 0; b_ < 4; ++b_) { \
-                    hapla_inv2(ha[b_], hb[b_], &ra[b_], &rb[b_]); \
-                    wa[b_] = hapla_cap_f32(ra[b_] * ra[b_], 1e28); \
-                    wb[b_] = hapla_cap_f32(rb[b_] * rb[b_], 1e28); \
-                } \
+                if (want_ll) HAPLA_P_LL4(hprod, hva, hvb); \
+                HAPLA_P4_SLOW_F32(KK, KP, AXPY_G1, AXPY_G2, AXPY_H1, AXPY_H2); \
+                continue; \
             } \
             if (want_ll) HAPLA_P_LL4(hprod, hva, hvb); \
+            float q2[16]; \
+            if (c2 && KK <= 16) { \
+                for (int k_ = 0; k_ < KK; ++k_) { \
+                    const float qk_ = (float)qi[k_]; \
+                    q2[k_] = qk_ * qk_; \
+                } \
+            } \
             HAPLA_P4_UPD_F32(G0, F0, O0, a0, b0, 0, KK, KP, AXPY_G1, AXPY_G2, AXPY_H1, AXPY_H2); \
             HAPLA_P4_UPD_F32(G1, F1, O1, a1, b1, 1, KK, KP, AXPY_G1, AXPY_G2, AXPY_H1, AXPY_H2); \
             HAPLA_P4_UPD_F32(G2, F2, O2, a2, b2, 2, KK, KP, AXPY_G1, AXPY_G2, AXPY_H1, AXPY_H2); \
@@ -2681,8 +3225,13 @@ cdef extern from *:
             int *__restrict obs_c, ptrdiff_t N, int C, int K, int kp, int missing, int want_ll) {
         switch (K) {
             case 8: { HAPLA_ACC_P_F32_BODY(8, 36, hapla_dot_f64_avx2, hapla_dot2_f64_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_f64_avx2, hapla_axpy1_f32_avx2, hapla_axpy2_f32_avx2) }
+            case 9: { HAPLA_ACC_P_F32_BODY(9, 45, hapla_dot_f64_avx2, hapla_dot2_f64_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_f64_avx2, hapla_axpy1_f32_avx2, hapla_axpy2_f32_avx2) }
             case 10: { HAPLA_ACC_P_F32_BODY(10, 55, hapla_dot_f64_avx2, hapla_dot2_f64_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_f64_avx2, hapla_axpy1_f32_avx2, hapla_axpy2_f32_avx2) }
+            case 11: { HAPLA_ACC_P_F32_BODY(11, 66, hapla_dot_f64_avx2, hapla_dot2_f64_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_f64_avx2, hapla_axpy1_f32_avx2, hapla_axpy2_f32_avx2) }
             case 12: { HAPLA_ACC_P_F32_BODY(12, 78, hapla_dot_f64_avx2, hapla_dot2_f64_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_f64_avx2, hapla_axpy1_f32_avx2, hapla_axpy2_f32_avx2) }
+            case 13: { HAPLA_ACC_P_F32_BODY(13, 91, hapla_dot_f64_avx2, hapla_dot2_f64_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_f64_avx2, hapla_axpy1_f32_avx2, hapla_axpy2_f32_avx2) }
+            case 14: { HAPLA_ACC_P_F32_BODY(14, 105, hapla_dot_f64_avx2, hapla_dot2_f64_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_f64_avx2, hapla_axpy1_f32_avx2, hapla_axpy2_f32_avx2) }
+            case 15: { HAPLA_ACC_P_F32_BODY(15, 120, hapla_dot_f64_avx2, hapla_dot2_f64_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_f64_avx2, hapla_axpy1_f32_avx2, hapla_axpy2_f32_avx2) }
             case 16: { HAPLA_ACC_P_F32_BODY(16, 136, hapla_dot_f64_avx2, hapla_dot2_f64_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_f64_avx2, hapla_axpy1_f32_avx2, hapla_axpy2_f32_avx2) }
             default: { HAPLA_ACC_P_F32_BODY(K, kp, hapla_dot_f64_avx2, hapla_dot2_f64_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_f64_avx2, hapla_axpy1_f32_avx2, hapla_axpy2_f32_avx2) }
         }
@@ -2694,10 +3243,11 @@ cdef extern from *:
             const uint8_t *const *z4, const double *const *p4,
             const double *__restrict Q, const double *__restrict q_out,
             double *const *g4, double *const *H4, int *const *obs4,
-            double *ll4, ptrdiff_t N, int K, int kp, int want_ll) {
+            double *ll4, ptrdiff_t N, int K, int kp, int want_ll, int has_miss, int c2) {
         const __m256d one4 = _mm256_set1_pd(1.0);
         const __m256d cap4 = _mm256_set1_pd(1e200);
         const __m256d tiny4 = _mm256_set1_pd(1e-200);
+        const __m256d tiny150 = _mm256_set1_pd(1e-150);
         const __m256d lo100 = _mm256_set1_pd(1e-100), hi100 = _mm256_set1_pd(1e100);
         const __m256d lo200 = _mm256_set1_pd(1e-200), hi200 = _mm256_set1_pd(1e200);
         const uint8_t *z0 = z4[0], *z1 = z4[1], *z2 = z4[2], *z3 = z4[3];
@@ -2711,17 +3261,22 @@ cdef extern from *:
             for (int b = 0; b < 4; ++b) hapla_log_init(&acc[b]);
         }
         switch (K) {
-            case 2: { HAPLA_ACC_P_4WIN_X86_BODY(2, 3, hapla_dot4_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_f64_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_f64_avx2) break; }
-            case 3: { HAPLA_ACC_P_4WIN_X86_BODY(3, 6, hapla_dot4_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_f64_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_f64_avx2) break; }
-            case 4: { HAPLA_ACC_P_4WIN_X86_BODY(4, 10, hapla_dot4_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_f64_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_f64_avx2) break; }
-            case 5: { HAPLA_ACC_P_4WIN_X86_BODY(5, 15, hapla_dot4_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_f64_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_f64_avx2) break; }
-            case 6: { HAPLA_ACC_P_4WIN_X86_BODY(6, 21, hapla_dot4_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_f64_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_f64_avx2) break; }
-            case 7: { HAPLA_ACC_P_4WIN_X86_BODY(7, 28, hapla_dot4_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_f64_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_f64_avx2) break; }
-            case 8: { HAPLA_ACC_P_4WIN_X86_BODY(8, 36, hapla_dot4_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_f64_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_f64_avx2) break; }
-            case 10: { HAPLA_ACC_P_4WIN_X86_BODY(10, 55, hapla_dot4_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_f64_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_f64_avx2) break; }
-            case 12: { HAPLA_ACC_P_4WIN_X86_BODY(12, 78, hapla_dot4_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_f64_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_f64_avx2) break; }
-            case 16: { HAPLA_ACC_P_4WIN_X86_BODY(16, 136, hapla_dot4_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_f64_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_f64_avx2) break; }
-            default: { HAPLA_ACC_P_4WIN_X86_BODY(K, kp, hapla_dot4_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_f64_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_f64_avx2) break; }
+            case 2: { HAPLA_ACC_P_4WIN_X86_BODY(2, 3, hapla_dot_f64_avx2, hapla_dot2_f64_avx2, hapla_dot4_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_f64_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_f64_avx2) break; }
+            case 3: { HAPLA_ACC_P_4WIN_X86_BODY(3, 6, hapla_dot_f64_avx2, hapla_dot2_f64_avx2, hapla_dot4_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_f64_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_f64_avx2) break; }
+            case 4: { HAPLA_ACC_P_4WIN_X86_BODY(4, 10, hapla_dot_f64_avx2, hapla_dot2_f64_avx2, hapla_dot4_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_f64_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_f64_avx2) break; }
+            case 5: { HAPLA_ACC_P_4WIN_X86_BODY(5, 15, hapla_dot_f64_avx2, hapla_dot2_f64_avx2, hapla_dot4_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_f64_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_f64_avx2) break; }
+            case 6: { HAPLA_ACC_P_4WIN_X86_BODY(6, 21, hapla_dot_f64_avx2, hapla_dot2_f64_avx2, hapla_dot4_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_f64_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_f64_avx2) break; }
+            case 7: { HAPLA_ACC_P_4WIN_X86_BODY(7, 28, hapla_dot_f64_avx2, hapla_dot2_f64_avx2, hapla_dot4_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_f64_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_f64_avx2) break; }
+            case 8: { HAPLA_ACC_P_4WIN_X86_BODY(8, 36, hapla_dot_f64_avx2, hapla_dot2_f64_avx2, hapla_dot4_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_f64_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_f64_avx2) break; }
+            case 9: { HAPLA_ACC_P_4WIN_X86_BODY(9, 45, hapla_dot_f64_avx2, hapla_dot2_f64_avx2, hapla_dot4_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_f64_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_f64_avx2) break; }
+            case 10: { HAPLA_ACC_P_4WIN_X86_BODY(10, 55, hapla_dot_f64_avx2, hapla_dot2_f64_avx2, hapla_dot4_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_f64_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_f64_avx2) break; }
+            case 11: { HAPLA_ACC_P_4WIN_X86_BODY(11, 66, hapla_dot_f64_avx2, hapla_dot2_f64_avx2, hapla_dot4_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_f64_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_f64_avx2) break; }
+            case 12: { HAPLA_ACC_P_4WIN_X86_BODY(12, 78, hapla_dot_f64_avx2, hapla_dot2_f64_avx2, hapla_dot4_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_f64_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_f64_avx2) break; }
+            case 13: { HAPLA_ACC_P_4WIN_X86_BODY(13, 91, hapla_dot_f64_avx2, hapla_dot2_f64_avx2, hapla_dot4_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_f64_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_f64_avx2) break; }
+            case 14: { HAPLA_ACC_P_4WIN_X86_BODY(14, 105, hapla_dot_f64_avx2, hapla_dot2_f64_avx2, hapla_dot4_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_f64_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_f64_avx2) break; }
+            case 15: { HAPLA_ACC_P_4WIN_X86_BODY(15, 120, hapla_dot_f64_avx2, hapla_dot2_f64_avx2, hapla_dot4_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_f64_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_f64_avx2) break; }
+            case 16: { HAPLA_ACC_P_4WIN_X86_BODY(16, 136, hapla_dot_f64_avx2, hapla_dot2_f64_avx2, hapla_dot4_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_f64_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_f64_avx2) break; }
+            default: { HAPLA_ACC_P_4WIN_X86_BODY(K, kp, hapla_dot_f64_avx2, hapla_dot2_f64_avx2, hapla_dot4_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_f64_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_f64_avx2) break; }
         }
         if (want_ll) {
             double ap[4];
@@ -2740,10 +3295,11 @@ cdef extern from *:
             const double *__restrict Q, const float *__restrict q_out,
             double *const *g4, double *const *H4, float *const *Hf4,
             int *const *obs4, const int *C4, double *ll4,
-            ptrdiff_t N, int K, int kp, int want_ll) {
+            ptrdiff_t N, int K, int kp, int want_ll, int has_miss, int c2) {
         const __m256d one4 = _mm256_set1_pd(1.0);
         const __m256d cap4 = _mm256_set1_pd(1e28);
         const __m256d tiny4 = _mm256_set1_pd(1e-200);
+        const __m256d tiny150 = _mm256_set1_pd(1e-150);
         const __m256d lo100 = _mm256_set1_pd(1e-100), hi100 = _mm256_set1_pd(1e100);
         const __m256d lo200 = _mm256_set1_pd(1e-200), hi200 = _mm256_set1_pd(1e200);
         const uint8_t *z0 = z4[0], *z1 = z4[1], *z2 = z4[2], *z3 = z4[3];
@@ -2759,16 +3315,21 @@ cdef extern from *:
         for (ptrdiff_t i0 = 0; i0 < N; i0 += 1024) {
             const ptrdiff_t i1 = i0 + 1024 < N ? i0 + 1024 : N;
             for (int b = 0; b < 4; ++b)
-                memset(Hf4[b], 0, (size_t)C4[b] * (size_t)kp * sizeof(float));
+                memset(Hf4[b], 0, (size_t)(c2 ? ((ptrdiff_t)kp + 2 * K) : (ptrdiff_t)C4[b] * kp) * sizeof(float));
             switch (K) {
-                case 8: { HAPLA_ACC_P_F32_4WIN_X86_BODY(8, 36, hapla_dot4_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_f64_avx2, hapla_axpy1_f32_avx2, hapla_axpy2_f32_avx2) break; }
-                case 10: { HAPLA_ACC_P_F32_4WIN_X86_BODY(10, 55, hapla_dot4_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_f64_avx2, hapla_axpy1_f32_avx2, hapla_axpy2_f32_avx2) break; }
-                case 12: { HAPLA_ACC_P_F32_4WIN_X86_BODY(12, 78, hapla_dot4_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_f64_avx2, hapla_axpy1_f32_avx2, hapla_axpy2_f32_avx2) break; }
-                case 16: { HAPLA_ACC_P_F32_4WIN_X86_BODY(16, 136, hapla_dot4_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_f64_avx2, hapla_axpy1_f32_avx2, hapla_axpy2_f32_avx2) break; }
-                default: { HAPLA_ACC_P_F32_4WIN_X86_BODY(K, kp, hapla_dot4_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_f64_avx2, hapla_axpy1_f32_avx2, hapla_axpy2_f32_avx2) break; }
+                case 8: { HAPLA_ACC_P_F32_4WIN_X86_BODY(8, 36, hapla_dot_f64_avx2, hapla_dot2_f64_avx2, hapla_dot4_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_f64_avx2, hapla_axpy1_f32_avx2, hapla_axpy2_f32_avx2) break; }
+                case 9: { HAPLA_ACC_P_F32_4WIN_X86_BODY(9, 45, hapla_dot_f64_avx2, hapla_dot2_f64_avx2, hapla_dot4_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_f64_avx2, hapla_axpy1_f32_avx2, hapla_axpy2_f32_avx2) break; }
+                case 10: { HAPLA_ACC_P_F32_4WIN_X86_BODY(10, 55, hapla_dot_f64_avx2, hapla_dot2_f64_avx2, hapla_dot4_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_f64_avx2, hapla_axpy1_f32_avx2, hapla_axpy2_f32_avx2) break; }
+                case 11: { HAPLA_ACC_P_F32_4WIN_X86_BODY(11, 66, hapla_dot_f64_avx2, hapla_dot2_f64_avx2, hapla_dot4_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_f64_avx2, hapla_axpy1_f32_avx2, hapla_axpy2_f32_avx2) break; }
+                case 12: { HAPLA_ACC_P_F32_4WIN_X86_BODY(12, 78, hapla_dot_f64_avx2, hapla_dot2_f64_avx2, hapla_dot4_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_f64_avx2, hapla_axpy1_f32_avx2, hapla_axpy2_f32_avx2) break; }
+                case 13: { HAPLA_ACC_P_F32_4WIN_X86_BODY(13, 91, hapla_dot_f64_avx2, hapla_dot2_f64_avx2, hapla_dot4_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_f64_avx2, hapla_axpy1_f32_avx2, hapla_axpy2_f32_avx2) break; }
+                case 14: { HAPLA_ACC_P_F32_4WIN_X86_BODY(14, 105, hapla_dot_f64_avx2, hapla_dot2_f64_avx2, hapla_dot4_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_f64_avx2, hapla_axpy1_f32_avx2, hapla_axpy2_f32_avx2) break; }
+                case 15: { HAPLA_ACC_P_F32_4WIN_X86_BODY(15, 120, hapla_dot_f64_avx2, hapla_dot2_f64_avx2, hapla_dot4_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_f64_avx2, hapla_axpy1_f32_avx2, hapla_axpy2_f32_avx2) break; }
+                case 16: { HAPLA_ACC_P_F32_4WIN_X86_BODY(16, 136, hapla_dot_f64_avx2, hapla_dot2_f64_avx2, hapla_dot4_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_f64_avx2, hapla_axpy1_f32_avx2, hapla_axpy2_f32_avx2) break; }
+                default: { HAPLA_ACC_P_F32_4WIN_X86_BODY(K, kp, hapla_dot_f64_avx2, hapla_dot2_f64_avx2, hapla_dot4_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_f64_avx2, hapla_axpy1_f32_avx2, hapla_axpy2_f32_avx2) break; }
             }
             for (int b = 0; b < 4; ++b) {
-                const ptrdiff_t ck = (ptrdiff_t)C4[b] * kp;
+                const ptrdiff_t ck = c2 ? ((ptrdiff_t)kp + 2 * K) : (ptrdiff_t)C4[b] * kp;
                 double *Hw = H4[b];
                 const float *Hf = Hf4[b];
                 HAPLA_OMP_SIMD(omp simd)
@@ -2812,8 +3373,13 @@ cdef extern from *:
             int *__restrict obs_c, ptrdiff_t N, int C, int K, int kp, int missing, int want_ll) {
         switch (K) {
             case 8: { HAPLA_ACC_P_F32_BODY(8, 36, hapla_dot_f64_avx512, hapla_dot2_f64_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_f64_avx512, hapla_axpy1_f32_avx512, hapla_axpy2_f32_avx512) }
+            case 9: { HAPLA_ACC_P_F32_BODY(9, 45, hapla_dot_f64_avx512, hapla_dot2_f64_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_f64_avx512, hapla_axpy1_f32_avx512, hapla_axpy2_f32_avx512) }
             case 10: { HAPLA_ACC_P_F32_BODY(10, 55, hapla_dot_f64_avx512, hapla_dot2_f64_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_f64_avx512, hapla_axpy1_f32_avx512, hapla_axpy2_f32_avx512) }
+            case 11: { HAPLA_ACC_P_F32_BODY(11, 66, hapla_dot_f64_avx512, hapla_dot2_f64_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_f64_avx512, hapla_axpy1_f32_avx512, hapla_axpy2_f32_avx512) }
             case 12: { HAPLA_ACC_P_F32_BODY(12, 78, hapla_dot_f64_avx512, hapla_dot2_f64_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_f64_avx512, hapla_axpy1_f32_avx512, hapla_axpy2_f32_avx512) }
+            case 13: { HAPLA_ACC_P_F32_BODY(13, 91, hapla_dot_f64_avx512, hapla_dot2_f64_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_f64_avx512, hapla_axpy1_f32_avx512, hapla_axpy2_f32_avx512) }
+            case 14: { HAPLA_ACC_P_F32_BODY(14, 105, hapla_dot_f64_avx512, hapla_dot2_f64_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_f64_avx512, hapla_axpy1_f32_avx512, hapla_axpy2_f32_avx512) }
+            case 15: { HAPLA_ACC_P_F32_BODY(15, 120, hapla_dot_f64_avx512, hapla_dot2_f64_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_f64_avx512, hapla_axpy1_f32_avx512, hapla_axpy2_f32_avx512) }
             case 16: { HAPLA_ACC_P_F32_BODY(16, 136, hapla_dot_f64_avx512, hapla_dot2_f64_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_f64_avx512, hapla_axpy1_f32_avx512, hapla_axpy2_f32_avx512) }
             default: { HAPLA_ACC_P_F32_BODY(K, kp, hapla_dot_f64_avx512, hapla_dot2_f64_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_f64_avx512, hapla_axpy1_f32_avx512, hapla_axpy2_f32_avx512) }
         }
@@ -2825,10 +3391,11 @@ cdef extern from *:
             const uint8_t *const *z4, const double *const *p4,
             const double *__restrict Q, const double *__restrict q_out,
             double *const *g4, double *const *H4, int *const *obs4,
-            double *ll4, ptrdiff_t N, int K, int kp, int want_ll) {
+            double *ll4, ptrdiff_t N, int K, int kp, int want_ll, int has_miss, int c2) {
         const __m256d one4 = _mm256_set1_pd(1.0);
         const __m256d cap4 = _mm256_set1_pd(1e200);
         const __m256d tiny4 = _mm256_set1_pd(1e-200);
+        const __m256d tiny150 = _mm256_set1_pd(1e-150);
         const __m256d lo100 = _mm256_set1_pd(1e-100), hi100 = _mm256_set1_pd(1e100);
         const __m256d lo200 = _mm256_set1_pd(1e-200), hi200 = _mm256_set1_pd(1e200);
         const uint8_t *z0 = z4[0], *z1 = z4[1], *z2 = z4[2], *z3 = z4[3];
@@ -2842,17 +3409,22 @@ cdef extern from *:
             for (int b = 0; b < 4; ++b) hapla_log_init(&acc[b]);
         }
         switch (K) {
-            case 2: { HAPLA_ACC_P_4WIN_X86_BODY(2, 3, hapla_dot4_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_f64_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_f64_avx512) break; }
-            case 3: { HAPLA_ACC_P_4WIN_X86_BODY(3, 6, hapla_dot4_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_f64_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_f64_avx512) break; }
-            case 4: { HAPLA_ACC_P_4WIN_X86_BODY(4, 10, hapla_dot4_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_f64_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_f64_avx512) break; }
-            case 5: { HAPLA_ACC_P_4WIN_X86_BODY(5, 15, hapla_dot4_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_f64_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_f64_avx512) break; }
-            case 6: { HAPLA_ACC_P_4WIN_X86_BODY(6, 21, hapla_dot4_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_f64_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_f64_avx512) break; }
-            case 7: { HAPLA_ACC_P_4WIN_X86_BODY(7, 28, hapla_dot4_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_f64_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_f64_avx512) break; }
-            case 8: { HAPLA_ACC_P_4WIN_X86_BODY(8, 36, hapla_dot4_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_f64_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_f64_avx512) break; }
-            case 10: { HAPLA_ACC_P_4WIN_X86_BODY(10, 55, hapla_dot4_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_f64_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_f64_avx512) break; }
-            case 12: { HAPLA_ACC_P_4WIN_X86_BODY(12, 78, hapla_dot4_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_f64_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_f64_avx512) break; }
-            case 16: { HAPLA_ACC_P_4WIN_X86_BODY(16, 136, hapla_dot4_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_f64_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_f64_avx512) break; }
-            default: { HAPLA_ACC_P_4WIN_X86_BODY(K, kp, hapla_dot4_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_f64_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_f64_avx512) break; }
+            case 2: { HAPLA_ACC_P_4WIN_X86_BODY(2, 3, hapla_dot_f64_avx512, hapla_dot2_f64_avx512, hapla_dot4_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_f64_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_f64_avx512) break; }
+            case 3: { HAPLA_ACC_P_4WIN_X86_BODY(3, 6, hapla_dot_f64_avx512, hapla_dot2_f64_avx512, hapla_dot4_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_f64_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_f64_avx512) break; }
+            case 4: { HAPLA_ACC_P_4WIN_X86_BODY(4, 10, hapla_dot_f64_avx512, hapla_dot2_f64_avx512, hapla_dot4_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_f64_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_f64_avx512) break; }
+            case 5: { HAPLA_ACC_P_4WIN_X86_BODY(5, 15, hapla_dot_f64_avx512, hapla_dot2_f64_avx512, hapla_dot4_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_f64_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_f64_avx512) break; }
+            case 6: { HAPLA_ACC_P_4WIN_X86_BODY(6, 21, hapla_dot_f64_avx512, hapla_dot2_f64_avx512, hapla_dot4_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_f64_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_f64_avx512) break; }
+            case 7: { HAPLA_ACC_P_4WIN_X86_BODY(7, 28, hapla_dot_f64_avx512, hapla_dot2_f64_avx512, hapla_dot4_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_f64_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_f64_avx512) break; }
+            case 8: { HAPLA_ACC_P_4WIN_X86_BODY(8, 36, hapla_dot_f64_avx512, hapla_dot2_f64_avx512, hapla_dot4_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_f64_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_f64_avx512) break; }
+            case 9: { HAPLA_ACC_P_4WIN_X86_BODY(9, 45, hapla_dot_f64_avx512, hapla_dot2_f64_avx512, hapla_dot4_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_f64_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_f64_avx512) break; }
+            case 10: { HAPLA_ACC_P_4WIN_X86_BODY(10, 55, hapla_dot_f64_avx512, hapla_dot2_f64_avx512, hapla_dot4_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_f64_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_f64_avx512) break; }
+            case 11: { HAPLA_ACC_P_4WIN_X86_BODY(11, 66, hapla_dot_f64_avx512, hapla_dot2_f64_avx512, hapla_dot4_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_f64_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_f64_avx512) break; }
+            case 12: { HAPLA_ACC_P_4WIN_X86_BODY(12, 78, hapla_dot_f64_avx512, hapla_dot2_f64_avx512, hapla_dot4_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_f64_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_f64_avx512) break; }
+            case 13: { HAPLA_ACC_P_4WIN_X86_BODY(13, 91, hapla_dot_f64_avx512, hapla_dot2_f64_avx512, hapla_dot4_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_f64_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_f64_avx512) break; }
+            case 14: { HAPLA_ACC_P_4WIN_X86_BODY(14, 105, hapla_dot_f64_avx512, hapla_dot2_f64_avx512, hapla_dot4_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_f64_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_f64_avx512) break; }
+            case 15: { HAPLA_ACC_P_4WIN_X86_BODY(15, 120, hapla_dot_f64_avx512, hapla_dot2_f64_avx512, hapla_dot4_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_f64_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_f64_avx512) break; }
+            case 16: { HAPLA_ACC_P_4WIN_X86_BODY(16, 136, hapla_dot_f64_avx512, hapla_dot2_f64_avx512, hapla_dot4_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_f64_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_f64_avx512) break; }
+            default: { HAPLA_ACC_P_4WIN_X86_BODY(K, kp, hapla_dot_f64_avx512, hapla_dot2_f64_avx512, hapla_dot4_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_f64_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_f64_avx512) break; }
         }
         if (want_ll) {
             double ap[4];
@@ -2871,10 +3443,11 @@ cdef extern from *:
             const double *__restrict Q, const float *__restrict q_out,
             double *const *g4, double *const *H4, float *const *Hf4,
             int *const *obs4, const int *C4, double *ll4,
-            ptrdiff_t N, int K, int kp, int want_ll) {
+            ptrdiff_t N, int K, int kp, int want_ll, int has_miss, int c2) {
         const __m256d one4 = _mm256_set1_pd(1.0);
         const __m256d cap4 = _mm256_set1_pd(1e28);
         const __m256d tiny4 = _mm256_set1_pd(1e-200);
+        const __m256d tiny150 = _mm256_set1_pd(1e-150);
         const __m256d lo100 = _mm256_set1_pd(1e-100), hi100 = _mm256_set1_pd(1e100);
         const __m256d lo200 = _mm256_set1_pd(1e-200), hi200 = _mm256_set1_pd(1e200);
         const uint8_t *z0 = z4[0], *z1 = z4[1], *z2 = z4[2], *z3 = z4[3];
@@ -2890,16 +3463,21 @@ cdef extern from *:
         for (ptrdiff_t i0 = 0; i0 < N; i0 += 1024) {
             const ptrdiff_t i1 = i0 + 1024 < N ? i0 + 1024 : N;
             for (int b = 0; b < 4; ++b)
-                memset(Hf4[b], 0, (size_t)C4[b] * (size_t)kp * sizeof(float));
+                memset(Hf4[b], 0, (size_t)(c2 ? ((ptrdiff_t)kp + 2 * K) : (ptrdiff_t)C4[b] * kp) * sizeof(float));
             switch (K) {
-                case 8: { HAPLA_ACC_P_F32_4WIN_X86_BODY(8, 36, hapla_dot4_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_f64_avx512, hapla_axpy1_f32_avx512, hapla_axpy2_f32_avx512) break; }
-                case 10: { HAPLA_ACC_P_F32_4WIN_X86_BODY(10, 55, hapla_dot4_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_f64_avx512, hapla_axpy1_f32_avx512, hapla_axpy2_f32_avx512) break; }
-                case 12: { HAPLA_ACC_P_F32_4WIN_X86_BODY(12, 78, hapla_dot4_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_f64_avx512, hapla_axpy1_f32_avx512, hapla_axpy2_f32_avx512) break; }
-                case 16: { HAPLA_ACC_P_F32_4WIN_X86_BODY(16, 136, hapla_dot4_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_f64_avx512, hapla_axpy1_f32_avx512, hapla_axpy2_f32_avx512) break; }
-                default: { HAPLA_ACC_P_F32_4WIN_X86_BODY(K, kp, hapla_dot4_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_f64_avx512, hapla_axpy1_f32_avx512, hapla_axpy2_f32_avx512) break; }
+                case 8: { HAPLA_ACC_P_F32_4WIN_X86_BODY(8, 36, hapla_dot_f64_avx512, hapla_dot2_f64_avx512, hapla_dot4_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_f64_avx512, hapla_axpy1_f32_avx512, hapla_axpy2_f32_avx512) break; }
+                case 9: { HAPLA_ACC_P_F32_4WIN_X86_BODY(9, 45, hapla_dot_f64_avx512, hapla_dot2_f64_avx512, hapla_dot4_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_f64_avx512, hapla_axpy1_f32_avx512, hapla_axpy2_f32_avx512) break; }
+                case 10: { HAPLA_ACC_P_F32_4WIN_X86_BODY(10, 55, hapla_dot_f64_avx512, hapla_dot2_f64_avx512, hapla_dot4_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_f64_avx512, hapla_axpy1_f32_avx512, hapla_axpy2_f32_avx512) break; }
+                case 11: { HAPLA_ACC_P_F32_4WIN_X86_BODY(11, 66, hapla_dot_f64_avx512, hapla_dot2_f64_avx512, hapla_dot4_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_f64_avx512, hapla_axpy1_f32_avx512, hapla_axpy2_f32_avx512) break; }
+                case 12: { HAPLA_ACC_P_F32_4WIN_X86_BODY(12, 78, hapla_dot_f64_avx512, hapla_dot2_f64_avx512, hapla_dot4_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_f64_avx512, hapla_axpy1_f32_avx512, hapla_axpy2_f32_avx512) break; }
+                case 13: { HAPLA_ACC_P_F32_4WIN_X86_BODY(13, 91, hapla_dot_f64_avx512, hapla_dot2_f64_avx512, hapla_dot4_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_f64_avx512, hapla_axpy1_f32_avx512, hapla_axpy2_f32_avx512) break; }
+                case 14: { HAPLA_ACC_P_F32_4WIN_X86_BODY(14, 105, hapla_dot_f64_avx512, hapla_dot2_f64_avx512, hapla_dot4_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_f64_avx512, hapla_axpy1_f32_avx512, hapla_axpy2_f32_avx512) break; }
+                case 15: { HAPLA_ACC_P_F32_4WIN_X86_BODY(15, 120, hapla_dot_f64_avx512, hapla_dot2_f64_avx512, hapla_dot4_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_f64_avx512, hapla_axpy1_f32_avx512, hapla_axpy2_f32_avx512) break; }
+                case 16: { HAPLA_ACC_P_F32_4WIN_X86_BODY(16, 136, hapla_dot_f64_avx512, hapla_dot2_f64_avx512, hapla_dot4_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_f64_avx512, hapla_axpy1_f32_avx512, hapla_axpy2_f32_avx512) break; }
+                default: { HAPLA_ACC_P_F32_4WIN_X86_BODY(K, kp, hapla_dot_f64_avx512, hapla_dot2_f64_avx512, hapla_dot4_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_f64_avx512, hapla_axpy1_f32_avx512, hapla_axpy2_f32_avx512) break; }
             }
             for (int b = 0; b < 4; ++b) {
-                const ptrdiff_t ck = (ptrdiff_t)C4[b] * kp;
+                const ptrdiff_t ck = c2 ? ((ptrdiff_t)kp + 2 * K) : (ptrdiff_t)C4[b] * kp;
                 double *Hw = H4[b];
                 const float *Hf = Hf4[b];
                 HAPLA_OMP_SIMD(omp simd)
@@ -2927,10 +3505,10 @@ cdef extern from *:
         vminvq_u32(vreinterpretq_u32_u64(vandq_u64( \
             vandq_u64( \
                 vandq_u64(vcgeq_f64((hp01_), tiny2), vcleq_f64((hp01_), hi200)), \
-                vandq_u64(vcgtq_f64((ha01_), zero2), vcgtq_f64((hb01_), zero2))), \
+                vandq_u64(vcgeq_f64((ha01_), tiny150), vcgeq_f64((hb01_), tiny150))), \
             vandq_u64( \
                 vandq_u64(vcgeq_f64((hp23_), tiny2), vcleq_f64((hp23_), hi200)), \
-                vandq_u64(vcgtq_f64((ha23_), zero2), vcgtq_f64((hb23_), zero2)))))) != 0)
+                vandq_u64(vcgeq_f64((ha23_), tiny150), vcgeq_f64((hb23_), tiny150)))))) != 0)
 
     #define HAPLA_P_LL4_NEON(hp01_, hp23_, ha01_, ha23_, hb01_, hb23_) do { \
         const float64x2_t np01_ = vmulq_f64(acc_p01, (hp01_)); \
@@ -2971,6 +3549,13 @@ cdef extern from *:
             const uint8_t a1 = z1[2 * i], b1 = z1[2 * i + 1]; \
             const uint8_t a2 = z2[2 * i], b2 = z2[2 * i + 1]; \
             const uint8_t a3 = z3[2 * i], b3 = z3[2 * i + 1]; \
+            if (__builtin_expect(has_miss && HAPLA_ANY_MISS8(a0, b0, a1, b1, a2, b2, a3, b3), 0)) { \
+                HAPLA_P4_MISS_F64(KK, KP, hapla_dot_f64_base, hapla_dot2_f64_base, \
+                    hapla_axpy1_f64, hapla_axpy2_f64, hapla_axpy1_f64, hapla_axpy2_f64, \
+                    vst1q_f64(ap_, acc_p01); vst1q_f64(ap_ + 2, acc_p23), \
+                    acc_p01 = vld1q_f64(ap_); acc_p23 = vld1q_f64(ap_ + 2)); \
+                continue; \
+            } \
             float64x2_t hva01, hva23, hvb01, hvb23; \
             hapla_dot4_neon( \
                 P0 + (ptrdiff_t)a0 * KK, P1 + (ptrdiff_t)a1 * KK, \
@@ -2998,11 +3583,9 @@ cdef extern from *:
                 double ha[4], hb[4]; \
                 vst1q_f64(ha, hva01); vst1q_f64(ha + 2, hva23); \
                 vst1q_f64(hb, hvb01); vst1q_f64(hb + 2, hvb23); \
-                for (int b_ = 0; b_ < 4; ++b_) { \
-                    hapla_inv2(ha[b_], hb[b_], &ra[b_], &rb[b_]); \
-                    wa[b_] = hapla_cap_f64(ra[b_] * ra[b_], 1e200); \
-                    wb[b_] = hapla_cap_f64(rb[b_] * rb[b_], 1e200); \
-                } \
+                if (want_ll) HAPLA_P_LL4_NEON(hp01, hp23, hva01, hva23, hvb01, hvb23); \
+                HAPLA_P4_SLOW_F64(KK, KP, hapla_axpy1_f64, hapla_axpy2_f64, hapla_axpy1_f64, hapla_axpy2_f64); \
+                continue; \
             } \
             if (want_ll) HAPLA_P_LL4_NEON(hp01, hp23, hva01, hva23, hvb01, hvb23); \
             HAPLA_P4_UPD_F64(G0, H0, O0, a0, b0, 0, KK, KP, hapla_axpy1_f64, hapla_axpy2_f64, hapla_axpy1_f64, hapla_axpy2_f64); \
@@ -3020,6 +3603,13 @@ cdef extern from *:
             const uint8_t a1 = z1[2 * i], b1 = z1[2 * i + 1]; \
             const uint8_t a2 = z2[2 * i], b2 = z2[2 * i + 1]; \
             const uint8_t a3 = z3[2 * i], b3 = z3[2 * i + 1]; \
+            if (__builtin_expect(has_miss && HAPLA_ANY_MISS8(a0, b0, a1, b1, a2, b2, a3, b3), 0)) { \
+                HAPLA_P4_MISS_F32(KK, KP, hapla_dot_f64_base, hapla_dot2_f64_base, \
+                    hapla_axpy1_f64, hapla_axpy2_f64, hapla_axpy1_f32, hapla_axpy2_f32, \
+                    vst1q_f64(ap_, acc_p01); vst1q_f64(ap_ + 2, acc_p23), \
+                    acc_p01 = vld1q_f64(ap_); acc_p23 = vld1q_f64(ap_ + 2)); \
+                continue; \
+            } \
             float64x2_t hva01, hva23, hvb01, hvb23; \
             hapla_dot4_neon( \
                 P0 + (ptrdiff_t)a0 * KK, P1 + (ptrdiff_t)a1 * KK, \
@@ -3050,13 +3640,18 @@ cdef extern from *:
                 double ha[4], hb[4]; \
                 vst1q_f64(ha, hva01); vst1q_f64(ha + 2, hva23); \
                 vst1q_f64(hb, hvb01); vst1q_f64(hb + 2, hvb23); \
-                for (int b_ = 0; b_ < 4; ++b_) { \
-                    hapla_inv2(ha[b_], hb[b_], &ra[b_], &rb[b_]); \
-                    wa[b_] = hapla_cap_f32(ra[b_] * ra[b_], 1e28); \
-                    wb[b_] = hapla_cap_f32(rb[b_] * rb[b_], 1e28); \
-                } \
+                if (want_ll) HAPLA_P_LL4_NEON(hp01, hp23, hva01, hva23, hvb01, hvb23); \
+                HAPLA_P4_SLOW_F32(KK, KP, hapla_axpy1_f64, hapla_axpy2_f64, hapla_axpy1_f32, hapla_axpy2_f32); \
+                continue; \
             } \
             if (want_ll) HAPLA_P_LL4_NEON(hp01, hp23, hva01, hva23, hvb01, hvb23); \
+            float q2[16]; \
+            if (c2 && KK <= 16) { \
+                for (int k_ = 0; k_ < KK; ++k_) { \
+                    const float qk_ = (float)qi[k_]; \
+                    q2[k_] = qk_ * qk_; \
+                } \
+            } \
             HAPLA_P4_UPD_F32(G0, F0, O0, a0, b0, 0, KK, KP, hapla_axpy1_f64, hapla_axpy2_f64, hapla_axpy1_f32, hapla_axpy2_f32); \
             HAPLA_P4_UPD_F32(G1, F1, O1, a1, b1, 1, KK, KP, hapla_axpy1_f64, hapla_axpy2_f64, hapla_axpy1_f32, hapla_axpy2_f32); \
             HAPLA_P4_UPD_F32(G2, F2, O2, a2, b2, 2, KK, KP, hapla_axpy1_f64, hapla_axpy2_f64, hapla_axpy1_f32, hapla_axpy2_f32); \
@@ -3068,11 +3663,12 @@ cdef extern from *:
             const uint8_t *const *z4, const double *const *p4,
             const double *__restrict Q, const double *__restrict q_out,
             double *const *g4, double *const *H4, int *const *obs4,
-            double *ll4, ptrdiff_t N, int K, int kp, int want_ll) {
+            double *ll4, ptrdiff_t N, int K, int kp, int want_ll, int has_miss, int c2) {
         const float64x2_t zero2 = vdupq_n_f64(0.0);
         const float64x2_t one2 = vdupq_n_f64(1.0);
         const float64x2_t cap2 = vdupq_n_f64(1e200);
         const float64x2_t tiny2 = vdupq_n_f64(1e-200);
+        const float64x2_t tiny150 = vdupq_n_f64(1e-150);
         const float64x2_t lo100 = vdupq_n_f64(1e-100), hi100 = vdupq_n_f64(1e100);
         const float64x2_t lo200 = vdupq_n_f64(1e-200), hi200 = vdupq_n_f64(1e200);
         const uint8_t *z0 = z4[0], *z1 = z4[1], *z2 = z4[2], *z3 = z4[3];
@@ -3093,8 +3689,13 @@ cdef extern from *:
             case 6: { HAPLA_ACC_P_4WIN_NEON_BODY(6, 21) break; }
             case 7: { HAPLA_ACC_P_4WIN_NEON_BODY(7, 28) break; }
             case 8: { HAPLA_ACC_P_4WIN_NEON_BODY(8, 36) break; }
+            case 9: { HAPLA_ACC_P_4WIN_NEON_BODY(9, 45) break; }
             case 10: { HAPLA_ACC_P_4WIN_NEON_BODY(10, 55) break; }
+            case 11: { HAPLA_ACC_P_4WIN_NEON_BODY(11, 66) break; }
             case 12: { HAPLA_ACC_P_4WIN_NEON_BODY(12, 78) break; }
+            case 13: { HAPLA_ACC_P_4WIN_NEON_BODY(13, 91) break; }
+            case 14: { HAPLA_ACC_P_4WIN_NEON_BODY(14, 105) break; }
+            case 15: { HAPLA_ACC_P_4WIN_NEON_BODY(15, 120) break; }
             case 16: { HAPLA_ACC_P_4WIN_NEON_BODY(16, 136) break; }
             default: { HAPLA_ACC_P_4WIN_NEON_BODY(K, kp) break; }
         }
@@ -3114,11 +3715,12 @@ cdef extern from *:
             const double *__restrict Q, const float *__restrict q_out,
             double *const *g4, double *const *H4, float *const *Hf4,
             int *const *obs4, const int *C4, double *ll4,
-            ptrdiff_t N, int K, int kp, int want_ll) {
+            ptrdiff_t N, int K, int kp, int want_ll, int has_miss, int c2) {
         const float64x2_t zero2 = vdupq_n_f64(0.0);
         const float64x2_t one2 = vdupq_n_f64(1.0);
         const float64x2_t cap2 = vdupq_n_f64(1e28);
         const float64x2_t tiny2 = vdupq_n_f64(1e-200);
+        const float64x2_t tiny150 = vdupq_n_f64(1e-150);
         const float64x2_t lo100 = vdupq_n_f64(1e-100), hi100 = vdupq_n_f64(1e100);
         const float64x2_t lo200 = vdupq_n_f64(1e-200), hi200 = vdupq_n_f64(1e200);
         const uint8_t *z0 = z4[0], *z1 = z4[1], *z2 = z4[2], *z3 = z4[3];
@@ -3134,16 +3736,21 @@ cdef extern from *:
         for (ptrdiff_t i0 = 0; i0 < N; i0 += 1024) {
             const ptrdiff_t i1 = i0 + 1024 < N ? i0 + 1024 : N;
             for (int b = 0; b < 4; ++b)
-                memset(Hf4[b], 0, (size_t)C4[b] * (size_t)kp * sizeof(float));
+                memset(Hf4[b], 0, (size_t)(c2 ? ((ptrdiff_t)kp + 2 * K) : (ptrdiff_t)C4[b] * kp) * sizeof(float));
             switch (K) {
                 case 8: { HAPLA_ACC_P_F32_4WIN_NEON_BODY(8, 36) break; }
+                case 9: { HAPLA_ACC_P_F32_4WIN_NEON_BODY(9, 45) break; }
                 case 10: { HAPLA_ACC_P_F32_4WIN_NEON_BODY(10, 55) break; }
+                case 11: { HAPLA_ACC_P_F32_4WIN_NEON_BODY(11, 66) break; }
                 case 12: { HAPLA_ACC_P_F32_4WIN_NEON_BODY(12, 78) break; }
+                case 13: { HAPLA_ACC_P_F32_4WIN_NEON_BODY(13, 91) break; }
+                case 14: { HAPLA_ACC_P_F32_4WIN_NEON_BODY(14, 105) break; }
+                case 15: { HAPLA_ACC_P_F32_4WIN_NEON_BODY(15, 120) break; }
                 case 16: { HAPLA_ACC_P_F32_4WIN_NEON_BODY(16, 136) break; }
                 default: { HAPLA_ACC_P_F32_4WIN_NEON_BODY(K, kp) break; }
             }
             for (int b = 0; b < 4; ++b) {
-                const ptrdiff_t ck = (ptrdiff_t)C4[b] * kp;
+                const ptrdiff_t ck = c2 ? ((ptrdiff_t)kp + 2 * K) : (ptrdiff_t)C4[b] * kp;
                 double *Hw = H4[b];
                 const float *Hf = Hf4[b];
                 HAPLA_OMP_SIMD(omp simd)
@@ -3163,8 +3770,16 @@ cdef extern from *:
     #undef HAPLA_ACC_P_F32_4WIN_NEON_BODY
     #endif
 
+    #undef HAPLA_P4_DIAG1_F32
+    #undef HAPLA_P4_DIAG2_F32
+    #undef HAPLA_P4_MISS_F64
+    #undef HAPLA_P4_MISS_F32
+    #undef HAPLA_P4_SLOW_F64
+    #undef HAPLA_P4_SLOW_F32
     #undef HAPLA_P4_UPD_F64
     #undef HAPLA_P4_UPD_F32
+    #undef HAPLA_SLOW_P_F64
+    #undef HAPLA_SLOW_P_F32
     #undef HAPLA_ACC_P_PAIR_BODY
     #undef HAPLA_ACC_P_F64_BODY
     #undef HAPLA_ACC_P_F32_BODY
@@ -3208,27 +3823,32 @@ cdef extern from *:
             const uint8_t *const *z4, const double *const *p4,
             const double *Q, const double *q_out,
             double *const *g4, double *const *H4, int *const *obs4,
-            double *ll4, ptrdiff_t N, int K, int kp, int want_ll, int simd) {
+            double *ll4, ptrdiff_t N, int K, int kp, int want_ll,
+            int has_miss, int c2, int simd) {
         #if HAPLA_AVX512
         if (simd >= 2) {
-            hapla_acc_P_4win_avx512(z4, p4, Q, q_out, g4, H4, obs4, ll4, N, K, kp, want_ll);
+            hapla_acc_P_4win_avx512(
+                z4, p4, Q, q_out, g4, H4, obs4, ll4, N, K, kp, want_ll, has_miss, c2);
             return;
         }
         #endif
         #if HAPLA_AVX2_FMA
         if (simd >= 1) {
-            hapla_acc_P_4win_avx2(z4, p4, Q, q_out, g4, H4, obs4, ll4, N, K, kp, want_ll);
+            hapla_acc_P_4win_avx2(
+                z4, p4, Q, q_out, g4, H4, obs4, ll4, N, K, kp, want_ll, has_miss, c2);
             return;
         }
         #endif
         #if HAPLA_NEON
         if (simd >= 1) {
-            hapla_acc_P_4win_neon(z4, p4, Q, q_out, g4, H4, obs4, ll4, N, K, kp, want_ll);
+            hapla_acc_P_4win_neon(
+                z4, p4, Q, q_out, g4, H4, obs4, ll4, N, K, kp, want_ll, has_miss, c2);
             return;
         }
         #endif
         (void)z4; (void)p4; (void)Q; (void)q_out; (void)g4; (void)H4;
-        (void)obs4; (void)ll4; (void)N; (void)K; (void)kp; (void)want_ll; (void)simd;
+        (void)obs4; (void)ll4; (void)N; (void)K; (void)kp; (void)want_ll;
+        (void)has_miss; (void)c2; (void)simd;
     }
 
     static inline void hapla_acc_P_f32_4win(
@@ -3236,30 +3856,31 @@ cdef extern from *:
             const double *Q, const float *q_out,
             double *const *g4, double *const *H4, float *const *Hf4,
             int *const *obs4, const int *C4, double *ll4,
-            ptrdiff_t N, int K, int kp, int want_ll, int simd) {
+            ptrdiff_t N, int K, int kp, int want_ll, int has_miss, int c2, int simd) {
         #if HAPLA_AVX512
         if (simd >= 2) {
             hapla_acc_P_f32_4win_avx512(
-                z4, p4, Q, q_out, g4, H4, Hf4, obs4, C4, ll4, N, K, kp, want_ll);
+                z4, p4, Q, q_out, g4, H4, Hf4, obs4, C4, ll4, N, K, kp, want_ll, has_miss, c2);
             return;
         }
         #endif
         #if HAPLA_AVX2_FMA
         if (simd >= 1) {
             hapla_acc_P_f32_4win_avx2(
-                z4, p4, Q, q_out, g4, H4, Hf4, obs4, C4, ll4, N, K, kp, want_ll);
+                z4, p4, Q, q_out, g4, H4, Hf4, obs4, C4, ll4, N, K, kp, want_ll, has_miss, c2);
             return;
         }
         #endif
         #if HAPLA_NEON
         if (simd >= 1) {
             hapla_acc_P_f32_4win_neon(
-                z4, p4, Q, q_out, g4, H4, Hf4, obs4, C4, ll4, N, K, kp, want_ll);
+                z4, p4, Q, q_out, g4, H4, Hf4, obs4, C4, ll4, N, K, kp, want_ll, has_miss, c2);
             return;
         }
         #endif
         (void)z4; (void)p4; (void)Q; (void)q_out; (void)g4; (void)H4;
-        (void)Hf4; (void)obs4; (void)C4; (void)ll4; (void)N; (void)K; (void)kp; (void)want_ll; (void)simd;
+        (void)Hf4; (void)obs4; (void)C4; (void)ll4; (void)N; (void)K; (void)kp;
+        (void)want_ll; (void)has_miss; (void)c2; (void)simd;
     }
 
     // Subnormal-safe single-cluster Q gradient/Hessian fallback when h < 1e-300
@@ -3269,7 +3890,7 @@ cdef extern from *:
             double sc0, double h, double mult, int KK, int KP) {
         if (!(h > 0.0)) return;
         for (int k = 0; k < KK; ++k) {
-            if (p0[k] != 0.0) gi[k] += mult * (p0[k] / h);
+            if (p0[k] != 0.0) gi[k] += hapla_cap_f64(mult * (p0[k] / h), 1e150);
         }
         const double rs = sc0 / h;
         const double b = hapla_cap_f64(mult * rs * rs, 1e200);
@@ -3282,7 +3903,7 @@ cdef extern from *:
             double sc0, double h, double mult, int KK, int KP) {
         if (!(h > 0.0)) return;
         for (int k = 0; k < KK; ++k) {
-            if (p0[k] != 0.0) gi[k] += mult * (p0[k] / h);
+            if (p0[k] != 0.0) gi[k] += hapla_cap_f64(mult * (p0[k] / h), 1e150);
         }
         const double rs = sc0 / h;
         const float b = hapla_cap_f32(mult * rs * rs, 1e28);
@@ -3304,7 +3925,7 @@ cdef extern from *:
                     const double h = DOT1(p0, qi, KK);                                  \
                     if (h >= 1e-300) {                                                  \
                         const double r = 1.0 / h, rs = p_sc[c0] * r;                    \
-                        const double a = 2.0 * wt * r;                                  \
+                        const double a = hapla_cap_f64(2.0 * wt * r, 1e150);            \
                         const H_TYPE b = CAST(hapla_cap_f64(2.0 * wt * rs * rs, CAP));  \
                         AXPY_G1(gi, p0, a, KK);                                         \
                         AXPY_H1(hi, po0, b, KP);                                        \
@@ -3321,7 +3942,8 @@ cdef extern from *:
                     if (h0 >= 1e-300 && h1 >= 1e-300) {                                 \
                         double r0, r1;                                                  \
                         hapla_inv2(h0, h1, &r0, &r1);                                   \
-                        const double a0 = wt * r0, a1 = wt * r1;                        \
+                        const double a0 = hapla_cap_f64(wt * r0, 1e150);                \
+                        const double a1 = hapla_cap_f64(wt * r1, 1e150);                \
                         const double rs0 = p_sc[c0] * r0, rs1 = p_sc[c1] * r1;          \
                         const H_TYPE b0 = CAST(hapla_cap_f64(wt * rs0 * rs0, CAP));     \
                         const H_TYPE b1 = CAST(hapla_cap_f64(wt * rs1 * rs1, CAP));     \
@@ -3357,7 +3979,7 @@ cdef extern from *:
                         const H_TYPE *po0 = p_out + (ptrdiff_t)c0 * KP;                 \
                         if (h >= 1e-300) {                                              \
                             const double r = 1.0 / h, rs = p_sc[c0] * r;                \
-                            const double a = 2.0 * wt * r;                              \
+                            const double a = hapla_cap_f64(2.0 * wt * r, 1e150);        \
                             const H_TYPE b = CAST(hapla_cap_f64(2.0 * wt * rs * rs, CAP)); \
                             AXPY_G1(gi, p0, a, KK);                                     \
                             AXPY_H1(hi, po0, b, KP);                                    \
@@ -3386,7 +4008,8 @@ cdef extern from *:
                         if (h0 >= 1e-300 && h1 >= 1e-300) {                             \
                             double r0, r1;                                              \
                             hapla_inv2(h0, h1, &r0, &r1);                               \
-                            const double a0 = wt * r0, a1 = wt * r1;                    \
+                            const double a0 = hapla_cap_f64(wt * r0, 1e150);            \
+                            const double a1 = hapla_cap_f64(wt * r1, 1e150);            \
                             const double rs0 = p_sc[c0] * r0, rs1 = p_sc[c1] * r1;      \
                             const H_TYPE b0 = CAST(hapla_cap_f64(wt * rs0 * rs0, CAP)); \
                             const H_TYPE b1 = CAST(hapla_cap_f64(wt * rs1 * rs1, CAP)); \
@@ -3410,7 +4033,7 @@ cdef extern from *:
                     const H_TYPE *poc = p_out + (ptrdiff_t)c * KP;                      \
                     if (h >= 1e-300) {                                                  \
                         const double r = 1.0 / h, rs = p_sc[c] * r;                     \
-                        const double a = wt * r;                                        \
+                        const double a = hapla_cap_f64(wt * r, 1e150);                  \
                         const H_TYPE b = CAST(hapla_cap_f64(wt * rs * rs, CAP));        \
                         AXPY_G1(gi, pc, a, KK);                                         \
                         AXPY_H1(hi, poc, b, KP);                                        \
@@ -3448,12 +4071,99 @@ cdef extern from *:
             ptrdiff_t i0, ptrdiff_t i1, int K, int kp, int missing, double wt, int score) {
         switch (K) {
             case 8: { HAPLA_ACC_Q_BODY(float, hq_blk + (i - i0) * 36, 1e28, (float), hapla_acc_Q_slow_f32, 8, 36, hapla_dot_f64_base, hapla_dot2_f64_base, hapla_axpy1_f64, hapla_axpy2_q_f64, hapla_axpy1_f32, hapla_axpy2_q_f32) return; }
+            case 9: { HAPLA_ACC_Q_BODY(float, hq_blk + (i - i0) * 45, 1e28, (float), hapla_acc_Q_slow_f32, 9, 45, hapla_dot_f64_base, hapla_dot2_f64_base, hapla_axpy1_f64, hapla_axpy2_q_f64, hapla_axpy1_f32, hapla_axpy2_q_f32) return; }
             case 10: { HAPLA_ACC_Q_BODY(float, hq_blk + (i - i0) * 55, 1e28, (float), hapla_acc_Q_slow_f32, 10, 55, hapla_dot_f64_base, hapla_dot2_f64_base, hapla_axpy1_f64, hapla_axpy2_q_f64, hapla_axpy1_f32, hapla_axpy2_q_f32) return; }
+            case 11: { HAPLA_ACC_Q_BODY(float, hq_blk + (i - i0) * 66, 1e28, (float), hapla_acc_Q_slow_f32, 11, 66, hapla_dot_f64_base, hapla_dot2_f64_base, hapla_axpy1_f64, hapla_axpy2_q_f64, hapla_axpy1_f32, hapla_axpy2_q_f32) return; }
             case 12: { HAPLA_ACC_Q_BODY(float, hq_blk + (i - i0) * 78, 1e28, (float), hapla_acc_Q_slow_f32, 12, 78, hapla_dot_f64_base, hapla_dot2_f64_base, hapla_axpy1_f64, hapla_axpy2_q_f64, hapla_axpy1_f32, hapla_axpy2_q_f32) return; }
+            case 13: { HAPLA_ACC_Q_BODY(float, hq_blk + (i - i0) * 91, 1e28, (float), hapla_acc_Q_slow_f32, 13, 91, hapla_dot_f64_base, hapla_dot2_f64_base, hapla_axpy1_f64, hapla_axpy2_q_f64, hapla_axpy1_f32, hapla_axpy2_q_f32) return; }
+            case 14: { HAPLA_ACC_Q_BODY(float, hq_blk + (i - i0) * 105, 1e28, (float), hapla_acc_Q_slow_f32, 14, 105, hapla_dot_f64_base, hapla_dot2_f64_base, hapla_axpy1_f64, hapla_axpy2_q_f64, hapla_axpy1_f32, hapla_axpy2_q_f32) return; }
+            case 15: { HAPLA_ACC_Q_BODY(float, hq_blk + (i - i0) * 120, 1e28, (float), hapla_acc_Q_slow_f32, 15, 120, hapla_dot_f64_base, hapla_dot2_f64_base, hapla_axpy1_f64, hapla_axpy2_q_f64, hapla_axpy1_f32, hapla_axpy2_q_f32) return; }
             case 16: { HAPLA_ACC_Q_BODY(float, hq_blk + (i - i0) * 136, 1e28, (float), hapla_acc_Q_slow_f32, 16, 136, hapla_dot_f64_base, hapla_dot2_f64_base, hapla_axpy1_f64, hapla_axpy2_q_f64, hapla_axpy1_f32, hapla_axpy2_q_f32) return; }
             default: { HAPLA_ACC_Q_BODY(float, hq_blk + (i - i0) * KP, 1e28, (float), hapla_acc_Q_slow_f32, K, kp, hapla_dot_f64_base, hapla_dot2_f64_base, hapla_axpy1_f64, hapla_axpy2_q_f64, hapla_axpy1_f32, hapla_axpy2_q_f32) return; }
         }
     }
+
+    #define HAPLA_Q4_MISS_LOOP(H_TYPE_, CAP_, CAP_FN_, SLOW_FN_, KK_, KP_, DOT1_, DOT2_, AXPY_G1_, AXPY_G2_, AXPY_H1_, AXPY_H2_) do { \
+        const uint8_t as_[4] = {a0, a1, a2, a3}, bs_[4] = {b0, b1, b2, b3}; \
+        const double *ps_[4] = {P0, P1, P2, P3}; \
+        const H_TYPE_ *os_[4] = {O0, O1, O2, O3}; \
+        const double *ss_[4] = {S0, S1, S2, S3}; \
+        for (int b_ = 0; b_ < 4; ++b_) { \
+            const uint8_t ca_ = as_[b_], cb_ = bs_[b_]; \
+            const double wb_ = wt4[b_]; \
+            if (ca_ != 255 && cb_ != 255) { \
+                if (ca_ == cb_) { \
+                    const double *p0_ = ps_[b_] + (ptrdiff_t)ca_ * (KK_); \
+                    const double h_ = DOT1_(p0_, qi, (KK_)); \
+                    if (score) { \
+                        if (acc_blk != NULL) hapla_log_mul2(acc_blk + (i - i0), h_, h_); \
+                        else s_ll[i] += 2.0 * wb_ * log(h_); \
+                    } \
+                    if (!fixed) { \
+                        const H_TYPE_ *o0_ = os_[b_] + (ptrdiff_t)ca_ * (KP_); \
+                        if (h_ >= 1e-300) { \
+                            const double r_ = 1.0 / h_, rs_ = ss_[b_][ca_] * r_; \
+                            AXPY_G1_(gi, p0_, hapla_cap_f64(2.0 * wb_ * r_, 1e150), (KK_)); \
+                            AXPY_H1_(hi, o0_, CAP_FN_(2.0 * wb_ * rs_ * rs_, (CAP_)), (KP_)); \
+                        } else { \
+                            SLOW_FN_(gi, hi, p0_, o0_, ss_[b_][ca_], h_, 2.0 * wb_, (KK_), (KP_)); \
+                        } \
+                    } \
+                } else { \
+                    const double *p0_ = ps_[b_] + (ptrdiff_t)ca_ * (KK_); \
+                    const double *p1_ = ps_[b_] + (ptrdiff_t)cb_ * (KK_); \
+                    double h0_, h1_; \
+                    DOT2_(p0_, p1_, qi, (KK_), &h0_, &h1_); \
+                    if (score) { \
+                        if (acc_blk != NULL) hapla_log_mul2(acc_blk + (i - i0), h0_, h1_); \
+                        else { \
+                            const double h01_ = h0_ * h1_; \
+                            s_ll[i] += wb_ * ( \
+                                h0_ > 0.0 && h1_ > 0.0 && h01_ >= 1e-200 && h01_ <= 1e200 \
+                                ? log(h01_) : log(h0_) + log(h1_)); \
+                        } \
+                    } \
+                    if (!fixed) { \
+                        const H_TYPE_ *o0_ = os_[b_] + (ptrdiff_t)ca_ * (KP_); \
+                        const H_TYPE_ *o1_ = os_[b_] + (ptrdiff_t)cb_ * (KP_); \
+                        if (h0_ >= 1e-300 && h1_ >= 1e-300) { \
+                            double r0_, r1_; \
+                            hapla_inv2(h0_, h1_, &r0_, &r1_); \
+                            const double rs0_ = ss_[b_][ca_] * r0_, rs1_ = ss_[b_][cb_] * r1_; \
+                            AXPY_G2_( \
+                                gi, p0_, p1_, \
+                                hapla_cap_f64(wb_ * r0_, 1e150), \
+                                hapla_cap_f64(wb_ * r1_, 1e150), (KK_)); \
+                            AXPY_H2_(hi, o0_, o1_, \
+                                CAP_FN_(wb_ * rs0_ * rs0_, (CAP_)), \
+                                CAP_FN_(wb_ * rs1_ * rs1_, (CAP_)), (KP_)); \
+                        } else { \
+                            SLOW_FN_(gi, hi, p0_, o0_, ss_[b_][ca_], h0_, wb_, (KK_), (KP_)); \
+                            SLOW_FN_(gi, hi, p1_, o1_, ss_[b_][cb_], h1_, wb_, (KK_), (KP_)); \
+                        } \
+                    } \
+                } \
+            } else if (ca_ != 255 || cb_ != 255) { \
+                const uint8_t cc_ = ca_ != 255 ? ca_ : cb_; \
+                const double *pc_ = ps_[b_] + (ptrdiff_t)cc_ * (KK_); \
+                const double h_ = DOT1_(pc_, qi, (KK_)); \
+                if (score) { \
+                    if (acc_blk != NULL) hapla_log_mul1(acc_blk + (i - i0), h_); \
+                    else s_ll[i] += wb_ * log(h_); \
+                } \
+                if (!fixed) { \
+                    const H_TYPE_ *oc_ = os_[b_] + (ptrdiff_t)cc_ * (KP_); \
+                    if (h_ >= 1e-300) { \
+                        const double r_ = 1.0 / h_, rs_ = ss_[b_][cc_] * r_; \
+                        AXPY_G1_(gi, pc_, hapla_cap_f64(wb_ * r_, 1e150), (KK_)); \
+                        AXPY_H1_(hi, oc_, CAP_FN_(wb_ * rs_ * rs_, (CAP_)), (KP_)); \
+                    } else { \
+                        SLOW_FN_(gi, hi, pc_, oc_, ss_[b_][cc_], h_, wb_, (KK_), (KP_)); \
+                    } \
+                } \
+            } \
+        } \
+    } while (0)
 
     #define HAPLA_Q4_SLOW_LOOP(gi_, hi_, KK_, KP_, CAP_, CAP_FN_, AXPY_G1_, AXPY_G2_, AXPY_H1_, AXPY_H2_, SLOW_FN_) do { \
         const uint8_t as_[4] = {a0, a1, a2, a3}, bs_[4] = {b0, b1, b2, b3}; \
@@ -3462,7 +4172,7 @@ cdef extern from *:
             if (as_[b_] == bs_[b_]) { \
                 if (ha[b_] >= 1e-300) { \
                     const double r0_ = 1.0 / ha[b_], rs0_ = sas[b_] * r0_; \
-                    AXPY_G1_((gi_), pas[b_], 2.0 * wb_ * r0_, (KK_)); \
+                    AXPY_G1_((gi_), pas[b_], hapla_cap_f64(2.0 * wb_ * r0_, 1e150), (KK_)); \
                     AXPY_H1_((hi_), oas[b_], CAP_FN_(2.0 * wb_ * rs0_ * rs0_, (CAP_)), (KP_)); \
                 } else { \
                     SLOW_FN_((gi_), (hi_), pas[b_], oas[b_], sas[b_], ha[b_], 2.0 * wb_, (KK_), (KP_)); \
@@ -3471,7 +4181,10 @@ cdef extern from *:
                 double r0_, r1_; \
                 hapla_inv2(ha[b_], hb[b_], &r0_, &r1_); \
                 const double rs0_ = sas[b_] * r0_, rs1_ = sbs[b_] * r1_; \
-                AXPY_G2_((gi_), pas[b_], pbs[b_], wb_ * r0_, wb_ * r1_, (KK_)); \
+                AXPY_G2_( \
+                    (gi_), pas[b_], pbs[b_], \
+                    hapla_cap_f64(wb_ * r0_, 1e150), \
+                    hapla_cap_f64(wb_ * r1_, 1e150), (KK_)); \
                 AXPY_H2_((hi_), oas[b_], obs[b_], \
                     CAP_FN_(wb_ * rs0_ * rs0_, (CAP_)), CAP_FN_(wb_ * rs1_ * rs1_, (CAP_)), (KP_)); \
             } else { \
@@ -3525,7 +4238,7 @@ cdef extern from *:
         _mm_storeu_ps((wb_), _mm256_cvtpd_ps(wbv_)); \
     } while (0)
 
-    #define HAPLA_ACC_Q_4WIN_X86_BODY(H_TYPE, H_PTR_EXPR, CAP_LIT, CAP_FN, WEIGHTS_MAC, SLOW_FN, KK_EXPR, KP_EXPR, DOT4, AXPY_G1, AXPY_G2, AXPY_H1, AXPY_H2, AXPY8_G, AXPY8_H) \
+    #define HAPLA_ACC_Q_4WIN_X86_BODY(H_TYPE, H_PTR_EXPR, CAP_LIT, CAP_FN, WEIGHTS_MAC, SLOW_FN, KK_EXPR, KP_EXPR, DOT1, DOT2, DOT4, AXPY_G1, AXPY_G2, AXPY_H1, AXPY_H2, AXPY8_G, AXPY8_H) \
         const int KK = (KK_EXPR), KP = (KP_EXPR); \
         const __m256d wv = _mm256_loadu_pd(wt4); \
         for (ptrdiff_t i = i0; i < i1; ++i) { \
@@ -3538,6 +4251,11 @@ cdef extern from *:
             const uint8_t a1 = z1[2 * i], b1 = z1[2 * i + 1]; \
             const uint8_t a2 = z2[2 * i], b2 = z2[2 * i + 1]; \
             const uint8_t a3 = z3[2 * i], b3 = z3[2 * i + 1]; \
+            if (__builtin_expect(has_miss && HAPLA_ANY_MISS8(a0, b0, a1, b1, a2, b2, a3, b3), 0)) { \
+                HAPLA_Q4_MISS_LOOP(H_TYPE, CAP_LIT, CAP_FN, SLOW_FN, KK, KP, \
+                    DOT1, DOT2, AXPY_G1, AXPY_G2, AXPY_H1, AXPY_H2); \
+                continue; \
+            } \
             const double *pa0 = P0 + (ptrdiff_t)a0 * KK, *pb0 = P0 + (ptrdiff_t)b0 * KK; \
             const double *pa1 = P1 + (ptrdiff_t)a1 * KK, *pb1 = P1 + (ptrdiff_t)b1 * KK; \
             const double *pa2 = P2 + (ptrdiff_t)a2 * KK, *pb2 = P2 + (ptrdiff_t)b2 * KK; \
@@ -3590,8 +4308,8 @@ cdef extern from *:
             const __m256d rsb = _mm256_mul_pd(_mm256_set_pd(S3[b3], S2[b2], S1[b1], S0[b0]), rvb0); \
             double ra[4], rb[4]; \
             H_TYPE wa[4], wb[4]; \
-            _mm256_storeu_pd(ra, _mm256_mul_pd(wv, rva0)); \
-            _mm256_storeu_pd(rb, _mm256_mul_pd(wv, rvb0)); \
+            _mm256_storeu_pd(ra, _mm256_min_pd(_mm256_mul_pd(wv, rva0), gcap4)); \
+            _mm256_storeu_pd(rb, _mm256_min_pd(_mm256_mul_pd(wv, rvb0), gcap4)); \
             WEIGHTS_MAC(wv, rsa, rsb, cap4, a0, b0, a1, b1, a2, b2, a3, b3, wa, wb); \
             AXPY8_G(gi, pa0, pa1, pa2, pa3, pb0, pb1, pb2, pb3, ra, rb, KK); \
             AXPY8_H(hi, oa0, oa1, oa2, oa3, ob0, ob1, ob2, ob3, wa, wb, KP); \
@@ -3628,8 +4346,13 @@ cdef extern from *:
             ptrdiff_t i0, ptrdiff_t i1, int K, int kp, int missing, double wt, int score) {
         switch (K) {
             case 8: { HAPLA_ACC_Q_BODY(float, hq_blk + (i - i0) * 36, 1e28, (float), hapla_acc_Q_slow_f32, 8, 36, hapla_dot_f64_avx2, hapla_dot2_f64_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_q_f64_avx2, hapla_axpy1_f32_avx2, hapla_axpy2_q_f32_avx2) return; }
+            case 9: { HAPLA_ACC_Q_BODY(float, hq_blk + (i - i0) * 45, 1e28, (float), hapla_acc_Q_slow_f32, 9, 45, hapla_dot_f64_avx2, hapla_dot2_f64_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_q_f64_avx2, hapla_axpy1_f32_avx2, hapla_axpy2_q_f32_avx2) return; }
             case 10: { HAPLA_ACC_Q_BODY(float, hq_blk + (i - i0) * 55, 1e28, (float), hapla_acc_Q_slow_f32, 10, 55, hapla_dot_f64_avx2, hapla_dot2_f64_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_q_f64_avx2, hapla_axpy1_f32_avx2, hapla_axpy2_q_f32_avx2) return; }
+            case 11: { HAPLA_ACC_Q_BODY(float, hq_blk + (i - i0) * 66, 1e28, (float), hapla_acc_Q_slow_f32, 11, 66, hapla_dot_f64_avx2, hapla_dot2_f64_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_q_f64_avx2, hapla_axpy1_f32_avx2, hapla_axpy2_q_f32_avx2) return; }
             case 12: { HAPLA_ACC_Q_BODY(float, hq_blk + (i - i0) * 78, 1e28, (float), hapla_acc_Q_slow_f32, 12, 78, hapla_dot_f64_avx2, hapla_dot2_f64_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_q_f64_avx2, hapla_axpy1_f32_avx2, hapla_axpy2_q_f32_avx2) return; }
+            case 13: { HAPLA_ACC_Q_BODY(float, hq_blk + (i - i0) * 91, 1e28, (float), hapla_acc_Q_slow_f32, 13, 91, hapla_dot_f64_avx2, hapla_dot2_f64_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_q_f64_avx2, hapla_axpy1_f32_avx2, hapla_axpy2_q_f32_avx2) return; }
+            case 14: { HAPLA_ACC_Q_BODY(float, hq_blk + (i - i0) * 105, 1e28, (float), hapla_acc_Q_slow_f32, 14, 105, hapla_dot_f64_avx2, hapla_dot2_f64_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_q_f64_avx2, hapla_axpy1_f32_avx2, hapla_axpy2_q_f32_avx2) return; }
+            case 15: { HAPLA_ACC_Q_BODY(float, hq_blk + (i - i0) * 120, 1e28, (float), hapla_acc_Q_slow_f32, 15, 120, hapla_dot_f64_avx2, hapla_dot2_f64_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_q_f64_avx2, hapla_axpy1_f32_avx2, hapla_axpy2_q_f32_avx2) return; }
             case 16: { HAPLA_ACC_Q_BODY(float, hq_blk + (i - i0) * 136, 1e28, (float), hapla_acc_Q_slow_f32, 16, 136, hapla_dot_f64_avx2, hapla_dot2_f64_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_q_f64_avx2, hapla_axpy1_f32_avx2, hapla_axpy2_q_f32_avx2) return; }
             default: { HAPLA_ACC_Q_BODY(float, hq_blk + (i - i0) * KP, 1e28, (float), hapla_acc_Q_slow_f32, K, kp, hapla_dot_f64_avx2, hapla_dot2_f64_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_q_f64_avx2, hapla_axpy1_f32_avx2, hapla_axpy2_q_f32_avx2) return; }
         }
@@ -3644,28 +4367,34 @@ cdef extern from *:
             double *__restrict hq, const uint8_t *__restrict y,
             double *__restrict s_ll, hapla_log_acc *__restrict acc_blk,
             const double *__restrict wt4,
-            ptrdiff_t i0, ptrdiff_t i1, int K, int kp, int score) {
+            ptrdiff_t i0, ptrdiff_t i1, int K, int kp, int score, int has_miss) {
         const __m256d one4 = _mm256_set1_pd(1.0);
         const __m256d cap4 = _mm256_set1_pd(1e200);
         const __m256d tiny200 = _mm256_set1_pd(1e-200);
         const __m256d tiny300 = _mm256_set1_pd(1e-300);
         const __m256d hi10 = _mm256_set1_pd(1e10);
+        const __m256d gcap4 = _mm256_set1_pd(1e150);
         const uint8_t *z0 = z4[0], *z1 = z4[1], *z2 = z4[2], *z3 = z4[3];
         const double *P0 = p4[0], *P1 = p4[1], *P2 = p4[2], *P3 = p4[3];
         const double *O0 = o4[0], *O1 = o4[1], *O2 = o4[2], *O3 = o4[3];
         const double *S0 = s4[0], *S1 = s4[1], *S2 = s4[2], *S3 = s4[3];
         switch (K) {
-            case 2: { HAPLA_ACC_Q_4WIN_X86_BODY(double, hq + i * 3, 1e200, hapla_cap_f64, HAPLA_Q4_WEIGHTS_F64, hapla_acc_Q_slow_f64, 2, 3, hapla_dot4_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_q_f64_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_q_f64_avx2, hapla_axpy8_f64_avx2, hapla_axpy8_f64_avx2) return; }
-            case 3: { HAPLA_ACC_Q_4WIN_X86_BODY(double, hq + i * 6, 1e200, hapla_cap_f64, HAPLA_Q4_WEIGHTS_F64, hapla_acc_Q_slow_f64, 3, 6, hapla_dot4_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_q_f64_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_q_f64_avx2, hapla_axpy8_f64_avx2, hapla_axpy8_f64_avx2) return; }
-            case 4: { HAPLA_ACC_Q_4WIN_X86_BODY(double, hq + i * 10, 1e200, hapla_cap_f64, HAPLA_Q4_WEIGHTS_F64, hapla_acc_Q_slow_f64, 4, 10, hapla_dot4_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_q_f64_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_q_f64_avx2, hapla_axpy8_f64_avx2, hapla_axpy8_f64_avx2) return; }
-            case 5: { HAPLA_ACC_Q_4WIN_X86_BODY(double, hq + i * 15, 1e200, hapla_cap_f64, HAPLA_Q4_WEIGHTS_F64, hapla_acc_Q_slow_f64, 5, 15, hapla_dot4_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_q_f64_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_q_f64_avx2, hapla_axpy8_f64_avx2, hapla_axpy8_f64_avx2) return; }
-            case 6: { HAPLA_ACC_Q_4WIN_X86_BODY(double, hq + i * 21, 1e200, hapla_cap_f64, HAPLA_Q4_WEIGHTS_F64, hapla_acc_Q_slow_f64, 6, 21, hapla_dot4_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_q_f64_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_q_f64_avx2, hapla_axpy8_f64_avx2, hapla_axpy8_f64_avx2) return; }
-            case 7: { HAPLA_ACC_Q_4WIN_X86_BODY(double, hq + i * 28, 1e200, hapla_cap_f64, HAPLA_Q4_WEIGHTS_F64, hapla_acc_Q_slow_f64, 7, 28, hapla_dot4_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_q_f64_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_q_f64_avx2, hapla_axpy8_f64_avx2, hapla_axpy8_f64_avx2) return; }
-            case 8: { HAPLA_ACC_Q_4WIN_X86_BODY(double, hq + i * 36, 1e200, hapla_cap_f64, HAPLA_Q4_WEIGHTS_F64, hapla_acc_Q_slow_f64, 8, 36, hapla_dot4_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_q_f64_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_q_f64_avx2, hapla_axpy8_f64_avx2, hapla_axpy8_f64_avx2) return; }
-            case 10: { HAPLA_ACC_Q_4WIN_X86_BODY(double, hq + i * 55, 1e200, hapla_cap_f64, HAPLA_Q4_WEIGHTS_F64, hapla_acc_Q_slow_f64, 10, 55, hapla_dot4_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_q_f64_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_q_f64_avx2, hapla_axpy8_f64_avx2, hapla_axpy8_f64_avx2) return; }
-            case 12: { HAPLA_ACC_Q_4WIN_X86_BODY(double, hq + i * 78, 1e200, hapla_cap_f64, HAPLA_Q4_WEIGHTS_F64, hapla_acc_Q_slow_f64, 12, 78, hapla_dot4_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_q_f64_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_q_f64_avx2, hapla_axpy8_f64_avx2, hapla_axpy8_f64_avx2) return; }
-            case 16: { HAPLA_ACC_Q_4WIN_X86_BODY(double, hq + i * 136, 1e200, hapla_cap_f64, HAPLA_Q4_WEIGHTS_F64, hapla_acc_Q_slow_f64, 16, 136, hapla_dot4_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_q_f64_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_q_f64_avx2, hapla_axpy8_f64_avx2, hapla_axpy8_f64_avx2) return; }
-            default: { HAPLA_ACC_Q_4WIN_X86_BODY(double, hq + i * KP, 1e200, hapla_cap_f64, HAPLA_Q4_WEIGHTS_F64, hapla_acc_Q_slow_f64, K, kp, hapla_dot4_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_q_f64_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_q_f64_avx2, hapla_axpy8_f64_avx2, hapla_axpy8_f64_avx2) return; }
+            case 2: { HAPLA_ACC_Q_4WIN_X86_BODY(double, hq + i * 3, 1e200, hapla_cap_f64, HAPLA_Q4_WEIGHTS_F64, hapla_acc_Q_slow_f64, 2, 3, hapla_dot_f64_avx2, hapla_dot2_f64_avx2, hapla_dot4_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_q_f64_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_q_f64_avx2, hapla_axpy8_f64_avx2, hapla_axpy8_f64_avx2) return; }
+            case 3: { HAPLA_ACC_Q_4WIN_X86_BODY(double, hq + i * 6, 1e200, hapla_cap_f64, HAPLA_Q4_WEIGHTS_F64, hapla_acc_Q_slow_f64, 3, 6, hapla_dot_f64_avx2, hapla_dot2_f64_avx2, hapla_dot4_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_q_f64_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_q_f64_avx2, hapla_axpy8_f64_avx2, hapla_axpy8_f64_avx2) return; }
+            case 4: { HAPLA_ACC_Q_4WIN_X86_BODY(double, hq + i * 10, 1e200, hapla_cap_f64, HAPLA_Q4_WEIGHTS_F64, hapla_acc_Q_slow_f64, 4, 10, hapla_dot_f64_avx2, hapla_dot2_f64_avx2, hapla_dot4_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_q_f64_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_q_f64_avx2, hapla_axpy8_f64_avx2, hapla_axpy8_f64_avx2) return; }
+            case 5: { HAPLA_ACC_Q_4WIN_X86_BODY(double, hq + i * 15, 1e200, hapla_cap_f64, HAPLA_Q4_WEIGHTS_F64, hapla_acc_Q_slow_f64, 5, 15, hapla_dot_f64_avx2, hapla_dot2_f64_avx2, hapla_dot4_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_q_f64_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_q_f64_avx2, hapla_axpy8_f64_avx2, hapla_axpy8_f64_avx2) return; }
+            case 6: { HAPLA_ACC_Q_4WIN_X86_BODY(double, hq + i * 21, 1e200, hapla_cap_f64, HAPLA_Q4_WEIGHTS_F64, hapla_acc_Q_slow_f64, 6, 21, hapla_dot_f64_avx2, hapla_dot2_f64_avx2, hapla_dot4_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_q_f64_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_q_f64_avx2, hapla_axpy8_f64_avx2, hapla_axpy8_f64_avx2) return; }
+            case 7: { HAPLA_ACC_Q_4WIN_X86_BODY(double, hq + i * 28, 1e200, hapla_cap_f64, HAPLA_Q4_WEIGHTS_F64, hapla_acc_Q_slow_f64, 7, 28, hapla_dot_f64_avx2, hapla_dot2_f64_avx2, hapla_dot4_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_q_f64_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_q_f64_avx2, hapla_axpy8_f64_avx2, hapla_axpy8_f64_avx2) return; }
+            case 8: { HAPLA_ACC_Q_4WIN_X86_BODY(double, hq + i * 36, 1e200, hapla_cap_f64, HAPLA_Q4_WEIGHTS_F64, hapla_acc_Q_slow_f64, 8, 36, hapla_dot_f64_avx2, hapla_dot2_f64_avx2, hapla_dot4_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_q_f64_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_q_f64_avx2, hapla_axpy8_f64_avx2, hapla_axpy8_f64_avx2) return; }
+            case 9: { HAPLA_ACC_Q_4WIN_X86_BODY(double, hq + i * 45, 1e200, hapla_cap_f64, HAPLA_Q4_WEIGHTS_F64, hapla_acc_Q_slow_f64, 9, 45, hapla_dot_f64_avx2, hapla_dot2_f64_avx2, hapla_dot4_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_q_f64_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_q_f64_avx2, hapla_axpy8_f64_avx2, hapla_axpy8_f64_avx2) return; }
+            case 10: { HAPLA_ACC_Q_4WIN_X86_BODY(double, hq + i * 55, 1e200, hapla_cap_f64, HAPLA_Q4_WEIGHTS_F64, hapla_acc_Q_slow_f64, 10, 55, hapla_dot_f64_avx2, hapla_dot2_f64_avx2, hapla_dot4_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_q_f64_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_q_f64_avx2, hapla_axpy8_f64_avx2, hapla_axpy8_f64_avx2) return; }
+            case 11: { HAPLA_ACC_Q_4WIN_X86_BODY(double, hq + i * 66, 1e200, hapla_cap_f64, HAPLA_Q4_WEIGHTS_F64, hapla_acc_Q_slow_f64, 11, 66, hapla_dot_f64_avx2, hapla_dot2_f64_avx2, hapla_dot4_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_q_f64_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_q_f64_avx2, hapla_axpy8_f64_avx2, hapla_axpy8_f64_avx2) return; }
+            case 12: { HAPLA_ACC_Q_4WIN_X86_BODY(double, hq + i * 78, 1e200, hapla_cap_f64, HAPLA_Q4_WEIGHTS_F64, hapla_acc_Q_slow_f64, 12, 78, hapla_dot_f64_avx2, hapla_dot2_f64_avx2, hapla_dot4_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_q_f64_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_q_f64_avx2, hapla_axpy8_f64_avx2, hapla_axpy8_f64_avx2) return; }
+            case 13: { HAPLA_ACC_Q_4WIN_X86_BODY(double, hq + i * 91, 1e200, hapla_cap_f64, HAPLA_Q4_WEIGHTS_F64, hapla_acc_Q_slow_f64, 13, 91, hapla_dot_f64_avx2, hapla_dot2_f64_avx2, hapla_dot4_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_q_f64_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_q_f64_avx2, hapla_axpy8_f64_avx2, hapla_axpy8_f64_avx2) return; }
+            case 14: { HAPLA_ACC_Q_4WIN_X86_BODY(double, hq + i * 105, 1e200, hapla_cap_f64, HAPLA_Q4_WEIGHTS_F64, hapla_acc_Q_slow_f64, 14, 105, hapla_dot_f64_avx2, hapla_dot2_f64_avx2, hapla_dot4_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_q_f64_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_q_f64_avx2, hapla_axpy8_f64_avx2, hapla_axpy8_f64_avx2) return; }
+            case 15: { HAPLA_ACC_Q_4WIN_X86_BODY(double, hq + i * 120, 1e200, hapla_cap_f64, HAPLA_Q4_WEIGHTS_F64, hapla_acc_Q_slow_f64, 15, 120, hapla_dot_f64_avx2, hapla_dot2_f64_avx2, hapla_dot4_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_q_f64_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_q_f64_avx2, hapla_axpy8_f64_avx2, hapla_axpy8_f64_avx2) return; }
+            case 16: { HAPLA_ACC_Q_4WIN_X86_BODY(double, hq + i * 136, 1e200, hapla_cap_f64, HAPLA_Q4_WEIGHTS_F64, hapla_acc_Q_slow_f64, 16, 136, hapla_dot_f64_avx2, hapla_dot2_f64_avx2, hapla_dot4_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_q_f64_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_q_f64_avx2, hapla_axpy8_f64_avx2, hapla_axpy8_f64_avx2) return; }
+            default: { HAPLA_ACC_Q_4WIN_X86_BODY(double, hq + i * KP, 1e200, hapla_cap_f64, HAPLA_Q4_WEIGHTS_F64, hapla_acc_Q_slow_f64, K, kp, hapla_dot_f64_avx2, hapla_dot2_f64_avx2, hapla_dot4_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_q_f64_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_q_f64_avx2, hapla_axpy8_f64_avx2, hapla_axpy8_f64_avx2) return; }
         }
     }
 
@@ -3678,22 +4407,28 @@ cdef extern from *:
             float *__restrict hq_blk, const uint8_t *__restrict y,
             double *__restrict s_ll, hapla_log_acc *__restrict acc_blk,
             const double *__restrict wt4,
-            ptrdiff_t i0, ptrdiff_t i1, int K, int kp, int score) {
+            ptrdiff_t i0, ptrdiff_t i1, int K, int kp, int score, int has_miss) {
         const __m256d one4 = _mm256_set1_pd(1.0);
         const __m256d cap4 = _mm256_set1_pd(1e28);
         const __m256d tiny200 = _mm256_set1_pd(1e-200);
         const __m256d tiny300 = _mm256_set1_pd(1e-300);
         const __m256d hi10 = _mm256_set1_pd(1e10);
+        const __m256d gcap4 = _mm256_set1_pd(1e150);
         const uint8_t *z0 = z4[0], *z1 = z4[1], *z2 = z4[2], *z3 = z4[3];
         const double *P0 = p4[0], *P1 = p4[1], *P2 = p4[2], *P3 = p4[3];
         const float *O0 = o4[0], *O1 = o4[1], *O2 = o4[2], *O3 = o4[3];
         const double *S0 = s4[0], *S1 = s4[1], *S2 = s4[2], *S3 = s4[3];
         switch (K) {
-            case 8: { HAPLA_ACC_Q_4WIN_X86_BODY(float, hq_blk + (i - i0) * 36, 1e28, hapla_cap_f32, HAPLA_Q4_WEIGHTS_F32, hapla_acc_Q_slow_f32, 8, 36, hapla_dot4_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_q_f64_avx2, hapla_axpy1_f32_avx2, hapla_axpy2_q_f32_avx2, hapla_axpy8_f64_avx2, hapla_axpy8_f32_avx2) return; }
-            case 10: { HAPLA_ACC_Q_4WIN_X86_BODY(float, hq_blk + (i - i0) * 55, 1e28, hapla_cap_f32, HAPLA_Q4_WEIGHTS_F32, hapla_acc_Q_slow_f32, 10, 55, hapla_dot4_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_q_f64_avx2, hapla_axpy1_f32_avx2, hapla_axpy2_q_f32_avx2, hapla_axpy8_f64_avx2, hapla_axpy8_f32_avx2) return; }
-            case 12: { HAPLA_ACC_Q_4WIN_X86_BODY(float, hq_blk + (i - i0) * 78, 1e28, hapla_cap_f32, HAPLA_Q4_WEIGHTS_F32, hapla_acc_Q_slow_f32, 12, 78, hapla_dot4_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_q_f64_avx2, hapla_axpy1_f32_avx2, hapla_axpy2_q_f32_avx2, hapla_axpy8_f64_avx2, hapla_axpy8_f32_avx2) return; }
-            case 16: { HAPLA_ACC_Q_4WIN_X86_BODY(float, hq_blk + (i - i0) * 136, 1e28, hapla_cap_f32, HAPLA_Q4_WEIGHTS_F32, hapla_acc_Q_slow_f32, 16, 136, hapla_dot4_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_q_f64_avx2, hapla_axpy1_f32_avx2, hapla_axpy2_q_f32_avx2, hapla_axpy8_f64_avx2, hapla_axpy8_f32_avx2) return; }
-            default: { HAPLA_ACC_Q_4WIN_X86_BODY(float, hq_blk + (i - i0) * KP, 1e28, hapla_cap_f32, HAPLA_Q4_WEIGHTS_F32, hapla_acc_Q_slow_f32, K, kp, hapla_dot4_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_q_f64_avx2, hapla_axpy1_f32_avx2, hapla_axpy2_q_f32_avx2, hapla_axpy8_f64_avx2, hapla_axpy8_f32_avx2) return; }
+            case 8: { HAPLA_ACC_Q_4WIN_X86_BODY(float, hq_blk + (i - i0) * 36, 1e28, hapla_cap_f32, HAPLA_Q4_WEIGHTS_F32, hapla_acc_Q_slow_f32, 8, 36, hapla_dot_f64_avx2, hapla_dot2_f64_avx2, hapla_dot4_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_q_f64_avx2, hapla_axpy1_f32_avx2, hapla_axpy2_q_f32_avx2, hapla_axpy8_f64_avx2, hapla_axpy8_f32_avx2) return; }
+            case 9: { HAPLA_ACC_Q_4WIN_X86_BODY(float, hq_blk + (i - i0) * 45, 1e28, hapla_cap_f32, HAPLA_Q4_WEIGHTS_F32, hapla_acc_Q_slow_f32, 9, 45, hapla_dot_f64_avx2, hapla_dot2_f64_avx2, hapla_dot4_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_q_f64_avx2, hapla_axpy1_f32_avx2, hapla_axpy2_q_f32_avx2, hapla_axpy8_f64_avx2, hapla_axpy8_f32_avx2) return; }
+            case 10: { HAPLA_ACC_Q_4WIN_X86_BODY(float, hq_blk + (i - i0) * 55, 1e28, hapla_cap_f32, HAPLA_Q4_WEIGHTS_F32, hapla_acc_Q_slow_f32, 10, 55, hapla_dot_f64_avx2, hapla_dot2_f64_avx2, hapla_dot4_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_q_f64_avx2, hapla_axpy1_f32_avx2, hapla_axpy2_q_f32_avx2, hapla_axpy8_f64_avx2, hapla_axpy8_f32_avx2) return; }
+            case 11: { HAPLA_ACC_Q_4WIN_X86_BODY(float, hq_blk + (i - i0) * 66, 1e28, hapla_cap_f32, HAPLA_Q4_WEIGHTS_F32, hapla_acc_Q_slow_f32, 11, 66, hapla_dot_f64_avx2, hapla_dot2_f64_avx2, hapla_dot4_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_q_f64_avx2, hapla_axpy1_f32_avx2, hapla_axpy2_q_f32_avx2, hapla_axpy8_f64_avx2, hapla_axpy8_f32_avx2) return; }
+            case 12: { HAPLA_ACC_Q_4WIN_X86_BODY(float, hq_blk + (i - i0) * 78, 1e28, hapla_cap_f32, HAPLA_Q4_WEIGHTS_F32, hapla_acc_Q_slow_f32, 12, 78, hapla_dot_f64_avx2, hapla_dot2_f64_avx2, hapla_dot4_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_q_f64_avx2, hapla_axpy1_f32_avx2, hapla_axpy2_q_f32_avx2, hapla_axpy8_f64_avx2, hapla_axpy8_f32_avx2) return; }
+            case 13: { HAPLA_ACC_Q_4WIN_X86_BODY(float, hq_blk + (i - i0) * 91, 1e28, hapla_cap_f32, HAPLA_Q4_WEIGHTS_F32, hapla_acc_Q_slow_f32, 13, 91, hapla_dot_f64_avx2, hapla_dot2_f64_avx2, hapla_dot4_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_q_f64_avx2, hapla_axpy1_f32_avx2, hapla_axpy2_q_f32_avx2, hapla_axpy8_f64_avx2, hapla_axpy8_f32_avx2) return; }
+            case 14: { HAPLA_ACC_Q_4WIN_X86_BODY(float, hq_blk + (i - i0) * 105, 1e28, hapla_cap_f32, HAPLA_Q4_WEIGHTS_F32, hapla_acc_Q_slow_f32, 14, 105, hapla_dot_f64_avx2, hapla_dot2_f64_avx2, hapla_dot4_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_q_f64_avx2, hapla_axpy1_f32_avx2, hapla_axpy2_q_f32_avx2, hapla_axpy8_f64_avx2, hapla_axpy8_f32_avx2) return; }
+            case 15: { HAPLA_ACC_Q_4WIN_X86_BODY(float, hq_blk + (i - i0) * 120, 1e28, hapla_cap_f32, HAPLA_Q4_WEIGHTS_F32, hapla_acc_Q_slow_f32, 15, 120, hapla_dot_f64_avx2, hapla_dot2_f64_avx2, hapla_dot4_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_q_f64_avx2, hapla_axpy1_f32_avx2, hapla_axpy2_q_f32_avx2, hapla_axpy8_f64_avx2, hapla_axpy8_f32_avx2) return; }
+            case 16: { HAPLA_ACC_Q_4WIN_X86_BODY(float, hq_blk + (i - i0) * 136, 1e28, hapla_cap_f32, HAPLA_Q4_WEIGHTS_F32, hapla_acc_Q_slow_f32, 16, 136, hapla_dot_f64_avx2, hapla_dot2_f64_avx2, hapla_dot4_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_q_f64_avx2, hapla_axpy1_f32_avx2, hapla_axpy2_q_f32_avx2, hapla_axpy8_f64_avx2, hapla_axpy8_f32_avx2) return; }
+            default: { HAPLA_ACC_Q_4WIN_X86_BODY(float, hq_blk + (i - i0) * KP, 1e28, hapla_cap_f32, HAPLA_Q4_WEIGHTS_F32, hapla_acc_Q_slow_f32, K, kp, hapla_dot_f64_avx2, hapla_dot2_f64_avx2, hapla_dot4_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_q_f64_avx2, hapla_axpy1_f32_avx2, hapla_axpy2_q_f32_avx2, hapla_axpy8_f64_avx2, hapla_axpy8_f32_avx2) return; }
         }
     }
     #endif
@@ -3728,8 +4463,13 @@ cdef extern from *:
             ptrdiff_t i0, ptrdiff_t i1, int K, int kp, int missing, double wt, int score) {
         switch (K) {
             case 8: { HAPLA_ACC_Q_BODY(float, hq_blk + (i - i0) * 36, 1e28, (float), hapla_acc_Q_slow_f32, 8, 36, hapla_dot_f64_avx512, hapla_dot2_f64_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_q_f64_avx512, hapla_axpy1_f32_avx512, hapla_axpy2_q_f32_avx512) return; }
+            case 9: { HAPLA_ACC_Q_BODY(float, hq_blk + (i - i0) * 45, 1e28, (float), hapla_acc_Q_slow_f32, 9, 45, hapla_dot_f64_avx512, hapla_dot2_f64_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_q_f64_avx512, hapla_axpy1_f32_avx512, hapla_axpy2_q_f32_avx512) return; }
             case 10: { HAPLA_ACC_Q_BODY(float, hq_blk + (i - i0) * 55, 1e28, (float), hapla_acc_Q_slow_f32, 10, 55, hapla_dot_f64_avx512, hapla_dot2_f64_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_q_f64_avx512, hapla_axpy1_f32_avx512, hapla_axpy2_q_f32_avx512) return; }
+            case 11: { HAPLA_ACC_Q_BODY(float, hq_blk + (i - i0) * 66, 1e28, (float), hapla_acc_Q_slow_f32, 11, 66, hapla_dot_f64_avx512, hapla_dot2_f64_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_q_f64_avx512, hapla_axpy1_f32_avx512, hapla_axpy2_q_f32_avx512) return; }
             case 12: { HAPLA_ACC_Q_BODY(float, hq_blk + (i - i0) * 78, 1e28, (float), hapla_acc_Q_slow_f32, 12, 78, hapla_dot_f64_avx512, hapla_dot2_f64_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_q_f64_avx512, hapla_axpy1_f32_avx512, hapla_axpy2_q_f32_avx512) return; }
+            case 13: { HAPLA_ACC_Q_BODY(float, hq_blk + (i - i0) * 91, 1e28, (float), hapla_acc_Q_slow_f32, 13, 91, hapla_dot_f64_avx512, hapla_dot2_f64_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_q_f64_avx512, hapla_axpy1_f32_avx512, hapla_axpy2_q_f32_avx512) return; }
+            case 14: { HAPLA_ACC_Q_BODY(float, hq_blk + (i - i0) * 105, 1e28, (float), hapla_acc_Q_slow_f32, 14, 105, hapla_dot_f64_avx512, hapla_dot2_f64_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_q_f64_avx512, hapla_axpy1_f32_avx512, hapla_axpy2_q_f32_avx512) return; }
+            case 15: { HAPLA_ACC_Q_BODY(float, hq_blk + (i - i0) * 120, 1e28, (float), hapla_acc_Q_slow_f32, 15, 120, hapla_dot_f64_avx512, hapla_dot2_f64_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_q_f64_avx512, hapla_axpy1_f32_avx512, hapla_axpy2_q_f32_avx512) return; }
             case 16: { HAPLA_ACC_Q_BODY(float, hq_blk + (i - i0) * 136, 1e28, (float), hapla_acc_Q_slow_f32, 16, 136, hapla_dot_f64_avx512, hapla_dot2_f64_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_q_f64_avx512, hapla_axpy1_f32_avx512, hapla_axpy2_q_f32_avx512) return; }
             default: { HAPLA_ACC_Q_BODY(float, hq_blk + (i - i0) * KP, 1e28, (float), hapla_acc_Q_slow_f32, K, kp, hapla_dot_f64_avx512, hapla_dot2_f64_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_q_f64_avx512, hapla_axpy1_f32_avx512, hapla_axpy2_q_f32_avx512) return; }
         }
@@ -3744,28 +4484,34 @@ cdef extern from *:
             double *__restrict hq, const uint8_t *__restrict y,
             double *__restrict s_ll, hapla_log_acc *__restrict acc_blk,
             const double *__restrict wt4,
-            ptrdiff_t i0, ptrdiff_t i1, int K, int kp, int score) {
+            ptrdiff_t i0, ptrdiff_t i1, int K, int kp, int score, int has_miss) {
         const __m256d one4 = _mm256_set1_pd(1.0);
         const __m256d cap4 = _mm256_set1_pd(1e200);
         const __m256d tiny200 = _mm256_set1_pd(1e-200);
         const __m256d tiny300 = _mm256_set1_pd(1e-300);
         const __m256d hi10 = _mm256_set1_pd(1e10);
+        const __m256d gcap4 = _mm256_set1_pd(1e150);
         const uint8_t *z0 = z4[0], *z1 = z4[1], *z2 = z4[2], *z3 = z4[3];
         const double *P0 = p4[0], *P1 = p4[1], *P2 = p4[2], *P3 = p4[3];
         const double *O0 = o4[0], *O1 = o4[1], *O2 = o4[2], *O3 = o4[3];
         const double *S0 = s4[0], *S1 = s4[1], *S2 = s4[2], *S3 = s4[3];
         switch (K) {
-            case 2: { HAPLA_ACC_Q_4WIN_X86_BODY(double, hq + i * 3, 1e200, hapla_cap_f64, HAPLA_Q4_WEIGHTS_F64, hapla_acc_Q_slow_f64, 2, 3, hapla_dot4_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_q_f64_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_q_f64_avx512, hapla_axpy8_f64_avx512, hapla_axpy8_f64_avx512) return; }
-            case 3: { HAPLA_ACC_Q_4WIN_X86_BODY(double, hq + i * 6, 1e200, hapla_cap_f64, HAPLA_Q4_WEIGHTS_F64, hapla_acc_Q_slow_f64, 3, 6, hapla_dot4_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_q_f64_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_q_f64_avx512, hapla_axpy8_f64_avx512, hapla_axpy8_f64_avx512) return; }
-            case 4: { HAPLA_ACC_Q_4WIN_X86_BODY(double, hq + i * 10, 1e200, hapla_cap_f64, HAPLA_Q4_WEIGHTS_F64, hapla_acc_Q_slow_f64, 4, 10, hapla_dot4_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_q_f64_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_q_f64_avx512, hapla_axpy8_f64_avx512, hapla_axpy8_f64_avx512) return; }
-            case 5: { HAPLA_ACC_Q_4WIN_X86_BODY(double, hq + i * 15, 1e200, hapla_cap_f64, HAPLA_Q4_WEIGHTS_F64, hapla_acc_Q_slow_f64, 5, 15, hapla_dot4_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_q_f64_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_q_f64_avx512, hapla_axpy8_f64_avx512, hapla_axpy8_f64_avx512) return; }
-            case 6: { HAPLA_ACC_Q_4WIN_X86_BODY(double, hq + i * 21, 1e200, hapla_cap_f64, HAPLA_Q4_WEIGHTS_F64, hapla_acc_Q_slow_f64, 6, 21, hapla_dot4_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_q_f64_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_q_f64_avx512, hapla_axpy8_f64_avx512, hapla_axpy8_f64_avx512) return; }
-            case 7: { HAPLA_ACC_Q_4WIN_X86_BODY(double, hq + i * 28, 1e200, hapla_cap_f64, HAPLA_Q4_WEIGHTS_F64, hapla_acc_Q_slow_f64, 7, 28, hapla_dot4_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_q_f64_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_q_f64_avx512, hapla_axpy8_f64_avx512, hapla_axpy8_f64_avx512) return; }
-            case 8: { HAPLA_ACC_Q_4WIN_X86_BODY(double, hq + i * 36, 1e200, hapla_cap_f64, HAPLA_Q4_WEIGHTS_F64, hapla_acc_Q_slow_f64, 8, 36, hapla_dot4_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_q_f64_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_q_f64_avx512, hapla_axpy8_f64_avx512, hapla_axpy8_f64_avx512) return; }
-            case 10: { HAPLA_ACC_Q_4WIN_X86_BODY(double, hq + i * 55, 1e200, hapla_cap_f64, HAPLA_Q4_WEIGHTS_F64, hapla_acc_Q_slow_f64, 10, 55, hapla_dot4_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_q_f64_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_q_f64_avx512, hapla_axpy8_f64_avx512, hapla_axpy8_f64_avx512) return; }
-            case 12: { HAPLA_ACC_Q_4WIN_X86_BODY(double, hq + i * 78, 1e200, hapla_cap_f64, HAPLA_Q4_WEIGHTS_F64, hapla_acc_Q_slow_f64, 12, 78, hapla_dot4_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_q_f64_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_q_f64_avx512, hapla_axpy8_f64_avx512, hapla_axpy8_f64_avx512) return; }
-            case 16: { HAPLA_ACC_Q_4WIN_X86_BODY(double, hq + i * 136, 1e200, hapla_cap_f64, HAPLA_Q4_WEIGHTS_F64, hapla_acc_Q_slow_f64, 16, 136, hapla_dot4_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_q_f64_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_q_f64_avx512, hapla_axpy8_f64_avx512, hapla_axpy8_f64_avx512) return; }
-            default: { HAPLA_ACC_Q_4WIN_X86_BODY(double, hq + i * KP, 1e200, hapla_cap_f64, HAPLA_Q4_WEIGHTS_F64, hapla_acc_Q_slow_f64, K, kp, hapla_dot4_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_q_f64_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_q_f64_avx512, hapla_axpy8_f64_avx512, hapla_axpy8_f64_avx512) return; }
+            case 2: { HAPLA_ACC_Q_4WIN_X86_BODY(double, hq + i * 3, 1e200, hapla_cap_f64, HAPLA_Q4_WEIGHTS_F64, hapla_acc_Q_slow_f64, 2, 3, hapla_dot_f64_avx512, hapla_dot2_f64_avx512, hapla_dot4_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_q_f64_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_q_f64_avx512, hapla_axpy8_f64_avx512, hapla_axpy8_f64_avx512) return; }
+            case 3: { HAPLA_ACC_Q_4WIN_X86_BODY(double, hq + i * 6, 1e200, hapla_cap_f64, HAPLA_Q4_WEIGHTS_F64, hapla_acc_Q_slow_f64, 3, 6, hapla_dot_f64_avx512, hapla_dot2_f64_avx512, hapla_dot4_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_q_f64_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_q_f64_avx512, hapla_axpy8_f64_avx512, hapla_axpy8_f64_avx512) return; }
+            case 4: { HAPLA_ACC_Q_4WIN_X86_BODY(double, hq + i * 10, 1e200, hapla_cap_f64, HAPLA_Q4_WEIGHTS_F64, hapla_acc_Q_slow_f64, 4, 10, hapla_dot_f64_avx512, hapla_dot2_f64_avx512, hapla_dot4_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_q_f64_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_q_f64_avx512, hapla_axpy8_f64_avx512, hapla_axpy8_f64_avx512) return; }
+            case 5: { HAPLA_ACC_Q_4WIN_X86_BODY(double, hq + i * 15, 1e200, hapla_cap_f64, HAPLA_Q4_WEIGHTS_F64, hapla_acc_Q_slow_f64, 5, 15, hapla_dot_f64_avx512, hapla_dot2_f64_avx512, hapla_dot4_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_q_f64_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_q_f64_avx512, hapla_axpy8_f64_avx512, hapla_axpy8_f64_avx512) return; }
+            case 6: { HAPLA_ACC_Q_4WIN_X86_BODY(double, hq + i * 21, 1e200, hapla_cap_f64, HAPLA_Q4_WEIGHTS_F64, hapla_acc_Q_slow_f64, 6, 21, hapla_dot_f64_avx512, hapla_dot2_f64_avx512, hapla_dot4_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_q_f64_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_q_f64_avx512, hapla_axpy8_f64_avx512, hapla_axpy8_f64_avx512) return; }
+            case 7: { HAPLA_ACC_Q_4WIN_X86_BODY(double, hq + i * 28, 1e200, hapla_cap_f64, HAPLA_Q4_WEIGHTS_F64, hapla_acc_Q_slow_f64, 7, 28, hapla_dot_f64_avx512, hapla_dot2_f64_avx512, hapla_dot4_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_q_f64_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_q_f64_avx512, hapla_axpy8_f64_avx512, hapla_axpy8_f64_avx512) return; }
+            case 8: { HAPLA_ACC_Q_4WIN_X86_BODY(double, hq + i * 36, 1e200, hapla_cap_f64, HAPLA_Q4_WEIGHTS_F64, hapla_acc_Q_slow_f64, 8, 36, hapla_dot_f64_avx512, hapla_dot2_f64_avx512, hapla_dot4_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_q_f64_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_q_f64_avx512, hapla_axpy8_f64_avx512, hapla_axpy8_f64_avx512) return; }
+            case 9: { HAPLA_ACC_Q_4WIN_X86_BODY(double, hq + i * 45, 1e200, hapla_cap_f64, HAPLA_Q4_WEIGHTS_F64, hapla_acc_Q_slow_f64, 9, 45, hapla_dot_f64_avx512, hapla_dot2_f64_avx512, hapla_dot4_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_q_f64_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_q_f64_avx512, hapla_axpy8_f64_avx512, hapla_axpy8_f64_avx512) return; }
+            case 10: { HAPLA_ACC_Q_4WIN_X86_BODY(double, hq + i * 55, 1e200, hapla_cap_f64, HAPLA_Q4_WEIGHTS_F64, hapla_acc_Q_slow_f64, 10, 55, hapla_dot_f64_avx512, hapla_dot2_f64_avx512, hapla_dot4_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_q_f64_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_q_f64_avx512, hapla_axpy8_f64_avx512, hapla_axpy8_f64_avx512) return; }
+            case 11: { HAPLA_ACC_Q_4WIN_X86_BODY(double, hq + i * 66, 1e200, hapla_cap_f64, HAPLA_Q4_WEIGHTS_F64, hapla_acc_Q_slow_f64, 11, 66, hapla_dot_f64_avx512, hapla_dot2_f64_avx512, hapla_dot4_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_q_f64_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_q_f64_avx512, hapla_axpy8_f64_avx512, hapla_axpy8_f64_avx512) return; }
+            case 12: { HAPLA_ACC_Q_4WIN_X86_BODY(double, hq + i * 78, 1e200, hapla_cap_f64, HAPLA_Q4_WEIGHTS_F64, hapla_acc_Q_slow_f64, 12, 78, hapla_dot_f64_avx512, hapla_dot2_f64_avx512, hapla_dot4_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_q_f64_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_q_f64_avx512, hapla_axpy8_f64_avx512, hapla_axpy8_f64_avx512) return; }
+            case 13: { HAPLA_ACC_Q_4WIN_X86_BODY(double, hq + i * 91, 1e200, hapla_cap_f64, HAPLA_Q4_WEIGHTS_F64, hapla_acc_Q_slow_f64, 13, 91, hapla_dot_f64_avx512, hapla_dot2_f64_avx512, hapla_dot4_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_q_f64_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_q_f64_avx512, hapla_axpy8_f64_avx512, hapla_axpy8_f64_avx512) return; }
+            case 14: { HAPLA_ACC_Q_4WIN_X86_BODY(double, hq + i * 105, 1e200, hapla_cap_f64, HAPLA_Q4_WEIGHTS_F64, hapla_acc_Q_slow_f64, 14, 105, hapla_dot_f64_avx512, hapla_dot2_f64_avx512, hapla_dot4_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_q_f64_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_q_f64_avx512, hapla_axpy8_f64_avx512, hapla_axpy8_f64_avx512) return; }
+            case 15: { HAPLA_ACC_Q_4WIN_X86_BODY(double, hq + i * 120, 1e200, hapla_cap_f64, HAPLA_Q4_WEIGHTS_F64, hapla_acc_Q_slow_f64, 15, 120, hapla_dot_f64_avx512, hapla_dot2_f64_avx512, hapla_dot4_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_q_f64_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_q_f64_avx512, hapla_axpy8_f64_avx512, hapla_axpy8_f64_avx512) return; }
+            case 16: { HAPLA_ACC_Q_4WIN_X86_BODY(double, hq + i * 136, 1e200, hapla_cap_f64, HAPLA_Q4_WEIGHTS_F64, hapla_acc_Q_slow_f64, 16, 136, hapla_dot_f64_avx512, hapla_dot2_f64_avx512, hapla_dot4_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_q_f64_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_q_f64_avx512, hapla_axpy8_f64_avx512, hapla_axpy8_f64_avx512) return; }
+            default: { HAPLA_ACC_Q_4WIN_X86_BODY(double, hq + i * KP, 1e200, hapla_cap_f64, HAPLA_Q4_WEIGHTS_F64, hapla_acc_Q_slow_f64, K, kp, hapla_dot_f64_avx512, hapla_dot2_f64_avx512, hapla_dot4_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_q_f64_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_q_f64_avx512, hapla_axpy8_f64_avx512, hapla_axpy8_f64_avx512) return; }
         }
     }
 
@@ -3778,22 +4524,28 @@ cdef extern from *:
             float *__restrict hq_blk, const uint8_t *__restrict y,
             double *__restrict s_ll, hapla_log_acc *__restrict acc_blk,
             const double *__restrict wt4,
-            ptrdiff_t i0, ptrdiff_t i1, int K, int kp, int score) {
+            ptrdiff_t i0, ptrdiff_t i1, int K, int kp, int score, int has_miss) {
         const __m256d one4 = _mm256_set1_pd(1.0);
         const __m256d cap4 = _mm256_set1_pd(1e28);
         const __m256d tiny200 = _mm256_set1_pd(1e-200);
         const __m256d tiny300 = _mm256_set1_pd(1e-300);
         const __m256d hi10 = _mm256_set1_pd(1e10);
+        const __m256d gcap4 = _mm256_set1_pd(1e150);
         const uint8_t *z0 = z4[0], *z1 = z4[1], *z2 = z4[2], *z3 = z4[3];
         const double *P0 = p4[0], *P1 = p4[1], *P2 = p4[2], *P3 = p4[3];
         const float *O0 = o4[0], *O1 = o4[1], *O2 = o4[2], *O3 = o4[3];
         const double *S0 = s4[0], *S1 = s4[1], *S2 = s4[2], *S3 = s4[3];
         switch (K) {
-            case 8: { HAPLA_ACC_Q_4WIN_X86_BODY(float, hq_blk + (i - i0) * 36, 1e28, hapla_cap_f32, HAPLA_Q4_WEIGHTS_F32, hapla_acc_Q_slow_f32, 8, 36, hapla_dot4_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_q_f64_avx512, hapla_axpy1_f32_avx512, hapla_axpy2_q_f32_avx512, hapla_axpy8_f64_avx512, hapla_axpy8_f32_avx512) return; }
-            case 10: { HAPLA_ACC_Q_4WIN_X86_BODY(float, hq_blk + (i - i0) * 55, 1e28, hapla_cap_f32, HAPLA_Q4_WEIGHTS_F32, hapla_acc_Q_slow_f32, 10, 55, hapla_dot4_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_q_f64_avx512, hapla_axpy1_f32_avx512, hapla_axpy2_q_f32_avx512, hapla_axpy8_f64_avx512, hapla_axpy8_f32_avx512) return; }
-            case 12: { HAPLA_ACC_Q_4WIN_X86_BODY(float, hq_blk + (i - i0) * 78, 1e28, hapla_cap_f32, HAPLA_Q4_WEIGHTS_F32, hapla_acc_Q_slow_f32, 12, 78, hapla_dot4_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_q_f64_avx512, hapla_axpy1_f32_avx512, hapla_axpy2_q_f32_avx512, hapla_axpy8_f64_avx512, hapla_axpy8_f32_avx512) return; }
-            case 16: { HAPLA_ACC_Q_4WIN_X86_BODY(float, hq_blk + (i - i0) * 136, 1e28, hapla_cap_f32, HAPLA_Q4_WEIGHTS_F32, hapla_acc_Q_slow_f32, 16, 136, hapla_dot4_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_q_f64_avx512, hapla_axpy1_f32_avx512, hapla_axpy2_q_f32_avx512, hapla_axpy8_f64_avx512, hapla_axpy8_f32_avx512) return; }
-            default: { HAPLA_ACC_Q_4WIN_X86_BODY(float, hq_blk + (i - i0) * KP, 1e28, hapla_cap_f32, HAPLA_Q4_WEIGHTS_F32, hapla_acc_Q_slow_f32, K, kp, hapla_dot4_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_q_f64_avx512, hapla_axpy1_f32_avx512, hapla_axpy2_q_f32_avx512, hapla_axpy8_f64_avx512, hapla_axpy8_f32_avx512) return; }
+            case 8: { HAPLA_ACC_Q_4WIN_X86_BODY(float, hq_blk + (i - i0) * 36, 1e28, hapla_cap_f32, HAPLA_Q4_WEIGHTS_F32, hapla_acc_Q_slow_f32, 8, 36, hapla_dot_f64_avx512, hapla_dot2_f64_avx512, hapla_dot4_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_q_f64_avx512, hapla_axpy1_f32_avx512, hapla_axpy2_q_f32_avx512, hapla_axpy8_f64_avx512, hapla_axpy8_f32_avx512) return; }
+            case 9: { HAPLA_ACC_Q_4WIN_X86_BODY(float, hq_blk + (i - i0) * 45, 1e28, hapla_cap_f32, HAPLA_Q4_WEIGHTS_F32, hapla_acc_Q_slow_f32, 9, 45, hapla_dot_f64_avx512, hapla_dot2_f64_avx512, hapla_dot4_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_q_f64_avx512, hapla_axpy1_f32_avx512, hapla_axpy2_q_f32_avx512, hapla_axpy8_f64_avx512, hapla_axpy8_f32_avx512) return; }
+            case 10: { HAPLA_ACC_Q_4WIN_X86_BODY(float, hq_blk + (i - i0) * 55, 1e28, hapla_cap_f32, HAPLA_Q4_WEIGHTS_F32, hapla_acc_Q_slow_f32, 10, 55, hapla_dot_f64_avx512, hapla_dot2_f64_avx512, hapla_dot4_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_q_f64_avx512, hapla_axpy1_f32_avx512, hapla_axpy2_q_f32_avx512, hapla_axpy8_f64_avx512, hapla_axpy8_f32_avx512) return; }
+            case 11: { HAPLA_ACC_Q_4WIN_X86_BODY(float, hq_blk + (i - i0) * 66, 1e28, hapla_cap_f32, HAPLA_Q4_WEIGHTS_F32, hapla_acc_Q_slow_f32, 11, 66, hapla_dot_f64_avx512, hapla_dot2_f64_avx512, hapla_dot4_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_q_f64_avx512, hapla_axpy1_f32_avx512, hapla_axpy2_q_f32_avx512, hapla_axpy8_f64_avx512, hapla_axpy8_f32_avx512) return; }
+            case 12: { HAPLA_ACC_Q_4WIN_X86_BODY(float, hq_blk + (i - i0) * 78, 1e28, hapla_cap_f32, HAPLA_Q4_WEIGHTS_F32, hapla_acc_Q_slow_f32, 12, 78, hapla_dot_f64_avx512, hapla_dot2_f64_avx512, hapla_dot4_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_q_f64_avx512, hapla_axpy1_f32_avx512, hapla_axpy2_q_f32_avx512, hapla_axpy8_f64_avx512, hapla_axpy8_f32_avx512) return; }
+            case 13: { HAPLA_ACC_Q_4WIN_X86_BODY(float, hq_blk + (i - i0) * 91, 1e28, hapla_cap_f32, HAPLA_Q4_WEIGHTS_F32, hapla_acc_Q_slow_f32, 13, 91, hapla_dot_f64_avx512, hapla_dot2_f64_avx512, hapla_dot4_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_q_f64_avx512, hapla_axpy1_f32_avx512, hapla_axpy2_q_f32_avx512, hapla_axpy8_f64_avx512, hapla_axpy8_f32_avx512) return; }
+            case 14: { HAPLA_ACC_Q_4WIN_X86_BODY(float, hq_blk + (i - i0) * 105, 1e28, hapla_cap_f32, HAPLA_Q4_WEIGHTS_F32, hapla_acc_Q_slow_f32, 14, 105, hapla_dot_f64_avx512, hapla_dot2_f64_avx512, hapla_dot4_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_q_f64_avx512, hapla_axpy1_f32_avx512, hapla_axpy2_q_f32_avx512, hapla_axpy8_f64_avx512, hapla_axpy8_f32_avx512) return; }
+            case 15: { HAPLA_ACC_Q_4WIN_X86_BODY(float, hq_blk + (i - i0) * 120, 1e28, hapla_cap_f32, HAPLA_Q4_WEIGHTS_F32, hapla_acc_Q_slow_f32, 15, 120, hapla_dot_f64_avx512, hapla_dot2_f64_avx512, hapla_dot4_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_q_f64_avx512, hapla_axpy1_f32_avx512, hapla_axpy2_q_f32_avx512, hapla_axpy8_f64_avx512, hapla_axpy8_f32_avx512) return; }
+            case 16: { HAPLA_ACC_Q_4WIN_X86_BODY(float, hq_blk + (i - i0) * 136, 1e28, hapla_cap_f32, HAPLA_Q4_WEIGHTS_F32, hapla_acc_Q_slow_f32, 16, 136, hapla_dot_f64_avx512, hapla_dot2_f64_avx512, hapla_dot4_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_q_f64_avx512, hapla_axpy1_f32_avx512, hapla_axpy2_q_f32_avx512, hapla_axpy8_f64_avx512, hapla_axpy8_f32_avx512) return; }
+            default: { HAPLA_ACC_Q_4WIN_X86_BODY(float, hq_blk + (i - i0) * KP, 1e28, hapla_cap_f32, HAPLA_Q4_WEIGHTS_F32, hapla_acc_Q_slow_f32, K, kp, hapla_dot_f64_avx512, hapla_dot2_f64_avx512, hapla_dot4_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_q_f64_avx512, hapla_axpy1_f32_avx512, hapla_axpy2_q_f32_avx512, hapla_axpy8_f64_avx512, hapla_axpy8_f32_avx512) return; }
         }
     }
     #endif
@@ -3862,6 +4614,12 @@ cdef extern from *:
             const uint8_t a1 = z1[2 * i], b1 = z1[2 * i + 1]; \
             const uint8_t a2 = z2[2 * i], b2 = z2[2 * i + 1]; \
             const uint8_t a3 = z3[2 * i], b3 = z3[2 * i + 1]; \
+            if (__builtin_expect(has_miss && HAPLA_ANY_MISS8(a0, b0, a1, b1, a2, b2, a3, b3), 0)) { \
+                HAPLA_Q4_MISS_LOOP(H_TYPE, CAP_LIT, CAP_FN, SLOW_FN, KK, KP, \
+                    hapla_dot_f64_base, hapla_dot2_f64_base, \
+                    hapla_axpy1_f64, hapla_axpy2_q_f64, AXPY_H1, AXPY_H2); \
+                continue; \
+            } \
             const double *pa0 = P0 + (ptrdiff_t)a0 * KK, *pb0 = P0 + (ptrdiff_t)b0 * KK; \
             const double *pa1 = P1 + (ptrdiff_t)a1 * KK, *pb1 = P1 + (ptrdiff_t)b1 * KK; \
             const double *pa2 = P2 + (ptrdiff_t)a2 * KK, *pb2 = P2 + (ptrdiff_t)b2 * KK; \
@@ -3928,8 +4686,8 @@ cdef extern from *:
             const float64x2_t rsb01 = vmulq_f64(sb01, rvb01), rsb23 = vmulq_f64(sb23, rvb23); \
             double ra[4], rb[4]; \
             H_TYPE wa[4], wb[4]; \
-            vst1q_f64(ra, vmulq_f64(wv01, rva01)); vst1q_f64(ra + 2, vmulq_f64(wv23, rva23)); \
-            vst1q_f64(rb, vmulq_f64(wv01, rvb01)); vst1q_f64(rb + 2, vmulq_f64(wv23, rvb23)); \
+            vst1q_f64(ra, vminq_f64(vmulq_f64(wv01, rva01), gcap2)); vst1q_f64(ra + 2, vminq_f64(vmulq_f64(wv23, rva23), gcap2)); \
+            vst1q_f64(rb, vminq_f64(vmulq_f64(wv01, rvb01), gcap2)); vst1q_f64(rb + 2, vminq_f64(vmulq_f64(wv23, rvb23), gcap2)); \
             WEIGHTS_MAC(wv01, wv23, rsa01, rsa23, rsb01, rsb23, cap2, a0, b0, a1, b1, a2, b2, a3, b3, wa, wb); \
             hapla_axpy8_f64_neon(gi, pa0, pa1, pa2, pa3, pb0, pb1, pb2, pb3, ra, rb, KK); \
             AXPY8_H(hi, oa0, oa1, oa2, oa3, ob0, ob1, ob2, ob3, wa, wb, KP); \
@@ -3943,13 +4701,14 @@ cdef extern from *:
             double *__restrict hq, const uint8_t *__restrict y,
             double *__restrict s_ll, hapla_log_acc *__restrict acc_blk,
             const double *__restrict wt4,
-            ptrdiff_t i0, ptrdiff_t i1, int K, int kp, int score) {
+            ptrdiff_t i0, ptrdiff_t i1, int K, int kp, int score, int has_miss) {
         const float64x2_t zero2 = vdupq_n_f64(0.0);
         const float64x2_t one2 = vdupq_n_f64(1.0);
         const float64x2_t cap2 = vdupq_n_f64(1e200);
         const float64x2_t tiny200 = vdupq_n_f64(1e-200);
         const float64x2_t tiny300 = vdupq_n_f64(1e-300);
         const float64x2_t hi10 = vdupq_n_f64(1e10);
+        const float64x2_t gcap2 = vdupq_n_f64(1e150);
         const uint8_t *z0 = z4[0], *z1 = z4[1], *z2 = z4[2], *z3 = z4[3];
         const double *P0 = p4[0], *P1 = p4[1], *P2 = p4[2], *P3 = p4[3];
         const double *O0 = o4[0], *O1 = o4[1], *O2 = o4[2], *O3 = o4[3];
@@ -3962,8 +4721,13 @@ cdef extern from *:
             case 6: { HAPLA_ACC_Q_4WIN_NEON_BODY(double, hq + i * 21, 1e200, hapla_cap_f64, HAPLA_Q4_WEIGHTS_F64_NEON, hapla_acc_Q_slow_f64, 6, 21, hapla_axpy1_f64, hapla_axpy2_q_f64, hapla_axpy8_f64_neon) return; }
             case 7: { HAPLA_ACC_Q_4WIN_NEON_BODY(double, hq + i * 28, 1e200, hapla_cap_f64, HAPLA_Q4_WEIGHTS_F64_NEON, hapla_acc_Q_slow_f64, 7, 28, hapla_axpy1_f64, hapla_axpy2_q_f64, hapla_axpy8_f64_neon) return; }
             case 8: { HAPLA_ACC_Q_4WIN_NEON_BODY(double, hq + i * 36, 1e200, hapla_cap_f64, HAPLA_Q4_WEIGHTS_F64_NEON, hapla_acc_Q_slow_f64, 8, 36, hapla_axpy1_f64, hapla_axpy2_q_f64, hapla_axpy8_f64_neon) return; }
+            case 9: { HAPLA_ACC_Q_4WIN_NEON_BODY(double, hq + i * 45, 1e200, hapla_cap_f64, HAPLA_Q4_WEIGHTS_F64_NEON, hapla_acc_Q_slow_f64, 9, 45, hapla_axpy1_f64, hapla_axpy2_q_f64, hapla_axpy8_f64_neon) return; }
             case 10: { HAPLA_ACC_Q_4WIN_NEON_BODY(double, hq + i * 55, 1e200, hapla_cap_f64, HAPLA_Q4_WEIGHTS_F64_NEON, hapla_acc_Q_slow_f64, 10, 55, hapla_axpy1_f64, hapla_axpy2_q_f64, hapla_axpy8_f64_neon) return; }
+            case 11: { HAPLA_ACC_Q_4WIN_NEON_BODY(double, hq + i * 66, 1e200, hapla_cap_f64, HAPLA_Q4_WEIGHTS_F64_NEON, hapla_acc_Q_slow_f64, 11, 66, hapla_axpy1_f64, hapla_axpy2_q_f64, hapla_axpy8_f64_neon) return; }
             case 12: { HAPLA_ACC_Q_4WIN_NEON_BODY(double, hq + i * 78, 1e200, hapla_cap_f64, HAPLA_Q4_WEIGHTS_F64_NEON, hapla_acc_Q_slow_f64, 12, 78, hapla_axpy1_f64, hapla_axpy2_q_f64, hapla_axpy8_f64_neon) return; }
+            case 13: { HAPLA_ACC_Q_4WIN_NEON_BODY(double, hq + i * 91, 1e200, hapla_cap_f64, HAPLA_Q4_WEIGHTS_F64_NEON, hapla_acc_Q_slow_f64, 13, 91, hapla_axpy1_f64, hapla_axpy2_q_f64, hapla_axpy8_f64_neon) return; }
+            case 14: { HAPLA_ACC_Q_4WIN_NEON_BODY(double, hq + i * 105, 1e200, hapla_cap_f64, HAPLA_Q4_WEIGHTS_F64_NEON, hapla_acc_Q_slow_f64, 14, 105, hapla_axpy1_f64, hapla_axpy2_q_f64, hapla_axpy8_f64_neon) return; }
+            case 15: { HAPLA_ACC_Q_4WIN_NEON_BODY(double, hq + i * 120, 1e200, hapla_cap_f64, HAPLA_Q4_WEIGHTS_F64_NEON, hapla_acc_Q_slow_f64, 15, 120, hapla_axpy1_f64, hapla_axpy2_q_f64, hapla_axpy8_f64_neon) return; }
             case 16: { HAPLA_ACC_Q_4WIN_NEON_BODY(double, hq + i * 136, 1e200, hapla_cap_f64, HAPLA_Q4_WEIGHTS_F64_NEON, hapla_acc_Q_slow_f64, 16, 136, hapla_axpy1_f64, hapla_axpy2_q_f64, hapla_axpy8_f64_neon) return; }
             default: { HAPLA_ACC_Q_4WIN_NEON_BODY(double, hq + i * KP, 1e200, hapla_cap_f64, HAPLA_Q4_WEIGHTS_F64_NEON, hapla_acc_Q_slow_f64, K, kp, hapla_axpy1_f64, hapla_axpy2_q_f64, hapla_axpy8_f64_neon) return; }
         }
@@ -3977,21 +4741,27 @@ cdef extern from *:
             float *__restrict hq_blk, const uint8_t *__restrict y,
             double *__restrict s_ll, hapla_log_acc *__restrict acc_blk,
             const double *__restrict wt4,
-            ptrdiff_t i0, ptrdiff_t i1, int K, int kp, int score) {
+            ptrdiff_t i0, ptrdiff_t i1, int K, int kp, int score, int has_miss) {
         const float64x2_t zero2 = vdupq_n_f64(0.0);
         const float64x2_t one2 = vdupq_n_f64(1.0);
         const float64x2_t cap2 = vdupq_n_f64(1e28);
         const float64x2_t tiny200 = vdupq_n_f64(1e-200);
         const float64x2_t tiny300 = vdupq_n_f64(1e-300);
         const float64x2_t hi10 = vdupq_n_f64(1e10);
+        const float64x2_t gcap2 = vdupq_n_f64(1e150);
         const uint8_t *z0 = z4[0], *z1 = z4[1], *z2 = z4[2], *z3 = z4[3];
         const double *P0 = p4[0], *P1 = p4[1], *P2 = p4[2], *P3 = p4[3];
         const float *O0 = o4[0], *O1 = o4[1], *O2 = o4[2], *O3 = o4[3];
         const double *S0 = s4[0], *S1 = s4[1], *S2 = s4[2], *S3 = s4[3];
         switch (K) {
             case 8: { HAPLA_ACC_Q_4WIN_NEON_BODY(float, hq_blk + (i - i0) * 36, 1e28, hapla_cap_f32, HAPLA_Q4_WEIGHTS_F32_NEON, hapla_acc_Q_slow_f32, 8, 36, hapla_axpy1_f32, hapla_axpy2_q_f32, hapla_axpy8_f32_neon) return; }
+            case 9: { HAPLA_ACC_Q_4WIN_NEON_BODY(float, hq_blk + (i - i0) * 45, 1e28, hapla_cap_f32, HAPLA_Q4_WEIGHTS_F32_NEON, hapla_acc_Q_slow_f32, 9, 45, hapla_axpy1_f32, hapla_axpy2_q_f32, hapla_axpy8_f32_neon) return; }
             case 10: { HAPLA_ACC_Q_4WIN_NEON_BODY(float, hq_blk + (i - i0) * 55, 1e28, hapla_cap_f32, HAPLA_Q4_WEIGHTS_F32_NEON, hapla_acc_Q_slow_f32, 10, 55, hapla_axpy1_f32, hapla_axpy2_q_f32, hapla_axpy8_f32_neon) return; }
+            case 11: { HAPLA_ACC_Q_4WIN_NEON_BODY(float, hq_blk + (i - i0) * 66, 1e28, hapla_cap_f32, HAPLA_Q4_WEIGHTS_F32_NEON, hapla_acc_Q_slow_f32, 11, 66, hapla_axpy1_f32, hapla_axpy2_q_f32, hapla_axpy8_f32_neon) return; }
             case 12: { HAPLA_ACC_Q_4WIN_NEON_BODY(float, hq_blk + (i - i0) * 78, 1e28, hapla_cap_f32, HAPLA_Q4_WEIGHTS_F32_NEON, hapla_acc_Q_slow_f32, 12, 78, hapla_axpy1_f32, hapla_axpy2_q_f32, hapla_axpy8_f32_neon) return; }
+            case 13: { HAPLA_ACC_Q_4WIN_NEON_BODY(float, hq_blk + (i - i0) * 91, 1e28, hapla_cap_f32, HAPLA_Q4_WEIGHTS_F32_NEON, hapla_acc_Q_slow_f32, 13, 91, hapla_axpy1_f32, hapla_axpy2_q_f32, hapla_axpy8_f32_neon) return; }
+            case 14: { HAPLA_ACC_Q_4WIN_NEON_BODY(float, hq_blk + (i - i0) * 105, 1e28, hapla_cap_f32, HAPLA_Q4_WEIGHTS_F32_NEON, hapla_acc_Q_slow_f32, 14, 105, hapla_axpy1_f32, hapla_axpy2_q_f32, hapla_axpy8_f32_neon) return; }
+            case 15: { HAPLA_ACC_Q_4WIN_NEON_BODY(float, hq_blk + (i - i0) * 120, 1e28, hapla_cap_f32, HAPLA_Q4_WEIGHTS_F32_NEON, hapla_acc_Q_slow_f32, 15, 120, hapla_axpy1_f32, hapla_axpy2_q_f32, hapla_axpy8_f32_neon) return; }
             case 16: { HAPLA_ACC_Q_4WIN_NEON_BODY(float, hq_blk + (i - i0) * 136, 1e28, hapla_cap_f32, HAPLA_Q4_WEIGHTS_F32_NEON, hapla_acc_Q_slow_f32, 16, 136, hapla_axpy1_f32, hapla_axpy2_q_f32, hapla_axpy8_f32_neon) return; }
             default: { HAPLA_ACC_Q_4WIN_NEON_BODY(float, hq_blk + (i - i0) * KP, 1e28, hapla_cap_f32, HAPLA_Q4_WEIGHTS_F32_NEON, hapla_acc_Q_slow_f32, K, kp, hapla_axpy1_f32, hapla_axpy2_q_f32, hapla_axpy8_f32_neon) return; }
         }
@@ -4002,6 +4772,7 @@ cdef extern from *:
     #undef HAPLA_ACC_Q_4WIN_NEON_BODY
     #endif
 
+    #undef HAPLA_Q4_MISS_LOOP
     #undef HAPLA_Q4_SLOW_LOOP
     #undef HAPLA_ACC_Q_BODY
 
@@ -4064,31 +4835,31 @@ cdef extern from *:
             const double *const *o4, const double *const *s4,
             const double *Q, double *gq, double *hq, const uint8_t *y,
             double *s_ll, hapla_log_acc *acc_blk, const double *wt4,
-            ptrdiff_t i0, ptrdiff_t i1, int K, int kp, int score, int simd) {
+            ptrdiff_t i0, ptrdiff_t i1, int K, int kp, int score, int has_miss, int simd) {
         #if HAPLA_AVX512
         if (simd >= 2) {
             hapla_acc_Q_4win_avx512(
-                z4, p4, o4, s4, Q, gq, hq, y, s_ll, acc_blk, wt4, i0, i1, K, kp, score);
+                z4, p4, o4, s4, Q, gq, hq, y, s_ll, acc_blk, wt4, i0, i1, K, kp, score, has_miss);
             return;
         }
         #endif
         #if HAPLA_AVX2_FMA
         if (simd >= 1) {
             hapla_acc_Q_4win_avx2(
-                z4, p4, o4, s4, Q, gq, hq, y, s_ll, acc_blk, wt4, i0, i1, K, kp, score);
+                z4, p4, o4, s4, Q, gq, hq, y, s_ll, acc_blk, wt4, i0, i1, K, kp, score, has_miss);
             return;
         }
         #endif
         #if HAPLA_NEON
         if (simd >= 1) {
             hapla_acc_Q_4win_neon(
-                z4, p4, o4, s4, Q, gq, hq, y, s_ll, acc_blk, wt4, i0, i1, K, kp, score);
+                z4, p4, o4, s4, Q, gq, hq, y, s_ll, acc_blk, wt4, i0, i1, K, kp, score, has_miss);
             return;
         }
         #endif
         (void)z4; (void)p4; (void)o4; (void)s4; (void)Q; (void)gq; (void)hq;
         (void)y; (void)s_ll; (void)acc_blk; (void)wt4; (void)i0; (void)i1;
-        (void)K; (void)kp; (void)score; (void)simd;
+        (void)K; (void)kp; (void)score; (void)has_miss; (void)simd;
     }
 
     static inline void hapla_acc_Q_f32_4win(
@@ -4096,31 +4867,34 @@ cdef extern from *:
             const float *const *o4, const double *const *s4,
             const double *Q, double *gq, float *hq_blk, const uint8_t *y,
             double *s_ll, hapla_log_acc *acc_blk, const double *wt4,
-            ptrdiff_t i0, ptrdiff_t i1, int K, int kp, int score, int simd) {
+            ptrdiff_t i0, ptrdiff_t i1, int K, int kp, int score, int has_miss, int simd) {
         #if HAPLA_AVX512
         if (simd >= 2) {
             hapla_acc_Q_f32_4win_avx512(
-                z4, p4, o4, s4, Q, gq, hq_blk, y, s_ll, acc_blk, wt4, i0, i1, K, kp, score);
+                z4, p4, o4, s4, Q, gq, hq_blk, y, s_ll, acc_blk, wt4,
+                i0, i1, K, kp, score, has_miss);
             return;
         }
         #endif
         #if HAPLA_AVX2_FMA
         if (simd >= 1) {
             hapla_acc_Q_f32_4win_avx2(
-                z4, p4, o4, s4, Q, gq, hq_blk, y, s_ll, acc_blk, wt4, i0, i1, K, kp, score);
+                z4, p4, o4, s4, Q, gq, hq_blk, y, s_ll, acc_blk, wt4,
+                i0, i1, K, kp, score, has_miss);
             return;
         }
         #endif
         #if HAPLA_NEON
         if (simd >= 1) {
             hapla_acc_Q_f32_4win_neon(
-                z4, p4, o4, s4, Q, gq, hq_blk, y, s_ll, acc_blk, wt4, i0, i1, K, kp, score);
+                z4, p4, o4, s4, Q, gq, hq_blk, y, s_ll, acc_blk, wt4,
+                i0, i1, K, kp, score, has_miss);
             return;
         }
         #endif
         (void)z4; (void)p4; (void)o4; (void)s4; (void)Q; (void)gq; (void)hq_blk;
         (void)y; (void)s_ll; (void)acc_blk; (void)wt4; (void)i0; (void)i1;
-        (void)K; (void)kp; (void)score; (void)simd;
+        (void)K; (void)kp; (void)score; (void)has_miss; (void)simd;
     }
 
     // Fused single-pass ALS P update + projection + (P'WP, Y'WP, p'WP) Gram accumulation
@@ -4878,8 +5652,16 @@ cdef extern from *:
             case 4: { HAPLA_EM_WIN_BODY(4, hapla_dot_f64_base, hapla_dot2_f64_base, hapla_axpy1_f64, hapla_axpy2_f64, hapla_axpy2_q_f64) break; }
             case 5: { HAPLA_EM_WIN_BODY(5, hapla_dot_f64_base, hapla_dot2_f64_base, hapla_axpy1_f64, hapla_axpy2_f64, hapla_axpy2_q_f64) break; }
             case 6: { HAPLA_EM_WIN_BODY(6, hapla_dot_f64_base, hapla_dot2_f64_base, hapla_axpy1_f64, hapla_axpy2_f64, hapla_axpy2_q_f64) break; }
+            case 7: { HAPLA_EM_WIN_BODY(7, hapla_dot_f64_base, hapla_dot2_f64_base, hapla_axpy1_f64, hapla_axpy2_f64, hapla_axpy2_q_f64) break; }
             case 8: { HAPLA_EM_WIN_BODY(8, hapla_dot_f64_base, hapla_dot2_f64_base, hapla_axpy1_f64, hapla_axpy2_f64, hapla_axpy2_q_f64) break; }
+            case 9: { HAPLA_EM_WIN_BODY(9, hapla_dot_f64_base, hapla_dot2_f64_base, hapla_axpy1_f64, hapla_axpy2_f64, hapla_axpy2_q_f64) break; }
+            case 10: { HAPLA_EM_WIN_BODY(10, hapla_dot_f64_base, hapla_dot2_f64_base, hapla_axpy1_f64, hapla_axpy2_f64, hapla_axpy2_q_f64) break; }
+            case 11: { HAPLA_EM_WIN_BODY(11, hapla_dot_f64_base, hapla_dot2_f64_base, hapla_axpy1_f64, hapla_axpy2_f64, hapla_axpy2_q_f64) break; }
             case 12: { HAPLA_EM_WIN_BODY(12, hapla_dot_f64_base, hapla_dot2_f64_base, hapla_axpy1_f64, hapla_axpy2_f64, hapla_axpy2_q_f64) break; }
+            case 13: { HAPLA_EM_WIN_BODY(13, hapla_dot_f64_base, hapla_dot2_f64_base, hapla_axpy1_f64, hapla_axpy2_f64, hapla_axpy2_q_f64) break; }
+            case 14: { HAPLA_EM_WIN_BODY(14, hapla_dot_f64_base, hapla_dot2_f64_base, hapla_axpy1_f64, hapla_axpy2_f64, hapla_axpy2_q_f64) break; }
+            case 15: { HAPLA_EM_WIN_BODY(15, hapla_dot_f64_base, hapla_dot2_f64_base, hapla_axpy1_f64, hapla_axpy2_f64, hapla_axpy2_q_f64) break; }
+            case 16: { HAPLA_EM_WIN_BODY(16, hapla_dot_f64_base, hapla_dot2_f64_base, hapla_axpy1_f64, hapla_axpy2_f64, hapla_axpy2_q_f64) break; }
             default: { HAPLA_EM_WIN_BODY(K, hapla_dot_f64_base, hapla_dot2_f64_base, hapla_axpy1_f64, hapla_axpy2_f64, hapla_axpy2_q_f64) break; }
         }
     }
@@ -4994,8 +5776,13 @@ cdef extern from *:
             case 6: { HAPLA_EM_WIN_BODY(6, hapla_dot_f64_avx2, hapla_dot2_f64_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_f64_avx2, hapla_axpy2_q_f64_avx2) break; }
             case 7: { HAPLA_EM_WIN_BODY(7, hapla_dot_f64_avx2, hapla_dot2_f64_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_f64_avx2, hapla_axpy2_q_f64_avx2) break; }
             case 8: { HAPLA_EM_WIN_BODY(8, hapla_dot_f64_avx2, hapla_dot2_f64_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_f64_avx2, hapla_axpy2_q_f64_avx2) break; }
+            case 9: { HAPLA_EM_WIN_BODY(9, hapla_dot_f64_avx2, hapla_dot2_f64_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_f64_avx2, hapla_axpy2_q_f64_avx2) break; }
             case 10: { HAPLA_EM_WIN_BODY(10, hapla_dot_f64_avx2, hapla_dot2_f64_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_f64_avx2, hapla_axpy2_q_f64_avx2) break; }
+            case 11: { HAPLA_EM_WIN_BODY(11, hapla_dot_f64_avx2, hapla_dot2_f64_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_f64_avx2, hapla_axpy2_q_f64_avx2) break; }
             case 12: { HAPLA_EM_WIN_BODY(12, hapla_dot_f64_avx2, hapla_dot2_f64_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_f64_avx2, hapla_axpy2_q_f64_avx2) break; }
+            case 13: { HAPLA_EM_WIN_BODY(13, hapla_dot_f64_avx2, hapla_dot2_f64_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_f64_avx2, hapla_axpy2_q_f64_avx2) break; }
+            case 14: { HAPLA_EM_WIN_BODY(14, hapla_dot_f64_avx2, hapla_dot2_f64_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_f64_avx2, hapla_axpy2_q_f64_avx2) break; }
+            case 15: { HAPLA_EM_WIN_BODY(15, hapla_dot_f64_avx2, hapla_dot2_f64_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_f64_avx2, hapla_axpy2_q_f64_avx2) break; }
             case 16: { HAPLA_EM_WIN_BODY(16, hapla_dot_f64_avx2, hapla_dot2_f64_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_f64_avx2, hapla_axpy2_q_f64_avx2) break; }
             default: { HAPLA_EM_WIN_BODY(K, hapla_dot_f64_avx2, hapla_dot2_f64_avx2, hapla_axpy1_f64_avx2, hapla_axpy2_f64_avx2, hapla_axpy2_q_f64_avx2) break; }
         }
@@ -5098,8 +5885,13 @@ cdef extern from *:
             case 6: { HAPLA_EM_WIN_BODY(6, hapla_dot_f64_avx512, hapla_dot2_f64_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_f64_avx512, hapla_axpy2_q_f64_avx512) break; }
             case 7: { HAPLA_EM_WIN_BODY(7, hapla_dot_f64_avx512, hapla_dot2_f64_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_f64_avx512, hapla_axpy2_q_f64_avx512) break; }
             case 8: { HAPLA_EM_WIN_BODY(8, hapla_dot_f64_avx512, hapla_dot2_f64_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_f64_avx512, hapla_axpy2_q_f64_avx512) break; }
+            case 9: { HAPLA_EM_WIN_BODY(9, hapla_dot_f64_avx512, hapla_dot2_f64_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_f64_avx512, hapla_axpy2_q_f64_avx512) break; }
             case 10: { HAPLA_EM_WIN_BODY(10, hapla_dot_f64_avx512, hapla_dot2_f64_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_f64_avx512, hapla_axpy2_q_f64_avx512) break; }
+            case 11: { HAPLA_EM_WIN_BODY(11, hapla_dot_f64_avx512, hapla_dot2_f64_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_f64_avx512, hapla_axpy2_q_f64_avx512) break; }
             case 12: { HAPLA_EM_WIN_BODY(12, hapla_dot_f64_avx512, hapla_dot2_f64_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_f64_avx512, hapla_axpy2_q_f64_avx512) break; }
+            case 13: { HAPLA_EM_WIN_BODY(13, hapla_dot_f64_avx512, hapla_dot2_f64_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_f64_avx512, hapla_axpy2_q_f64_avx512) break; }
+            case 14: { HAPLA_EM_WIN_BODY(14, hapla_dot_f64_avx512, hapla_dot2_f64_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_f64_avx512, hapla_axpy2_q_f64_avx512) break; }
+            case 15: { HAPLA_EM_WIN_BODY(15, hapla_dot_f64_avx512, hapla_dot2_f64_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_f64_avx512, hapla_axpy2_q_f64_avx512) break; }
             case 16: { HAPLA_EM_WIN_BODY(16, hapla_dot_f64_avx512, hapla_dot2_f64_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_f64_avx512, hapla_axpy2_q_f64_avx512) break; }
             default: { HAPLA_EM_WIN_BODY(K, hapla_dot_f64_avx512, hapla_dot2_f64_avx512, hapla_axpy1_f64_avx512, hapla_axpy2_f64_avx512, hapla_axpy2_q_f64_avx512) break; }
         }
@@ -5107,8 +5899,32 @@ cdef extern from *:
     #endif
     #undef HAPLA_EM_WIN_BODY
 
+    #define HAPLA_LIK4_MISS(KK_, DOT1_, DOT2_, STORE_AP_, LOAD_AP_) do { \
+        double ap_[4]; \
+        STORE_AP_; \
+        const uint8_t as_[4] = {a0, a1, a2, a3}, bs_[4] = {b0, b1, b2, b3}; \
+        const double *ps_[4] = {P0, P1, P2, P3}; \
+        for (int b_ = 0; b_ < 4; ++b_) { \
+            const uint8_t ca_ = as_[b_], cb_ = bs_[b_]; \
+            if (ca_ != 255 && cb_ != 255) { \
+                double h0_, h1_; \
+                if (ca_ == cb_) { h0_ = h1_ = DOT1_(ps_[b_] + (ptrdiff_t)ca_ * (KK_), qi, (KK_)); } \
+                else { DOT2_(ps_[b_] + (ptrdiff_t)ca_ * (KK_), ps_[b_] + (ptrdiff_t)cb_ * (KK_), qi, (KK_), &h0_, &h1_); } \
+                acc[b_].prod = ap_[b_]; \
+                hapla_log_mul2(&acc[b_], h0_, h1_); \
+                ap_[b_] = acc[b_].prod; \
+            } else if (ca_ != 255 || cb_ != 255) { \
+                const uint8_t cc_ = ca_ != 255 ? ca_ : cb_; \
+                acc[b_].prod = ap_[b_]; \
+                hapla_log_mul1(&acc[b_], DOT1_(ps_[b_] + (ptrdiff_t)cc_ * (KK_), qi, (KK_))); \
+                ap_[b_] = acc[b_].prod; \
+            } \
+        } \
+        LOAD_AP_; \
+    } while (0)
+
     #if HAPLA_AVX2_FMA || HAPLA_AVX512
-    #define HAPLA_LIK_4WIN_X86_BODY(KK_EXPR, DOT4) \
+    #define HAPLA_LIK_4WIN_X86_BODY(KK_EXPR, DOT1, DOT2, DOT4) \
         const int KK = (KK_EXPR); \
         for (ptrdiff_t i = 0; i < N; ++i) { \
             const double *qi = q + i * KK; \
@@ -5116,6 +5932,11 @@ cdef extern from *:
             const uint8_t a1 = z1[2 * i], b1 = z1[2 * i + 1]; \
             const uint8_t a2 = z2[2 * i], b2 = z2[2 * i + 1]; \
             const uint8_t a3 = z3[2 * i], b3 = z3[2 * i + 1]; \
+            if (__builtin_expect(has_miss && HAPLA_ANY_MISS8(a0, b0, a1, b1, a2, b2, a3, b3), 0)) { \
+                HAPLA_LIK4_MISS(KK, DOT1, DOT2, \
+                    _mm256_storeu_pd(ap_, acc_p), acc_p = _mm256_loadu_pd(ap_)); \
+                continue; \
+            } \
             const __m256d hva = DOT4( \
                 P0 + (ptrdiff_t)a0 * KK, P1 + (ptrdiff_t)a1 * KK, \
                 P2 + (ptrdiff_t)a2 * KK, P3 + (ptrdiff_t)a3 * KK, qi, KK); \
@@ -5131,7 +5952,7 @@ cdef extern from *:
     static void hapla_likelihood_4win_avx2(
             const uint8_t *const *z4, const double *const *p4,
             const double *__restrict q, double *__restrict ll4,
-            ptrdiff_t N, int K) {
+            ptrdiff_t N, int K, int has_miss) {
         const __m256d lo100 = _mm256_set1_pd(1e-100), hi100 = _mm256_set1_pd(1e100);
         const __m256d lo200 = _mm256_set1_pd(1e-200), hi200 = _mm256_set1_pd(1e200);
         const uint8_t *z0 = z4[0], *z1 = z4[1], *z2 = z4[2], *z3 = z4[3];
@@ -5140,17 +5961,22 @@ cdef extern from *:
         __m256d acc_p = _mm256_set1_pd(1.0);
         for (int b = 0; b < 4; ++b) hapla_log_init(&acc[b]);
         switch (K) {
-            case 2: { HAPLA_LIK_4WIN_X86_BODY(2, hapla_dot4_avx2) break; }
-            case 3: { HAPLA_LIK_4WIN_X86_BODY(3, hapla_dot4_avx2) break; }
-            case 4: { HAPLA_LIK_4WIN_X86_BODY(4, hapla_dot4_avx2) break; }
-            case 5: { HAPLA_LIK_4WIN_X86_BODY(5, hapla_dot4_avx2) break; }
-            case 6: { HAPLA_LIK_4WIN_X86_BODY(6, hapla_dot4_avx2) break; }
-            case 7: { HAPLA_LIK_4WIN_X86_BODY(7, hapla_dot4_avx2) break; }
-            case 8: { HAPLA_LIK_4WIN_X86_BODY(8, hapla_dot4_avx2) break; }
-            case 10: { HAPLA_LIK_4WIN_X86_BODY(10, hapla_dot4_avx2) break; }
-            case 12: { HAPLA_LIK_4WIN_X86_BODY(12, hapla_dot4_avx2) break; }
-            case 16: { HAPLA_LIK_4WIN_X86_BODY(16, hapla_dot4_avx2) break; }
-            default: { HAPLA_LIK_4WIN_X86_BODY(K, hapla_dot4_avx2) break; }
+            case 2: { HAPLA_LIK_4WIN_X86_BODY(2, hapla_dot_f64_avx2, hapla_dot2_f64_avx2, hapla_dot4_avx2) break; }
+            case 3: { HAPLA_LIK_4WIN_X86_BODY(3, hapla_dot_f64_avx2, hapla_dot2_f64_avx2, hapla_dot4_avx2) break; }
+            case 4: { HAPLA_LIK_4WIN_X86_BODY(4, hapla_dot_f64_avx2, hapla_dot2_f64_avx2, hapla_dot4_avx2) break; }
+            case 5: { HAPLA_LIK_4WIN_X86_BODY(5, hapla_dot_f64_avx2, hapla_dot2_f64_avx2, hapla_dot4_avx2) break; }
+            case 6: { HAPLA_LIK_4WIN_X86_BODY(6, hapla_dot_f64_avx2, hapla_dot2_f64_avx2, hapla_dot4_avx2) break; }
+            case 7: { HAPLA_LIK_4WIN_X86_BODY(7, hapla_dot_f64_avx2, hapla_dot2_f64_avx2, hapla_dot4_avx2) break; }
+            case 8: { HAPLA_LIK_4WIN_X86_BODY(8, hapla_dot_f64_avx2, hapla_dot2_f64_avx2, hapla_dot4_avx2) break; }
+            case 9: { HAPLA_LIK_4WIN_X86_BODY(9, hapla_dot_f64_avx2, hapla_dot2_f64_avx2, hapla_dot4_avx2) break; }
+            case 10: { HAPLA_LIK_4WIN_X86_BODY(10, hapla_dot_f64_avx2, hapla_dot2_f64_avx2, hapla_dot4_avx2) break; }
+            case 11: { HAPLA_LIK_4WIN_X86_BODY(11, hapla_dot_f64_avx2, hapla_dot2_f64_avx2, hapla_dot4_avx2) break; }
+            case 12: { HAPLA_LIK_4WIN_X86_BODY(12, hapla_dot_f64_avx2, hapla_dot2_f64_avx2, hapla_dot4_avx2) break; }
+            case 13: { HAPLA_LIK_4WIN_X86_BODY(13, hapla_dot_f64_avx2, hapla_dot2_f64_avx2, hapla_dot4_avx2) break; }
+            case 14: { HAPLA_LIK_4WIN_X86_BODY(14, hapla_dot_f64_avx2, hapla_dot2_f64_avx2, hapla_dot4_avx2) break; }
+            case 15: { HAPLA_LIK_4WIN_X86_BODY(15, hapla_dot_f64_avx2, hapla_dot2_f64_avx2, hapla_dot4_avx2) break; }
+            case 16: { HAPLA_LIK_4WIN_X86_BODY(16, hapla_dot_f64_avx2, hapla_dot2_f64_avx2, hapla_dot4_avx2) break; }
+            default: { HAPLA_LIK_4WIN_X86_BODY(K, hapla_dot_f64_avx2, hapla_dot2_f64_avx2, hapla_dot4_avx2) break; }
         }
         double ap[4];
         _mm256_storeu_pd(ap, acc_p);
@@ -5166,7 +5992,7 @@ cdef extern from *:
     static void hapla_likelihood_4win_avx512(
             const uint8_t *const *z4, const double *const *p4,
             const double *__restrict q, double *__restrict ll4,
-            ptrdiff_t N, int K) {
+            ptrdiff_t N, int K, int has_miss) {
         const __m256d lo100 = _mm256_set1_pd(1e-100), hi100 = _mm256_set1_pd(1e100);
         const __m256d lo200 = _mm256_set1_pd(1e-200), hi200 = _mm256_set1_pd(1e200);
         const uint8_t *z0 = z4[0], *z1 = z4[1], *z2 = z4[2], *z3 = z4[3];
@@ -5175,17 +6001,22 @@ cdef extern from *:
         __m256d acc_p = _mm256_set1_pd(1.0);
         for (int b = 0; b < 4; ++b) hapla_log_init(&acc[b]);
         switch (K) {
-            case 2: { HAPLA_LIK_4WIN_X86_BODY(2, hapla_dot4_avx512) break; }
-            case 3: { HAPLA_LIK_4WIN_X86_BODY(3, hapla_dot4_avx512) break; }
-            case 4: { HAPLA_LIK_4WIN_X86_BODY(4, hapla_dot4_avx512) break; }
-            case 5: { HAPLA_LIK_4WIN_X86_BODY(5, hapla_dot4_avx512) break; }
-            case 6: { HAPLA_LIK_4WIN_X86_BODY(6, hapla_dot4_avx512) break; }
-            case 7: { HAPLA_LIK_4WIN_X86_BODY(7, hapla_dot4_avx512) break; }
-            case 8: { HAPLA_LIK_4WIN_X86_BODY(8, hapla_dot4_avx512) break; }
-            case 10: { HAPLA_LIK_4WIN_X86_BODY(10, hapla_dot4_avx512) break; }
-            case 12: { HAPLA_LIK_4WIN_X86_BODY(12, hapla_dot4_avx512) break; }
-            case 16: { HAPLA_LIK_4WIN_X86_BODY(16, hapla_dot4_avx512) break; }
-            default: { HAPLA_LIK_4WIN_X86_BODY(K, hapla_dot4_avx512) break; }
+            case 2: { HAPLA_LIK_4WIN_X86_BODY(2, hapla_dot_f64_avx512, hapla_dot2_f64_avx512, hapla_dot4_avx512) break; }
+            case 3: { HAPLA_LIK_4WIN_X86_BODY(3, hapla_dot_f64_avx512, hapla_dot2_f64_avx512, hapla_dot4_avx512) break; }
+            case 4: { HAPLA_LIK_4WIN_X86_BODY(4, hapla_dot_f64_avx512, hapla_dot2_f64_avx512, hapla_dot4_avx512) break; }
+            case 5: { HAPLA_LIK_4WIN_X86_BODY(5, hapla_dot_f64_avx512, hapla_dot2_f64_avx512, hapla_dot4_avx512) break; }
+            case 6: { HAPLA_LIK_4WIN_X86_BODY(6, hapla_dot_f64_avx512, hapla_dot2_f64_avx512, hapla_dot4_avx512) break; }
+            case 7: { HAPLA_LIK_4WIN_X86_BODY(7, hapla_dot_f64_avx512, hapla_dot2_f64_avx512, hapla_dot4_avx512) break; }
+            case 8: { HAPLA_LIK_4WIN_X86_BODY(8, hapla_dot_f64_avx512, hapla_dot2_f64_avx512, hapla_dot4_avx512) break; }
+            case 9: { HAPLA_LIK_4WIN_X86_BODY(9, hapla_dot_f64_avx512, hapla_dot2_f64_avx512, hapla_dot4_avx512) break; }
+            case 10: { HAPLA_LIK_4WIN_X86_BODY(10, hapla_dot_f64_avx512, hapla_dot2_f64_avx512, hapla_dot4_avx512) break; }
+            case 11: { HAPLA_LIK_4WIN_X86_BODY(11, hapla_dot_f64_avx512, hapla_dot2_f64_avx512, hapla_dot4_avx512) break; }
+            case 12: { HAPLA_LIK_4WIN_X86_BODY(12, hapla_dot_f64_avx512, hapla_dot2_f64_avx512, hapla_dot4_avx512) break; }
+            case 13: { HAPLA_LIK_4WIN_X86_BODY(13, hapla_dot_f64_avx512, hapla_dot2_f64_avx512, hapla_dot4_avx512) break; }
+            case 14: { HAPLA_LIK_4WIN_X86_BODY(14, hapla_dot_f64_avx512, hapla_dot2_f64_avx512, hapla_dot4_avx512) break; }
+            case 15: { HAPLA_LIK_4WIN_X86_BODY(15, hapla_dot_f64_avx512, hapla_dot2_f64_avx512, hapla_dot4_avx512) break; }
+            case 16: { HAPLA_LIK_4WIN_X86_BODY(16, hapla_dot_f64_avx512, hapla_dot2_f64_avx512, hapla_dot4_avx512) break; }
+            default: { HAPLA_LIK_4WIN_X86_BODY(K, hapla_dot_f64_avx512, hapla_dot2_f64_avx512, hapla_dot4_avx512) break; }
         }
         double ap[4];
         _mm256_storeu_pd(ap, acc_p);
@@ -5205,6 +6036,12 @@ cdef extern from *:
             const uint8_t a1 = z1[2 * i], b1 = z1[2 * i + 1]; \
             const uint8_t a2 = z2[2 * i], b2 = z2[2 * i + 1]; \
             const uint8_t a3 = z3[2 * i], b3 = z3[2 * i + 1]; \
+            if (__builtin_expect(has_miss && HAPLA_ANY_MISS8(a0, b0, a1, b1, a2, b2, a3, b3), 0)) { \
+                HAPLA_LIK4_MISS(KK, hapla_dot_f64_base, hapla_dot2_f64_base, \
+                    vst1q_f64(ap_, acc_p01); vst1q_f64(ap_ + 2, acc_p23), \
+                    acc_p01 = vld1q_f64(ap_); acc_p23 = vld1q_f64(ap_ + 2)); \
+                continue; \
+            } \
             float64x2_t hva01, hva23, hvb01, hvb23; \
             hapla_dot4_neon( \
                 P0 + (ptrdiff_t)a0 * KK, P1 + (ptrdiff_t)a1 * KK, \
@@ -5218,7 +6055,7 @@ cdef extern from *:
     static void hapla_likelihood_4win_neon(
             const uint8_t *const *z4, const double *const *p4,
             const double *__restrict q, double *__restrict ll4,
-            ptrdiff_t N, int K) {
+            ptrdiff_t N, int K, int has_miss) {
         const float64x2_t zero2 = vdupq_n_f64(0.0);
         const float64x2_t one2 = vdupq_n_f64(1.0);
         const float64x2_t lo100 = vdupq_n_f64(1e-100), hi100 = vdupq_n_f64(1e100);
@@ -5236,8 +6073,13 @@ cdef extern from *:
             case 6: { HAPLA_LIK_4WIN_NEON_BODY(6) break; }
             case 7: { HAPLA_LIK_4WIN_NEON_BODY(7) break; }
             case 8: { HAPLA_LIK_4WIN_NEON_BODY(8) break; }
+            case 9: { HAPLA_LIK_4WIN_NEON_BODY(9) break; }
             case 10: { HAPLA_LIK_4WIN_NEON_BODY(10) break; }
+            case 11: { HAPLA_LIK_4WIN_NEON_BODY(11) break; }
             case 12: { HAPLA_LIK_4WIN_NEON_BODY(12) break; }
+            case 13: { HAPLA_LIK_4WIN_NEON_BODY(13) break; }
+            case 14: { HAPLA_LIK_4WIN_NEON_BODY(14) break; }
+            case 15: { HAPLA_LIK_4WIN_NEON_BODY(15) break; }
             case 16: { HAPLA_LIK_4WIN_NEON_BODY(16) break; }
             default: { HAPLA_LIK_4WIN_NEON_BODY(K) break; }
         }
@@ -5253,6 +6095,8 @@ cdef extern from *:
     #undef HAPLA_P_LL4_NEON
     #endif
 
+    #undef HAPLA_LIK4_MISS
+    #undef HAPLA_ANY_MISS8
     #if HAPLA_AVX2_FMA || HAPLA_AVX512
     #undef HAPLA_LIK_4WIN_X86_BODY
     #undef HAPLA_P4_INV_OK
@@ -5274,26 +6118,26 @@ cdef extern from *:
 
     static inline void hapla_likelihood_4win(
             const uint8_t *const *z4, const double *const *p4,
-            const double *q, double *ll4, ptrdiff_t N, int K, int simd) {
+            const double *q, double *ll4, ptrdiff_t N, int K, int has_miss, int simd) {
         #if HAPLA_AVX512
         if (simd >= 2) {
-            hapla_likelihood_4win_avx512(z4, p4, q, ll4, N, K);
+            hapla_likelihood_4win_avx512(z4, p4, q, ll4, N, K, has_miss);
             return;
         }
         #endif
         #if HAPLA_AVX2_FMA
         if (simd >= 1) {
-            hapla_likelihood_4win_avx2(z4, p4, q, ll4, N, K);
+            hapla_likelihood_4win_avx2(z4, p4, q, ll4, N, K, has_miss);
             return;
         }
         #endif
         #if HAPLA_NEON
         if (simd >= 1) {
-            hapla_likelihood_4win_neon(z4, p4, q, ll4, N, K);
+            hapla_likelihood_4win_neon(z4, p4, q, ll4, N, K, has_miss);
             return;
         }
         #endif
-        (void)z4; (void)p4; (void)q; (void)ll4; (void)N; (void)K; (void)simd;
+        (void)z4; (void)p4; (void)q; (void)ll4; (void)N; (void)K; (void)has_miss; (void)simd;
     }
 
     static inline void hapla_em_win(
@@ -5358,7 +6202,7 @@ cdef extern from *:
         const u8*, const f64*, const f64*, Py_ssize_t, int, int, int
     ) noexcept nogil
     void hapla_likelihood_4win(
-        const u8* const*, const f64* const*, const f64*, f64*, Py_ssize_t, int, int
+        const u8* const*, const f64* const*, const f64*, f64*, Py_ssize_t, int, int, int
     ) noexcept nogil
     void hapla_em_win(
         const u8*, const f64*, const f64*, f64*, f64*, Py_ssize_t, int, int, f64, int
@@ -5383,12 +6227,12 @@ cdef extern from *:
     ) noexcept nogil
     void hapla_acc_P_4win(
         const u8* const*, const f64* const*, const f64*, const f64*,
-        f64* const*, f64* const*, int* const*, f64*, Py_ssize_t, int, int, int, int
+        f64* const*, f64* const*, int* const*, f64*, Py_ssize_t, int, int, int, int, int, int
     ) noexcept nogil
     void hapla_acc_P_f32_4win(
         const u8* const*, const f64* const*, const f64*, const f32*,
         f64* const*, f64* const*, f32* const*, int* const*, const int*, f64*,
-        Py_ssize_t, int, int, int, int
+        Py_ssize_t, int, int, int, int, int, int
     ) noexcept nogil
     void hapla_solve_P_window(
         int, int, const f64*, f64*, f64*, f64*, const int*, int, f64*, int*, u8*, int
@@ -5404,12 +6248,12 @@ cdef extern from *:
     void hapla_acc_Q_4win(
         const u8* const*, const f64* const*, const f64* const*, const f64* const*,
         const f64*, f64*, f64*, const u8*, f64*, hapla_log_acc*, const f64*,
-        Py_ssize_t, Py_ssize_t, int, int, int, int
+        Py_ssize_t, Py_ssize_t, int, int, int, int, int
     ) noexcept nogil
     void hapla_acc_Q_f32_4win(
         const u8* const*, const f64* const*, const f32* const*, const f64* const*,
         const f64*, f64*, f32*, const u8*, f64*, hapla_log_acc*, const f64*,
-        Py_ssize_t, Py_ssize_t, int, int, int, int
+        Py_ssize_t, Py_ssize_t, int, int, int, int, int
     ) noexcept nogil
     void hapla_solve_Q_row(
         int, const f64*, f64*, const f64*, const f64*, int, f64*, int*, u8*
@@ -5610,11 +6454,18 @@ def weightedCounts(
     const u32[::1] rows = None,
 ):
     cdef:
-        Py_ssize_t N = Z.shape[1] // 2, W = Z.shape[0] if rows is None else rows.shape[0]
+        Py_ssize_t n_rows = Z.shape[0], N = Z.shape[1] // 2
+        Py_ssize_t W = n_rows if rows is None else rows.shape[0]
         Py_ssize_t b, t, w, i
         f64[::1] out = np.zeros(N)
-    if weights.shape[0] != Z.shape[0]:
+    if Z.shape[1] % 2:
+        raise ValueError("Haplotype assignment count must be even")
+    if weights.shape[0] != n_rows:
         raise ValueError("Window weights do not match assignments")
+    if rows is not None:
+        for t in range(W):
+            if <Py_ssize_t>rows[t] >= n_rows:
+                raise ValueError("Row index exceeds window count")
     for b in prange(
         (N + 255) // 256, nogil=True, schedule="static", use_threads_if=N * W >= 1048576
     ):
@@ -5629,9 +6480,16 @@ def weightedCounts(
 ### Count observed haplotypes in sample tiles without a window-by-sample mask
 def observedCounts(const u8[:, ::1] Z, const u32[::1] rows = None):
     cdef:
-        Py_ssize_t N = Z.shape[1] // 2, W = Z.shape[0] if rows is None else rows.shape[0]
+        Py_ssize_t n_rows = Z.shape[0], N = Z.shape[1] // 2
+        Py_ssize_t W = n_rows if rows is None else rows.shape[0]
         Py_ssize_t b, t, w, i, end
         u32[::1] out = np.zeros(N, np.uint32)
+    if Z.shape[1] % 2:
+        raise ValueError("Haplotype assignment count must be even")
+    if rows is not None:
+        for t in range(W):
+            if <Py_ssize_t>rows[t] >= n_rows:
+                raise ValueError("Row index exceeds window count")
     for b in prange(
         (N + 255) // 256, nogil=True, schedule="static", use_threads_if=N * W >= 1048576
     ):
@@ -5754,7 +6612,7 @@ cdef inline void _likelihoodGroup(
 ) noexcept nogil:
     cdef:
         Py_ssize_t b, w
-        bint can4 = simd >= 1 and w0 + 4 <= W
+        bint can4 = simd >= 1 and w0 + 4 <= W, has_miss = False
         const u8* z4[4]
         const f64* p4[4]
     if can4:
@@ -5762,15 +6620,17 @@ cdef inline void _likelihoodGroup(
             w = w0 + b
             if (
                 c_ptr[w + 1] == c_ptr[w]
-                or (obs_ptr != NULL and obs_ptr[w] != <u32>(2 * N))
+                or (obs_ptr != NULL and obs_ptr[w] == 0)
                 or (wt_ptr != NULL and wt_ptr[w] == 0.0)
             ):
                 can4 = False
                 break
+            if obs_ptr != NULL and obs_ptr[w] != <u32>(2 * N):
+                has_miss = True
             z4[b] = z_ptr + w * (2 * N)
             p4[b] = p_ptr + c_ptr[w]
         if can4:
-            hapla_likelihood_4win(z4, p4, q_ptr, work_ptr + w0, N, K, simd)
+            hapla_likelihood_4win(z4, p4, q_ptr, work_ptr + w0, N, K, <int>has_miss, simd)
             return
     for w in range(w0, min(W, w0 + 4)):
         if c_ptr[w + 1] == c_ptr[w] or (obs_ptr != NULL and obs_ptr[w] == 0):
@@ -5809,7 +6669,7 @@ cpdef f64 likelihood(
         const f64* wt_ptr = NULL
         f64* work_ptr
         f64 wt, total = 0.0
-    if W == 0 or N == 0:
+    if W == 0 or N == 0 or K == 0:
         return 0.0
     z_ptr = &Z[0, 0]
     p_ptr = &P[0] if P.shape[0] > 0 else NULL
@@ -6443,7 +7303,7 @@ def sqpWorkspace(
     else:
         q_cap = min(N, max(<Py_ssize_t>256, min(<Py_ssize_t>4096, (<Py_ssize_t>16 << 20) // max(1, elem * kp))))
     p_cap = max(<Py_ssize_t>c_max, (<Py_ssize_t>4 << 20) // max(1, elem * kp))
-    batch_cap = (<Py_ssize_t>96 << 10) // max(1, K * 8 + kp * elem)
+    batch_cap = (<Py_ssize_t>512 << 10) // max(1, K * 8 + kp * elem)
     return (
         None if (fixed or f32h) else np.empty((q_cap, kp), dtype=np.float64),
         None if f32h else np.empty((p_cap, kp), dtype=np.float64),
@@ -6500,8 +7360,9 @@ cdef inline void _sqpPGroup(
 ) noexcept nogil:
     cdef:
         Py_ssize_t b, j, w, off, C, i, c_sum = 0, off_b = 0
-        bint can_batch = j0 + 4 <= W, miss
+        bint can_batch = j0 + 4 <= W, miss, has_miss = False, c2 = False
         bint has_like = like_ptr != NULL
+        int solve_flags
         f64 wt, ll_w
         f64* g_w
         f64* H_w
@@ -6520,15 +7381,18 @@ cdef inline void _sqpPGroup(
             w = rows_ptr[j0 + b] if rows_ptr != NULL else (j0 + b)
             C = k_ptr[w]
             wt = wt_ptr[w] if wt_ptr != NULL else 1.0
-            if C == 0 or wt <= 0.0 or (obs_ptr != NULL and obs_ptr[w] != <u32>(2 * N)):
+            if C == 0 or wt <= 0.0 or (obs_ptr != NULL and obs_ptr[w] == 0):
                 can_batch = False
                 break
+            if obs_ptr != NULL and obs_ptr[w] != <u32>(2 * N):
+                has_miss = True
             w4[b] = w
             C4[b] = <int>C
             c_sum += C
         if c_sum > batch_cap:
             can_batch = False
     if can_batch:
+        c2 = 3 <= K <= 16 and C4[0] == 2 and C4[1] == 2 and C4[2] == 2 and C4[3] == 2
         g_w = g_b
         H_w = g_b + c_sum * K
         obs_c = obs_b
@@ -6550,20 +7414,21 @@ cdef inline void _sqpPGroup(
         if use_f32:
             hapla_acc_P_f32_4win(
                 z4, p4, q_ptr, qof_ptr, g4, H4, Hf4, obs4, C4, ll4,
-                N, K, kp, <int>has_like, simd,
+                N, K, kp, <int>has_like, <int>has_miss, <int>c2, simd,
             )
         else:
             hapla_acc_P_4win(
                 z4, p4, q_ptr, qo_ptr, g4, H4, obs4, ll4,
-                N, K, kp, <int>has_like, simd,
+                N, K, kp, <int>has_like, <int>has_miss, <int>c2, simd,
             )
+        solve_flags = (<int>use_f32) | (2 if c2 else 0)
         for b in range(4):
             w = w4[b]
             if has_like:
                 like_ptr[j0 + b] = ll4[b]
             hapla_solve_P_window(
                 C4[b], K, p_ptr + c_ptr[w], pout_ptr + c_ptr[w],
-                H4[b], g4[b], obs4[b], <int>use_f32, thr_d, thr_i, thr_u8, simd,
+                H4[b], g4[b], obs4[b], solve_flags, thr_d, thr_i, thr_u8, simd,
             )
         return
     for j in range(j0, min(W, j0 + 4)):
@@ -6638,7 +7503,7 @@ cdef inline void _sqpPTileGroup(
     cdef:
         Py_ssize_t b, j, w, C, c_off, c_sum = 0, off_f = 0
         bint can_batch = simd >= 1 and j0 + 4 <= j_end and (not use_f32 or hf_b != NULL)
-        bint has_like = like_ptr != NULL, miss
+        bint has_like = like_ptr != NULL, miss, has_miss = False
         f64 wt, ll_w
         f64* g_w
         f64* H_w
@@ -6657,9 +7522,11 @@ cdef inline void _sqpPTileGroup(
             w = rows_ptr[j] if rows_ptr != NULL else j
             C = k_ptr[w]
             wt = wt_ptr[w] if wt_ptr != NULL else 1.0
-            if C == 0 or wt <= 0.0 or (obs_ptr != NULL and obs_ptr[w] != <u32>(2 * N)):
+            if C == 0 or wt <= 0.0 or (obs_ptr != NULL and obs_ptr[w] == 0):
                 can_batch = False
                 break
+            if obs_ptr != NULL and obs_ptr[w] != <u32>(2 * N):
+                has_miss = True
             C4[b] = <int>C
             c_sum += C
             if use_f32 and c_sum > batch_cap:
@@ -6679,12 +7546,12 @@ cdef inline void _sqpPTileGroup(
         if use_f32:
             hapla_acc_P_f32_4win(
                 z4, p4, q_tile, qof_tile, g4, H4, Hf4, obs4, C4, ll4,
-                ni, K, kp, <int>has_like, simd,
+                ni, K, kp, <int>has_like, <int>has_miss, 0, simd,
             )
         else:
             hapla_acc_P_4win(
                 z4, p4, q_tile, qo_tile, g4, H4, obs4, ll4,
-                ni, K, kp, <int>has_like, simd,
+                ni, K, kp, <int>has_like, <int>has_miss, 0, simd,
             )
         if has_like:
             for b in range(4):
@@ -6813,7 +7680,7 @@ def sqpP(
         raise ValueError("Missing float64 Q outer-product buffer")
     if ws_d.shape[0] < 1 or ws_i.shape[0] < 1 or ws_u8.shape[0] < 1:
         raise ValueError("Invalid SQP P workspace dimensions")
-    if W == 0 or N == 0:
+    if W == 0 or K == 0:
         return 0.0
     if has_rows and W_all > 0:
         seen = <u8*>calloc(<size_t>W_all, 1)
@@ -6835,6 +7702,18 @@ def sqpP(
                 c_max = C
     finally:
         free(seen)
+    if N == 0:
+        if P.shape[0] > 0 and &P_out[0] != &P[0]:
+            for j in range(W):
+                w = rows[j] if has_rows else j
+                off = c_vec[w]
+                C = k_vec[w]
+                for i in range(C * K):
+                    P_out[off + i] = P[off + i]
+        if has_like:
+            for j in range(W):
+                like[j] = 0.0
+        return 0.0
     if (
         ws_d.shape[1] < hapla_p_ws_doubles(<int>c_max, <int>K)
         or ws_i.shape[1] < hapla_p_ws_ints(<int>c_max, <int>K)
@@ -6872,7 +7751,7 @@ def sqpP(
             raise ValueError("SQP Q outer-product buffer too small for tiled path")
         tile_N = min(N, q_cap)
     if simd >= 1 and W >= 4:
-        batch_cap = (<Py_ssize_t>96 << 10) // max(1, K * 8 + kp * (4 if use_f32 else 8))
+        batch_cap = (<Py_ssize_t>512 << 10) // max(1, K * 8 + kp * (4 if use_f32 else 8))
         if batch_cap >= 8:
             if precomp:
                 if (
@@ -7255,7 +8134,7 @@ cdef inline void _sqpQSlabBlock(
 ) noexcept nogil:
     cdef:
         Py_ssize_t j = 0, b, w, c, i, t, ni = i1 - i0
-        bint miss, can4, same_wt
+        bint miss, can4, same_wt, has_miss
         bint acc_active = False
         f64 wt, cur_wt = 0.0
         const u8* blk_y = y_ptr
@@ -7283,16 +8162,19 @@ cdef inline void _sqpQSlabBlock(
     while j < n_sl:
         if simd >= 1 and j + 4 <= n_sl:
             can4 = True
+            has_miss = False
             for b in range(4):
                 w = rows_ptr[s0 + j + b] if rows_ptr != NULL else (s0 + j + b)
                 wt = wt_ptr[w] if wt_ptr != NULL else 1.0
                 if (
                     k_ptr[w] == 0
                     or wt <= 0.0
-                    or (obs_ptr != NULL and obs_ptr[w] != <u32>(2 * N))
+                    or (obs_ptr != NULL and obs_ptr[w] == 0)
                 ):
                     can4 = False
                     break
+                if obs_ptr != NULL and obs_ptr[w] != <u32>(2 * N):
+                    has_miss = True
                 z4[b] = z_ptr + w * (2 * N)
                 p4[b] = p_ptr + c_ptr[w]
                 if use_f32:
@@ -7327,12 +8209,12 @@ cdef inline void _sqpQSlabBlock(
                 if use_f32:
                     hapla_acc_Q_f32_4win(
                         z4, p4, of4, s4, q_ptr, gq_ptr, hqb_ptr, blk_y,
-                        ll_ptr, acc_ptr, wt4, i0, i1, K, kp, <int>score, simd,
+                        ll_ptr, acc_ptr, wt4, i0, i1, K, kp, <int>score, <int>has_miss, simd,
                     )
                 else:
                     hapla_acc_Q_4win(
                         z4, p4, o4, s4, q_ptr, gq_ptr, hq_ptr, blk_y,
-                        ll_ptr, acc_ptr, wt4, i0, i1, K, kp, <int>score, simd,
+                        ll_ptr, acc_ptr, wt4, i0, i1, K, kp, <int>score, <int>has_miss, simd,
                     )
                 j += 4
                 continue
@@ -7674,11 +8556,29 @@ cpdef void zalInsert(
         const f64* q2 = &Q2[0, 0] if n_q > 0 else NULL
     if UP is not None and VP is not None and P0 is not None and P1 is not None and P2 is not None:
         n_p = P0.shape[0]
-        if n_p > 0:
+        if (
+            n_p > 0
+            and 0 <= slot < UP.shape[0]
+            and slot < VP.shape[0]
+            and P1.shape[0] == n_p
+            and P2.shape[0] == n_p
+            and UP.shape[1] >= n_p
+            and VP.shape[1] >= n_p
+        ):
             for j in prange(n_p, schedule="static"):
                 UP[slot, j] = <f32>(P1[j] - P0[j])
                 VP[slot, j] = <f32>(P2[j] - P1[j])
-    if n_q > 0:
+    if (
+        n_q > 0
+        and 0 <= slot < UQ.shape[0]
+        and slot < VQ.shape[0]
+        and Q1.shape[0] == Q0.shape[0]
+        and Q1.shape[1] == Q0.shape[1]
+        and Q2.shape[0] == Q0.shape[0]
+        and Q2.shape[1] == Q0.shape[1]
+        and UQ.shape[1] >= n_q
+        and VQ.shape[1] >= n_q
+    ):
         for j in prange(n_q, schedule="static"):
             UQ[slot, j] = <f32>(q1[j] - q0[j])
             VQ[slot, j] = <f32>(q2[j] - q1[j])
@@ -8015,7 +8915,18 @@ cpdef void zalApplyQ(
         f64* qout
         const f32* vq
         const f64* cp
-    if N == 0 or K == 0 or n == 0:
+    if (
+        N == 0
+        or K == 0
+        or n == 0
+        or Q_out.shape[0] != N
+        or Q_out.shape[1] != K
+        or VQ.shape[0] < n
+        or VQ.shape[1] < n_q
+        or (has_y and y.shape[0] != N)
+        or (has_qo and q_obs.shape[0] != N)
+        or (has_qow and q_obs_w.shape[0] != N)
+    ):
         return
     q1 = &Q1[0, 0]
     qout = &Q_out[0, 0]

@@ -7,7 +7,6 @@ __author__ = "Jonas Meisner"
 
 import numpy as np
 
-cimport openmp as omp
 from cython.parallel cimport prange, threadid
 from libc.math cimport sqrt
 from libc.stdint cimport int32_t, int64_t, uint8_t, uint32_t
@@ -32,7 +31,9 @@ cdef extern from *:
     #include <stdlib.h>
     #include <string.h>
     #include <math.h>
+    #ifdef _OPENMP
     #include <omp.h>
+    #endif
 
     #define HAPLA_MATCH_BUF 8192
 
@@ -90,10 +91,26 @@ cdef extern from *:
         int64_t base
     ) {
         for (int64_t k = 0; k < H; ++k) tree[base + k] = rank32[a[k]];
+        #if HAPLA_NEON
+        for (int64_t len = base >> 1; len >= 4; len >>= 1) {
+            uint32_t * HAPLA_RESTRICT dst = tree + len;
+            const uint32_t * HAPLA_RESTRICT src = tree + (len << 1);
+            for (int64_t k = 0; k < len; k += 4) {
+                uint32x4x2_t p = vld2q_u32(src + 2 * k);
+                vst1q_u32(dst + k, vminq_u32(p.val[0], p.val[1]));
+            }
+        }
+        int64_t rem = (base < 8) ? (base - 1) : 3;
+        for (int64_t k = rem; k > 0; --k) {
+            uint32_t lv = tree[2 * k], rv = tree[2 * k + 1];
+            tree[k] = lv < rv ? lv : rv;
+        }
+        #else
         for (int64_t k = base - 1; k > 0; --k) {
             uint32_t lv = tree[2 * k], rv = tree[2 * k + 1];
             tree[k] = lv < rv ? lv : rv;
         }
+        #endif
     }
 
     #if HAPLA_AVX2
@@ -353,7 +370,11 @@ cdef extern from *:
         int32_t * HAPLA_RESTRICT st_val,
         int simd_lvl
     ) {
+        #if HAPLA_NEON
+        if (st_pos != NULL && max_z > 32) {
+        #else
         if (st_pos != NULL && max_z > (simd_lvl >= 1 ? 32 : 16)) {
+        #endif
             hapla_pbwt_update_rmq(a, d, zord, off, H, w1, nxt, nd, st_pos, st_val);
             return;
         }
@@ -825,6 +846,7 @@ cdef extern from *:
                         if (use_avx2) hapla_build_tree_avx2(tree, a, rank32, H, base);
                         else hapla_build_tree_base(tree, a, rank32, H, base);
                         #else
+                        (void)use_avx2;
                         hapla_build_tree_base(tree, a, rank32, H, base);
                         #endif
                         tree_built = 1;
@@ -1062,8 +1084,11 @@ cdef extern from *:
                 int b_err = 0;
                 #pragma omp parallel num_threads(nt)
                 {
-                    int tid = omp_get_thread_num();
-                    int team = omp_get_num_threads();
+                    int tid = 0, team = 1;
+                    #ifdef _OPENMP
+                    tid = omp_get_thread_num();
+                    team = omp_get_num_threads();
+                    #endif
                     int64_t b0 = ((int64_t)tid * cur_B) / team;
                     int64_t b1 = ((int64_t)(tid + 1) * cur_B) / team;
                     int terr = 0;
@@ -1162,8 +1187,11 @@ cdef extern from *:
                 int64_t n_batches = (W + 1 + bw - 1) / bw;
                 #pragma omp parallel num_threads(nt)
                 {
-                    int tid = omp_get_thread_num();
-                    int team = omp_get_num_threads();
+                    int tid = 0, team = 1;
+                    #ifdef _OPENMP
+                    tid = omp_get_thread_num();
+                    team = omp_get_num_threads();
+                    #endif
                     int active_work = (team > 1) ? (team - 1) : 1;
                     for (int64_t step = 0; step <= n_batches; ++step) {
                         if (tid == 0) {
@@ -1616,7 +1644,7 @@ cdef extern from *:
     }
     #endif
 
-    // 2-level block-centered (16/128) polynomial painting body; interior blocks have kappa <= 12
+    // 2-level block-centered (16/128) polynomial painting body (interior blocks have kappa <= 12)
     #define HAPLA_PAINT_BLK1_ADD(W0, ADD_FN) do {                                   \
         uint32_t bw0_ = (W0);                                                       \
         double xl_ = x[bw0_], xr_ = x[bw0_ + 15];                                   \
@@ -1904,6 +1932,24 @@ cdef extern from *:
         )
     }
 
+    #define HAPLA_SP_AVX2_CASE(NV, BODY_FMA, BODY_ST)                                         \
+        do {                                                                                   \
+            __m256d a0 = _mm256_setzero_pd(), a1 = _mm256_setzero_pd();                        \
+            __m256d a2 = _mm256_setzero_pd(), a3 = _mm256_setzero_pd();                        \
+            __m256d a4 = _mm256_setzero_pd(), a5 = _mm256_setzero_pd();                        \
+            __m256d a6 = _mm256_setzero_pd(), a7 = _mm256_setzero_pd();                        \
+            (void)a1; (void)a2; (void)a3; (void)a4; (void)a5; (void)a6; (void)a7;              \
+            int64_t ol = n - 4;                                                                \
+            (void)ol;                                                                          \
+            for (int64_t e = beg; e < end; ++e) {                                              \
+                if (e + 4 < end) __builtin_prefetch(Q + (int64_t)col[e + 4] * L + l0, 0, 1);   \
+                __m256d v = _mm256_set1_pd(val[e]);                                            \
+                const double *qj = Q + (int64_t)col[e] * L + l0;                               \
+                BODY_FMA                                                                       \
+            }                                                                                  \
+            BODY_ST                                                                            \
+        } while (0)
+
     HAPLA_TARGET_AVX2_FMA
     static void hapla_sparse_product_row_avx2(
         const uint32_t * HAPLA_RESTRICT col, const double * HAPLA_RESTRICT val,
@@ -1915,47 +1961,109 @@ cdef extern from *:
             return;
         }
         int64_t l0 = 0;
-        for (; l0 + 16 <= L; l0 += 16) {
-            __m256d a0 = _mm256_setzero_pd(), a1 = _mm256_setzero_pd();
-            __m256d a2 = _mm256_setzero_pd(), a3 = _mm256_setzero_pd();
-            for (int64_t e = beg; e < end; ++e) {
-                if (e + 4 < end) __builtin_prefetch(Q + (int64_t)col[e + 4] * L + l0, 0, 1);
-                __m256d v = _mm256_set1_pd(val[e]);
-                const double *qj = Q + (int64_t)col[e] * L + l0;
-                a0 = _mm256_fmadd_pd(v, _mm256_loadu_pd(qj +  0), a0);
-                a1 = _mm256_fmadd_pd(v, _mm256_loadu_pd(qj +  4), a1);
-                a2 = _mm256_fmadd_pd(v, _mm256_loadu_pd(qj +  8), a2);
-                a3 = _mm256_fmadd_pd(v, _mm256_loadu_pd(qj + 12), a3);
+        for (; l0 + 4 <= L; l0 += 32) {
+            int64_t n = (L - l0 > 32) ? 32 : (L - l0);
+            int nv = (int)((n + 3) >> 2);
+            switch (nv) {
+                case 8:
+                    HAPLA_SP_AVX2_CASE(
+                        8,
+                        a0 = _mm256_fmadd_pd(v, _mm256_loadu_pd(qj +  0), a0);
+                        a1 = _mm256_fmadd_pd(v, _mm256_loadu_pd(qj +  4), a1);
+                        a2 = _mm256_fmadd_pd(v, _mm256_loadu_pd(qj +  8), a2);
+                        a3 = _mm256_fmadd_pd(v, _mm256_loadu_pd(qj + 12), a3);
+                        a4 = _mm256_fmadd_pd(v, _mm256_loadu_pd(qj + 16), a4);
+                        a5 = _mm256_fmadd_pd(v, _mm256_loadu_pd(qj + 20), a5);
+                        a6 = _mm256_fmadd_pd(v, _mm256_loadu_pd(qj + 24), a6);
+                        a7 = _mm256_fmadd_pd(v, _mm256_loadu_pd(qj + ol), a7);,
+                        _mm256_storeu_pd(oi + l0 +  0, a0); _mm256_storeu_pd(oi + l0 +  4, a1);
+                        _mm256_storeu_pd(oi + l0 +  8, a2); _mm256_storeu_pd(oi + l0 + 12, a3);
+                        _mm256_storeu_pd(oi + l0 + 16, a4); _mm256_storeu_pd(oi + l0 + 20, a5);
+                        _mm256_storeu_pd(oi + l0 + 24, a6); _mm256_storeu_pd(oi + l0 + ol, a7);
+                    );
+                    break;
+                case 7:
+                    HAPLA_SP_AVX2_CASE(
+                        7,
+                        a0 = _mm256_fmadd_pd(v, _mm256_loadu_pd(qj +  0), a0);
+                        a1 = _mm256_fmadd_pd(v, _mm256_loadu_pd(qj +  4), a1);
+                        a2 = _mm256_fmadd_pd(v, _mm256_loadu_pd(qj +  8), a2);
+                        a3 = _mm256_fmadd_pd(v, _mm256_loadu_pd(qj + 12), a3);
+                        a4 = _mm256_fmadd_pd(v, _mm256_loadu_pd(qj + 16), a4);
+                        a5 = _mm256_fmadd_pd(v, _mm256_loadu_pd(qj + 20), a5);
+                        a6 = _mm256_fmadd_pd(v, _mm256_loadu_pd(qj + ol), a6);,
+                        _mm256_storeu_pd(oi + l0 +  0, a0); _mm256_storeu_pd(oi + l0 +  4, a1);
+                        _mm256_storeu_pd(oi + l0 +  8, a2); _mm256_storeu_pd(oi + l0 + 12, a3);
+                        _mm256_storeu_pd(oi + l0 + 16, a4); _mm256_storeu_pd(oi + l0 + 20, a5);
+                        _mm256_storeu_pd(oi + l0 + ol, a6);
+                    );
+                    break;
+                case 6:
+                    HAPLA_SP_AVX2_CASE(
+                        6,
+                        a0 = _mm256_fmadd_pd(v, _mm256_loadu_pd(qj +  0), a0);
+                        a1 = _mm256_fmadd_pd(v, _mm256_loadu_pd(qj +  4), a1);
+                        a2 = _mm256_fmadd_pd(v, _mm256_loadu_pd(qj +  8), a2);
+                        a3 = _mm256_fmadd_pd(v, _mm256_loadu_pd(qj + 12), a3);
+                        a4 = _mm256_fmadd_pd(v, _mm256_loadu_pd(qj + 16), a4);
+                        a5 = _mm256_fmadd_pd(v, _mm256_loadu_pd(qj + ol), a5);,
+                        _mm256_storeu_pd(oi + l0 +  0, a0); _mm256_storeu_pd(oi + l0 +  4, a1);
+                        _mm256_storeu_pd(oi + l0 +  8, a2); _mm256_storeu_pd(oi + l0 + 12, a3);
+                        _mm256_storeu_pd(oi + l0 + 16, a4); _mm256_storeu_pd(oi + l0 + ol, a5);
+                    );
+                    break;
+                case 5:
+                    HAPLA_SP_AVX2_CASE(
+                        5,
+                        a0 = _mm256_fmadd_pd(v, _mm256_loadu_pd(qj +  0), a0);
+                        a1 = _mm256_fmadd_pd(v, _mm256_loadu_pd(qj +  4), a1);
+                        a2 = _mm256_fmadd_pd(v, _mm256_loadu_pd(qj +  8), a2);
+                        a3 = _mm256_fmadd_pd(v, _mm256_loadu_pd(qj + 12), a3);
+                        a4 = _mm256_fmadd_pd(v, _mm256_loadu_pd(qj + ol), a4);,
+                        _mm256_storeu_pd(oi + l0 +  0, a0); _mm256_storeu_pd(oi + l0 +  4, a1);
+                        _mm256_storeu_pd(oi + l0 +  8, a2); _mm256_storeu_pd(oi + l0 + 12, a3);
+                        _mm256_storeu_pd(oi + l0 + ol, a4);
+                    );
+                    break;
+                case 4:
+                    HAPLA_SP_AVX2_CASE(
+                        4,
+                        a0 = _mm256_fmadd_pd(v, _mm256_loadu_pd(qj +  0), a0);
+                        a1 = _mm256_fmadd_pd(v, _mm256_loadu_pd(qj +  4), a1);
+                        a2 = _mm256_fmadd_pd(v, _mm256_loadu_pd(qj +  8), a2);
+                        a3 = _mm256_fmadd_pd(v, _mm256_loadu_pd(qj + ol), a3);,
+                        _mm256_storeu_pd(oi + l0 +  0, a0); _mm256_storeu_pd(oi + l0 +  4, a1);
+                        _mm256_storeu_pd(oi + l0 +  8, a2); _mm256_storeu_pd(oi + l0 + ol, a3);
+                    );
+                    break;
+                case 3:
+                    HAPLA_SP_AVX2_CASE(
+                        3,
+                        a0 = _mm256_fmadd_pd(v, _mm256_loadu_pd(qj + 0), a0);
+                        a1 = _mm256_fmadd_pd(v, _mm256_loadu_pd(qj + 4), a1);
+                        a2 = _mm256_fmadd_pd(v, _mm256_loadu_pd(qj + ol), a2);,
+                        _mm256_storeu_pd(oi + l0 + 0, a0); _mm256_storeu_pd(oi + l0 + 4, a1);
+                        _mm256_storeu_pd(oi + l0 + ol, a2);
+                    );
+                    break;
+                case 2:
+                    HAPLA_SP_AVX2_CASE(
+                        2,
+                        a0 = _mm256_fmadd_pd(v, _mm256_loadu_pd(qj + 0), a0);
+                        a1 = _mm256_fmadd_pd(v, _mm256_loadu_pd(qj + ol), a1);,
+                        _mm256_storeu_pd(oi + l0 + 0, a0); _mm256_storeu_pd(oi + l0 + ol, a1);
+                    );
+                    break;
+                default:
+                    HAPLA_SP_AVX2_CASE(
+                        1,
+                        a0 = _mm256_fmadd_pd(v, _mm256_loadu_pd(qj + 0), a0);,
+                        _mm256_storeu_pd(oi + l0 + 0, a0);
+                    );
+                    break;
             }
-            _mm256_storeu_pd(oi + l0 +  0, a0);
-            _mm256_storeu_pd(oi + l0 +  4, a1);
-            _mm256_storeu_pd(oi + l0 +  8, a2);
-            _mm256_storeu_pd(oi + l0 + 12, a3);
         }
-        if (l0 + 8 <= L) {
-            __m256d a0 = _mm256_setzero_pd(), a1 = _mm256_setzero_pd();
-            for (int64_t e = beg; e < end; ++e) {
-                if (e + 4 < end) __builtin_prefetch(Q + (int64_t)col[e + 4] * L + l0, 0, 1);
-                __m256d v = _mm256_set1_pd(val[e]);
-                const double *qj = Q + (int64_t)col[e] * L + l0;
-                a0 = _mm256_fmadd_pd(v, _mm256_loadu_pd(qj + 0), a0);
-                a1 = _mm256_fmadd_pd(v, _mm256_loadu_pd(qj + 4), a1);
-            }
-            _mm256_storeu_pd(oi + l0 + 0, a0);
-            _mm256_storeu_pd(oi + l0 + 4, a1);
-            l0 += 8;
-        }
-        if (l0 + 4 <= L) {
-            __m256d a0 = _mm256_setzero_pd();
-            for (int64_t e = beg; e < end; ++e) {
-                if (e + 4 < end) __builtin_prefetch(Q + (int64_t)col[e + 4] * L + l0, 0, 1);
-                __m256d v = _mm256_set1_pd(val[e]);
-                const double *qj = Q + (int64_t)col[e] * L + l0;
-                a0 = _mm256_fmadd_pd(v, _mm256_loadu_pd(qj), a0);
-            }
-            _mm256_storeu_pd(oi + l0, a0);
-            l0 += 4;
-        }
+        #undef HAPLA_SP_AVX2_CASE
         if (l0 + 2 <= L) {
             __m128d a0 = _mm_setzero_pd();
             for (int64_t e = beg; e < end; ++e) {
@@ -1987,6 +2095,23 @@ cdef extern from *:
         )
     }
 
+    #define HAPLA_SP_NEON_LOOP(NV)                                                             \
+        do {                                                                                   \
+            float64x2_t z = vdupq_n_f64(0.0);                                                  \
+            float64x2_t a[NV];                                                                 \
+            for (int k = 0; k < (NV); ++k) a[k] = z;                                           \
+            int64_t ol = n - 2;                                                                \
+            for (int64_t e = beg; e < end; ++e) {                                              \
+                if (e + 4 < end) __builtin_prefetch(Q + (int64_t)col[e + 4] * L + l0, 0, 1);   \
+                float64x2_t v = vdupq_n_f64(val[e]);                                           \
+                const double *qj = Q + (int64_t)col[e] * L + l0;                               \
+                for (int k = 0; k < (NV) - 1; ++k) a[k] = vfmaq_f64(a[k], v, vld1q_f64(qj + 2 * k)); \
+                a[(NV) - 1] = vfmaq_f64(a[(NV) - 1], v, vld1q_f64(qj + ol));                   \
+            }                                                                                  \
+            for (int k = 0; k < (NV) - 1; ++k) vst1q_f64(oi + l0 + 2 * k, a[k]);               \
+            vst1q_f64(oi + l0 + ol, a[(NV) - 1]);                                              \
+        } while (0)
+
     static void hapla_sparse_product_row_neon(
         const uint32_t * HAPLA_RESTRICT col, const double * HAPLA_RESTRICT val,
         int64_t beg, int64_t end, const double * HAPLA_RESTRICT Q,
@@ -1997,66 +2122,28 @@ cdef extern from *:
             return;
         }
         int64_t l0 = 0;
-        for (; l0 + 16 <= L; l0 += 16) {
-            float64x2_t z = vdupq_n_f64(0.0);
-            float64x2_t a0 = z, a1 = z, a2 = z, a3 = z;
-            float64x2_t a4 = z, a5 = z, a6 = z, a7 = z;
-            for (int64_t e = beg; e < end; ++e) {
-                if (e + 4 < end) __builtin_prefetch(Q + (int64_t)col[e + 4] * L + l0, 0, 1);
-                float64x2_t v = vdupq_n_f64(val[e]);
-                const double *qj = Q + (int64_t)col[e] * L + l0;
-                a0 = vfmaq_f64(a0, v, vld1q_f64(qj +  0));
-                a1 = vfmaq_f64(a1, v, vld1q_f64(qj +  2));
-                a2 = vfmaq_f64(a2, v, vld1q_f64(qj +  4));
-                a3 = vfmaq_f64(a3, v, vld1q_f64(qj +  6));
-                a4 = vfmaq_f64(a4, v, vld1q_f64(qj +  8));
-                a5 = vfmaq_f64(a5, v, vld1q_f64(qj + 10));
-                a6 = vfmaq_f64(a6, v, vld1q_f64(qj + 12));
-                a7 = vfmaq_f64(a7, v, vld1q_f64(qj + 14));
+        for (; l0 + 2 <= L; l0 += 30) {
+            int64_t n = (L - l0 > 30) ? 30 : (L - l0);
+            int nv = (int)((n + 1) >> 1);
+            switch (nv) {
+                case 15: HAPLA_SP_NEON_LOOP(15); break;
+                case 14: HAPLA_SP_NEON_LOOP(14); break;
+                case 13: HAPLA_SP_NEON_LOOP(13); break;
+                case 12: HAPLA_SP_NEON_LOOP(12); break;
+                case 11: HAPLA_SP_NEON_LOOP(11); break;
+                case 10: HAPLA_SP_NEON_LOOP(10); break;
+                case  9: HAPLA_SP_NEON_LOOP( 9); break;
+                case  8: HAPLA_SP_NEON_LOOP( 8); break;
+                case  7: HAPLA_SP_NEON_LOOP( 7); break;
+                case  6: HAPLA_SP_NEON_LOOP( 6); break;
+                case  5: HAPLA_SP_NEON_LOOP( 5); break;
+                case  4: HAPLA_SP_NEON_LOOP( 4); break;
+                case  3: HAPLA_SP_NEON_LOOP( 3); break;
+                case  2: HAPLA_SP_NEON_LOOP( 2); break;
+                default: HAPLA_SP_NEON_LOOP( 1); break;
             }
-            vst1q_f64(oi + l0 +  0, a0); vst1q_f64(oi + l0 +  2, a1);
-            vst1q_f64(oi + l0 +  4, a2); vst1q_f64(oi + l0 +  6, a3);
-            vst1q_f64(oi + l0 +  8, a4); vst1q_f64(oi + l0 + 10, a5);
-            vst1q_f64(oi + l0 + 12, a6); vst1q_f64(oi + l0 + 14, a7);
         }
-        if (l0 + 8 <= L) {
-            float64x2_t z = vdupq_n_f64(0.0);
-            float64x2_t a0 = z, a1 = z, a2 = z, a3 = z;
-            for (int64_t e = beg; e < end; ++e) {
-                if (e + 4 < end) __builtin_prefetch(Q + (int64_t)col[e + 4] * L + l0, 0, 1);
-                float64x2_t v = vdupq_n_f64(val[e]);
-                const double *qj = Q + (int64_t)col[e] * L + l0;
-                a0 = vfmaq_f64(a0, v, vld1q_f64(qj + 0));
-                a1 = vfmaq_f64(a1, v, vld1q_f64(qj + 2));
-                a2 = vfmaq_f64(a2, v, vld1q_f64(qj + 4));
-                a3 = vfmaq_f64(a3, v, vld1q_f64(qj + 6));
-            }
-            vst1q_f64(oi + l0 + 0, a0); vst1q_f64(oi + l0 + 2, a1);
-            vst1q_f64(oi + l0 + 4, a2); vst1q_f64(oi + l0 + 6, a3);
-            l0 += 8;
-        }
-        if (l0 + 4 <= L) {
-            float64x2_t a0 = vdupq_n_f64(0.0), a1 = vdupq_n_f64(0.0);
-            for (int64_t e = beg; e < end; ++e) {
-                if (e + 4 < end) __builtin_prefetch(Q + (int64_t)col[e + 4] * L + l0, 0, 1);
-                float64x2_t v = vdupq_n_f64(val[e]);
-                const double *qj = Q + (int64_t)col[e] * L + l0;
-                a0 = vfmaq_f64(a0, v, vld1q_f64(qj + 0));
-                a1 = vfmaq_f64(a1, v, vld1q_f64(qj + 2));
-            }
-            vst1q_f64(oi + l0 + 0, a0); vst1q_f64(oi + l0 + 2, a1);
-            l0 += 4;
-        }
-        if (l0 + 2 <= L) {
-            float64x2_t a0 = vdupq_n_f64(0.0);
-            for (int64_t e = beg; e < end; ++e) {
-                float64x2_t v = vdupq_n_f64(val[e]);
-                const double *qj = Q + (int64_t)col[e] * L + l0;
-                a0 = vfmaq_f64(a0, v, vld1q_f64(qj));
-            }
-            vst1q_f64(oi + l0, a0);
-            l0 += 2;
-        }
+        #undef HAPLA_SP_NEON_LOOP
         if (l0 < L) {
             double s = 0.0;
             for (int64_t e = beg; e < end; ++e) s += val[e] * Q[(int64_t)col[e] * L + l0];
@@ -2848,7 +2935,10 @@ cdef extern from *:
         int64_t beg,
         int64_t end,
         float * HAPLA_RESTRICT out_packed,
-        int threads
+        int threads,
+        double *acc_buf,
+        int64_t acc_stride,
+        int acc_nt
     ) {
         int64_t m = end - beg;
         if (m <= 0) return 0;
@@ -2861,19 +2951,33 @@ cdef extern from *:
         #endif
         if (nt < 1) nt = 1;
         if ((int64_t)nt > m) nt = (int)m;
+        int use_ext = (acc_buf != NULL && acc_nt >= nt && acc_stride >= 1);
         int64_t j_blk = end;
-        int64_t cap_per_t = (int64_t)((64ULL * 1024ULL * 1024ULL) / ((size_t)nt * sizeof(double)));
-        if (cap_per_t < 4096) cap_per_t = 4096;
-        if (j_blk > cap_per_t) j_blk = cap_per_t;
+        if (use_ext) {
+            if (j_blk > acc_stride) j_blk = acc_stride;
+        } else {
+            int64_t cap_per_t = (int64_t)((64ULL * 1024ULL * 1024ULL) / ((size_t)nt * sizeof(double)));
+            if (cap_per_t < 4096) cap_per_t = 4096;
+            if (j_blk > cap_per_t) j_blk = cap_per_t;
+        }
         int err = 0;
         #pragma omp parallel num_threads(nt)
         {
-            double *acc = (double *)calloc((size_t)j_blk, sizeof(double));
-            if (acc == NULL) {
-                #pragma omp atomic write
-                err = -2;
+            double *acc = NULL;
+            if (use_ext) {
+                int tid = 0;
+                #ifdef _OPENMP
+                tid = omp_get_thread_num();
+                #endif
+                acc = acc_buf + (size_t)tid * (size_t)acc_stride;
+            } else {
+                acc = (double *)calloc((size_t)j_blk, sizeof(double));
+                if (acc == NULL) {
+                    #pragma omp atomic write
+                    err = -2;
+                }
+                #pragma omp barrier
             }
-            #pragma omp barrier
             if (!err) {
                 if (j_blk >= end) {
                     #pragma omp for schedule(dynamic, 4)
@@ -2939,7 +3043,7 @@ cdef extern from *:
                     }
                 }
             }
-            free(acc);
+            if (!use_ext) free(acc);
         }
         return err;
     }
@@ -3149,7 +3253,7 @@ cdef extern from *:
         const i64* ptr, const u32* col, const f64* val,
         const i64* tptr, const u32* tcol, const f64* tval,
         const f64* r_vec, f64 c_val, f64 scale, i64 beg, i64 end,
-        f32* out_packed, int threads,
+        f32* out_packed, int threads, f64* acc_buf, i64 acc_stride, int acc_nt,
     ) noexcept nogil
     i64 hapla_compact_row_hash(
         const u32* seg, const f64* val, i64 beg, i64 end, u32* dst_col, f64* dst_val,
@@ -3179,7 +3283,7 @@ cdef extern from *:
 
 ### Report current OpenMP thread limit for reusable worker scratch sizing
 def maxThreads():
-    return omp.omp_get_max_threads()
+    return hapla_clamp_threads(0)
 
 
 ### Exclude identical diploid pairs, allowing chromosome-wide phase swaps
@@ -3447,6 +3551,18 @@ def paint(
     return np.asarray(total).reshape(-1, 2).sum(axis=1)
 
 
+### Grow the shared sparse row buffers only when a batch exceeds their capacity
+cdef tuple rowBuffers(object scratch, i64 M, i64 size):
+    if scratch is None:
+        return np.empty(size, np.uint32), np.empty(size), np.empty(M, np.int64)
+    if len(scratch[2]) < size:
+        scratch[2] = np.empty(size, np.uint32)
+        scratch[3] = np.empty(size)
+    if len(scratch[4]) < M:
+        scratch[4] = np.empty(M, np.int64)
+    return scratch[2], scratch[3], scratch[4]
+
+
 ### Sum matching segments per sample in parallel with bit-exact ordering
 def compact(
     const u32[:, ::1] seg,
@@ -3466,14 +3582,12 @@ def compact(
         i64 M = rows.shape[0] - 1, N = sums.shape[0], total_seg = seg.shape[0]
         i64 i, j, e, n, used = 0, b, tid, deg
         int nt = hapla_clamp_threads(threads), hash_err = 0
-        bint use_hash = False, legacy_sc = False
+        bint use_hash = False
         i64[::1] cnts
         u32[::1] tcol
         f64[::1] tval
         f64[:, ::1] tsums
-        i64[:, ::1] tseen
-        i64[:, ::1] thit_i64
-        u32[:, ::1] thit_u32
+        u32[:, ::1] thit
 
     if rows.shape[0] < 1 or first < 0 or (M > 0 and ptr.shape[0] < 2 * M + 1):
         raise ValueError("Invalid sharing compact buffer dimensions")
@@ -3483,14 +3597,13 @@ def compact(
 
     nt = <int>min(<i64>nt, M)
     if scratch is not None:
-        legacy_sc = len(scratch) == 6
         nt = min(nt, <int>scratch[0].shape[0])
-        if N > 65536 and not legacy_sc and scratch[0].shape[1] == 0:
+        if N > 65536 and scratch[0].shape[1] == 0:
             use_hash = True
     elif N > 65536 and total_seg <= M * (N // 16):
         use_hash = True
     if not use_hash and N > 0:
-        nt = min(nt, max(1, <int>((32 * 1024 * 1024) // ((24 if legacy_sc else 12) * N))))
+        nt = min(nt, max(1, <int>((32 * 1024 * 1024) // (12 * N))))
     if nt <= 1 or M < 8 or total_seg < 4096:
         with nogil:
             for i in range(M):
@@ -3511,22 +3624,8 @@ def compact(
                 rows[i + 1] = used
         return used
 
+    tcol, tval, cnts = rowBuffers(scratch, M, total_seg)
     if use_hash:
-        if scratch is not None:
-            tcol_arr, tval_arr, cnts_arr = scratch[2], scratch[3], scratch[4]
-            if len(tcol_arr) < total_seg:
-                tcol_arr = np.empty(total_seg, dtype=np.uint32)
-                tval_arr = np.empty(total_seg, dtype=np.float64)
-                scratch[2] = tcol_arr
-                scratch[3] = tval_arr
-            if len(cnts_arr) < M:
-                cnts_arr = np.empty(M, dtype=np.int64)
-                scratch[4] = cnts_arr
-            tcol, tval, cnts = tcol_arr, tval_arr, cnts_arr
-        else:
-            cnts = np.empty(M, dtype=np.int64)
-            tcol = np.empty(total_seg, dtype=np.uint32)
-            tval = np.empty(total_seg, dtype=np.float64)
         for i in prange(M, nogil=True, schedule="dynamic", num_threads=nt):
             b = ptr[2 * i]
             n = hapla_compact_row_hash(&seg[0, 0], &val[0], b, ptr[2 * i + 2], &tcol[b], &tval[b])
@@ -3534,57 +3633,12 @@ def compact(
                 hash_err |= 1
             else:
                 cnts[i] = n
-        if hash_err:
-            raise MemoryError("Cannot allocate sharing compact hash buffer")
-    elif legacy_sc:
-        tsums, tseen, thit_i64, tcol_arr, tval_arr, cnts_arr = scratch
-        if len(tcol_arr) < total_seg:
-            tcol_arr = np.empty(total_seg, dtype=np.uint32)
-            tval_arr = np.empty(total_seg, dtype=np.float64)
-            scratch[3] = tcol_arr
-            scratch[4] = tval_arr
-        if len(cnts_arr) < M:
-            cnts_arr = np.empty(M, dtype=np.int64)
-            scratch[5] = cnts_arr
-        tcol, tval, cnts = tcol_arr, tval_arr, cnts_arr
-        for i in prange(M, nogil=True, schedule="dynamic", num_threads=nt):
-            tid = threadid()
-            b = ptr[2 * i]
-            n = 0
-            for e in range(b, ptr[2 * i + 2]):
-                j = seg[e, 0] // 2
-                if not (val[e] > 0.0):
-                    continue
-                if tseen[tid, j] != first + i:
-                    tseen[tid, j] = first + i
-                    tsums[tid, j] = 0.0
-                    thit_i64[tid, n] = j
-                    n = n + 1
-                tsums[tid, j] += val[e]
-            for e in range(n):
-                j = thit_i64[tid, e]
-                tcol[b + e] = <u32>j
-                tval[b + e] = tsums[tid, j]
-            cnts[i] = n
     else:
-        if scratch is not None:
-            tsums, thit_u32, tcol_arr, tval_arr, cnts_arr = scratch
-            if len(tcol_arr) < total_seg:
-                tcol_arr = np.empty(total_seg, dtype=np.uint32)
-                tval_arr = np.empty(total_seg, dtype=np.float64)
-                scratch[2] = tcol_arr
-                scratch[3] = tval_arr
-            if len(cnts_arr) < M:
-                cnts_arr = np.empty(M, dtype=np.int64)
-                scratch[4] = cnts_arr
-            tcol, tval, cnts = tcol_arr, tval_arr, cnts_arr
+        if scratch is None:
+            tsums = np.zeros((nt, N))
+            thit = np.empty((nt, N), np.uint32)
         else:
-            cnts = np.empty(M, dtype=np.int64)
-            tcol = np.empty(total_seg, dtype=np.uint32)
-            tval = np.empty(total_seg, dtype=np.float64)
-            tsums = np.zeros((nt, N), dtype=np.float64)
-            thit_u32 = np.empty((nt, N), dtype=np.uint32)
-
+            tsums, thit = scratch[0], scratch[1]
         for i in prange(M, nogil=True, schedule="dynamic", num_threads=nt):
             tid = threadid()
             b = ptr[2 * i]
@@ -3602,17 +3656,17 @@ def compact(
                     if not (val[e] > 0.0):
                         continue
                     if tsums[tid, j] == 0.0:
-                        thit_u32[tid, n] = <u32>j
+                        thit[tid, n] = <u32>j
                         n = n + 1
                     tsums[tid, j] += val[e]
                 for e in range(n):
-                    j = thit_u32[tid, e]
+                    j = thit[tid, e]
                     tcol[b + e] = <u32>j
                     tval[b + e] = tsums[tid, j]
                     tsums[tid, j] = 0.0
                 cnts[i] = n
-        if hash_err:
-            raise MemoryError("Cannot allocate sharing compact hash buffer")
+    if hash_err:
+        raise MemoryError("Cannot allocate sharing compact hash buffer")
 
     with nogil:
         for i in range(M):
@@ -3794,26 +3848,7 @@ def combine(
                 rows[i + 1] = 0
             return 0
 
-        if scratch is not None:
-            tsums, thit, tcol_arr, tval_arr, cnts_arr = scratch
-            if len(tcol_arr) < total_ub:
-                tcol_arr = np.empty(total_ub, dtype=np.uint32)
-                tval_arr = np.empty(total_ub, dtype=np.float64)
-                scratch[2] = tcol_arr
-                scratch[3] = tval_arr
-            if len(cnts_arr) < M:
-                cnts_arr = np.empty(M, dtype=np.int64)
-                scratch[4] = cnts_arr
-            tcol = tcol_arr
-            tval = tval_arr
-            cnts = cnts_arr
-        else:
-            cnts = np.empty(M, dtype=np.int64)
-            tcol = np.empty(total_ub, dtype=np.uint32)
-            tval = np.empty(total_ub, dtype=np.float64)
-            if not use_hash:
-                tsums = np.zeros((nt, N), dtype=np.float64)
-                thit = np.empty((nt, N), dtype=np.uint32)
+        tcol, tval, cnts = rowBuffers(scratch, M, total_ub)
 
         if use_hash:
             for i in prange(M, nogil=True, schedule="dynamic", num_threads=nt):
@@ -3827,9 +3862,12 @@ def combine(
                     hash_err |= 1
                 else:
                     cnts[i] = n
-            if hash_err:
-                raise MemoryError("Cannot allocate sharing combine hash buffer")
         else:
+            if scratch is None:
+                tsums = np.zeros((nt, N))
+                thit = np.empty((nt, N), np.uint32)
+            else:
+                tsums, thit = scratch[0], scratch[1]
             for i in prange(M, nogil=True, schedule="dynamic", num_threads=nt):
                 tid = threadid()
                 beg = uboff[i]
@@ -3865,8 +3903,8 @@ def combine(
                         tval[beg + e] = sqrt(v) if root else v
                         tsums[tid, j] = 0.0
                     cnts[i] = n
-            if hash_err:
-                raise MemoryError("Cannot allocate sharing combine hash buffer")
+        if hash_err:
+            raise MemoryError("Cannot allocate sharing combine hash buffer")
 
         with nogil:
             for i in range(M):
@@ -3897,12 +3935,23 @@ def transpose(
     int threads = 0,
 ):
     cdef:
-        i64 N = ptr.shape[0] - 1, nnz = col.shape[0], i, j, e, p, t, r0, r1, acc
+        i64 N = ptr.shape[0] - 1, nnz = col.shape[0], i, j, e, p, t, b, r0, r1, acc
+        i64 lo, hi, mid, target, c0, c1, off
         int nt = hapla_clamp_threads(threads)
         i64[::1] pos
         i64[:, ::1] tcnt
         i64[::1] rbeg
+        i64[::1] cbeg
+        i64[::1] btot
 
+    if (
+        N < 0
+        or rows.shape[0] != N + 1
+        or val.shape[0] != nnz
+        or dst.shape[0] != nnz
+        or out.shape[0] != nnz
+    ):
+        raise ValueError("Invalid sharing transpose dimensions")
     rows[0] = 0
     if N == 0 or nnz == 0:
         for i in range(N):
@@ -3931,8 +3980,20 @@ def transpose(
         return
 
     rbeg = np.empty(nt + 1, dtype=np.int64)
-    for t in range(nt + 1):
-        rbeg[t] = (t * N) // nt
+    with nogil:
+        rbeg[0] = 0
+        rbeg[nt] = N
+        for t in range(1, nt):
+            target = (t * nnz) // nt
+            lo = rbeg[t - 1]
+            hi = N
+            while lo < hi:
+                mid = (lo + hi) >> 1
+                if ptr[mid] < target:
+                    lo = mid + 1
+                else:
+                    hi = mid
+            rbeg[t] = lo
     tcnt = np.zeros((nt, N), dtype=np.int64)
 
     for t in prange(nt, nogil=True, schedule="static", num_threads=nt):
@@ -3941,15 +4002,48 @@ def transpose(
         for e in range(ptr[r0], ptr[r1]):
             tcnt[t, col[e]] += 1
 
-    with nogil:
-        acc = 0
-        for j in range(N):
-            rows[j] = acc
-            for t in range(nt):
-                p = tcnt[t, j]
-                tcnt[t, j] = acc
+    if N >= 1024:
+        cbeg = np.empty(nt + 1, dtype=np.int64)
+        btot = np.empty(nt, dtype=np.int64)
+        for b in range(nt + 1):
+            cbeg[b] = (b * N) // nt
+        for b in prange(nt, nogil=True, schedule="static", num_threads=nt):
+            c0 = cbeg[b]
+            c1 = cbeg[b + 1]
+            acc = 0
+            for j in range(c0, c1):
+                rows[j] = acc
+                for t in range(nt):
+                    p = tcnt[t, j]
+                    tcnt[t, j] = acc
+                    acc = acc + p
+            btot[b] = acc
+        with nogil:
+            acc = 0
+            for b in range(nt):
+                p = btot[b]
+                btot[b] = acc
                 acc += p
-        rows[N] = acc
+            rows[N] = acc
+        for b in prange(nt, nogil=True, schedule="static", num_threads=nt):
+            off = btot[b]
+            if off != 0:
+                c0 = cbeg[b]
+                c1 = cbeg[b + 1]
+                for j in range(c0, c1):
+                    rows[j] += off
+                    for t in range(nt):
+                        tcnt[t, j] += off
+    else:
+        with nogil:
+            acc = 0
+            for j in range(N):
+                rows[j] = acc
+                for t in range(nt):
+                    p = tcnt[t, j]
+                    tcnt[t, j] = acc
+                    acc += p
+            rows[N] = acc
 
     for t in prange(nt, nogil=True, schedule="static", num_threads=nt):
         r0 = rbeg[t]
@@ -3976,6 +4070,14 @@ def product(
         int simd_lvl = 2 if hapla_has_avx512() else (1 if hapla_has_avx2_fma() else 0)
         const u32* col_p = &col[0] if col.shape[0] > 0 else NULL
         const f64* val_p = &val[0] if val.shape[0] > 0 else NULL
+    if (
+        N < 0
+        or val.shape[0] != col.shape[0]
+        or Q.shape[0] != N
+        or out.shape[0] != N
+        or out.shape[1] != L
+    ):
+        raise ValueError("Invalid sharing product dimensions")
     if N == 0 or L == 0:
         return
     if col.shape[0] == 0:
@@ -3998,13 +4100,16 @@ def moments(
     cdef:
         i64 N = ptr.shape[0] - 1, nnz = col.shape[0], i, j, e, b, r0, r1
         f64 diff, s, ss = 0.0, mj
-        f64[::1] mean = np.zeros(N)
+        f64[::1] mean
         i64[::1] cnt
         f64[::1] part_ss
         f64[:, ::1] pmean
         i64[:, ::1] pcnt
         i64[::1] rbeg
         int nblk = 16
+    if N < 0 or val.shape[0] != nnz:
+        raise ValueError("Invalid sharing moments dimensions")
+    mean = np.zeros(N)
     if N == 0:
         return np.asarray(mean), 0.0
     if transposed:
@@ -4102,8 +4207,15 @@ def rows(
         int nt = hapla_clamp_threads(threads)
         f64[::1] nbuf
         const f64* neg_p
-    if out.shape[1] < N:
-        raise ValueError("Invalid sharing row buffer width")
+    if (
+        out.shape[1] < N
+        or beg < 0
+        or ptr.shape[0] < 1
+        or beg > ptr.shape[0] - 1
+        or M > ptr.shape[0] - 1 - beg
+        or val.shape[0] != col.shape[0]
+    ):
+        raise ValueError("Invalid sharing row buffer dimensions")
     if M == 0 or N == 0:
         return
     if neg is not None and neg.shape[0] >= N:
@@ -4188,16 +4300,25 @@ def sparseGramBlock(
     i64 end,
     f32[::1] out,
     int threads = 0,
+    f64[:, ::1] acc = None,
 ):
     cdef:
         i64 N = ptr.shape[0] - 1, m = end - beg, need
-        int err = 0
+        i64 acc_stride = 0
+        int err = 0, acc_nt = 0
         const u32* col_p = &col[0] if col.shape[0] > 0 else NULL
         const f64* val_p = &val[0] if val.shape[0] > 0 else NULL
         const u32* tcol_p = &tcol[0] if tcol.shape[0] > 0 else NULL
         const f64* tval_p = &tval[0] if tval.shape[0] > 0 else NULL
+        f64* acc_p = NULL
     if (
-        beg < 0 or end < beg or end > N or tptr.shape[0] != N + 1 or r_vec.shape[0] != N
+        beg < 0
+        or end < beg
+        or end > N
+        or tptr.shape[0] != N + 1
+        or r_vec.shape[0] != N
+        or val.shape[0] != col.shape[0]
+        or tval.shape[0] != tcol.shape[0]
     ):
         raise ValueError("Invalid sparse Gram block dimensions")
     if m == 0:
@@ -4205,10 +4326,15 @@ def sparseGramBlock(
     need = m * (beg + end + 1) // 2
     if out.shape[0] < need:
         raise ValueError("Sparse Gram output buffer is too small")
+    if acc is not None and acc.shape[0] > 0 and acc.shape[1] > 0:
+        acc_p = &acc[0, 0]
+        acc_nt = <int>acc.shape[0]
+        acc_stride = acc.shape[1]
     with nogil:
         err = hapla_sparse_gram_block_f32(
             &ptr[0], col_p, val_p, &tptr[0], tcol_p, tval_p,
             &r_vec[0], c_val, scale, beg, end, &out[0], threads,
+            acc_p, acc_stride, acc_nt,
         )
     if err == -2:
         raise MemoryError("Cannot allocate sparse Gram accumulator")
@@ -4227,11 +4353,12 @@ def rowDots(
         i64 N = ptr.shape[0] - 1, i, e
         int nt
         f64 s
-        f64[::1] out = np.empty(N, dtype=np.float64)
+        f64[::1] out
         const u32* col_p = &col[0] if col.shape[0] > 0 else NULL
         const f64* val_p = &val[0] if val.shape[0] > 0 else NULL
-    if mean.shape[0] != N:
+    if N < 0 or val.shape[0] != col.shape[0] or mean.shape[0] != N:
         raise ValueError("Invalid sharing row-dot dimensions")
+    out = np.empty(N, dtype=np.float64)
     if N == 0:
         return np.asarray(out)
     nt = <int>max(<i64>1, min(N, <i64>hapla_clamp_threads(threads)))
@@ -4266,7 +4393,17 @@ def centroids(
         i64 i, N = ptr.shape[0] - 1, K = out.shape[1]
         const u32* col_p = &col[0] if col.shape[0] > 0 else NULL
         const f64* val_p = &val[0] if val.shape[0] > 0 else NULL
-        const i32* gmap_p = &gmap[0] if gmap is not None else NULL
+        const i32* gmap_p = &gmap[0] if (gmap is not None and gmap.shape[0] > 0) else NULL
+    if (
+        N < 0
+        or val.shape[0] != col.shape[0]
+        or Z.shape[0] != N
+        or mean.shape[0] != N
+        or out.shape[0] != N
+        or inv.shape[0] < K
+        or (gmap is not None and gmap.shape[0] == 0 and K > 0)
+    ):
+        raise ValueError("Invalid sharing centroid dimensions")
     if N == 0 or K == 0:
         return
     if gmap_p == NULL:

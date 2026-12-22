@@ -330,7 +330,7 @@ def main():
     lai.description = (
         "Local ancestry inference with a haploid HMM. By default, estimates an emission weight "
         "for LD across windows, dates one admixture time, and refits P/Q with regularized "
-        "Baum-Welch before decoding."
+        "Baum-Welch before three-window matching and decoding with adaptive Q pooling."
     )
     lai.add_argument(
         "-e",
@@ -382,7 +382,10 @@ def main():
         help="Use soft haplotype cluster probabilities from .blk (implies --fixed-model)",
     )
     lai.add_argument(
-        "--viterbi", action="store_true", help="Perform Viterbi decoding for LAI inference (HMM)"
+        "--match",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Use three-window haplotype matches in decoding (on with --regularized)",
     )
     lai.add_argument(
         "--save-posteriors",
@@ -391,11 +394,8 @@ def main():
     )
     lai.add_argument(
         "--phase-correct",
-        nargs="?",
-        const=0,
-        type=int,
-        metavar="INT",
-        help="Correct reciprocal phase switches within a window distance (0)",
+        action="store_true",
+        help="Account for likely phase switches during dating and posterior decoding",
     )
     lai.add_argument(
         "--prefix",
@@ -468,7 +468,7 @@ def main():
         type=float,
         default=10,
         metavar="FLOAT",
-        help="Q pseudocount mass per individual with --regularized (10)",
+        help="Q pseudocount per individual with --regularized (10). Zero disables Q pooling",
     )
     lai.add_argument(
         "--emission-weight",
@@ -567,7 +567,7 @@ def main():
     args._cmd = ["hapla", *argv]
     try:
         run(args)
-    except (ValueError, OSError, RuntimeError) as err:
+    except (ValueError, OSError, RuntimeError, OverflowError) as err:
         sub.error(str(err))
 
 

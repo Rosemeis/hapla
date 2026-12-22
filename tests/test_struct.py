@@ -2,6 +2,9 @@
 
 __author__ = "Jonas Meisner"
 
+import os
+import subprocess
+import sys
 import unittest
 from pathlib import Path
 
@@ -498,6 +501,28 @@ class StructurePipeline(TemporaryTests):
                 np.testing.assert_allclose(G1, expected, rtol=1e-12, atol=1e-11)
         with self.assertRaises(ValueError):
             cy.gram(np.zeros((1, 4), np.uint8), np.array([0, 1], np.int64), np.ones(1), np.zeros(2))
+        with self.assertRaisesRegex(ValueError, "provided together"):
+            cy.gram(
+                np.zeros((1, 4), np.uint8),
+                np.array([0, 1], np.int64),
+                np.ones(1),
+                np.zeros(3),
+                1,
+                None,
+                np.zeros(2),
+                None,
+            )
+        with self.assertRaisesRegex(ValueError, "provided together"):
+            cy.gram(
+                np.zeros((1, 4), np.uint8),
+                np.array([0, 1], np.int64),
+                np.ones(1),
+                np.zeros(3),
+                1,
+                None,
+                None,
+                np.zeros(1),
+            )
         with self.assertRaises(ValueError):
             cy.normalizeGram(np.ones(3), 0.0, 2, True)
 
@@ -622,3 +647,86 @@ class StructurePipeline(TemporaryTests):
         Z_k1 = np.array([[1, 0, 0, 0]], dtype=np.uint8)
         with self.assertRaisesRegex(ValueError, "outside"):
             cy.gram(Z_k1, np.array([0, 1], np.int64), np.array([1.0]), np.zeros(3), 999)
+
+        # leftProduct must validate c length before indexing c[W] and be thread-invariant
+        with self.assertRaises(ValueError):
+            cy.leftProduct(
+                np.zeros((2, 4), np.uint8),
+                np.zeros(1, np.int64),
+                np.ones(2),
+                np.ones(2),
+                np.ones((2, 2)),
+                np.zeros(2),
+                np.zeros((2, 2)),
+            )
+        probe = (
+            "import hashlib, numpy as np\n"
+            "from hapla import struct_cy\n"
+            "rng = np.random.default_rng(123)\n"
+            "W, N, L = 8, 4096, 6\n"
+            "c = np.arange(0, 4 * (W + 1), 4, dtype=np.int64)\n"
+            "Ktot = int(c[-1])\n"
+            "Z = rng.integers(0, 4, (W, 2 * N), dtype=np.uint8)\n"
+            "p = rng.uniform(0.05, 0.95, Ktot)\n"
+            "a = 1.0 / np.sqrt(2.0 * p * (1.0 - p))\n"
+            "Q = rng.standard_normal((N, L))\n"
+            "A = np.zeros((Ktot, L))\n"
+            "struct_cy.leftProduct(Z, c, p, a, Q, Q.sum(axis=0), A)\n"
+            "print(hashlib.sha256(A.tobytes()).hexdigest())\n"
+        )
+        base_env = dict(os.environ, PYTHONPATH=str(Path(struct.__file__).resolve().parent.parent))
+        base_env.pop("OMP_THREAD_LIMIT", None)
+        h1 = subprocess.check_output(
+            [sys.executable, "-c", probe], env={**base_env, "OMP_NUM_THREADS": "1"}, text=True
+        ).strip()
+        h4 = subprocess.check_output(
+            [sys.executable, "-c", probe], env={**base_env, "OMP_NUM_THREADS": "4"}, text=True
+        ).strip()
+        self.assertEqual(h1, h4)
+
+        # featureKeys must run before readData so Python worker threads exit before OpenMP starts
+        from contextlib import redirect_stdout
+        from io import StringIO
+        from unittest.mock import patch
+
+        from hapla import identity
+        from hapla import main as cli
+
+        Z_ld, c_ld, _, _, _ = structureFixture(seed=19)
+        ref_ld = writeClusters(self.root, "ld_order", Z_ld, c_ld)
+        order = []
+        orig_keys, orig_read = identity.featureKeys, struct.readData
+
+        def trackKeys(*a, **kw):
+            order.append("keys")
+            return orig_keys(*a, **kw)
+
+        def trackRead(*a, **kw):
+            order.append("read")
+            return orig_read(*a, **kw)
+
+        with (
+            patch.object(
+                sys,
+                "argv",
+                [
+                    "hapla",
+                    "struct",
+                    "--clusters",
+                    str(ref_ld),
+                    "--pca",
+                    "2",
+                    "--loadings",
+                    "--threads",
+                    "2",
+                    "--out",
+                    str(self.root / "ld_out"),
+                ],
+            ),
+            patch.object(struct, "configureThreads"),
+            patch.object(identity, "featureKeys", side_effect=trackKeys),
+            patch.object(struct, "readData", side_effect=trackRead),
+            redirect_stdout(StringIO()),
+        ):
+            cli.main()
+        self.assertEqual(order[:2], ["keys", "read"])

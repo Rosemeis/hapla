@@ -3,6 +3,7 @@
 __author__ = "Jonas Meisner"
 
 import itertools
+import tempfile
 import unittest
 from argparse import Namespace
 from contextlib import redirect_stdout
@@ -13,6 +14,7 @@ from unittest.mock import patch
 import numpy as np
 from helpers import TemporaryTests, command, readLog, writeClusters
 
+from hapla import local
 from hapla import local_cy as cy
 from hapla.formats import readMetadata
 from hapla.local import decode, refine
@@ -65,30 +67,6 @@ def denseHMM(E, q, alpha):
 
 ### Compare HMM inference with enumerated and dense references
 class HMMCorrectness(unittest.TestCase):
-    def test_viterbi_dense_reference_across_kernel_boundary(self):
-        rng = np.random.default_rng(918)
-        for K in (1, 4, 5, 6, 8, 9, 20, 255):
-            W = 193
-            q = rng.dirichlet(np.ones(K))
-            E = np.log(rng.uniform(0.001, 1, (W, K)))
-
-            # Cross periodic score recentering and large block log offsets
-            E[97] -= 1e6
-            with np.errstate(divide="ignore"):
-                T = np.log(transition(q, 0.1))
-            f = E[0] + np.log(q)
-            prev = np.empty((W, K), int)
-            for w in range(1, W):
-                score = T + f
-                prev[w] = score.argmax(axis=1)
-                f = E[w] + score.max(axis=1)
-                f -= f.max()
-            path = np.empty(W, np.uint8)
-            path[-1] = f.argmax()
-            for w in range(W - 2, -1, -1):
-                path[w] = prev[w + 1, path[w + 1]]
-            np.testing.assert_array_equal(cy.viterbi(E[None], q[None], 0.1)[0], path)
-
     def test_full_ancestry_range_and_score_only_recursion(self):
         rng = np.random.default_rng(69)
         Q = rng.dirichlet(np.ones(255), 2)
@@ -101,7 +79,6 @@ class HMMCorrectness(unittest.TestCase):
             exact, ll = denseHMM(E[i], Q[i], 0.1)
             np.testing.assert_allclose(G[i], exact, atol=2e-14)
             self.assertAlmostEqual(L[i], ll, places=10)
-        self.assertTrue(np.all(cy.viterbi(E, Q, 0.1) < 255))
 
     def test_scaled_emission_cache_preserves_posteriors_counts_and_scores(self):
         rng = np.random.default_rng(833)
@@ -179,19 +156,16 @@ class HMMCorrectness(unittest.TestCase):
                 ):
                     cy.posterior(np.array([E]), Q, 0.1, score=score)
 
-    def test_enumerated_posteriors_paths_likelihood_and_reset_counts(self):
+    def test_enumerated_posteriors_likelihood_and_reset_counts(self):
         rng = np.random.default_rng(143)
         for K, W, alpha in itertools.product((1, 2, 3), (1, 2, 4), (1e-15, 0.03, 1.5)):
             q = rng.dirichlet(np.ones(K))
             E = np.log(rng.uniform(0.005, 1, (W, K)))
-            exact, count, ll, states, scores = enumerateHMM(E, q, alpha)
+            exact, count, ll, _, _ = enumerateHMM(E, q, alpha)
             G, C, L = cy.posterior(E[None], q[None], alpha, resets=True)
             np.testing.assert_allclose(G[0], exact, atol=2e-13)
             np.testing.assert_allclose(L, ll, atol=2e-13)
             np.testing.assert_allclose(C[0], count, atol=2e-13)
-            D = cy.viterbi(E[None], q[None], alpha)
-            selected = np.flatnonzero(np.all(states == D[0], axis=1))[0]
-            self.assertAlmostEqual(scores[selected], scores.max(), places=12)
 
     def test_single_rate_validation_and_singleton_alpha(self):
         rng = np.random.default_rng(7)
@@ -204,12 +178,9 @@ class HMMCorrectness(unittest.TestCase):
         np.testing.assert_array_equal(L, Ls)
         np.testing.assert_allclose(G.sum(axis=2), 1, atol=2e-15)
         self.assertEqual(L.shape, (4,))
-        np.testing.assert_array_equal(cy.viterbi(E, Q, [0.03]), cy.viterbi(E, Q, 0.03))
         for bad in ([1e-5, 0.02], [], 0.0, -0.1, np.nan, np.inf):
             with self.assertRaisesRegex(ValueError, "single finite positive"):
                 cy.posterior(E, Q, bad)
-            with self.assertRaisesRegex(ValueError, "single finite positive"):
-                cy.viterbi(E, Q, bad)
 
     def test_direct_decode_matches_posterior(self):
         rng = np.random.default_rng(31)
@@ -253,8 +224,6 @@ class HMMCorrectness(unittest.TestCase):
             np.testing.assert_allclose(L, 0, atol=2e-10)
         with self.assertRaisesRegex(ValueError, "supported"):
             cy.posterior(np.full((1, 2, 2), -np.inf), np.array([[0.5, 0.5]]), 0.1)
-        with self.assertRaisesRegex(ValueError, "supported"):
-            cy.viterbi(np.full((1, 2, 2), -np.inf), np.array([[0.5, 0.5]]), 0.1)
 
     def test_scaled_likelihood_accumulation_on_long_forced_paths(self):
         W = 1201
@@ -429,6 +398,7 @@ class HMMCorrectness(unittest.TestCase):
         np.testing.assert_array_equal(qq, Q)
         self.assertEqual(info["stop"], "objective_decreased")
         self.assertEqual(info["iterations"], 0)
+        self.assertEqual(info["scores"], [info["history"][0]["log_likelihood"]])
         for z, mask in ((np.full_like(Z, 255), use), (Z, np.zeros_like(use))):
             pp, qq, info = refine([(z, c, mask, [(0, 1)], 2)], P, Q, [0.1], args)
             np.testing.assert_array_equal(pp[0], P[0])
@@ -532,17 +502,42 @@ class HMMCorrectness(unittest.TestCase):
         self.assertTrue(np.any(np.diff([v["log_likelihood"] for v in info["history"]]) < -1e-5))
         self.assertTrue(np.all(np.diff([v["objective"] for v in info["history"]]) >= -1e-12))
 
-    def test_phase_correction_swaps_confidence_with_labels(self):
-        D = np.array([[0, 0, 1, 1, 0], [1, 1, 0, 0, 1]], np.uint8)
-        d = D.copy()
-        P = np.arange(10, dtype=float).reshape(2, 5)
-        self.assertEqual(cy.phaseCorrect(D, 0, P), 2)
-        self.assertEqual(cy.phaseCorrect(d, 0), 2)
-        np.testing.assert_array_equal(d, D)
-        np.testing.assert_array_equal(D, [[0] * 5, [1] * 5])
-        np.testing.assert_array_equal(P, [[0, 1, 7, 8, 4], [5, 6, 2, 3, 9]])
+    def test_phase_switches_against_dense_hmm(self):
+        # Two reciprocal changes. Compare all single swaps by their full likelihood
+        h = np.repeat([0, 1, 0], 4)
+        q = np.array([0.4, 0.6])
+        E = np.log(np.where(np.array([h, 1 - h])[:, :, None] == [0, 1], [0.95, 0.85], [0.05, 0.15]))
+        scores = []
+        for j in range(len(h)):
+            A = E.copy()
+            A[:, j:] = E[::-1, j:]
+            scores.append(sum(denseHMM(a, q, 0.1)[1] for a in A))
+        ratio = np.exp(np.array(scores) - scores[0])
+        np.testing.assert_array_equal(sorted(np.argsort(ratio)[-2:]), [4, 8])
+        self.assertGreater(min(ratio[4], ratio[8]), 10)
+        A = E.copy()
+        A[:, 4:8] = E[::-1, 4:8]
+        G = np.array([denseHMM(a, q, 0.1)[0] for a in A])
+        G[:, 4:8] = G[::-1, 4:8].copy()
+        for rate, dist in ((0.1, None), (10, np.full(len(h), 0.01))):
+            d, p, n = cy.phaseDecode(E.copy(), q[None], rate, dist, True)
+            self.assertEqual(n, 2)
+            np.testing.assert_array_equal(d, G.argmax(2))
+            np.testing.assert_allclose(p, G.max(2), atol=1e-14, rtol=0)
 
-    def test_lazy_fb_compaction_viterbi_and_transpose_kernels(self):
+    def test_phase_weak_evidence_and_inactive_ancestry(self):
+        E = np.zeros((4, 8, 3))
+        E[0, :4, 0] = E[1, 4:, 0] = 0.1
+        E[2:] = E[:2] * 100
+        Q = np.array([[0.5, 0.5, 0], [1, 0, 0]])
+        expected, _, _ = cy.posteriorDecode(E, Q.repeat(2, axis=0), 0.1)
+        d, p, n = cy.phaseDecode(E, Q, 0.1)
+        self.assertEqual((n, p.size), (0, 0))
+        np.testing.assert_array_equal(d, expected)
+        with self.assertRaises(ValueError):
+            cy.phaseDecode(E[:3], Q, 0.1)
+
+    def test_lazy_fb_compaction_and_transpose_kernels(self):
         rng = np.random.default_rng(2026)
 
         # Verify cache-blocked transpose across prime and partial-tile dimensions
@@ -576,26 +571,6 @@ class HMMCorrectness(unittest.TestCase):
                     g_ref, ll_ref = denseHMM(E[i], Q[i], alpha)
                     np.testing.assert_allclose(G[i], g_ref, atol=1e-12)
                     np.testing.assert_allclose(L[i], ll_ref, rtol=1e-13, atol=1e-11)
-
-        # Verify Viterbi in decodeRegion matches dense viterbi across rates and K
-        for K in (1, 2, 5, 8, 12):
-            W, N = 73, 6
-            c = np.arange(0, 3 * W + 1, 3, dtype=np.int64)
-            P = np.concatenate([rng.dirichlet(np.ones(3), K).T for _ in range(W)]).ravel()
-            Q = rng.dirichlet(np.ones(K), N // 2)
-            Q[0] = np.eye(K)[0]
-            Z = rng.integers(0, 3, (N, W), dtype=np.uint8)
-            Z[0, ::11] = 255
-            use = np.ones(W, np.uint8)
-            use[17] = 0
-            table = cy.emissionTable(P, c, K)
-            E = cy.emissions(Z, table, c, use, K, 0, W)
-            q = np.repeat(Q, 2, axis=0)
-            for alpha in (1e-8, 1e-4, 0.01):
-                ref = cy.viterbi(E, q, alpha)
-                D = np.empty((N, W), np.uint8)
-                cy.decodeRegion(Z, table, None, Q, c, use, 0, W, alpha, None, True, D, None, None)
-                np.testing.assert_array_equal(D, ref)
 
         # Verify large parallel writeRows formatting matches %.8g and exact integers
         import tempfile
@@ -667,6 +642,160 @@ class LocalPipeline(TemporaryTests):
         np.savetxt(f"{ref}.Q", Q)
         return ref, Z, c, P, Q
 
+    def test_matching_index_width(self):
+        from hapla.local import matchTables
+
+        # Two copies per triple, with the second copy in another individual
+        use = np.ones(3, np.uint8)
+        for n, dtype in ((32768, np.int16), (32769, np.int32)):
+            ids = np.tile(np.arange(n), 2)
+            Z = np.array([ids // 255, ids % 255, np.zeros_like(ids)], np.uint8)
+            idx, ptr, votes = matchTables(Z, use, [(0, 3)], None, 2, 1 << 20)[0]
+            self.assertEqual(idx.dtype, dtype)
+            np.testing.assert_array_equal(idx, np.tile(ids, (3, 1)))
+            np.testing.assert_array_equal(ptr, np.arange(4) * n)
+            cy.matchVotes(np.full((2 * n, 3, 2), 0.5), idx, ptr, votes)
+            np.testing.assert_array_equal(votes, 1)
+
+    def test_matching_gap(self):
+        from hapla.maps import distances, physicalDistances
+
+        Z, use = np.zeros((3, 4), np.uint8), np.ones(3, np.uint8)
+        idx = np.empty(Z.shape, np.int16)
+        regions = [(0, 3)]
+        gmap = {"1": np.array([[3400000, 3.4], [3800000, 3.8], [3900000, 3.9]])}
+        for bp, n in [(3799999, 3), (3800000, 0), (3800001, 0)]:
+            rows = [("1", p, p) for p in (3400000, bp, 3900000)]
+            for d in (physicalDistances(rows, regions), distances(rows, regions, gmap)):
+                self.assertEqual(cy.matchIndex(Z, use, d, idx, 1 << 20)[-1], n)
+
+    def test_three_window_matching_against_explicit_peers(self):
+        ref, Z, c, P, Q = self.fixture(W=14, missing=False)
+        Z[:, :5] = Z[:, 5, None]
+        Z[4, 2:6] = 255
+        Q[-1] = [1, 0, 0]
+        P[4:6, -1] = [0, 1]
+        writeClusters(self.root, "input", Z, c)
+        np.savetxt(f"{ref}.P", P)
+        np.savetxt(f"{ref}.Q", Q)
+
+        # Only the second chain has usable triples. The others are short, filtered or gapped
+        x, q = Q.mean(0), Q.repeat(2, axis=0)
+        ew, time = 0.75, 250
+        D, B = np.empty_like(Z.T), np.empty(Z.T.shape)
+        rows = []
+        for a, b, step in [(0, 2, 100000), (2, 8, 100000), (8, 11, 100000), (11, 14, 500000)]:
+            alpha = time * step * 1e-8
+            E = np.zeros((len(q), b - a, len(x)))
+            for w in range(a, b):
+                mid = step * (w - a + 1)
+                f = int(w == 9)
+                rows.append(f"{a + 1} {mid - f} {mid + f} {2 * f} 1 2\n")
+                if not f:
+                    ok = Z[w] != 255
+                    with np.errstate(divide="ignore"):
+                        E[ok, w - a] = ew * np.log(P[c[w] + Z[w, ok]])
+            if a == 2:
+                G = np.array([denseHMM(e, prior, alpha)[0] for e, prior in zip(E, q)])
+                for t, w in enumerate(range(a, b)):
+                    j = min(max(w - 1, a), b - 3)
+                    block = Z[j : j + 3].T
+                    for i, key in enumerate(block):
+                        peers = (block == key).all(1) & (np.arange(len(q)) // 2 != i // 2)
+                        if 255 in key or not peers.any():
+                            continue
+                        r = x * P[c[w] + Z[w, i]]
+                        v = G[peers, t].sum(0) + 3 * r / r.sum()
+                        with np.errstate(divide="ignore"):
+                            E[i, t] = 0.75 * E[i, t] + 0.25 * ew * np.log(v / x)
+            for i, prior in enumerate(q):
+                g, _, _, _, _ = enumerateHMM(E[i], prior, alpha)
+                D[i, a:b], B[i, a:b] = g.argmax(1), g.max(1)
+
+        Path(f"{ref}.win").write_text("".join(rows))
+        out = self.root / "match"
+        opts = ["local", "--clusters", ref, "--pfile", f"{ref}.P", "--qfile", f"{ref}.Q"]
+        opts += ["--time", time, "--emission-weight", ew, "--max-length", 1, "--fixed-model"]
+        command(*opts, "--match", "--save-posteriors", "--out", out)
+        np.testing.assert_array_equal(np.loadtxt(f"{out}.path"), D)
+        np.testing.assert_allclose(np.loadtxt(f"{out}.prob"), B, rtol=0, atol=5e-9)
+
+    def test_adaptive_q_pooling(self):
+        ref, Z, c, _, Q = self.fixture(W=7)
+        Q[0], Q[1] = [0.8, 0.2, 0], [0, 0, 1]
+        Z[:, 2:6] = Z[:, 6, None]
+        writeClusters(self.root, "input", Z, c)
+        np.savetxt(f"{ref}.Q", Q)
+        # Two chains, five intervals of 0.1 cM and shared triples only in the second chain
+        Path(f"{ref}.win").write_text(
+            "".join(f"{1 + (w > 2)} {w * 100000} {w * 100000} 0 1 2\n" for w in range(1, 8))
+        )
+        opts = ["local", "--clusters", ref, "--pfile", f"{ref}.P", "--qfile", f"{ref}.Q"]
+        opts += ["--time", 100, "--emission-weight", 1, "--iter", 2, "--save-posteriors"]
+        out = self.root / "pool"
+        for flags in ([], ["--no-match"], ["--q-prior", 0]):
+            command(*opts, *flags, "--out", out)
+            q = np.loadtxt(f"{out}.Q")
+            np.testing.assert_array_equal(q[:2], Q[:2])
+            # With no observed labels, the posterior equals the decoding prior
+            u = q.mean(axis=0)[:2]
+            a = (1 - 0.8**2 - 0.2**2) / (1 + 2 + 100 * 0.005) if "--q-prior" not in flags else 0
+            p = np.loadtxt(f"{out}.prob")
+            np.testing.assert_allclose(p[:2], 0.8 + a * (u[0] / u.sum() - 0.8), rtol=0, atol=5e-9)
+            np.testing.assert_array_equal(p[2:4], 1)
+
+    def test_matching_retry_uses_fitted_q(self):
+        # A flat map step and extreme emission force the scaled decoder to retry
+        Q = np.array([[0.2, 0.8], [0.8, 0.2], [0.95, 0.05], [0.85, 0.15]])
+        P = np.full((6, 2, 2), 0.5)
+        P[-1] = [[1e-200, 0.7], [1, 0.3]]
+        Z = np.zeros((6, 8), np.uint8)
+        data = Z, np.arange(0, 14, 2, dtype=np.int64), np.ones(6, np.uint8), [(0, 6)], 8
+        d = np.array([0, 0.001, 0.001, 0.005, 0.005, 0])
+        x = Q.mean(axis=0)
+        args = Namespace(phase_correct=False, buffer_mb=1)
+        path, prob = self.root / "path", self.root / "prob"
+        opts = data, P.ravel(), Q, Q + 0.1 * (x - Q), x, 50, d, 1, args, path, prob
+        decode(*opts)
+        expected = np.loadtxt(prob)
+        with patch.object(cy, "scaleTable", return_value=None):
+            decode(*opts)
+        np.testing.assert_allclose(np.loadtxt(prob), expected, atol=1e-8, rtol=0)
+
+    def test_matching_retry_across_batches(self):
+        # A late backward retry must replace votes beyond the 512-window checkpoint
+        W, u = 556, 0.9
+        Z = np.ones((W, 8), np.uint8)
+        Z[:6, 2:4] = 0
+        P = np.full((W, 2, 2), 0.5)
+        P[:3, 0, 0] = P[3:6, 0, 1] = 1e-60
+        P[:, 1] = 1 - P[:, 0]
+        Q = np.array([[0.5, 0.5], [u, 1 - u], [1 - u, u], [0.5, 0.5]])
+        d = np.full(W, 0.001)
+        d[:6] = 0
+        args = Namespace(phase_correct=False, buffer_mb=1)
+        path, prob = self.root / "path", self.root / "prob"
+        data = Z, np.arange(0, 2 * W + 1, 2), np.ones(W, np.uint8), [(0, W)]
+        for n in (8, 2):
+            decode((*data, n), P.ravel(), Q, Q, Q.mean(0), 100, d, 1, args, path, prob)
+            if n == 8:
+                expected = path.read_bytes(), prob.read_bytes()
+            else:
+                self.assertEqual((path.read_bytes(), prob.read_bytes()), expected)
+        # Also exercise checkpointed matchCollectRegion -> False retry loop in decode()
+        orig = cy.matchCollectRegion
+        seen = []
+
+        def tight(*a):
+            res = orig(*a[:-1], local._Work(0))
+            seen.append(res)
+            return res
+
+        with patch.object(cy, "matchCollectRegion", side_effect=tight):
+            decode((*data, 2), P.ravel(), Q, Q, Q.mean(0), 100, d, 1, args, path, prob)
+        self.assertIn(False, seen)
+        self.assertEqual((path.read_bytes(), prob.read_bytes()), expected)
+
     def test_thread_and_batch_invariance_in_fitting_and_decoding(self):
         ref, _, _, _, _ = self.fixture(N=91, W=521)
         rows = Path(f"{ref}.win").read_text().splitlines()
@@ -690,17 +819,17 @@ class LocalPipeline(TemporaryTests):
             (),
             (*const, "--no-regularized"),
             const,
+            (*const, "--phase-correct"),
             (*const, "--fixed-model"),
-            (*const, "--fixed-model", "--viterbi"),
+            (*const, "--fixed-model", "--match"),
         ):
             expected = None
-            save = () if "--viterbi" in flags else ("--save-posteriors",)
             for threads in (1, 2, 4, 8):
                 out = self.root / f"fit{threads}"
                 command(
                     *opts,
                     *flags,
-                    *save,
+                    "--save-posteriors",
                     "--threads",
                     threads,
                     "--buffer-mb",
@@ -708,13 +837,12 @@ class LocalPipeline(TemporaryTests):
                     "--out",
                     out,
                 )
-                suffixes = (".P", ".Q", ".ids", ".path") + ((".prob",) if save else ())
+                suffixes = (".P", ".Q", ".ids", ".path", ".prob")
                 files = [Path(f"{out}{s}").read_bytes() for s in suffixes]
                 log = readLog(out)
                 keys = ("Mode", "Iterations", "Stop", "Log-like", "Generations")
                 score = {k: log.get(k) for k in keys}
-                if save:
-                    self.assertIsNotNone(score["Log-like"])
+                self.assertIsNotNone(score["Log-like"])
                 history = Path(f"{out}.log").read_text().partition("  History:\n")[2]
                 if "--fixed-model" not in flags:
                     self.assertTrue(history)
@@ -723,34 +851,21 @@ class LocalPipeline(TemporaryTests):
                     expected = actual
                 self.assertEqual(actual, expected)
                 # 182 haplotypes with posteriors outgrows 1 MiB at 8 threads
-                if threads in (1, 8) and "--viterbi" not in flags:
+                if threads in (1, 8):
                     self.assertEqual(int(log["Batch haplotypes"]) == 182, threads == 1)
 
     def test_decode_likelihood_is_independent_of_batches(self):
         _, Z, c, P, Q = self.fixture()
-        table = cy.emissionTable(P.ravel(), c, 3)
         path, prob = self.root / "path", self.root / "prob"
-        for viterbi in (False, True):
-            args = Namespace(viterbi=viterbi, phase_correct=None)
-            expected = None
-            for size in (2, 8, Z.shape[1]):
-                info = decode(
-                    Z,
-                    table,
-                    Q,
-                    c,
-                    np.ones(len(Z), np.uint8),
-                    [(0, 6), (6, len(Z))],
-                    size,
-                    0.05,
-                    args,
-                    path,
-                    None if viterbi else prob,
-                )
-                actual = info, path.read_bytes(), None if viterbi else prob.read_bytes()
-                if expected is None:
-                    expected = actual
-                self.assertEqual(actual, expected)
+        args = Namespace(phase_correct=False)
+        expected = None
+        for size in (2, 8, Z.shape[1]):
+            data = Z, c, np.ones(len(Z), np.uint8), [(0, 6), (6, len(Z))], size
+            info = decode(data, P.ravel(), Q, Q, None, 0.05, None, 1, args, path, prob)
+            actual = info, path.read_bytes(), prob.read_bytes()
+            if expected is None:
+                expected = actual
+            self.assertEqual(actual, expected)
 
     def test_constant_alpha_bounded_batches_threads_and_single_filelist(self):
         ref, Z, c, P, Q = self.fixture(W=1031)
@@ -815,6 +930,31 @@ class LocalPipeline(TemporaryTests):
         np.testing.assert_array_equal(np.loadtxt(f"{out_t}.path"), Gt.argmax(axis=2))
         np.testing.assert_allclose(np.loadtxt(f"{out_t}.prob"), Gt.max(axis=2), atol=5e-9)
 
+    def test_phase_correction_with_matching_across_threads(self):
+        # Shared triples and two reciprocal switches on every pair
+        h = np.repeat([0, 1, 0], 4)
+        Z = np.tile(np.column_stack((h, 1 - h)), (1, 8)).astype(np.uint8)
+        c = np.arange(0, 2 * len(h) + 1, 2)
+        ref = writeClusters(self.root, "phase", Z, c)
+        np.savetxt(f"{ref}.P", np.tile([[0.95, 0.15], [0.05, 0.85]], (len(h), 1)))
+        np.savetxt(f"{ref}.Q", np.tile([0.4, 0.6], (8, 1)))
+        opts = ["local", "--clusters", ref, "--pfile", f"{ref}.P", "--qfile", f"{ref}.Q"]
+        opts += ["--fixed-model", "--match", "--alpha", 0.1, "--save-posteriors"]
+        out = self.root / "calls"
+        command(*opts, "--out", out)
+        score = readLog(out)["Log-like"]
+        command(*opts, "--phase-correct", 0, "--out", out, success=False)
+        for threads in (1, 4):
+            command(*opts, "--phase-correct", "--threads", threads, "--out", out)
+            self.assertEqual(readLog(out)["Phase corrections"], "16")
+            self.assertEqual(readLog(out)["Log-like"], score)
+            np.testing.assert_array_equal(np.loadtxt(f"{out}.path"), Z.T)
+            raw = Path(f"{out}.prob").read_bytes()
+            if threads == 1:
+                expected = raw
+            else:
+                self.assertEqual(raw, expected)
+
     def test_multichromosome_resets_and_no_phase_correction_across_boundary(self):
         ref, Z, c, P, Q = self.fixture(W=8, missing=False)
         rows = Path(f"{ref}.win").read_text().splitlines()
@@ -844,7 +984,6 @@ class LocalPipeline(TemporaryTests):
             G, _, _ = cy.posterior(E, np.repeat(Q, 2, axis=0), 0.3)
             d = G.argmax(axis=2).astype(np.uint8).copy()
             p = G.max(axis=2).copy()
-            cy.phaseCorrect(d, 0, p)
             expected.append(d)
             confidence.append(p)
         np.testing.assert_array_equal(np.loadtxt(f"{out}.path"), np.concatenate(expected, axis=1))
@@ -931,6 +1070,7 @@ class LocalPipeline(TemporaryTests):
                 "--alpha",
                 0.1,
                 "--fixed-model",
+                "--match" if mode == "regularized" else "--no-match",
                 "--save-posteriors",
                 "--out",
                 repeat,
@@ -960,18 +1100,18 @@ class LocalPipeline(TemporaryTests):
             ["--clusters", a, b, "--pfilelist", pfiles],
             ["--filelist", files, "--pfile", f"{a}.P", f"{b}.P"],
         )
-        for reg in ([], ["--regularized"]):
+        for mode, value in (("--alpha", 0.2), ("--time", 20)):
             results = []
             for i, inp in enumerate(inputs):
                 multi, threads, buf = i > 0, 4 if i else 1, 1 if i else 256
-                out = self.root / f"joint{i}{bool(reg)}"
+                out = self.root / f"joint{i}{mode}"
                 command(
                     "local",
                     *inp,
                     "--qfile",
                     f"{ref}.Q",
-                    "--alpha",
-                    0.2,
+                    mode,
+                    value,
                     "--iter",
                     3,
                     "--tole",
@@ -983,7 +1123,6 @@ class LocalPipeline(TemporaryTests):
                     "--save-posteriors",
                     "--out",
                     out,
-                    *reg,
                 )
                 stems = [f"{out}.chr1", f"{out}.chr2"] if multi else [str(out)]
                 results.append(
@@ -1020,6 +1159,7 @@ class LocalPipeline(TemporaryTests):
             ["--medians", "--no-regularized"],
             ["--medians"],
             ["--medians", "--fixed-model"],
+            ["--medians", "--alpha", 0.1, "--match"],
             ["--alpha-ensemble"],
             ["--alpha-min", 4],
             ["--alpha-max", 9],
@@ -1028,6 +1168,7 @@ class LocalPipeline(TemporaryTests):
             ["--time-min", 1],
             ["--time-max", 10],
             ["--time-num", 5],
+            ["--viterbi"],
         ):
             result = command(
                 "local",
@@ -1050,7 +1191,7 @@ class LocalPipeline(TemporaryTests):
         )
         Path(f"{ref}.Q").write_text("1\n")
         Path(f"{ref}.P").write_text("1\n")
-        for mode in ([], ["--viterbi"], ["--fixed-model"]):
+        for mode in ([], ["--fixed-model"]):
             command(
                 "local",
                 "--clusters",
@@ -1143,17 +1284,11 @@ class LocalPipeline(TemporaryTests):
     def test_batch_size_and_native_bounds(self):
         from hapla.local import batchSize
 
-        # Longer regions reduce batch size. Viterbi needs less scratch
-        args = Namespace(
-            viterbi=False, save_posteriors=False, fixed_model=True, threads=16, buffer_mb=128
-        )
+        # Longer regions reduce batch size
+        args = Namespace(save_posteriors=False, fixed_model=True, threads=16, buffer_mb=128)
         n_long = batchSize(200, 65537, [(0, 65537)], 8, args, decode=True)
         n_split = batchSize(200, 65537, [(0, 32769), (32769, 65537)], 8, args, decode=True)
         self.assertLessEqual(n_long, n_split)
-        args_v = Namespace(
-            viterbi=True, save_posteriors=False, fixed_model=True, threads=16, buffer_mb=128
-        )
-        self.assertGreaterEqual(batchSize(200, 65537, [(0, 65537)], 8, args_v, decode=True), n_long)
 
         # Direct native bounds validation on refineP
         with self.assertRaises(ValueError):
@@ -1180,12 +1315,7 @@ class LocalPipeline(TemporaryTests):
         from hapla.local import batchSize
 
         args = Namespace(
-            regularized=False,
-            iter=1,
-            tole=0,
-            viterbi=False,
-            fixed_model=False,
-            threads=sharing_cy.maxThreads(),
+            regularized=False, iter=1, tole=0, fixed_model=False, threads=sharing_cy.maxThreads()
         )
         region = cy.refineRegion
 
@@ -1338,10 +1468,427 @@ class LocalPipeline(TemporaryTests):
         np.testing.assert_allclose(scaled[0, :2], [1.0, 0.0])
         np.testing.assert_allclose(scaled[1, :2], [0.5, 1.0])
 
-        # _Brent must reject a zero parabolic step and fall back to golden section
-        from hapla.dating import _Brent
+        # matchCollectRegion backward-chunk retry must preserve surviving pairs and work=None
+        W_mc, K_mc, N_mc = 600, 2, 4
+        Z_mc = np.zeros((W_mc, 2 * N_mc), np.uint8)
+        Z_mc[520:545, 6] = 1
+        c_mc = np.arange(0, (W_mc + 1) * 2, 2, np.int64)
+        u_mc = np.ones(W_mc, np.uint8)
+        P_mc = np.empty((W_mc, 2, K_mc))
+        P_mc[:, 0] = [0.99, 0.01]
+        P_mc[:, 1] = [1e-12, 1.0 - 1e-12]
+        P_mc[520:545, 0] = [1.0 - 1e-15, 1e-15]
+        P_mc[520:545, 1] = [1e-15, 1.0 - 1e-15]
+        p_mc = np.ascontiguousarray(P_mc.ravel())
+        q_mc = np.array([[0.5, 0.5], [0.6, 0.4], [0.4, 0.6], [0.5, 0.5]])
+        d_mc = np.full(W_mc, 0.0005)
+        d_mc[0] = 0.0
+        d_mc[520:545] = 0.0
+        t_mc = cy.emissionTable(p_mc, c_mc, K_mc, ew=1.0)
+        sc_mc = cy.scaleTable(t_mc, c_mc, q_mc, P=p_mc)
+        ix_mc = np.empty(Z_mc.shape, np.int16)
+        pt_mc = cy.matchIndex(Z_mc, u_mc, d_mc, ix_mc, 64 * 1024**2)
+        z_mc = np.ascontiguousarray(Z_mc.T)
+        G_mc = np.empty((2 * N_mc, W_mc, K_mc))
+        cy.decodeRegion(
+            z_mc, t_mc, None, q_mc, c_mc, u_mc, 0, W_mc, 8.0, d_mc, None, None, None, {}, G=G_mc
+        )
+        v_ref = np.zeros((int(pt_mc[-1]), K_mc))
+        cy.matchVotes(G_mc, ix_mc, pt_mc, v_ref)
+        for wk in ({}, None):
+            v_mc = np.zeros_like(v_ref)
+            cy.matchCollectRegion(
+                z_mc, t_mc, sc_mc, q_mc, c_mc, u_mc, 0, W_mc, 8.0, d_mc, 0, ix_mc, pt_mc, v_mc, wk
+            )
+            np.testing.assert_allclose(v_mc, v_ref, atol=1e-12, rtol=0)
 
-        opt = _Brent(0.0, 10.0, [(5.0, 1.0), (3.0, 0.0), (7.0, 0.0)], -5.0, -5.0)
-        prop = opt.proposal()
-        self.assertIsNotNone(prop)
-        self.assertGreaterEqual(abs(prop - 5.0), 5e-4)
+        # SIMD log in matchDecodeRegion must reject +inf votes rather than returning finite values
+        pr_mc = cy.matchPriorTable(p_mc, q_mc.mean(0), K_mc)
+        v_inf = v_ref.copy()
+        v_inf[0, 0] = np.inf
+        with self.assertRaises(ValueError):
+            cy.matchDecodeRegion(
+                z_mc,
+                p_mc,
+                t_mc,
+                sc_mc,
+                pr_mc,
+                q_mc.mean(0),
+                1.0,
+                q_mc,
+                q_mc,
+                c_mc,
+                u_mc,
+                0,
+                W_mc,
+                8.0,
+                d_mc,
+                0,
+                ix_mc,
+                pt_mc,
+                v_inf,
+                np.empty((2 * N_mc, W_mc), np.uint8),
+                None,
+                {},
+                G_mc.copy(),
+            )
+
+        # --medians with ew == 1.0 and zero P entries must match exact reference without sqrt bias
+        rng_m = np.random.default_rng(42)
+        Wm, Hm, Km = 24, 8, 4
+        cm = np.arange(0, 3 * (Wm + 1), 3, dtype=np.int64)
+        Pm = rng_m.uniform(0.05, 0.95, (int(cm[-1]), Km))
+        Pm[::2, 0] = 0.0
+        Pm /= Pm.sum(axis=1, keepdims=True)
+        likes_m = rng_m.uniform(-3.0, 0.0, Wm * 9).astype(np.float32)
+        tm = cy.emissionTable(Pm.ravel(), cm, Km, likes_m, ew=1.0)
+        um = np.ones(Wm, np.uint8)
+        Zm = rng_m.integers(0, 3, (Hm, Wm), dtype=np.uint8)
+        Qm = np.full((Hm // 2, Km), 1.0 / Km)
+        scm = cy.scaleTable(tm, cm, Qm)
+        xm = np.full(Km, 1.0 / Km)
+        prm = cy.matchPriorTable(Pm.ravel(), xm, Km)
+        ixm = np.full((Wm, Hm), -1, dtype=np.int16)
+        ptm = cy.matchIndex(Zm.T.copy(), um, None, ixm, 1 << 20)
+        vm = np.zeros((int(ptm[-1]), Km))
+        Gm = np.empty((Hm, Wm, Km))
+        cy.decodeRegion(Zm, tm, None, Qm, cm, um, 0, Wm, 0.05, None, None, None, None, {}, G=Gm)
+        cy.matchVotes(Gm, ixm, ptm, vm)
+        Dr, Pr = np.empty((Hm, Wm), np.uint8), np.empty((Hm, Wm))
+        Ds, Ps = np.empty((Hm, Wm), np.uint8), np.empty((Hm, Wm))
+        cy.matchDecodeRegion(
+            Zm,
+            Pm.ravel(),
+            tm,
+            None,
+            prm,
+            xm,
+            1.0,
+            Qm,
+            Qm,
+            cm,
+            um,
+            0,
+            Wm,
+            0.05,
+            None,
+            0,
+            ixm,
+            ptm,
+            vm,
+            Dr,
+            Pr,
+            {},
+            Gm.copy(),
+        )
+        cy.matchDecodeRegion(
+            Zm,
+            Pm.ravel(),
+            tm,
+            scm,
+            prm,
+            xm,
+            1.0,
+            Qm,
+            Qm,
+            cm,
+            um,
+            0,
+            Wm,
+            0.05,
+            None,
+            0,
+            ixm,
+            ptm,
+            vm,
+            Ds,
+            Ps,
+            {},
+            Gm.copy(),
+        )
+        np.testing.assert_array_equal(Ds, Dr)
+        np.testing.assert_allclose(Ps, Pr, atol=1e-12, rtol=0)
+
+        # Shared matching group across differing cluster alleles must not copy hap 0 onto hap 1
+        ix_diff = np.full((Wm, Hm), -1, dtype=np.int16)
+        ix_diff[5, 0] = 0
+        ix_diff[5, 1] = 0
+        ix_diff[5, 2] = 0
+        Z_diff = Zm.copy()
+        Z_diff[0, 5] = 0
+        Z_diff[1, 5] = 1
+        pt_diff = np.zeros(Wm + 1, np.int64)
+        pt_diff[6:] = 1
+        v_diff = np.full((1, Km), 5.0)
+        cy.matchDecodeRegion(
+            Z_diff,
+            Pm.ravel(),
+            tm,
+            None,
+            prm,
+            xm,
+            1.0,
+            Qm,
+            Qm,
+            cm,
+            um,
+            0,
+            Wm,
+            0.05,
+            None,
+            0,
+            ix_diff,
+            pt_diff,
+            v_diff,
+            Dr,
+            Pr,
+            {},
+            Gm.copy(),
+        )
+        cy.matchDecodeRegion(
+            Z_diff,
+            Pm.ravel(),
+            tm,
+            scm,
+            prm,
+            xm,
+            1.0,
+            Qm,
+            Qm,
+            cm,
+            um,
+            0,
+            Wm,
+            0.05,
+            None,
+            0,
+            ix_diff,
+            pt_diff,
+            v_diff,
+            Ds,
+            Ps,
+            {},
+            Gm.copy(),
+        )
+        np.testing.assert_array_equal(Ds, Dr)
+        np.testing.assert_allclose(Ps, Pr, atol=1e-12, rtol=0)
+
+        # Finite t * inv_x overflow in sqrt fast path must retry cleanly in log space
+        x_ov = np.array([1e-90, 0.4, 0.3, 0.3])
+        Pm_pos = np.maximum(Pm, 0.05)
+        Pm_pos /= Pm_pos.sum(axis=1, keepdims=True)
+        tm_pos = cy.emissionTable(Pm_pos.ravel(), cm, Km, ew=1.0)
+        scm_pos = cy.scaleTable(tm_pos, cm, Qm)
+        prm_ov = cy.matchPriorTable(Pm_pos.ravel(), x_ov, Km)
+        v_ov = np.array([[1e250, 1.0, 1.0, 1.0]])
+        cy.matchDecodeRegion(
+            Zm,
+            Pm_pos.ravel(),
+            tm_pos,
+            None,
+            prm_ov,
+            x_ov,
+            1.0,
+            Qm,
+            Qm,
+            cm,
+            um,
+            0,
+            Wm,
+            0.05,
+            None,
+            0,
+            ix_diff,
+            pt_diff,
+            v_ov,
+            Dr,
+            Pr,
+            {},
+            Gm.copy(),
+        )
+        cy.matchDecodeRegion(
+            Zm,
+            Pm_pos.ravel(),
+            tm_pos,
+            scm_pos,
+            prm_ov,
+            x_ov,
+            1.0,
+            Qm,
+            Qm,
+            cm,
+            um,
+            0,
+            Wm,
+            0.05,
+            None,
+            0,
+            ix_diff,
+            pt_diff,
+            v_ov,
+            Ds,
+            Ps,
+            {},
+            Gm.copy(),
+        )
+        np.testing.assert_array_equal(Ds, Dr)
+        np.testing.assert_allclose(Ps, Pr, atol=1e-12, rtol=0)
+
+        # Coldspot (dist == 0) backward rescaling must fall back rather than underflow silently
+        Wc, Hc, Kc = 40, 2, 3
+        Zc = np.zeros((Hc, Wc), np.uint8)
+        cc = np.arange(Wc + 1, dtype=np.int64)
+        uc = np.ones(Wc, np.uint8)
+        Qc = np.array([[0.4, 0.35, 0.25]])
+        Ec = np.zeros((Wc, Kc))
+        Ec[:20] = [0.0, -25.0, -25.0]
+        Ec[20] = [0.0, -140.0, -140.0]
+        Ec[21:] = [-140.0, 0.0, -140.0]
+        tc = Ec.ravel().copy()
+        scc = cy.scaleTable(tc, cc, np.vstack([Qc, Qc]))
+        dc = np.zeros(Wc)
+        dc[1] = 1e-2
+        dc[21] = 1e-2
+        G_dec = np.empty((Hc, Wc, Kc))
+        cy.decodeRegion(Zc, tc, scc, Qc, cc, uc, 0, Wc, 1.0, dc, None, None, None, {}, G=G_dec)
+        G_post, _, _ = cy.posterior(
+            np.broadcast_to(Ec, (Hc, Wc, Kc)).copy(), np.repeat(Qc, 2, axis=0), 1.0, dist=dc
+        )
+        G_log, _, _ = cy.posterior(
+            np.broadcast_to(Ec, (Hc, Wc, Kc)).copy(),
+            np.repeat(Qc, 2, axis=0),
+            1.0,
+            dist=np.where(dc > 0, dc, 1e-300),
+        )
+        np.testing.assert_allclose(G_dec[0], G_log[0], atol=1e-12, rtol=0)
+        np.testing.assert_allclose(G_post[0], G_log[0], atol=1e-12, rtol=0)
+
+        # Direct-API bounds validation and writeRows budget enforcement
+        from hapla.local import _Work
+
+        with self.assertRaises(ValueError):
+            cy.tauRegion(Zm, tm, Dr, cm, um, 10, 5, Km, 2, np.zeros(3), np.zeros(3))
+        with self.assertRaises(ValueError):
+            cy.emissionTable(Pm.ravel(), cm, Km, ew=0.0)
+        with self.assertRaises(ValueError):
+            cy.scaleValues(np.ones(4), -1.0)
+        with self.assertRaises(ValueError):
+            cy.matchDecodeRegion(
+                Zm,
+                Pm.ravel(),
+                tm,
+                None,
+                prm,
+                xm,
+                0.0,
+                Qm,
+                Qm,
+                cm,
+                um,
+                0,
+                Wm,
+                0.05,
+                None,
+                0,
+                ixm,
+                ptm,
+                vm,
+                Dr,
+                Pr,
+                {},
+                Gm.copy(),
+            )
+        with self.assertRaises(ValueError):
+            cy.matchDecodeRegion(
+                Zm,
+                Pm.ravel(),
+                tm,
+                None,
+                prm,
+                xm,
+                1.0,
+                np.zeros_like(Qm),
+                Qm,
+                cm,
+                um,
+                0,
+                Wm,
+                0.05,
+                None,
+                0,
+                ixm,
+                ptm,
+                vm,
+                Dr,
+                Pr,
+                {},
+                Gm.copy(),
+            )
+        w_io = _Work(256 * 1024)
+        with tempfile.TemporaryFile("w") as tf:
+            cy.writeRows(tf.fileno(), D=np.zeros((32, 4096), np.uint8), work=w_io)
+        self.assertLessEqual(sum(a.nbytes for a in w_io.values()), w_io.budget)
+
+        # phaseDecode coldspot (dist == 0.0) must not cancel a switch with a double flip
+        W_ph = 40
+        E_ph = np.zeros((2, W_ph, 2), dtype=np.float64)
+        E_ph[0, :20] = [0.0, -4.0]
+        E_ph[1, :20] = [-4.0, 0.0]
+        E_ph[0, 20:] = [-4.0, 0.0]
+        E_ph[1, 20:] = [0.0, -4.0]
+        Q_ph = np.array([[0.5, 0.5]])
+        for zero_idx in (20, 19, 21):
+            d_ph = np.full(W_ph, 0.01)
+            d_ph[0] = 0.0
+            d_ph[zero_idx] = 0.0
+            _, _, n_sw = cy.phaseDecode(E_ph.copy(), Q_ph, 1.0, dist=d_ph)
+            self.assertEqual(n_sw, 1)
+
+        # phaseDecode must compact inactive ancestries (q[k] == 0.0) without backward overflow
+        W_in = 500
+        E_in2 = np.zeros((2, W_in, 2), dtype=np.float64)
+        E_in2[0, :250] = [0.0, -4.0]
+        E_in2[1, :250] = [-4.0, 0.0]
+        E_in2[0, 250:] = [-4.0, 0.0]
+        E_in2[1, 250:] = [0.0, -4.0]
+        E_in3 = np.empty((2, W_in, 3), dtype=np.float64)
+        E_in3[:, :, :2] = E_in2
+        E_in3[:, :, 2] = 10.0
+        d_in = np.full(W_in, 0.01)
+        d_in[0] = 0.0
+        D2, _, n2 = cy.phaseDecode(E_in2.copy(), np.array([[0.5, 0.5]]), 1.0, dist=d_in)
+        D3, _, n3 = cy.phaseDecode(E_in3.copy(), np.array([[0.5, 0.5, 0.0]]), 1.0, dist=d_in)
+        self.assertEqual(n3, n2)
+        self.assertEqual(n3, 1)
+        np.testing.assert_array_equal(D3, D2)
+
+        # refineP must rescale when tot_a[k] + mass overflows float64 (for both K <= 256 and K > 256)
+        for K_ov in (2, 300):
+            p_ov = np.full((2, K_ov), 0.5, dtype=np.float64)
+            cnt_ov = np.ones((2, K_ov), dtype=np.float64)
+            cnt_ov[:, 0] = 1e308
+            out_ov = cy.refineP(
+                p_ov.ravel(), cnt_ov.ravel(), np.array([0, 2], np.int64), K_ov, 1.5e308
+            ).reshape(2, K_ov)
+            self.assertTrue(np.all(np.isfinite(out_ov)))
+            np.testing.assert_allclose(out_ov.sum(axis=0), 1.0, atol=1e-12)
+            np.testing.assert_allclose(out_ov[:, 0], [0.5, 0.5], atol=1e-12)
+
+        # --emission-weight auto must reject overflowing --p-prior
+        res_ov = command(
+            "local",
+            "--clusters",
+            ref,
+            "--pfile",
+            f"{ref}.P",
+            "--qfile",
+            f"{ref}.Q",
+            "--emission-weight",
+            "auto",
+            "--p-prior",
+            "1e308",
+            "--out",
+            self.root / "ovprior",
+            success=False,
+        )
+        self.assertIn("--p-prior", res_ov.stderr)

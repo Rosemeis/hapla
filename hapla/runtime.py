@@ -16,13 +16,19 @@ from pathlib import Path
 from hapla import __version__
 
 _OPTIONAL = (".bcm", ".blk", ".wix", ".sites", ".bed", ".bim", ".fam")
+MAX_THREADS = 65536
 
 
 ### Set numerical thread pools before importing NumPy or native kernels
 def configureThreads(n, blas=None):
     n = max(1, int(n))
+    if n > MAX_THREADS:
+        raise ValueError(f"--threads must be at most {MAX_THREADS}")
+    nb = n if blas is None else max(1, int(blas))
+    if nb > MAX_THREADS:
+        raise ValueError(f"BLAS threads must be at most {MAX_THREADS}")
     os.environ["OMP_NUM_THREADS"] = os.environ["OMP_THREAD_LIMIT"] = str(n)
-    nt = str(n if blas is None else max(1, int(blas)))
+    nt = str(nb)
     for key in (
         "MKL_NUM_THREADS",
         "OPENBLAS_NUM_THREADS",
@@ -54,12 +60,14 @@ def configureThreads(n, blas=None):
     # Apply runtime setters if OpenMP or NumPy was already loaded in this process
     _applyLoadedOmp(n)
     if "numpy" in sys.modules:
-        blasThreads(int(nt))
+        blasThreads(nb)
 
 
 ### Update already-loaded OpenMP runtimes without loading any library prematurely
 def _applyLoadedOmp(n):
     from ctypes import CDLL, RTLD_LOCAL, c_int
+
+    n = max(1, min(int(n), MAX_THREADS))
 
     libs = []
     for name, mod in list(sys.modules.items()):
@@ -115,7 +123,7 @@ def _applyLoadedOmp(n):
 def blasThreads(n):
     from ctypes import CDLL, POINTER, byref, c_int, c_ssize_t
 
-    n = max(1, int(n))
+    n = max(1, min(int(n), MAX_THREADS))
     libs = []
     try:
         from numpy.linalg import _umath_linalg
@@ -176,8 +184,8 @@ def blasThreads(n):
 
 ### Divide the CPU budget between input, decompression, and window workers
 def threadPlan(threads, nio=None):
-    if threads < 1:
-        raise ValueError("--threads must be positive")
+    if threads < 1 or threads > MAX_THREADS:
+        raise ValueError(f"--threads must be between 1 and {MAX_THREADS}")
     if nio is None:
         nio = 2 if threads >= 8 else int(threads >= 6)
     if not 0 <= nio <= max(0, threads - 3):
@@ -396,6 +404,12 @@ def logRows(data, pad="  "):
             yield f"\n{pad}History:"
             for row in rows:
                 yield pad + "  ".join(s.rjust(w) for s, w in zip(row, widths))
+            yield ""
+        elif key == "chromosome_weights":
+            yield f"\n{pad}Chromosome      Runs    Observations    Weight"
+            for chrom, runs, obs, w in val:
+                text = "NA" if w is None else f"{w:.4f}"
+                yield f"{pad}{chrom:<10}  {runs:>8,}  {obs:>14,}  {text:>8}"
             yield ""
         elif key == "files":
             for i, row in enumerate(val, 1):

@@ -4,6 +4,7 @@ recursive-include tests *.py
 exclude HSM.md hapla/*.c
 prune analysis
 prune benchmarks
+prune docs
 prune reports
 prune releases
 prune output

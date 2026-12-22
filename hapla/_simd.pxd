@@ -196,7 +196,11 @@ cdef extern from *:
             const int osxsave = (c & (1U << 27)) != 0;
             const int has_avx = (c & (1U << 28)) != 0;
             const int has_fma = (c & (1U << 12)) != 0;
-            if (has_popcnt) detected |= HAPLA_CAP_POPCNT;
+            if (has_popcnt) {
+                #if HAPLA_POPCNT
+                detected |= HAPLA_CAP_POPCNT;
+                #endif
+            }
             if (max_leaf >= 7 && osxsave && has_avx) {
                 const uint32_t xcr0 = hapla_xgetbv0();
                 const int os_avx = (xcr0 & 0x6U) == 0x6U;
@@ -208,16 +212,27 @@ cdef extern from *:
                     && ((b & (1U << 30)) != 0)
                     && ((b & (1U << 31)) != 0);
                 const int has_vpopcnt = (c & (1U << 14)) != 0;
+                (void)os_avx512;
+                (void)has_512;
+                (void)has_vpopcnt;
                 if (os_avx && has_avx2) {
+                    #if HAPLA_AVX2
                     detected |= HAPLA_CAP_AVX2;
+                    #endif
                     if (has_fma) {
+                        #if HAPLA_AVX2_FMA
                         detected |= HAPLA_CAP_AVX2_FMA;
+                        #endif
+                        #if HAPLA_AVX512
                         if (os_avx512 && has_512) {
                             detected |= HAPLA_CAP_AVX512;
+                            #if HAPLA_AVX512_POPCNT
                             if (has_popcnt && has_vpopcnt) {
                                 detected |= HAPLA_CAP_AVX512_POPCNT;
                             }
+                            #endif
                         }
+                        #endif
                     }
                 }
             }

@@ -264,6 +264,13 @@ class AdaptiveFitTests(unittest.TestCase):
 
 ### Check bounded streaming, deterministic fitting, and reusable references
 class AdaptivePipelineTests(TemporaryTests):
+    def test_default_and_explicit_size_caps(self):
+        vcf, pfx = self.root / "input.vcf", self.root / "fit"
+        writeVcf(vcf, rows(np.zeros((129, 6), np.uint8)))
+        for args, sizes in (((), [64, 64, 1]), (("--max-size", 128), [128, 1])):
+            command("cluster", "--vcf", vcf, "--adaptive", *args, "--out", pfx)
+            self.assertEqual([int(r[4]) for r in windows(pfx)], sizes)
+
     def test_prediction_threads_buffers_and_allele_coding(self):
         rng = np.random.default_rng(406)
         G = rng.integers(0, 2, (137, 24), dtype=np.uint8)

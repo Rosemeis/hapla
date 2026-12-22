@@ -541,55 +541,53 @@ class SharingTests(TemporaryTests):
         with self.assertRaises(ValueError):
             cy.variable(np.zeros((2, 4), np.uint8), np.empty(0, np.uint8))
 
-        # compact() and combine() must take the serial path cleanly when scratch limits nt == 1
-        M, N_s = 16, 32
-        ptr = np.arange(0, 2 * M + 1, dtype=np.int64) * 256
-        seg = np.zeros((int(ptr[-1]), 3), dtype=np.uint32)
-        seg[:, 0] = (np.arange(int(ptr[-1]), dtype=np.uint32) % N_s) * 2
-        val = np.full(int(ptr[-1]), 0.25, dtype=np.float64)
-        rows = np.empty(M + 1, dtype=np.int64)
-        col = np.empty(int(ptr[-1]), dtype=np.uint32)
-        out = np.empty(int(ptr[-1]), dtype=np.float64)
-        sums = np.zeros(N_s, dtype=np.float64)
-        seen = np.full(N_s, -1, dtype=np.int64)
-        hit = np.empty(N_s, dtype=np.int64)
-        sc1 = [
-            np.empty((1, N_s)),
-            np.full((1, N_s), -1, np.int64),
-            np.empty((1, N_s), np.int64),
-            np.empty(0, np.uint32),
-            np.empty(0),
-            np.empty(0, np.int64),
-        ]
-        used = cy.compact(seg, ptr, val, rows, col, out, sums, seen, hit, 0, sc1)
-        self.assertEqual(used, M * N_s)
-        self.assertEqual(len(sc1[3]), 0)
-        c_rows = np.empty(M + 1, dtype=np.int64)
-        c_dst = np.empty(used, dtype=np.uint32)
-        c_out = np.empty(used, dtype=np.float64)
-        c_sums = np.zeros(N_s, dtype=np.float64)
-        c_hit = np.empty(N_s, dtype=np.uint32)
-        sc2 = [
-            np.zeros((1, N_s)),
-            np.empty((1, N_s), np.uint32),
-            np.empty(0, np.uint32),
-            np.empty(0),
-            np.empty(0, np.int64),
-        ]
-        used2 = cy.combine(
-            [(rows, col[:used], out[:used])],
-            np.ones(M),
-            0,
-            c_rows,
-            c_dst,
-            c_out,
-            c_sums,
-            c_hit,
-            False,
-            sc2,
-        )
-        self.assertEqual(used2, used)
-        self.assertEqual(len(sc2[2]), 0)
+    def test_compact_and_combine_reuse_dense_and_sparse_buffers(self):
+        M, N = 16, 32
+        ptr = np.arange(2 * M + 1, dtype=np.int64) * 256
+        seg = np.zeros((ptr[-1], 3), np.uint32)
+        seg[:, 0] = (np.arange(len(seg)) % N) * 2
+        val = np.full(len(seg), 0.25)
+        rows = np.empty(M + 1, np.int64)
+        col = np.empty(M * N, np.uint32)
+        out = np.empty(M * N)
+        dst, idx, data = np.empty_like(rows), np.empty_like(col), np.empty_like(out)
+        block = rows, col, out
+
+        for size in (N, 65537):
+            sums = np.zeros(size)
+            seen = np.full(size, -1, np.int64)
+            hit = np.empty(size, np.int64)
+            work = sharing.scratch(size, M, 2)
+            for nt in (1, 2):
+                # Limit the first run to one worker through the workspace
+                buf = [work[0][:nt], work[1][:nt], *work[2:]]
+                used = cy.compact(seg, ptr, val, rows, col, out, sums, seen, hit, 0, buf, 2)
+                self.assertEqual(used, M * N)
+                np.testing.assert_array_equal(rows, np.arange(M + 1) * N)
+                np.testing.assert_array_equal(col, np.tile(np.arange(N), M))
+                np.testing.assert_array_equal(out, 4.0)
+                sums.fill(0)
+                hit32 = np.empty(size, np.uint32)
+                used = cy.combine(
+                    [block, block],
+                    np.full(size, 2.0),
+                    0,
+                    dst,
+                    idx,
+                    data,
+                    sums,
+                    hit32,
+                    False,
+                    buf,
+                    2,
+                )
+                self.assertEqual(used, M * N)
+                np.testing.assert_array_equal(dst, rows)
+                np.testing.assert_array_equal(idx, col)
+                np.testing.assert_array_equal(data, out)
+                if nt == 1:
+                    self.assertEqual(len(buf[2]), 0)
+                seen.fill(-1)
 
     def test_openmp_gram_block_is_bit_identical_across_threads_and_odd_sizes(self):
         rng = np.random.default_rng(919)
@@ -640,3 +638,85 @@ class SharingTests(TemporaryTests):
             self.assertGreater(used, 0)
             self.assertTrue(np.all(np.isfinite(out[:used])))
             self.assertTrue(np.all(out[:used] > 0.0))
+
+    def test_empty_ptr_validation(self):
+        e64 = np.zeros(0, dtype=np.int64)
+        e32 = np.zeros(0, dtype=np.uint32)
+        ef = np.zeros(0, dtype=np.float64)
+        ei = np.zeros(0, dtype=np.int32)
+        e2 = np.zeros((0, 2), dtype=np.float64)
+        for call in (
+            lambda: cy.transpose(e64, e32, ef, e64, e32, ef),
+            lambda: cy.product(e64, e32, ef, e2, e2),
+            lambda: cy.moments(e64, e32, ef),
+            lambda: cy.rowDots(e64, e32, ef, ef),
+            lambda: cy.centroids(e64, e32, ef, ei, ef, ef, e2),
+            lambda: cy.rows(
+                np.array([0, 1], np.int64),
+                np.array([0], np.uint32),
+                np.ones(1),
+                -1,
+                np.zeros(2),
+                np.zeros((1, 2)),
+            ),
+            lambda: cy.rows(
+                np.array([0, 1], np.int64),
+                np.array([0], np.uint32),
+                np.ones(2),
+                0,
+                np.zeros(2),
+                np.zeros((1, 2)),
+            ),
+            lambda: cy.sparseGramBlock(
+                np.array([0, 1], np.int64),
+                np.array([0], np.uint32),
+                np.ones(2),
+                np.array([0, 1], np.int64),
+                np.array([0], np.uint32),
+                np.ones(1),
+                np.zeros(1),
+                0.0,
+                1.0,
+                0,
+                1,
+                np.zeros(1, np.float32),
+            ),
+            lambda: cy.sparseGramBlock(
+                np.array([0, 1], np.int64),
+                np.array([0], np.uint32),
+                np.ones(1),
+                np.array([0, 1], np.int64),
+                np.array([0], np.uint32),
+                np.ones(2),
+                np.zeros(1),
+                0.0,
+                1.0,
+                0,
+                1,
+                np.zeros(1, np.float32),
+            ),
+        ):
+            with self.assertRaises(ValueError):
+                call()
+
+        # centroids must accept an empty gmap when K == 0 and reject it when K > 0
+        cy.centroids(
+            np.array([0], np.int64), e32, ef, ei, ef, ef, np.zeros((0, 0), np.float64), gmap=ei
+        )
+        with self.assertRaises(ValueError):
+            cy.centroids(np.array([0], np.int64), e32, ef, ei, np.ones(2), ef, e2, gmap=ei)
+
+        # sharing.grm must handle threads <= 0 safely on both sparse and dense paths
+        for N_g, cols_g in (
+            (10, np.arange(10, dtype=np.uint32)),
+            (4, np.tile([0, 1], 4).astype(np.uint32)),
+        ):
+            per_g = len(cols_g) // N_g
+            ptr_g = np.arange(0, len(cols_g) + 1, per_g, dtype=np.int64)
+            val_g = np.linspace(0.2, 0.9, len(cols_g), dtype=np.float64)
+            data_g = [(ptr_g, cols_g, val_g)]
+            mu_g, ss_g = sharing.moments(data_g)
+            p1, p0 = self.root / f"grm_{N_g}_1.bin", self.root / f"grm_{N_g}_0.bin"
+            sharing.grm(p1, data_g, mu_g, ss_g, threads=1)
+            sharing.grm(p0, data_g, mu_g, ss_g, threads=0)
+            self.assertEqual(p0.read_bytes(), p1.read_bytes())

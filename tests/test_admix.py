@@ -1320,6 +1320,22 @@ class AdmixtureTests(TemporaryTests):
         )
         self.assertIn("conflicts with input", res.stderr)
         self.assertEqual(snp_p.read_bytes(), before_snp)
+        hyb_out = self.root / "hyb_log"
+        command(
+            "admix",
+            "--clusters",
+            ref_h,
+            "--snp-vcf",
+            bcf_h,
+            "--K",
+            3,
+            "--random-init",
+            "--iter",
+            2,
+            "--out",
+            hyb_out,
+        )
+        self.assertEqual(readLog(f"{hyb_out}.K3.s42")["Windows"], str(len(Z_h)))
 
         # Subnormal h with exact zero P in --projection must stay finite in sqpQ and emStep
         for K_sub in (3, 8):
@@ -1713,3 +1729,154 @@ class AdmixtureTests(TemporaryTests):
             self.root / "out63",
         )
         self.assertEqual(readLog(f"{self.root / 'out63'}.K4.s42")["Final batches"], "1")
+
+        # likelihood handles K == 0 cleanly
+        self.assertEqual(
+            cy.likelihood(
+                np.zeros((1, 2), np.uint8),
+                np.zeros(0),
+                np.zeros((1, 0)),
+                np.array([0, 1], np.uint32),
+                np.zeros(1),
+            ),
+            0.0,
+        )
+
+        # sqpP must stay finite under extreme 2x2 det == +inf, subnormal h, exact zero h, and N == 0
+        for C_e in (2, 3):
+            for K_e in (2, 3, 8):
+                for W_e in (1, 4):
+                    for p_small in (1e-105, 1e-195, 1e-315, 0.0):
+                        for miss in (False, True):
+                            N_e = 4
+                            k_e = np.full(W_e, C_e, dtype=np.uint32)
+                            c_e = np.r_[0, np.cumsum(k_e)].astype(np.uint32) * K_e
+                            Z_e = np.zeros((W_e, 2 * N_e), dtype=np.uint8)
+                            Z_e[:, 2:4] = 1
+                            Z_e[:, 4] = 0
+                            Z_e[:, 5] = 1
+                            if miss:
+                                Z_e[:, 6] = 255
+                                Z_e[:, 7] = 0
+                            obs_e = (Z_e != 255).sum(axis=1, dtype=np.uint32) if miss else None
+                            P_e = np.full((W_e, C_e, K_e), 0.25, dtype=np.float64)
+                            P_e[:, 0, :] = p_small
+                            P_e[:, 1, :] = 1.0 - p_small if C_e == 2 else 0.5 - p_small
+                            if C_e == 3:
+                                P_e[:, 2, :] = 0.5
+                            Q_e = np.zeros((N_e, K_e), dtype=np.float64)
+                            Q_e[:, 0] = 1.0
+                            Q_e[1, 0] = 0.7
+                            Q_e[1, 1] = 0.3
+                            P_out_e = np.empty(W_e * C_e * K_e, dtype=np.float64)
+                            ws_e = cy.sqpWorkspace(N_e, K_e, k_e)
+                            cy.sqpP(
+                                Z_e,
+                                P_e.ravel(),
+                                P_out_e,
+                                Q_e,
+                                k_e,
+                                c_e,
+                                ws_e[0],
+                                ws_e[8],
+                                ws_e[9],
+                                ws_e[10],
+                                np.empty(W_e),
+                                None,
+                                obs_e,
+                                None,
+                                0.0,
+                                ws_e[2],
+                                ws_e[4],
+                            )
+                            P_res = P_out_e.reshape(W_e, C_e, K_e)
+                            self.assertTrue(np.all(np.isfinite(P_res)))
+                            np.testing.assert_allclose(P_res.sum(axis=1), 1.0, atol=1e-11)
+                            self.assertGreaterEqual(P_res.min(), 1e-5 - 1e-12)
+
+        # sqpQ with subnormal h must escape the vertex without +inf gradients, and huge weights stay finite
+        for W_q in (1, 4):
+            for K_q in (2, 8):
+                k_q = np.full(W_q, 2, dtype=np.uint32)
+                c_q = np.r_[0, np.cumsum(k_q)].astype(np.uint32) * K_q
+                Z_q = np.zeros((W_q, 2), dtype=np.uint8)
+                P_q = np.zeros((W_q, 2, K_q), dtype=np.float64)
+                P_q[:, 0, 0] = 1e-315
+                P_q[:, 0, 1:] = 1.0
+                P_q[:, 1, :] = 1.0 - P_q[:, 0, :]
+                Q_q = np.zeros((1, K_q), dtype=np.float64)
+                Q_q[0, 0] = 1.0
+                Q_out_q = np.empty_like(Q_q)
+                ws_q = cy.sqpWorkspace(1, K_q, k_q)
+                cy.sqpQ(
+                    Z_q,
+                    P_q.ravel(),
+                    Q_q,
+                    Q_out_q,
+                    k_q,
+                    c_q,
+                    ws_q[1],
+                    ws_q[6],
+                    ws_q[7],
+                    ws_q[11],
+                    ws_q[12],
+                    ws_q[13],
+                    ws_q[14],
+                    p_out_f=ws_q[3],
+                    hq_blk=ws_q[5],
+                )
+                self.assertTrue(np.all(np.isfinite(Q_out_q)))
+                np.testing.assert_allclose(Q_out_q.sum(axis=1), 1.0, atol=1e-11)
+                self.assertGreater(Q_out_q[0, 1], 1e-5)
+
+                # Huge finite window weights must stay finite without 0 * inf -> NaN
+                P_hw = np.full((W_q, 2, K_q), 0.5, dtype=np.float64)
+                P_hw[:, 0, 0] = 0.0
+                P_hw[:, 0, 1] = 1e-160
+                P_hw[:, 1, :] = 1.0 - P_hw[:, 0, :]
+                Q_hw = np.full((1, K_q), 1.0 / K_q, dtype=np.float64)
+                Q_hw_out = np.empty_like(Q_hw)
+                cy.sqpQ(
+                    Z_q,
+                    P_hw.ravel(),
+                    Q_hw,
+                    Q_hw_out,
+                    k_q,
+                    c_q,
+                    ws_q[1],
+                    ws_q[6],
+                    ws_q[7],
+                    ws_q[11],
+                    ws_q[12],
+                    ws_q[13],
+                    ws_q[14],
+                    weights=np.full(W_q, 1e160, dtype=np.float64),
+                    p_out_f=ws_q[3],
+                    hq_blk=ws_q[5],
+                )
+                self.assertTrue(np.all(np.isfinite(Q_hw_out)))
+                np.testing.assert_allclose(Q_hw_out.sum(axis=1), 1.0, atol=1e-11)
+
+        # sqpP with N == 0 and W > 0 must copy P into P_out and zero like
+        k_n0 = np.array([2, 3], dtype=np.uint32)
+        c_n0 = np.array([0, 4, 10], dtype=np.uint32)
+        P_n0 = np.linspace(0.1, 0.9, 10, dtype=np.float64)
+        P_n0_out = np.full(10, -99.0, dtype=np.float64)
+        like_n0 = np.full(2, 7.0, dtype=np.float64)
+        ws_n0 = cy.sqpWorkspace(1, 2, k_n0)
+        ll_n0 = cy.sqpP(
+            np.empty((2, 0), dtype=np.uint8),
+            P_n0,
+            P_n0_out,
+            np.empty((0, 2), dtype=np.float64),
+            k_n0,
+            c_n0,
+            ws_n0[0],
+            ws_n0[8],
+            ws_n0[9],
+            ws_n0[10],
+            like_n0,
+        )
+        self.assertEqual(ll_n0, 0.0)
+        np.testing.assert_array_equal(P_n0_out, P_n0)
+        np.testing.assert_array_equal(like_n0, 0.0)

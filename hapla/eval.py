@@ -115,15 +115,10 @@ def covariance(data, Q, chunk=1024, *, return_scale=False):
                 cy.addSymRank2k(E, buf_LE, buf_RE, col_E)
                 col_E = 0
 
-        # E = diag(v) - H diag(v) - diag(v) H + H diag(v) H, H = U U'
-        def queueE(Ub, v):
+        # E_L = L Ub' + Ub L'
+        def queueEL(Ub, L):
             nonlocal col_E
-            if not np.any(v):
-                return
-            V[:] += v
             r = Ub.shape[1]
-            A = v[:, None] * Ub
-            L = 0.5 * Ub @ (Ub.T @ A) - A
             if col_E + r > cap:
                 flushE()
             if r > cap:
@@ -134,6 +129,14 @@ def covariance(data, Q, chunk=1024, *, return_scale=False):
                 col_E += r
                 if col_E >= chunk:
                     flushE()
+
+        # E = diag(v) - H diag(v) - diag(v) H + H diag(v) H, H = U U'
+        def queueE(Ub, v):
+            if not np.any(v):
+                return
+            V[:] += v
+            A = v[:, None] * Ub
+            queueEL(Ub, 0.5 * Ub @ (Ub.T @ A) - A)
 
         # C_pattern = S_pattern + L U' + U L', L = 0.5 U (A'A/K) - X'A/K
         def queueC(Ub, L):
@@ -240,10 +243,79 @@ def covariance(data, Q, chunk=1024, *, return_scale=False):
             queueE(u, part_v)
             queueC(u, 0.5 * u @ ATA_part - B_part)
 
+        def packPatterns(batch_ids):
+            n_b = len(batch_ids)
+            m_off = np.empty(n_b + 1, dtype=np.int64)
+            w_off = np.empty(n_b + 1, dtype=np.int64)
+            m_off[0] = 0
+            w_off[0] = 0
+            for j, pid in enumerate(batch_ids):
+                mi, _, items = patterns[pid]
+                m_off[j + 1] = m_off[j] + len(mi)
+                w_off[j + 1] = w_off[j] + len(items)
+            tot_m, tot_w = int(m_off[n_b]), int(w_off[n_b])
+            m_idx_b = np.empty(tot_m, dtype=np.uint32)
+            m_h_b = np.empty(tot_m, dtype=np.uint8)
+            pat_f = np.empty(tot_w, dtype=np.int32)
+            pat_w = np.empty(tot_w, dtype=np.int64)
+            for j, pid in enumerate(batch_ids):
+                mi, mh, items = patterns[pid]
+                o0, o1 = int(m_off[j]), int(m_off[j + 1])
+                m_idx_b[o0:o1] = mi
+                m_h_b[o0:o1] = mh
+                wo = int(w_off[j])
+                for t, (fi, wi) in enumerate(items):
+                    pat_f[wo + t] = fi
+                    pat_w[wo + t] = wi
+            return m_off, m_idx_b, m_h_b, w_off, pat_f, pat_w
+
+        sparse_ids = []
         small_ids = []
         large_ids = []
-        for pid, (_, _, items) in enumerate(patterns):
-            if K_Q > 0 and N > K_Q and len(items) < 8:
+        for pid, (mi, _, items) in enumerate(patterns):
+            if r_full > 0 and 0 < len(mi) < N // 4 and len(items) < 16:
+                sparse_ids.append(pid)
+            elif K_Q > 0 and N > K_Q and len(items) < 8:
+                small_ids.append(pid)
+            else:
+                large_ids.append(pid)
+
+        sparse_touched = False
+        L_C_glob = W_C_glob = L_E_glob = W_E_glob = None
+        if len(sparse_ids) >= 2:
+            L_C_glob = np.zeros((N, r_full), dtype=np.float64)
+            W_C_glob = np.zeros((r_full, r_full), dtype=np.float64)
+            L_E_glob = np.zeros((N, r_full), dtype=np.float64)
+            W_E_glob = np.zeros((r_full, r_full), dtype=np.float64)
+            m_off, m_idx_b, m_h_b, w_off, pat_f, pat_w = packPatterns(sparse_ids)
+            st = cy.evalSparsePatterns(
+                data,
+                U,
+                m_off,
+                m_idx_b,
+                m_h_b,
+                w_off,
+                pat_f,
+                pat_w,
+                C,
+                E,
+                L_C_glob,
+                W_C_glob,
+                L_E_glob,
+                W_E_glob,
+                V,
+            )
+            for j, pid in enumerate(sparse_ids):
+                s_j = int(st[j])
+                if s_j == 1:
+                    sparse_touched = True
+                    for f_idx, w_i in patterns[pid][2]:
+                        active_flags[f_idx][w_i] = 1
+                elif s_j == 0:
+                    large_ids.append(pid)
+        elif sparse_ids:
+            pid = sparse_ids[0]
+            if K_Q > 0 and N > K_Q and len(patterns[pid][2]) < 8:
                 small_ids.append(pid)
             else:
                 large_ids.append(pid)
@@ -254,29 +326,7 @@ def covariance(data, Q, chunk=1024, *, return_scale=False):
             fallback_ids = []
             for b0 in range(0, len(small_ids), max_pat):
                 batch_ids = small_ids[b0 : b0 + max_pat]
-                n_b = len(batch_ids)
-                m_off = np.empty(n_b + 1, dtype=np.int64)
-                w_off = np.empty(n_b + 1, dtype=np.int64)
-                m_off[0] = 0
-                w_off[0] = 0
-                for j, pid in enumerate(batch_ids):
-                    mi, _, items = patterns[pid]
-                    m_off[j + 1] = m_off[j] + len(mi)
-                    w_off[j + 1] = w_off[j] + len(items)
-                tot_m, tot_w = int(m_off[n_b]), int(w_off[n_b])
-                m_idx_b = np.empty(tot_m, dtype=np.uint32)
-                m_h_b = np.empty(tot_m, dtype=np.uint8)
-                pat_f = np.empty(tot_w, dtype=np.int32)
-                pat_w = np.empty(tot_w, dtype=np.int64)
-                for j, pid in enumerate(batch_ids):
-                    mi, mh, items = patterns[pid]
-                    o0, o1 = int(m_off[j]), int(m_off[j + 1])
-                    m_idx_b[o0:o1] = mi
-                    m_h_b[o0:o1] = mh
-                    wo = int(w_off[j])
-                    for t, (fi, wi) in enumerate(items):
-                        pat_f[wo + t] = fi
-                        pat_w[wo + t] = wi
+                m_off, m_idx_b, m_h_b, w_off, pat_f, pat_w = packPatterns(batch_ids)
                 flushC()
                 flushE()
                 st, c_cols, e_cols = cy.evalPatterns(
@@ -321,11 +371,26 @@ def covariance(data, Q, chunk=1024, *, return_scale=False):
             for (Z, c, _), w_comp in zip(data, complete_per_file):
                 if w_comp is not None and len(w_comp):
                     cy.evalWindows(Z, c, w_comp, U, full, None, B_full, ATA_full)
-            queueE(U, full)
-            queueC(U, 0.5 * U @ ATA_full - B_full)
+            if sparse_touched:
+                L_C_glob -= B_full
+                W_C_glob += ATA_full
+                if np.any(full):
+                    V[:] += full
+                    A_e = full[:, None] * U
+                    L_E_glob -= A_e
+                    W_E_glob += U.T @ A_e
+            else:
+                queueE(U, full)
+                queueC(U, 0.5 * U @ ATA_full - B_full)
+
+        if sparse_touched:
+            queueC(U, L_C_glob + 0.5 * U @ W_C_glob)
+            queueEL(U, L_E_glob + 0.5 * U @ W_E_glob)
 
         flushC()
         flushE()
+        if sparse_touched:
+            cy.mirrorUpper(E)
 
         # Accumulate exact sparse Gram sum across all active windows (complete + missing)
         diag_before = np.diag(C).copy() if N else None
@@ -334,7 +399,7 @@ def covariance(data, Q, chunk=1024, *, return_scale=False):
             if np.any(act):
                 cy.gramAccum(Z, c, C, act, obs, mirror=False)
                 touched = True
-        if touched:
+        if touched or sparse_touched:
             cy.mirrorUpper(C)
         s_scale = float(np.max(np.diag(C) - diag_before)) if N else 0.0
 
